@@ -1,13 +1,14 @@
 #pragma once
 
-#include <boost/asio/ssl.hpp>
-#include <boost/beast.hpp>
-#include <boost/cobalt.hpp>
-#include <boost/url.hpp>
-
 #include "netdisk-cpp/core/http/Request.hpp"
 #include "netdisk-cpp/core/http/Types.hpp"
 #include "netdisk-cpp/utils/concept/Common.hpp"
+
+#include <boost/asio/ssl.hpp>
+#include <boost/beast.hpp>
+#include <boost/cobalt.hpp>
+#include <boost/json.hpp>
+#include <boost/url.hpp>
 
 namespace netdisk::controller::http
 {
@@ -21,6 +22,13 @@ namespace netdisk::controller::http
     template <utils::reflect::StringLike... T> auto hasAllRequestParams(T&&... params) -> bool
     {
         return (!std::empty(std::forward<T>(params)) && ...);
+    }
+
+    inline auto findStringField(const boost::json::value& value, std::string_view key)
+        -> const boost::json::string*
+    {
+        const auto field = value.try_at(key);
+        return field ? field->if_string() : nullptr;
     }
 
     namespace request

@@ -64,7 +64,7 @@ namespace netdisk::controller::http
                                                  std::filesystem::path{target}.extension().string())
                                                  .begin());
                     co_return co_await connection.staticBodyReplyWithETag(
-                        boost::beast::http::status::ok, embed_data.first.data(),
+                        boost::beast::http::status::ok, std::string_view{embed_data.first},
                         embed_data.first.size(), mime_type, embed_data.second, config);
                 }
             } // namespace

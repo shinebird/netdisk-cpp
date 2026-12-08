@@ -6,6 +6,7 @@
 
 #include <filesystem>
 #include <format>
+#include <stdexcept>
 #include <vector>
 
 #include <boost/asio/redirect_error.hpp>
@@ -67,16 +68,7 @@ namespace netdisk::core::http
         res.keep_alive(request_->keep_alive());
         std::error_code error_code;
         ADD_CORS_HEADERS(request_, res, error_code)
-        try
-        {
-            co_await detail::writeStream(socket_,res,source,length);
-        }
-        catch (...)
-        {
-            boost::system::error_code ignored;
-            socket_.lowest_layer().close(ignored);
-            throw;
-        }
+        co_await detail::writeStream(socket_, res, source, length, response_started_);
         if (!res.keep_alive())
         {
             boost::system::error_code ignored;
@@ -102,9 +94,13 @@ namespace netdisk::core::http
         }
         std::error_code error_code;
         ADD_CORS_HEADERS(request_, res, error_code)
+        if (msg_size > msg.size())
+        {
+            throw std::length_error("Static response exceeds its buffer");
+        }
         res.content_length(msg_size);
-        // res.prepare_payload();
         boost::beast::http::response_serializer<boost::beast::http::buffer_body> serializer(res);
+        response_started_ = true;
         co_await boost::beast::http::async_write_header(socket_, serializer, boost::cobalt::use_op);
         std::size_t offset = 0;
         constexpr std::size_t chunk_size = 64 * 1024;
@@ -140,12 +136,16 @@ namespace netdisk::core::http
                                              Config& config) -> boost::cobalt::task<void>
     {
         boost::beast::http::fields extra_fields;
-        extra_fields.set(boost::beast::http::field::etag, e_tag);
-        const auto if_none_match = request_->operator[](boost::beast::http::field::if_none_match);
-        if (e_tag == if_none_match)
+        if (!e_tag.empty())
         {
-            co_return co_await staticBodyReply(boost::beast::http::status::not_modified, "", 0,
-                                               "text/html", config, extra_fields);
+            extra_fields.set(boost::beast::http::field::etag, e_tag);
+            const auto if_none_match =
+                request_->operator[](boost::beast::http::field::if_none_match);
+            if (e_tag == if_none_match)
+            {
+                co_return co_await staticBodyReply(boost::beast::http::status::not_modified, "", 0,
+                                                   "text/html", config, extra_fields);
+            }
         }
         co_return co_await staticBodyReply(status, msg, msg_size, mime_type, config, extra_fields);
     }
@@ -181,6 +181,7 @@ namespace netdisk::core::http
         std::error_code error_code;
         ADD_CORS_HEADERS(request_, res, error_code)
         boost::beast::http::response_serializer<boost::beast::http::buffer_body> serializer(res);
+        response_started_ = true;
         co_await boost::beast::http::async_write_header(socket_, serializer, boost::cobalt::use_op);
         boost::beast::error_code ec;
         while (co_await multipart_context.fillBuffer(res.body()))
@@ -233,6 +234,7 @@ namespace netdisk::core::http
         res.keep_alive(request_->keep_alive());
         std::error_code error_code;
         ADD_CORS_HEADERS(request_, res, error_code)
+        response_started_ = true;
         co_await boost::beast::http::async_write(socket_, res);
         COMMON_SHUTDOWN_SSL
     }
@@ -262,6 +264,7 @@ namespace netdisk::core::http
         res.keep_alive(request_->keep_alive());
         std::error_code error_code;
         ADD_CORS_HEADERS(request_, res, error_code)
+        response_started_ = true;
         co_await boost::beast::http::async_write(socket_, res);
         COMMON_SHUTDOWN_SSL
     }

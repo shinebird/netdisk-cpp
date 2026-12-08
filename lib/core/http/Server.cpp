@@ -7,26 +7,120 @@
 #include "netdisk-cpp/utils/ssl/SSL.hpp"
 #include "netdisk-cpp/utils/url/Matches.hpp"
 
+#include <algorithm>
+#include <array>
+#include <exception>
+#include <string_view>
+#include <utility>
+#include <vector>
 
-#include <boost/asio/detached.hpp>
 #include <boost/asio/io_context.hpp>
+#include <boost/asio/redirect_error.hpp>
 #include <boost/asio/ssl.hpp>
-#include <boost/beast/core/tcp_stream.hpp>
-#include <boost/beast/http/impl/read.hpp>
+#include <boost/beast/http/read.hpp>
+#include <boost/beast/http/write.hpp>
 #include <boost/cobalt.hpp>
 #include <boost/stacktrace/stacktrace.hpp>
 #include <boost/stacktrace/this_thread.hpp>
 #include <boost/url.hpp>
 
-#include <exception>
 #include <proxy/v4/proxy.h>
 
 #include <spdlog/spdlog.h>
-#include <utility>
-#include <vector>
 
 namespace netdisk::core::http
 {
+    namespace
+    {
+        namespace beast_http = boost::beast::http;
+
+        auto isDisconnect(boost::system::error_code error_code) -> bool
+        {
+            return error_code == beast_http::error::end_of_stream ||
+                   error_code == beast_http::error::partial_message ||
+                   error_code == boost::asio::error::eof ||
+                   error_code == boost::asio::error::connection_reset ||
+                   error_code == boost::asio::error::connection_aborted ||
+                   error_code == boost::asio::error::broken_pipe ||
+                   error_code == boost::asio::error::operation_aborted ||
+                   error_code == boost::asio::ssl::error::stream_truncated;
+        }
+
+        auto requestErrorStatus(boost::system::error_code error_code) -> beast_http::status
+        {
+            using enum beast_http::error;
+            if (error_code.category() != make_error_code(bad_method).category())
+            {
+                return beast_http::status::internal_server_error;
+            }
+            if (error_code == header_limit || error_code == header_field_name_too_large ||
+                error_code == header_field_value_too_large)
+            {
+                return beast_http::status::request_header_fields_too_large;
+            }
+            if (error_code == body_limit)
+            {
+                return beast_http::status::payload_too_large;
+            }
+            constexpr std::array malformed{bad_method,
+                                           bad_target,
+                                           bad_version,
+                                           bad_line_ending,
+                                           bad_field,
+                                           bad_value,
+                                           bad_content_length,
+                                           multiple_content_length,
+                                           bad_transfer_encoding,
+                                           bad_chunk,
+                                           bad_chunk_extension,
+                                           bad_obs_fold};
+            return std::ranges::contains(malformed,
+                                         static_cast<beast_http::error>(error_code.value()))
+                       ? beast_http::status::bad_request
+                       : beast_http::status::internal_server_error;
+        }
+
+        void logFailure(const std::shared_ptr<spdlog::logger>& logger, std::string_view stage,
+                        const std::exception_ptr& failure)
+        {
+            try
+            {
+                std::rethrow_exception(failure);
+            }
+            catch (const std::exception& error)
+            {
+                SPDLOG_LOGGER_ERROR(logger, "{}: {}\n{}", stage, error.what(),
+                                    boost::stacktrace::stacktrace::from_current_exception());
+            }
+            catch (...)
+            {
+                SPDLOG_LOGGER_ERROR(logger, "{}: unknown exception", stage);
+            }
+        }
+
+        // The request parser and its proxy may already have been moved when a handler fails.
+        auto writeError(SSLSocketType& stream, unsigned version, beast_http::verb method,
+                        beast_http::status status) -> boost::cobalt::task<void>
+        {
+            beast_http::response<beast_http::string_body> response{status, version};
+            response.keep_alive(false);
+            response.set(beast_http::field::content_type, "text/plain");
+            const auto reason = response.reason();
+            response.content_length(reason.size());
+            if (method != beast_http::verb::head)
+            {
+                response.body().assign(reason.data(), reason.size());
+            }
+            boost::system::error_code error_code;
+            co_await beast_http::async_write(
+                stream, response, boost::asio::redirect_error(boost::cobalt::use_op, error_code));
+            if (error_code && !isDisconnect(error_code))
+            {
+                throw boost::system::system_error(error_code);
+            }
+        }
+    } // namespace
+
     Server::Server(std::uint16_t port, std::uint64_t num_threads,
 #ifdef NETDISK_REPOSITORY_DATABASE_SQLITE
 
@@ -92,25 +186,17 @@ namespace netdisk::core::http
 
     auto Server::run(boost::asio::ip::address listen_address) -> void
     {
+        std::exception_ptr listen_failure;
         boost::cobalt::spawn(
             io_context_,
             doListen(boost::asio::ip::tcp::endpoint{listen_address, config_.getPort()}),
-            [&](std::exception_ptr e) -> void
+            [this, &listen_failure](std::exception_ptr failure) -> void
             {
-                // if (e)
-                // {
-                //     try
-                //     {
-                //         std::rethrow_exception(e);
-                //     }
-                //     catch (std::exception const& e)
-                //     {
-                //         SPDLOG_LOGGER_ERROR(
-                //             logger_, "An error occoured in session:
-                //             {}\nStacktrace: \n{}", e.what(),
-                //             boost::stacktrace::stacktrace::from_current_exception());
-                //     }
-                // }
+                if (failure)
+                {
+                    listen_failure = std::move(failure);
+                    io_context_.stop();
+                }
             });
 
         // Run the I/O service on the requested number of threads
@@ -127,6 +213,11 @@ namespace netdisk::core::http
                 });
         }
         io_context_.run();
+        threads.clear(); // Join workers before reading the completion result.
+        if (listen_failure)
+        {
+            std::rethrow_exception(listen_failure);
+        }
     }
 
     auto Server::doListen(boost::asio::ip::tcp::endpoint endpoint) -> boost::cobalt::task<void>
@@ -136,127 +227,132 @@ namespace netdisk::core::http
 
         for (;;)
         {
-            auto ssl_stream =
-                SSLSocketType(SocketType{co_await acceptor.async_accept()}, ssl_context_);
-            try
+            boost::system::error_code error_code;
+            auto socket = co_await acceptor.async_accept(
+                boost::asio::redirect_error(boost::cobalt::use_op, error_code));
+            if (error_code == boost::asio::error::connection_aborted)
             {
-                co_await ssl_stream.async_handshake(boost::asio::ssl::stream_base::server);
+                continue;
             }
-            catch (const boost::system::system_error& e)
+            if (error_code)
             {
-                [&]() NO_INLINE
-                {
-                    SPDLOG_LOGGER_WARN(logger_, "An error occurred while SSL handshake: {}\n{}",
-                                       e.what(),
-                                       boost::stacktrace::stacktrace::from_current_exception());
-                }();
+                throw boost::system::system_error(error_code);
             }
-            try
-            {
-                boost::cobalt::spawn(executor, doSession(std::move(ssl_stream)),
-                                     boost::asio::detached);
-            }
-            catch (std::exception const& e)
-            {
-                [&]() NO_INLINE
-                {
-                    SPDLOG_LOGGER_ERROR(
-                        logger_, "An error occoured in session: {}\nStacktrace: \n{}", e.what(),
-                        boost::stacktrace::stacktrace::from_current_exception());
-                }();
-            }
+            boost::cobalt::spawn(executor,
+                                 doSession(SSLSocketType(std::move(socket), ssl_context_)),
+                                 [this](const std::exception_ptr& failure) -> void
+                                 {
+                                     if (failure)
+                                     {
+                                         logFailure(logger_, "HTTP session", failure);
+                                     }
+                                 });
         }
     }
 
     auto Server::doSession(SSLSocketType stream) -> boost::cobalt::task<void>
     {
-        // This buffer is required to persist across reads
-        boost::beast::flat_buffer buffer;
+        namespace http = boost::beast::http;
+        boost::system::error_code handshake_error;
+        co_await stream.async_handshake(
+            boost::asio::ssl::stream_base::server,
+            boost::asio::redirect_error(boost::cobalt::use_op, handshake_error));
+        if (handshake_error)
+        {
+            if (!isDisconnect(handshake_error))
+            {
+                [&]() NO_INLINE -> void
+                { SPDLOG_LOGGER_WARN(logger_, "TLS handshake: {}", handshake_error.message()); }();
+            }
+            co_return;
+        }
 
+        boost::beast::flat_buffer buffer;
         for (;;)
         {
-            // Set the timeout.
-            // stream.next_layer().expires_after(std::chrono::seconds(30));
-            auto connection_id = current_connection_id_.fetch_add(1);
-            boost::beast::http::request_parser<boost::beast::http::empty_body> header_parser;
-            co_await boost::beast::http::async_read_header(stream, buffer, header_parser);
-            auto request_view = pro::make_proxy_view<proxy::Request>(header_parser.get());
-            const auto target = request_view->target();
-            [&]() NO_INLINE { SPDLOG_LOGGER_INFO(logger_, "Processing {}", target); }();
-            std::any connection_extra_data;
             Connection connection(stream);
-            bool has_uncaught_exception = false;
+            constexpr unsigned http_1_1 = 11;
+            unsigned version = http_1_1;
+            auto method = http::verb::unknown;
+            auto status = http::status::internal_server_error;
+            bool reading_request = true;
             try
             {
-                if (authorization_handler_(request_view, config_))
+                http::request_parser<http::empty_body> header_parser;
+                boost::system::error_code error_code;
+                co_await http::async_read_header(
+                    stream, buffer, header_parser,
+                    boost::asio::redirect_error(boost::cobalt::use_op, error_code));
+                version = header_parser.get().version();
+                method = header_parser.get().method();
+                if (isDisconnect(error_code))
                 {
-                    const auto keep_alive = header_parser.keep_alive();
-                    auto request = co_await handleRequest(header_parser, stream, buffer,
-                                                          connection_id, connection_extra_data);
-                    connection.setRequestProxy(std::move(request));
-                    co_await handleResponse(std::move(connection), connection_id,
-                                            connection_extra_data);
-                    if (!keep_alive || !stream.lowest_layer().is_open())
-                    {
-                        // This means we should close the connection, usually because
-                        // the response indicated the "Connection: close" semantic.
-                        break;
-                    }
+                    co_return;
                 }
-                else
+                if (error_code)
+                {
+                    throw boost::system::system_error(error_code);
+                }
+                auto request_view = pro::make_proxy_view<proxy::Request>(header_parser.get());
+                const auto target = request_view->target();
+                if (!boost::urls::parse_relative_ref(target))
+                {
+                    throw boost::system::system_error(http::error::bad_target);
+                }
+                [&]() NO_INLINE -> void
+                {
+                    SPDLOG_LOGGER_INFO(logger_, "Processing {}",
+                                       target.substr(0, target.find('?')));
+                }();
+                if (!authorization_handler_(request_view, config_))
                 {
                     header_parser.get().keep_alive(false);
                     connection.setRequestProxy(
                         pro::make_proxy<proxy::Request>(std::move(header_parser.get())));
-                    std::string_view msg = "401 Unauthorized";
-                    boost::beast::http::fields extra_fields;
-                    extra_fields.set(boost::beast::http::field::connection, "close");
-                    co_await connection.staticBodyReply(boost::beast::http::status::unauthorized,
-                                                        msg, msg.size(), "text/plain", config_,
-                                                        extra_fields);
-                    break;
+                    constexpr std::string_view msg = "401 Unauthorized";
+                    co_await connection.staticBodyReply(http::status::unauthorized, msg, msg.size(),
+                                                        "text/plain", config_);
+                    co_return;
                 }
-            }
-            catch (const std::exception& e)
-            {
-                [&]() NO_INLINE
+                const auto connection_id = current_connection_id_.fetch_add(1);
+                const auto keep_alive = header_parser.keep_alive();
+                std::any extra_data;
+                auto request = co_await handleRequest(header_parser, stream, buffer, connection_id,
+                                                      extra_data);
+                connection.setRequestProxy(std::move(request));
+                reading_request = false;
+                co_await handleResponse(connection, connection_id, extra_data);
+                if (!keep_alive || !stream.lowest_layer().is_open())
                 {
-                    SPDLOG_LOGGER_ERROR(
-                        logger_,
-                        "An error occoured while processing request/response: {}\nStacktrace: \n{}",
-                        e.what(), boost::stacktrace::stacktrace::from_current_exception());
-                }();
-                has_uncaught_exception = true;
+                    co_return;
+                }
+                continue;
+            }
+            catch (const boost::system::system_error& error)
+            {
+                if (isDisconnect(error.code()) && (reading_request || connection.responseStarted()))
+                {
+                    co_return;
+                }
+                if (reading_request)
+                {
+                    status = requestErrorStatus(error.code());
+                }
+                if (status == http::status::internal_server_error)
+                {
+                    logFailure(logger_, "HTTP request", std::current_exception());
+                }
             }
             catch (...)
             {
-                [&]() NO_INLINE
-                {
-                    SPDLOG_LOGGER_ERROR(
-                        logger_,
-                        "An error occoured while processing request/response\nStacktrace: \n{}",
-                        boost::stacktrace::stacktrace::from_current_exception());
-                }();
-                has_uncaught_exception = true;
+                logFailure(logger_, "HTTP request", std::current_exception());
             }
-            if (!stream.lowest_layer().is_open())
+            if (!connection.responseStarted() && stream.lowest_layer().is_open())
             {
-                break;
+                co_await writeError(stream, version, method, status);
             }
-            if (has_uncaught_exception)
-            {
-                // why this crash?
-                std::string_view msg = "500 Internal Server Error";
-                co_await connection.staticBodyReply(
-                    boost::beast::http::status::internal_server_error, msg, msg.size(),
-                    "text/plain", config_);
-                break;
-            }
+            co_return;
         }
-
-        // At this point the connection is closed gracefully
-        // we ignore the error because the client might have
-        // dropped the connection already.
     }
 
     auto Server::handleRequest(
@@ -299,7 +395,7 @@ namespace netdisk::core::http
         co_return pro::make_proxy<proxy::Request>(std::move(parser.get()));
     }
 
-    auto Server::handleResponse(Connection connection, std::uint64_t connection_id,
+    auto Server::handleResponse(Connection& connection, std::uint64_t connection_id,
                                 std::any& extra_data) -> boost::cobalt::task<void>
     {
         const auto target = connection.getRequestProxy()->target();
@@ -326,7 +422,7 @@ namespace netdisk::core::http
                                               extra_data);
             }
         }
-        [&]() NO_INLINE
+        [&]() NO_INLINE -> void
         {
             SPDLOG_LOGGER_INFO(logger_, "HTTP 404 (Not Found): [{}] {}",
                                boost::beast::http::to_string(method), target);

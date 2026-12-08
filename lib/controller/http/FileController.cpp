@@ -30,15 +30,12 @@ namespace netdisk::controller::http
                 std::move(parser)};
             co_await boost::beast::http::async_read(stream, buffer, new_parser);
             const auto& body = new_parser.get().body();
-            boost::json::stream_parser json_parser;
-            json_parser.reset();
-            json_parser.write(body);
-            json_parser.finish();
-            const auto json_value = json_parser.release();
-            if (const auto& path = json_value.try_at("path")->try_as_string())
+            boost::system::error_code parse_error;
+            const auto json_value = boost::json::parse(body, parse_error);
+            if (const auto* path = findStringField(json_value, "path"))
             {
                 std::expected<std::filesystem::path, std::string> result;
-                if (path->size() <= 1 || path.value() == "root")
+                if (path->size() <= 1 || *path == "root")
                 {
                     result = std::unexpected("root");
                 }
@@ -82,13 +79,10 @@ namespace netdisk::controller::http
                 std::move(parser)};
             co_await boost::beast::http::async_read(stream, buffer, new_parser);
             const auto& body = new_parser.get().body();
-            boost::json::stream_parser json_parser;
-            json_parser.reset();
-            json_parser.write(body);
-            json_parser.finish();
-            const auto json_value = json_parser.release();
+            boost::system::error_code parse_error;
+            const auto json_value = boost::json::parse(body, parse_error);
             std::optional<std::filesystem::path> fs_path = std::nullopt;
-            if (const auto& path = json_value.try_at("path")->try_as_string())
+            if (const auto* path = findStringField(json_value, "path"))
             {
                 std::string new_path = path->c_str();
 #ifdef _WIN32

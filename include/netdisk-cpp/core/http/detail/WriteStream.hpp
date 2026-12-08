@@ -11,8 +11,8 @@ namespace netdisk::core::http::detail
     template <class Stream>
     auto writeStream(Stream& stream,
                      boost::beast::http::response<boost::beast::http::empty_body>& res,
-                     StreamSource& source, std::optional<std::uint64_t> length)
-        -> boost::cobalt::task<void>
+                     StreamSource& source, std::optional<std::uint64_t> length,
+                     bool& response_started) -> boost::cobalt::task<void>
     {
         namespace http = boost::beast::http;
         const bool chunked = !length && res.version() >= 11;
@@ -28,6 +28,7 @@ namespace netdisk::core::http::detail
         http::response_serializer<http::empty_body> serializer(res);
         std::vector<char> block(64 * 1024);
         auto remaining = length.value_or(0);
+        response_started = true;
         co_await http::async_write_header(stream, serializer, boost::cobalt::use_op);
         while (!length || remaining)
         {

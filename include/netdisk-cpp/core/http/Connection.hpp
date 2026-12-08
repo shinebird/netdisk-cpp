@@ -22,6 +22,13 @@ namespace netdisk::core::http
     {
         public:
             Connection(SSLSocketType& socket) : socket_(socket) {}
+            Connection(const Connection&) = delete;
+            auto operator=(const Connection&) -> Connection& = delete;
+            [[nodiscard]] auto responseStarted() const noexcept -> bool
+            {
+                return response_started_;
+            }
+
             auto stringReply(std::string_view msg, Config& config) -> boost::cobalt::task<void>;
 
             auto fileReply(std::string_view path, Config& config) -> boost::cobalt::task<void>;
@@ -66,5 +73,6 @@ namespace netdisk::core::http
             boost::beast::error_code error_code_;
             SSLSocketType& socket_;
             Request request_;
+            bool response_started_{};
     };
 } // namespace netdisk::core::http

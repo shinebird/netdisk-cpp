@@ -4,11 +4,11 @@
 #include "netdisk-cpp/utils/filesystem/ListRoots.hpp"
 #include "netdisk-cpp/utils/url/HTTPParamEncodings.hpp"
 
-#include <algorithm>
-#include <execution>
 #include <filesystem>
 #include <format>
-#include <ranges>
+#include <iterator>
+
+#include <oneapi/tbb/parallel_for.h>
 
 namespace netdisk::service::http
 {
@@ -36,9 +36,9 @@ namespace netdisk::service::http
                         dir_paths.emplace_back(entry);
                     }
                     result.resize(dir_paths.size());
-                    std::transform(std::execution::par_unseq, dir_paths.begin(), dir_paths.end(),
-                                   result.begin(), [](const std::filesystem::path& current)
-                                   { return data::ShareableFile(current); });
+                    oneapi::tbb::parallel_for(
+                        std::size_t{0}, dir_paths.size(), [&](std::size_t index) -> void
+                        { result.at(index) = data::ShareableFile(dir_paths.at(index)); });
                 }
             }
         }
@@ -48,9 +48,9 @@ namespace netdisk::service::http
             {
                 auto root_paths = utils::filesystem::listRoots();
                 result.resize(root_paths.size());
-                std::transform(std::execution::par_unseq, root_paths.begin(), root_paths.end(),
-                               result.begin(), [](const std::filesystem::path& current)
-                               { return data::ShareableFile(current); });
+                oneapi::tbb::parallel_for(
+                    std::size_t{0}, root_paths.size(), [&](std::size_t index) -> void
+                    { result.at(index) = data::ShareableFile(root_paths.at(index)); });
             }
         }
         return result;
@@ -74,15 +74,14 @@ namespace netdisk::service::http
         {
             paths.emplace_back(entry.path());
         }
-        auto paths_with_index = paths | std::views::enumerate;
         std::vector<std::string> result;
         result.resize(paths.size() + 1);
-        std::for_each(
-            std::execution::par_unseq, paths_with_index.begin(), paths_with_index.end(),
-            [domain, port, token, username, &result](const auto& elem) -> void
+        oneapi::tbb::parallel_for(
+            std::size_t{0}, paths.size(),
+            [&](std::size_t index) -> void
             {
-                const auto& [index, path] = elem;
-                result[index] = std::format(
+                const auto& path = paths.at(index);
+                result.at(index) = std::format(
                     "https://{}:{}/service/file/download?token={}&username={}&path={}&alias={}{}",
                     domain, port, token, username,
                     utils::url::encodeBase64(std::bit_cast<char*>(path.generic_u8string().data()))
@@ -105,23 +104,25 @@ namespace netdisk::service::http
     {
         std::vector<std::string> result;
         result.resize(paths.size() + dirs.size());
-        std::transform(std::execution::par_unseq, dirs.begin(), dirs.end(), result.begin(),
-                       [](const std::filesystem::path& path)
-                       {
-                           return std::format(R"(New-Item '{}' -ItemType Directory)",
-                                              std::bit_cast<char*>(path.generic_u8string().data()));
-                       });
-        const auto paths_with_index = paths | std::views::enumerate;
-        std::transform(std::execution::par_unseq, paths_with_index.begin(), paths_with_index.end(),
-                       result.begin() + dirs.size(),
-                       [](const auto& elem)
-                       {
-                           const auto& [index, path] = elem;
-                           return std::format(
-                               R"(Move-Item '{}{}' '{}')", index + 1,
-                               std::bit_cast<char*>(path.extension().generic_u8string().data()),
-                               std::bit_cast<char*>(path.generic_u8string().data()));
-                       });
+        oneapi::tbb::parallel_for(
+            std::size_t{0}, dirs.size(),
+            [&](std::size_t index) -> void
+            {
+                const auto& path = *std::next(dirs.begin(), static_cast<std::ptrdiff_t>(index));
+                result.at(index) =
+                    std::format(R"(New-Item '{}' -ItemType Directory)",
+                                std::bit_cast<char*>(path.generic_u8string().data()));
+            });
+        oneapi::tbb::parallel_for(
+            std::size_t{0}, paths.size(),
+            [&](std::size_t index) -> void
+            {
+                const auto& path = paths.at(index);
+                result.at(dirs.size() + index) =
+                    std::format(R"(Move-Item '{}{}' '{}')", index + 1,
+                                std::bit_cast<char*>(path.extension().generic_u8string().data()),
+                                std::bit_cast<char*>(path.generic_u8string().data()));
+            });
         return result;
     }
 

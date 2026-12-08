@@ -28,6 +28,18 @@ def run(executable, bsdtar, root):
     with socket.socket(socket.AF_INET6) as sock:
         sock.bind((listen_address, 0))
         port = sock.getsockname()[1]
+    with socket.socket(socket.AF_INET6) as reserved:
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            reserved.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        reserved.bind((listen_address, 0))
+        reserved.listen()
+        failed = subprocess.run(
+            [executable, "--listen-address", listen_address, "--http-port", str(reserved.getsockname()[1]),
+             "--threads", "2", "--database-path", database, "--log-file-path", root / "bind-error.log"],
+            cwd=root, capture_output=True, timeout=15)
+        assert failed.returncode == 1, failed.returncode
+        assert b"HTTP listener stopped" in (root / "bind-error.log").read_bytes()
+
     context = ssl._create_unverified_context()
     auth = {}
 
@@ -79,6 +91,35 @@ def run(executable, bsdtar, root):
             json.dumps({"username":"download-test","password":password}))
         assert status == 200 and json.loads(body)["loginStatus"] == "success"
         auth.update(username="download-test", Token=json.loads(body)["Token"])
+        for endpoint in ("/login", "/service/file/listFiles", "/service/file/checkFileExists"):
+            for invalid in ("{", "{}", "[]", '{"path":3,"username":17,"password":false}'):
+                status, _, _ = request(endpoint, {"Content-Type": "application/json"}, invalid)
+                assert status == 400, (endpoint, status)
+        status, _, body = request("/login", {"Content-Type": "application/json"},
+                                  json.dumps({"username": "download-test", "password": "wrong"}))
+        assert status == 200 and json.loads(body)["loginStatus"] == "fail"
+        assert request("/user/no-such-static-resource.css")[0] == 404
+        for route, filename in (("/user/login", "login.html"), ("/user/files.js", "files.js")):
+            expected = (Path(__file__).resolve().parents[1] / "data" / "user" / filename).read_bytes()
+            status, headers, content = request(route)
+            assert status == 200 and content == expected, route
+            assert request(route, {"If-None-Match": headers["ETag"]})[0] == 304
+        batch = root / "batch"
+        (batch / "sub").mkdir(parents=True)
+        (batch / "one.txt").write_text("first", encoding="utf8")
+        (batch / "sub" / "two.txt").write_text("second", encoding="utf8")
+        status, _, listing = request("/service/file/listFiles", {"Content-Type": "application/json"},
+                                     json.dumps({"path": str(batch)}))
+        assert status == 200 and {entry["fileName"] for entry in json.loads(listing)} == {"one.txt", "sub"}
+        batch_options = dict(username="download-test", token=auth["Token"],
+                             domain=base64.b64encode(b"localhost").decode(),
+                             path=base64.b64encode(quote(str(batch), safe="").encode()).decode())
+        status, _, links = request("/service/file/batchDownload?" + urlencode(batch_options))
+        assert status == 200 and links.count(b"/service/file/download?") == 3, links
+        status, _, commands = request("/service/file/batchDownload?" +
+                                      urlencode(dict(batch_options, movePath="true")))
+        assert status == 200 and commands.count(b"Move-Item ") == 2, commands
+        assert commands.index(b"New-Item ") < commands.index(b"Move-Item "), commands
         status, _, body = request("/service/capabilities")
         assert status == 200
         profiles = json.loads(body)["download"]

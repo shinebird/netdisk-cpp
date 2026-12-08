@@ -1,8 +1,8 @@
 #include "netdisk-cpp/controller/http/security/LoginController.hpp"
 #include "netdisk-cpp/controller/generic/security/UserAuthenticator.hpp"
+#include "netdisk-cpp/controller/http/Common.hpp"
 #include "netdisk-cpp/utils/Config.h"
 #include "netdisk-cpp/utils/jwt/JWT.hpp"
-
 
 #ifdef NETDISK_REPOSITORY_DATABASE_SQLITE
     #include "netdisk-cpp/repository/sqlite/UserRepository.hpp"
@@ -41,80 +41,68 @@ namespace netdisk::controller::http::security
             co_await boost::beast::http::async_read(stream, buffer, new_parser);
 
             const auto& body = new_parser.get().body();
-            boost::json::stream_parser json_parser;
-            json_parser.reset();
-            json_parser.write(body);
-            json_parser.finish();
-            const auto json_value = json_parser.release();
-            const auto user_name_value = json_value.try_at("username")->try_as_string();
-            const auto password_value = json_value.try_at("password")->try_as_string();
+            boost::system::error_code parse_error;
+            const auto json_value = boost::json::parse(body, parse_error);
+            const auto* user_name_value = findStringField(json_value, "username");
+            const auto* password_value = findStringField(json_value, "password");
+            if (parse_error || user_name_value == nullptr || password_value == nullptr)
+            {
+                co_return pro::make_proxy<core::http::proxy::Request>(std::move(new_parser.get()));
+            }
             bool valid_user = false;
             internal::LoginStatus login_status;
-            if (user_name_value && password_value)
+            const auto user = repository::impl::queryUserByUsername(user_name_value->c_str(),
+                                                                    config.getDatabaseConnection());
+            if (user.getId() == data::User::invalid_id_)
             {
-                const auto user = repository::impl::queryUserByUsername(
-                    user_name_value->c_str(), config.getDatabaseConnection());
-                if (user.getId() == data::User::invalid_id_)
+                [&]() NO_INLINE -> void
                 {
-                    [&]() NO_INLINE
+                    SPDLOG_LOGGER_INFO(spdlog::get("multi_logger"), "User login: Invalid id \"{}\"",
+                                       user.getId());
+                }();
+
+                valid_user = false;
+            }
+            else // username is valid
+            {
+                if (user.getPassword() != password_value->c_str()) // password is invalid
+                {
+                    [&]() NO_INLINE -> void
                     {
                         SPDLOG_LOGGER_INFO(spdlog::get("multi_logger"),
-                                           "User login: Invalid id \"{}\"", user.getId());
+                                           "User login: Invalid password for user \"{}\"",
+                                           user_name_value->c_str());
                     }();
 
                     valid_user = false;
                 }
-                else // username is valid
+                else // password is valid
                 {
-                    if (user.getPassword() != password_value->c_str()) // password is invalid
-                    {
-                        [&]() NO_INLINE
-                        {
-                            SPDLOG_LOGGER_INFO(spdlog::get("multi_logger"),
-                                               "User login: Invalid password for user \"{}\"",
-                                               user_name_value->c_str());
-                        }();
-
-                        valid_user = false;
-                    }
-                    else // password is valid
-                    {
-                        valid_user = true;
-                    }
+                    valid_user = true;
                 }
-                if (valid_user)
-                {
-                    if (const auto token = utils::jwt::createUserToken(user_name_value->c_str()))
-                    {
-                        config.getUserAuthenticator()->loginUser(user, token.value());
-                        [&]() NO_INLINE
-                        {
-                            SPDLOG_LOGGER_INFO(spdlog::get("multi_logger"),
-                                               "User login: \"{}\" logged in successful",
-                                               user_name_value->c_str());
-                        }();
-
-                        valid_user = true;
-                        login_status.token_ = *token;
-                    }
-                    else
-                    {
-                        valid_user = false;
-                    }
-                }
-                login_status.user_name_ = user_name_value->c_str();
-                login_status.success_ = valid_user;
             }
-            else
+            if (valid_user)
             {
-                [&]() NO_INLINE
+                if (const auto token = utils::jwt::createUserToken(user_name_value->c_str()))
                 {
-                    SPDLOG_LOGGER_WARN(spdlog::get("multi_logger"),
-                                       "An error occoured while logging in: wrong JSON");
-                    SPDLOG_LOGGER_DEBUG(spdlog::get("multi_logger"), "JSON to log in was: {}",
-                                        body.c_str());
-                }();
+                    config.getUserAuthenticator()->loginUser(user, token.value());
+                    [&]() NO_INLINE -> void
+                    {
+                        SPDLOG_LOGGER_INFO(spdlog::get("multi_logger"),
+                                           "User login: \"{}\" logged in successful",
+                                           user_name_value->c_str());
+                    }();
+
+                    valid_user = true;
+                    login_status.token_ = *token;
+                }
+                else
+                {
+                    valid_user = false;
+                }
             }
+            login_status.user_name_ = user_name_value->c_str();
+            login_status.success_ = valid_user;
             extra_data = std::move(login_status);
             co_return pro::make_proxy<core::http::proxy::Request>(std::move(new_parser.get()));
         }
@@ -124,6 +112,11 @@ namespace netdisk::controller::http::security
     {
         NETDISK_CONTROLLER_RESPONSE(login)
         {
+            if (!extra_data.has_value())
+            {
+                co_return co_await connection.errorReply(boost::beast::http::status::bad_request,
+                                                         "Invalid login request", config);
+            }
             const auto& login_status = std::any_cast<internal::LoginStatus&>(extra_data);
             boost::json::object json_value;
             if (login_status.success_)

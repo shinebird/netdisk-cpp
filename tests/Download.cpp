@@ -47,7 +47,9 @@ namespace
         sender.write_size(13);
         http::response<http::empty_body> res{http::status::ok, version};
         res.keep_alive(true);
-        co_await core::detail::writeStream(sender, res, source, length);
+        bool started = false;
+        co_await core::detail::writeStream(sender, res, source, length, started);
+        require(started, "Response start was not recorded");
         http::response_parser<http::string_body> parser;
         parser.eager(true);
         boost::system::error_code error;

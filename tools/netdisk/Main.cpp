@@ -134,7 +134,16 @@ auto main(int argc, char* argv[]) -> int
     netdisk::controller::http::registerAll(server);
 
     server.initSSL();
-    server.run(listen_address);
+    try
+    {
+        server.run(listen_address);
+    }
+    catch (const std::exception& error)
+    {
+        SPDLOG_LOGGER_ERROR(logger.getLogger(), "HTTP listener stopped: {}", error.what());
+        spdlog::shutdown();
+        return 1;
+    }
 
     spdlog::shutdown();
 

@@ -76,9 +76,7 @@ namespace netdisk::core::http
                 boost::beast::http::request_parser<boost::beast::http::empty_body>& parser,
                 SSLSocketType& stream, boost::beast::flat_buffer& buffer,
                 std::uint64_t connection_id, std::any& extra_data) -> boost::cobalt::task<Request>;
-            auto handleResponse(Connection connection, std::uint64_t connection_id,
+            auto handleResponse(Connection& connection, std::uint64_t connection_id,
                                 std::any& extra_data) -> boost::cobalt::task<void>;
-            auto handleStaticFileResponse(Connection connection, std::uint64_t connection_id,
-                                          std::any& extra_data) -> boost::cobalt::task<void>;
     };
 } // namespace netdisk::core::http
