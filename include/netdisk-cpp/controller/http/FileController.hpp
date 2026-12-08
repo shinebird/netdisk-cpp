@@ -13,6 +13,7 @@ namespace netdisk::controller::http
         NETDISK_CONTROLLER_REQUEST(getShareableFiles);
         NETDISK_CONTROLLER_REQUEST(checkFileExists);
         NETDISK_CONTROLLER_REQUEST(batchDownloadFile);
+        NETDISK_CONTROLLER_REQUEST(batchDownloadZip);
         NETDISK_CONTROLLER_REQUEST(download);
         NETDISK_CONTROLLER_REQUEST(upload);
         NETDISK_CONTROLLER_REQUEST(capabilities);

@@ -13,6 +13,17 @@ namespace netdisk::utils::compression
     ArchiveStream::ArchiveStream(const std::filesystem::path& source, const ArchiveProfile& profile,
                                  int level, asio::thread_pool& workers,
                                  const boost::cobalt::executor& executor)
+        : ArchiveStream(
+              std::vector<ArchiveInput>{
+                  {.source_ = source, .entry_name_ = {}},
+    },
+              profile, level, workers, executor)
+    {
+    }
+
+    ArchiveStream::ArchiveStream(std::vector<ArchiveInput> inputs, const ArchiveProfile& profile,
+                                 int level, asio::thread_pool& workers,
+                                 const boost::cobalt::executor& executor)
         : input_(executor)
     {
         asio::writable_pipe output(executor);
@@ -20,13 +31,13 @@ namespace netdisk::utils::compression
         std::promise<void> completion;
         completion_ = completion.get_future();
         asio::post(workers,
-                   [source, profile, level, pipe = std::move(output),
-                    done = std::move(completion)]() mutable -> void
+                   [sources = std::move(inputs), profile, pipe = std::move(output),
+                    done = std::move(completion), level]() mutable -> void
                    {
                        try
                        {
                            writeArchive(
-                               source, profile, level, [&](std::span<const char> bytes) -> void
+                               sources, profile, level, [&](std::span<const char> bytes) -> void
                                { asio::write(pipe, asio::buffer(bytes.data(), bytes.size())); });
                            done.set_value();
                        }

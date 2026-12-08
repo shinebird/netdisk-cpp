@@ -8,10 +8,15 @@
 #include "netdisk-cpp/utils/url/HTTPParamEncodings.hpp"
 
 #include <format>
+#include <map>
 
 #include <boost/asio/as_tuple.hpp>
 #include <boost/asio/experimental/concurrent_channel.hpp>
 #include <boost/asio/random_access_file.hpp>
+
+#ifdef _WIN32
+    #include <windows.h>
+#endif
 
 namespace netdisk::service::http
 {
@@ -43,6 +48,84 @@ namespace netdisk::service::http
                        std::format("attachment; {}",
                                    utils::url::encodeContentDispositionFileName(name, fallback)));
             return fields;
+        }
+
+        auto archiveNameLess(const fs::path& left, const fs::path& right) -> bool
+        {
+#ifdef _WIN32
+            return CompareStringOrdinal(left.c_str(), -1, right.c_str(), -1, TRUE) ==
+                   CSTR_LESS_THAN;
+#else
+            return left < right;
+#endif
+        }
+
+        auto batchInputs(const std::vector<fs::path>& paths)
+            -> std::expected<std::vector<compression::ArchiveInput>, http::status>
+        {
+            std::vector<compression::ArchiveInput> inputs;
+            std::map<fs::path, fs::path, decltype(&archiveNameLess)> names(&archiveNameLess);
+            for (const auto& path : paths)
+            {
+                std::error_code error;
+                auto source = fs::canonical(path, error);
+                if (error == std::errc::no_such_file_or_directory ||
+                    error == std::errc::not_a_directory)
+                {
+                    continue;
+                }
+                if (error == std::errc::permission_denied)
+                {
+                    return std::unexpected(http::status::forbidden);
+                }
+                if (error)
+                {
+                    throw fs::filesystem_error("Unable to access batch download path", path, error);
+                }
+                const auto status = fs::status(source);
+                if (!fs::is_regular_file(status) && !fs::is_directory(status))
+                {
+                    return std::unexpected(http::status::bad_request);
+                }
+                const auto normalized = path.lexically_normal();
+                auto name = normalized.has_filename() ? normalized.filename()
+                                                      : normalized.parent_path().filename();
+                if (name.empty() || name == "." || name == "..")
+                {
+                    name = source.has_filename() ? source.filename() : fs::path("root");
+                }
+                const auto [position, inserted] = names.try_emplace(name, source);
+                if (inserted)
+                {
+                    inputs.push_back(
+                        {.source_ = std::move(source), .entry_name_ = std::move(name)});
+                    continue;
+                }
+                const auto& previous = position->second;
+                if (previous != source &&
+                    (archiveNameLess(source, previous) || archiveNameLess(previous, source) ||
+                     !fs::equivalent(previous, source)))
+                {
+                    return std::unexpected(http::status::conflict);
+                }
+            }
+            return inputs;
+        }
+
+        auto sendArchive(std::vector<compression::ArchiveInput> inputs, std::string name,
+                         const DownloadOptions& options, core::http::Connection& connection,
+                         core::http::Config& config) -> cobalt::task<void>
+        {
+            name += options.profile_->extension_;
+            auto fields = attachment(name);
+            compression::ArchiveStream archive(std::move(inputs), *options.profile_, options.level_,
+                                               config.getCompressConfig()->workers(),
+                                               co_await cobalt::this_coro::executor);
+            const auto type =
+                contentType(std::string("download") + std::string(options.profile_->extension_));
+            co_await connection.streamReply(
+                http::status::ok, [&archive](std::span<char> block) -> cobalt::task<std::size_t>
+                { return archive.read(block); }, std::nullopt, type, config, fields);
         }
 
         auto cachedDirectory(compression::CompressConfig& config, fs::path directory)
@@ -84,8 +167,23 @@ namespace netdisk::service::http
     auto downloadFile(const DownloadOptions& options, core::http::Connection& connection,
                       core::http::Config& config) -> cobalt::task<void>
     {
+        if (const auto* paths = std::get_if<std::vector<fs::path>>(&options.source_))
+        {
+            auto inputs = batchInputs(*paths);
+            if (!inputs)
+            {
+                co_return co_await connection.errorReply(inputs.error(),
+                                                         inputs.error() == http::status::conflict
+                                                             ? "Conflicting top-level archive names"
+                                                             : "Unable to archive selected path",
+                                                         config);
+            }
+            co_return co_await sendArchive(std::move(*inputs),
+                                           options.alias_.empty() ? "files" : options.alias_,
+                                           options, connection, config);
+        }
         std::error_code error;
-        auto path = fs::canonical(options.path_, error);
+        auto path = fs::canonical(std::get<fs::path>(options.source_), error);
         if (error)
         {
             const auto status = error == std::errc::permission_denied ? http::status::forbidden
@@ -108,16 +206,11 @@ namespace netdisk::service::http
         }
         if (options.profile_ != nullptr)
         {
-            auto fields = attachment(name + std::string(options.profile_->extension_));
-            compression::ArchiveStream archive(path, *options.profile_, options.level_,
-                                               config.getCompressConfig()->workers(),
-                                               co_await cobalt::this_coro::executor);
-            const auto type =
-                contentType(std::string("download") + std::string(options.profile_->extension_));
-            co_return co_await connection.streamReply(
-                http::status::ok,
-                [&archive](std::span<char> block) -> boost::cobalt::task<std::size_t>
-                { return archive.read(block); }, std::nullopt, type, config, fields);
+            std::vector<compression::ArchiveInput> inputs{
+                {.source_ = path, .entry_name_ = {}},
+            };
+            co_return co_await sendArchive(std::move(inputs), std::move(name), options, connection,
+                                           config);
         }
         std::optional<compression::CachedArchive> archive;
         if (directory)

@@ -3,6 +3,7 @@
 #include "netdisk-cpp/utils/compression/CompressUtil.hpp"
 
 #include <future>
+#include <vector>
 
 #include <boost/asio/readable_pipe.hpp>
 #include <boost/asio/thread_pool.hpp>
@@ -15,6 +16,9 @@ namespace netdisk::utils::compression
     {
         public:
             ArchiveStream(const std::filesystem::path& source, const ArchiveProfile& profile,
+                          int level, boost::asio::thread_pool& workers,
+                          const boost::cobalt::executor& executor);
+            ArchiveStream(std::vector<ArchiveInput> inputs, const ArchiveProfile& profile,
                           int level, boost::asio::thread_pool& workers,
                           const boost::cobalt::executor& executor);
             auto read(std::span<char> output) -> boost::cobalt::task<std::size_t>;

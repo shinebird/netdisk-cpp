@@ -15,7 +15,17 @@ function initHandlers()
     initValue("sortMethod", "byName");
     initValue("compressOptions", JSON.stringify(defaultCompressOptions));
     initValue("showCheckbox", "true");
-    detectDownloadOptions();
+    detectDownloadOptions().then(() => {
+        // A selection can be made while the capability request is in flight.
+        const href = document.getElementById("downloadZip").getAttribute("href");
+        if (!href) return;
+        const url = new URL(href, window.location.href);
+        const params = url.searchParams;
+        if (url.pathname === "/service/file/batchDownload/zip")
+            showBatchDownloadZipLink(params.get("token"), params.get("username"), params.get("path"));
+        else if (url.pathname === "/service/file/download")
+            showDownloadZipLink(params.get("token"), params.get("username"), params.get("path"));
+    });
 }
 
 function setShowCheckbox()
@@ -282,24 +292,22 @@ function showDownloadZipLink(Token, username, filePath)
 
 function showBatchDownloadZipLink(Token, username, paths)
 {
-    try
+    const downloadZip = document.getElementById("downloadZip");
+    const operation = document.getElementsByClassName("fileOperation")[1];
+    if (!batchDownloadArchive)
     {
-        const compressOptions = legacyDownloadOptions();
-        const compressMethod = compressOptions.selectedMethod;
-        const compressLevel = compressOptions[compressMethod].selectedLevel;
-        const url2 = "https://" + window.location.host + "/service/file/batchDownload/zip?token=" + Token + "&username=" + username + "&path=" + paths + "&level=" + compressLevel + "&compressMethod=" + compressMethod;
-        const downloadZip = document.getElementById("downloadZip");
-        downloadZip.setAttribute("href", url2);
-        downloadZip.setAttribute("download", fileInfos[selectedFileID[0]].fileName);
-        downloadZip.setAttribute("rel", 'noopener noreferrer');
-        document.getElementsByClassName('fileOperation')[1].style.display = 'block';
+        downloadZip.removeAttribute("href");
+        operation.style.display = "none";
+        return;
     }
-    catch (e)
-    {
-        window.localStorage.setItem("compressOptions", JSON.stringify(defaultCompressOptions));
-        document.getElementsByClassName('fileOperation')[1].style.display = 'none';
-        document.getElementsByClassName('fileOperation')[2].style.display = 'none';
-    }
+    const params = archiveParameters();
+    params.set("token", Token);
+    params.set("username", username);
+    params.set("path", paths);
+    downloadZip.setAttribute("href", "/service/file/batchDownload/zip?" + params);
+    downloadZip.setAttribute("download", "");
+    downloadZip.setAttribute("rel", "noopener noreferrer");
+    operation.style.display = "block";
 }
 
 function showIconPreview(Token, username, filePath)

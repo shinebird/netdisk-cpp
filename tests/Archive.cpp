@@ -1,6 +1,7 @@
 #include "netdisk-cpp/utils/compression/CompressUtil.hpp"
 
 #include <algorithm>
+#include <array>
 #include <fstream>
 #include <iostream>
 #include <random>
@@ -82,6 +83,30 @@ auto main() -> int
             dest = temporary.location() / (std::to_string(index) + "-file");
             compression::extractArchive(path, dest);
             verify(dest, name, expected);
+            const std::array inputs = {
+                compression::ArchiveInput{       .source_ = source,    .entry_name_ = "source"},
+                compression::ArchiveInput{.source_ = source / name, .entry_name_ = "other.bin"},
+            };
+            std::vector<char> batch;
+            const auto append = [&batch](std::span<const char> data) -> void
+            { batch.append_range(data); };
+            compression::writeArchive(inputs, profile, profile.default_level_, append);
+            dest = temporary.location() / (std::to_string(index) + "-batch");
+            compression::extractArchive(sourceFor(batch), dest);
+            verify(dest / "source", name, expected);
+            if (bytes(dest / "other.bin") != expected || fs::exists(dest / name))
+            {
+                throw std::runtime_error("Batch archive lost its top-level layout");
+            }
+            batch.clear();
+            compression::writeArchive(std::span<const compression::ArchiveInput>{}, profile,
+                                      profile.default_level_, append);
+            dest = temporary.location() / (std::to_string(index) + "-empty");
+            compression::extractArchive(sourceFor(batch), dest);
+            if (!fs::is_empty(dest))
+            {
+                throw std::runtime_error("Expected an empty batch archive");
+            }
             contents.resize(contents.size() / 3);
             auto incomplete = temporary.location() / "incomplete";
             bool rejected = false;

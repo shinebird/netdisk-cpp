@@ -38,6 +38,8 @@ namespace netdisk::controller::http
         server.addResponseHandler(post, "/service/file/checkFileExists", response::checkFileExists);
         server.addRequestHandler(get, "/service/file/batchDownload", request::batchDownloadFile);
         server.addResponseHandler(get, "/service/file/batchDownload", response::batchDownloadFile);
+        server.addRequestHandler(get, "/service/file/batchDownload/zip", request::batchDownloadZip);
+        server.addResponseHandler(get, "/service/file/batchDownload/zip", response::download);
         server.addRequestHandler(get, "/service/capabilities", request::capabilities);
         server.addResponseHandler(get, "/service/capabilities", response::capabilities);
         server.addRequestHandler(get, "/service/file/download", request::download);

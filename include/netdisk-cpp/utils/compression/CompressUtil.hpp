@@ -21,11 +21,20 @@ namespace netdisk::utils::compression
     // A blocking pull callback on the archive worker. Zero signals a clean EOF.
     using ArchiveSource = std::function<std::size_t(std::span<char>)>;
 
+    struct ArchiveInput
+    {
+            std::filesystem::path source_;
+            // An empty name expands a directory's contents at the archive root.
+            std::filesystem::path entry_name_;
+    };
+
     auto archiveTemporaryRoot() -> const std::filesystem::path&;
     auto archiveProfiles() -> std::span<const ArchiveProfile>;
     auto findProfile(std::string_view method, std::string_view codec) -> const ArchiveProfile*;
-    void writeArchive(const std::filesystem::path& source, const ArchiveProfile& profile, int level,
+    void writeArchive(const std::filesystem::path& input, const ArchiveProfile& profile, int level,
                       const ArchiveSink& sink);
+    void writeArchive(std::span<const ArchiveInput> inputs, const ArchiveProfile& profile,
+                      int level, const ArchiveSink& sink);
 
     // Publish the extracted tree at a new destination only after a successful read.
     void extractArchive(const ArchiveSource& source, const std::filesystem::path& destination);

@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <flat_set>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 #include <boost/cobalt/task.hpp>
@@ -37,7 +38,7 @@ namespace netdisk::service::http
 
     struct DownloadOptions
     {
-            std::filesystem::path path_;
+            std::variant<std::filesystem::path, std::vector<std::filesystem::path>> source_;
             std::string alias_;
             const utils::compression::ArchiveProfile* profile_{};
             int level_{};

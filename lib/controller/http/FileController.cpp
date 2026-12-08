@@ -147,7 +147,37 @@ namespace netdisk::controller::http
 
         namespace
         {
-            auto parseDownload(std::string_view target)
+            auto utf8Path(std::string_view text) -> std::filesystem::path
+            {
+                return std::u8string(text.begin(), text.end());
+            }
+
+            auto parseBatchPaths(std::string_view text)
+                -> std::optional<std::vector<std::filesystem::path>>
+            {
+                boost::system::error_code error;
+                const auto json = boost::json::parse(text, error);
+                const auto* paths = json.if_array();
+                if (error || paths == nullptr)
+                {
+                    return {};
+                }
+                std::vector<std::filesystem::path> sources;
+                sources.reserve(paths->size());
+                for (const auto& item : *paths)
+                {
+                    const auto* value = item.if_string();
+                    if (value == nullptr || value->empty() ||
+                        value->find('\0') != boost::json::string::npos)
+                    {
+                        return {};
+                    }
+                    sources.push_back(utf8Path(*value));
+                }
+                return sources;
+            }
+
+            auto parseDownload(std::string_view target, bool batch)
                 -> std::optional<service::http::DownloadOptions>
             {
                 const auto url = boost::urls::parse_origin_form(target);
@@ -167,48 +197,60 @@ namespace netdisk::controller::http
                 service::http::DownloadOptions options;
                 try
                 {
-                    auto bytes = reinterpret_cast<const char8_t*>(path->data());
-                    options.path_ = std::u8string_view(bytes, path->size());
+                    if (batch)
+                    {
+                        auto paths = parseBatchPaths(*path);
+                        if (!paths)
+                        {
+                            return {};
+                        }
+                        options.source_ = std::move(*paths);
+                    }
+                    else
+                    {
+                        options.source_ = utf8Path(*path);
+                    }
                 }
                 catch (const std::filesystem::filesystem_error&)
                 {
                     return {};
                 }
                 options.alias_ = getParam(params, "alias");
-                if (getParam(params, "useZip") == "true")
+                if (!batch && getParam(params, "useZip") != "true")
                 {
-                    const auto method = getParam(params, "compressMethod");
-                    const auto codec = getParam(params, "codec");
-                    options.profile_ =
-                        utils::compression::findProfile(method.empty() ? "zip" : method, codec);
-                    if ((options.profile_ == nullptr) && codec.empty())
-                    {
-                        options.profile_ = utils::compression::findProfile("zip", "");
-                    }
-                    if (options.profile_ == nullptr)
+                    return options;
+                }
+                const auto method = getParam(params, "compressMethod");
+                const auto codec = getParam(params, "codec");
+                options.profile_ =
+                    utils::compression::findProfile(method.empty() ? "zip" : method, codec);
+                if ((options.profile_ == nullptr) && codec.empty())
+                {
+                    options.profile_ = utils::compression::findProfile("zip", "");
+                }
+                if (options.profile_ == nullptr)
+                {
+                    return {};
+                }
+                options.level_ = options.profile_->default_level_;
+                const auto level = getParam(params, "level");
+                if (!level.empty())
+                {
+                    const auto [end, error] =
+                        std::from_chars(level.data(), level.data() + level.size(), options.level_);
+                    if (error != std::errc{} || end != level.data() + level.size())
                     {
                         return {};
                     }
-                    options.level_ = options.profile_->default_level_;
-                    const auto level = getParam(params, "level");
-                    if (!level.empty())
+                    // The legacy frontend offers bzip2 level zero; bzip2's minimum is one.
+                    if (method == "bzip2" && options.level_ == 0)
                     {
-                        const auto [end, error] = std::from_chars(
-                            level.data(), level.data() + level.size(), options.level_);
-                        if (error != std::errc{} || end != level.data() + level.size())
-                        {
-                            return {};
-                        }
-                        // The legacy frontend offers bzip2 level zero; bzip2's minimum is one.
-                        if (method == "bzip2" && options.level_ == 0)
-                        {
-                            options.level_ = 1;
-                        }
-                        if (options.level_ < options.profile_->min_level_ ||
-                            options.level_ > options.profile_->max_level_)
-                        {
-                            return {};
-                        }
+                        options.level_ = 1;
+                    }
+                    if (options.level_ < options.profile_->min_level_ ||
+                        options.level_ > options.profile_->max_level_)
+                    {
+                        return {};
                     }
                 }
                 return options;
@@ -217,7 +259,14 @@ namespace netdisk::controller::http
 
         NETDISK_CONTROLLER_REQUEST(download)
         {
-            extra_data = parseDownload(parser.get().target());
+            extra_data = parseDownload(parser.get().target(), false);
+            co_return co_await internal::defaultHandler<boost::beast::http::dynamic_body, true>(
+                parser, stream, buffer);
+        }
+
+        NETDISK_CONTROLLER_REQUEST(batchDownloadZip)
+        {
+            extra_data = parseDownload(parser.get().target(), true);
             co_return co_await internal::defaultHandler<boost::beast::http::dynamic_body, true>(
                 parser, stream, buffer);
         }
@@ -353,8 +402,9 @@ namespace netdisk::controller::http
                     });
                 }
                 return boost::json::serialize(boost::json::object{
-                    { "version",                   1},
-                    {"download", std::move(profiles)},
+                    {             "version",                   1},
+                    {            "download", std::move(profiles)},
+                    {"batchDownloadArchive",                true},
                 });
             }();
             co_await connection.staticBodyReply(boost::beast::http::status::ok, body, body.size(),

@@ -3,6 +3,7 @@ import base64
 import concurrent.futures
 import hashlib
 import http.client
+import io
 import json
 import os
 from pathlib import Path
@@ -14,9 +15,89 @@ import subprocess
 import sys
 import tempfile
 import time
-from urllib.parse import quote, quote_plus, urlencode
+import zipfile
+from urllib.parse import quote, quote_plus, unquote, urlencode
 
 from upload_http import verify_uploads
+
+
+def batch_link(paths, *, legacy=False, **params):
+    payload = json.dumps([str(p) if isinstance(p, Path) else p for p in paths],
+                         ensure_ascii=False, separators=(",", ":"))
+    encoded = base64.b64encode(quote(payload, safe="~!*'()").encode()).decode()
+    query = "path=" + encoded if legacy else urlencode({"path": encoded})
+    return "/service/file/batchDownload/zip?" + query + "&" + urlencode(params)
+
+
+def verify_batch_archives(root, request, connection, auth, profiles, bsdtar):
+    docs = root / "docs"
+    (docs / "nested").mkdir(parents=True)
+    (docs / "empty-dir").mkdir()
+    leaf = docs / "nested" / "汉字 a+b %20.bin"
+    leaf.write_bytes(os.urandom(9257))
+    note = root / "readme~~~.txt"
+    note.write_bytes(b"readme")
+    expected = {note.name: note.read_bytes(), "docs/nested/" + leaf.name: leaf.read_bytes()}
+    selected = [docs, note, note, root / "missing"]
+    for profile in profiles:
+        target = batch_link(selected, compressMethod=profile["method"], codec=profile["codec"],
+                            level=profile["defaultLevel"], alias="归档 +")
+        status, headers, body = request(target)
+        assert status == 200 and headers["Transfer-Encoding"] == "chunked", profile
+        filename = headers["Content-Disposition"].partition("filename*=UTF-8''")[2]
+        assert unquote(filename).startswith("归档 +."), headers
+        if profile["method"] == "zip":
+            with zipfile.ZipFile(io.BytesIO(body)) as archive:
+                assert archive.namelist().count(note.name) == 1
+                assert archive.getinfo("docs/nested/" + leaf.name).flag_bits & 0x800, profile
+        archive = root / "batch.archive"
+        archive.write_bytes(body)
+        with tempfile.TemporaryDirectory(dir=root) as folder:
+            destination = Path(folder)
+            subprocess.run([bsdtar, "-xf", archive, "-C", destination],
+                           check=True, capture_output=True, timeout=30)
+            tree = {p.relative_to(destination).as_posix(): p for p in destination.rglob("*")}
+            assert set(tree) == set(expected) | {"docs", "docs/nested", "docs/empty-dir"}, (profile, tree)
+            assert all(tree[name].read_bytes() == data for name, data in expected.items()), profile
+    target = batch_link([note], legacy=True, username=auth["username"], token=auth["Token"])
+    assert "+" in target.partition("&")[0], target.partition("&")[0]
+    status, headers, body = request(target, {"username": "", "Token": ""})
+    assert status == 200 and "files.zip" in headers["Content-Disposition"]
+    with zipfile.ZipFile(io.BytesIO(body)) as archive:
+        assert archive.namelist() == [note.name] and archive.read(note.name) == note.read_bytes()
+    for paths in ([], [root / "missing"]):
+        status, _, body = request(batch_link(paths))
+        with zipfile.ZipFile(io.BytesIO(body)) as archive:
+            assert status == 200 and archive.namelist() == []
+    status, _, body = request(batch_link([note], compressMethod="bzip2", level=0))
+    assert status == 200 and body.startswith(b"BZh1")
+    status, _, body = request(batch_link([docs]))
+    with zipfile.ZipFile(io.BytesIO(body)) as archive:
+        assert status == 200 and set(archive.namelist()) == {"docs/", "docs/nested/", "docs/empty-dir/",
+                                                             "docs/nested/" + leaf.name}, archive.namelist()
+    other = root / "other" / note.name
+    other.parent.mkdir()
+    other.touch()
+    assert request(batch_link([note, other]))[0] == 409
+    if os.name == "nt":
+        assert request(batch_link([note, other.with_name(other.name.upper())]))[0] == 409
+        status, _, body = request(batch_link([note, note.with_name(note.name.upper())]))
+        with zipfile.ZipFile(io.BytesIO(body)) as archive:
+            assert status == 200 and archive.namelist() == [note.name]
+    prefix = "/service/file/batchDownload/zip"
+    for target in (prefix, prefix + "?path=YQ==junk", prefix + "?path=e30=",
+                   batch_link([""]), batch_link(["a\x00b"]), batch_link([3]),
+                   batch_link([docs], codec="unknown"), batch_link([docs], level="100")):
+        assert request(target)[0] == 400, target
+    assert request(batch_link([note]), {"username": "", "Token": ""})[0] in (401, 403)
+    large = root / "abort.bin"
+    large.write_bytes(os.urandom(8 * 1024 * 1024))
+    abort = connection()
+    abort.request("GET", batch_link([large, note], compressMethod="tar"), headers=auth)
+    with abort.getresponse() as response:
+        assert response.status == 200 and response.read(512)
+    abort.close()
+    assert request(batch_link([note]))[0] == 200
 
 
 def run(executable, bsdtar, root):
@@ -125,8 +206,11 @@ def run(executable, bsdtar, root):
         assert commands.index(b"New-Item ") < commands.index(b"Move-Item "), commands
         status, _, body = request("/service/capabilities")
         assert status == 200
-        profiles = json.loads(body)["download"]
+        capabilities = json.loads(body)
+        assert capabilities["batchDownloadArchive"] is True
+        profiles = capabilities["download"]
         assert len(profiles) == 23
+        verify_batch_archives(root, request, connection, auth, profiles, bsdtar)
         assert b"detectDownloadOptions" in request("/user/downloadOptions.js")[2]
         for java in (True, False):
             status, headers, result = request(link(path,java,alias="下载.bin"))
@@ -165,7 +249,7 @@ def run(executable, bsdtar, root):
         assert abort.getresponse().status == 200
         abort.close()
         assert request(link(path))[2] == data+b"x"
-        print("PASS: auth, embedded frontend, both path encodings, Range, errors, 23 archives, cache and disconnect")
+        print("PASS: auth, embedded frontend, path encodings, Range, errors, 23 single and batch archives, cache and disconnect")
     finally:
         server.terminate()
         server.wait(timeout=10)

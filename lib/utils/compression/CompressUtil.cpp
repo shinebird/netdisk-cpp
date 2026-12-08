@@ -236,6 +236,12 @@ namespace netdisk::utils::compression
                           : archive_write_set_format_7zip(writer),
                       writer);
                 const char* format = zip ? "zip" : "7zip";
+                if (zip)
+                {
+                    // Record UTF-8 explicitly so readers need no local Windows code page.
+                    check(archive_write_set_format_option(writer, format, "hdrcharset", "UTF-8"),
+                          writer);
+                }
                 if (profile.max_level_ != 0)
                 {
                     check(archive_write_set_format_option(writer, format, "compression-level",
@@ -503,12 +509,14 @@ namespace netdisk::utils::compression
     void writeArchive(const fs::path& input, const ArchiveProfile& profile, int level,
                       const ArchiveSink& sink)
     {
+        const ArchiveInput entry{.source_ = input, .entry_name_ = {}};
+        writeArchive(std::span(&entry, 1), profile, level, sink);
+    }
+
+    void writeArchive(std::span<const ArchiveInput> inputs, const ArchiveProfile& profile,
+                      int level, const ArchiveSink& sink)
+    {
         const ArchiveLocale locale;
-        const auto source = fs::canonical(input);
-        if (!fs::is_directory(source) && !fs::is_regular_file(source))
-        {
-            throw std::invalid_argument("Unsupported archive input");
-        }
         Output output{.sink_ = sink, .failure_ = {}};
         std::unique_ptr<archive, decltype(&archive_write_free)> writer(archive_write_new(),
                                                                        archive_write_free);
@@ -521,8 +529,27 @@ namespace netdisk::utils::compression
         {
             check(archive_write_open(writer.get(), &output, nullptr, Output::write, nullptr),
                   writer.get());
-            if (fs::is_directory(source))
+            for (const auto& [input, name] : inputs)
             {
+                const auto source = fs::canonical(input);
+                if (!name.empty() && (name != name.filename() || name == "." || name == ".."))
+                {
+                    throw std::invalid_argument("Invalid top-level archive name");
+                }
+                if (fs::is_regular_file(source))
+                {
+                    addEntry(writer.get(), source, name.empty() ? source.filename() : name,
+                             profile);
+                    continue;
+                }
+                if (!fs::is_directory(source))
+                {
+                    throw std::invalid_argument("Unsupported archive input");
+                }
+                if (!name.empty())
+                {
+                    addEntry(writer.get(), source, name, profile);
+                }
                 for (fs::recursive_directory_iterator it(source), end; it != end; ++it)
                 {
                     if (it->path() == archiveTemporaryRoot())
@@ -530,13 +557,9 @@ namespace netdisk::utils::compression
                         it.disable_recursion_pending();
                         continue;
                     }
-                    addEntry(writer.get(), it->path(), it->path().lexically_relative(source),
+                    addEntry(writer.get(), it->path(), name / it->path().lexically_relative(source),
                              profile);
                 }
-            }
-            else
-            {
-                addEntry(writer.get(), source, source.filename(), profile);
             }
             check(archive_write_close(writer.get()), writer.get());
         }

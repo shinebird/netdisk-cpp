@@ -42,14 +42,14 @@
             <span class="title">控制面板</span>
             <ul>
                 <li id="downloadOptions" hidden>
-                    <label for="downloadProfile">单项下载格式</label>
+                    <label for="downloadProfile">归档下载格式</label>
                     <select id="downloadProfile" onchange="saveDownloadOptions(true)"></select>
                 </li>
                 <li id="downloadLevelOptions" hidden>
                     <label for="downloadLevel">压缩等级</label>
                     <select id="downloadLevel" onchange="saveDownloadOptions(false)"></select>
                 </li>
-                <li>
+                <li id="legacyDownloadMethod">
                     <label for="compressMethod">压缩方法</label>
                     <select id="compressMethod" onchange="setCompressMethod()">
                         <option value="zip">ZIP</option>
@@ -60,7 +60,7 @@
                         <option value="bzip2">BZIP2</option>
                     </select>
                 </li>
-                <li>
+                <li id="legacyDownloadLevel">
                     <label for="compressLevel">压缩等级</label>
                     <select id="compressLevel" onchange="setCompressLevel()">
                         <option value="0">0</option>
@@ -111,7 +111,7 @@
                         <a id="downloadLink">下载</a>
                     </li>
                     <li class="fileOperation">
-                        <a id="downloadZip">下载Zip</a>
+                        <a id="downloadZip">下载压缩包</a>
                     </li>
                     <li class="fileOperation">
                         <a id="batchDownloadLink">批量下载</a>

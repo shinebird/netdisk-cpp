@@ -1,6 +1,7 @@
 'use strict';
 
 let downloadProfiles = [];
+let batchDownloadArchive = true; // Java servers serve the legacy batch route without a capability document.
 
 function legacyDownloadOptions()
 {
@@ -43,11 +44,18 @@ function downloadChoice()
         level: Number.isInteger(level) && level >= profile.minLevel && level <= profile.maxLevel ? level : profile.defaultLevel};
 }
 
-function downloadParameters()
+function archiveParameters()
 {
     const choice = downloadChoice();
-    const params = new URLSearchParams({useZip: "true", compressMethod: choice.method, level: choice.level});
+    const params = new URLSearchParams({compressMethod: choice.method, level: choice.level});
     if (choice.codec) params.set("codec", choice.codec);
+    return params;
+}
+
+function downloadParameters()
+{
+    const params = archiveParameters();
+    params.set("useZip", "true");
     return params.toString();
 }
 
@@ -90,9 +98,10 @@ async function detectDownloadOptions()
         if (info.version !== 1 || !Array.isArray(info.download) || !info.download.length ||
             !info.download.every(validDownloadProfile)) return;
         downloadProfiles = info.download;
+        batchDownloadArchive = info.batchDownloadArchive === true;
         renderDownloadOptions();
-        document.querySelector('label[for="compressMethod"]').textContent = "批量压缩方法";
-        document.querySelector('label[for="compressLevel"]').textContent = "批量压缩等级";
+        document.getElementById("legacyDownloadMethod").hidden = true;
+        document.getElementById("legacyDownloadLevel").hidden = true;
     }
     catch { /* Older servers can return their HTML login or error page. */ }
 }
