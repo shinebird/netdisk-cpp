@@ -19,6 +19,7 @@ import zipfile
 from urllib.parse import quote, quote_plus, unquote, urlencode
 
 from upload_http import verify_uploads
+from batch_upload_http import ENDPOINT, headers as batch_upload_headers, verify_batch_uploads
 
 
 def batch_link(paths, *, legacy=False, **params):
@@ -39,6 +40,9 @@ def verify_batch_archives(root, request, connection, auth, profiles, bsdtar):
     note.write_bytes(b"readme")
     expected = {note.name: note.read_bytes(), "docs/nested/" + leaf.name: leaf.read_bytes()}
     selected = [docs, note, note, root / "missing"]
+    received = root / "received ~~~ +文件"
+    received.mkdir()
+    (received / "unrelated").write_bytes(b"keep")
     for profile in profiles:
         target = batch_link(selected, compressMethod=profile["method"], codec=profile["codec"],
                             level=profile["defaultLevel"], alias="归档 +")
@@ -52,6 +56,13 @@ def verify_batch_archives(root, request, connection, auth, profiles, bsdtar):
                 assert archive.getinfo("docs/nested/" + leaf.name).flag_bits & 0x800, profile
         archive = root / "batch.archive"
         archive.write_bytes(body)
+        (received / note.name).write_bytes(b"replace me")
+        if (received / "docs/nested" / leaf.name).exists():
+            (received / "docs/nested" / leaf.name).unlink()
+        status, _, reply = request(ENDPOINT, batch_upload_headers(received, profile["method"]), body)
+        assert (status, reply) == (200, b""), (profile, status, reply)
+        assert all((received / name).read_bytes() == data for name, data in expected.items()), profile
+        assert (received / "docs/empty-dir").is_dir() and (received / "unrelated").read_bytes() == b"keep"
         with tempfile.TemporaryDirectory(dir=root) as folder:
             destination = Path(folder)
             subprocess.run([bsdtar, "-xf", archive, "-C", destination],
@@ -211,6 +222,7 @@ def run(executable, bsdtar, root):
         profiles = capabilities["download"]
         assert len(profiles) == 23
         verify_batch_archives(root, request, connection, auth, profiles, bsdtar)
+        verify_batch_uploads(root, request, connection, auth)
         assert b"detectDownloadOptions" in request("/user/downloadOptions.js")[2]
         for java in (True, False):
             status, headers, result = request(link(path,java,alias="下载.bin"))

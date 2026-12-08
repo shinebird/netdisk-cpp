@@ -1,6 +1,7 @@
 #include "netdisk-cpp/controller/http/Common.hpp"
 #include "netdisk-cpp/controller/http/FileController.hpp"
 #include "netdisk-cpp/service/http/Upload.hpp"
+#include "netdisk-cpp/utils/compression/CompressConfig.hpp"
 #include "netdisk-cpp/utils/url/HTTPParamEncodings.hpp"
 
 #include <algorithm>
@@ -22,15 +23,9 @@ namespace netdisk::controller::http
             throw boost::system::system_error(http::error::bad_value);
         }
 
-        auto decodePath(const boost::json::value& info, std::string_view key) -> fs::path
+        auto decodePath(std::string encoded, bool restore_plus) -> fs::path
         {
-            const auto* field = findStringField(info, key);
-            if (field == nullptr)
-            {
-                invalidInfo();
-            }
-            std::string encoded(field->data(), field->size());
-            if (key == "path")
+            if (restore_plus)
             {
                 std::ranges::replace(encoded, ' ', '+');
             }
@@ -47,6 +42,16 @@ namespace netdisk::controller::http
             {
                 invalidInfo();
             }
+        }
+
+        auto decodePath(const boost::json::value& info, std::string_view key) -> fs::path
+        {
+            const auto* field = findStringField(info, key);
+            if (field == nullptr)
+            {
+                invalidInfo();
+            }
+            return decodePath(std::string(field->data(), field->size()), key == "path");
         }
 
         auto validFileName(const fs::path& name) -> bool
@@ -165,6 +170,29 @@ namespace netdisk::controller::http
 
     namespace request
     {
+        NETDISK_CONTROLLER_REQUEST(batchUploadFiles)
+        {
+            auto destination = decodePath(std::string(parser.get()["targetPath"]), true);
+            auto method = std::string(parser.get()["method"]);
+            if (utils::compression::findProfile(method, {}) == nullptr)
+            {
+                invalidInfo();
+            }
+            http::request_parser<http::buffer_body> body{std::move(parser)};
+            if (!body.is_done() &&
+                boost::beast::iequals(body.get()[http::field::expect], "100-continue"))
+            {
+                http::response<http::empty_body> interim{http::status::continue_,
+                                                         body.get().version()};
+                co_await http::async_write(stream, interim, boost::cobalt::use_op);
+            }
+            extra_data = co_await service::http::receiveBatchArchive(
+                core::http::fromHttpBody(stream, buffer, body), std::move(destination),
+                std::move(method), config.getCompressConfig()->workers());
+            body.get().body() = {};
+            co_return pro::make_proxy<core::http::proxy::Request>(std::move(body.get()));
+        }
+
         NETDISK_CONTROLLER_REQUEST(upload)
         {
             const auto options = parseUploadInfo(parser.get()["info"]);
@@ -176,6 +204,17 @@ namespace netdisk::controller::http
     } // namespace request
     namespace response
     {
+        NETDISK_CONTROLLER_RESPONSE(batchUploadFiles)
+        {
+            const auto status = std::any_cast<http::status>(extra_data);
+            if (status != http::status::ok)
+            {
+                co_return co_await connection.errorReply(status, http::obsolete_reason(status),
+                                                         config);
+            }
+            co_await connection.staticBodyReply(status, "", 0, "application/octet-stream", config);
+        }
+
         NETDISK_CONTROLLER_RESPONSE(upload)
         {
             const std::string_view body = std::any_cast<bool>(extra_data) ? "true" : "false";

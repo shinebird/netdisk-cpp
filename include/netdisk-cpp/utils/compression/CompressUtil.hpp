@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <functional>
 #include <span>
+#include <stdexcept>
 #include <string_view>
 
 namespace netdisk::utils::compression
@@ -36,17 +37,23 @@ namespace netdisk::utils::compression
     void writeArchive(std::span<const ArchiveInput> inputs, const ArchiveProfile& profile,
                       int level, const ArchiveSink& sink);
 
-    // Publish the extracted tree at a new destination only after a successful read.
-    void extractArchive(const ArchiveSource& source, const std::filesystem::path& destination);
+    class InvalidArchive : public std::runtime_error
+    {
+        public:
+            using std::runtime_error::runtime_error;
+    };
+
+    // Extract directly, replacing regular files in archive order. A failure leaves prior writes.
+    void extractArchive(const ArchiveSource& source, const std::filesystem::path& destination,
+                        std::string_view method = {});
     void extractArchive(const std::filesystem::path& archive,
-                        const std::filesystem::path& destination);
+                        const std::filesystem::path& destination, std::string_view method = {});
 
     class TemporaryDirectory
     {
         public:
             explicit TemporaryDirectory(const std::filesystem::path& parent);
             ~TemporaryDirectory();
-            void publish(const std::filesystem::path& destination);
             TemporaryDirectory(const TemporaryDirectory&) = delete;
             auto operator=(const TemporaryDirectory&) -> TemporaryDirectory& = delete;
             auto location() const -> const std::filesystem::path& { return path_; }

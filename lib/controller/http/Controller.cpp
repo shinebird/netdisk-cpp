@@ -46,6 +46,10 @@ namespace netdisk::controller::http
         server.addResponseHandler(get, "/service/file/download", response::download);
         server.addRequestHandler(post, "/service/file/upload", request::upload, std::nullopt);
         server.addResponseHandler(post, "/service/file/upload", response::upload);
+        server.addRequestHandler(post, "/service/file/batchUploadFiles", request::batchUploadFiles,
+                                 std::nullopt);
+        server.addResponseHandler(post, "/service/file/batchUploadFiles",
+                                  response::batchUploadFiles);
 
         server.addStaticFileRequestHandler("/user/{path+}", request::staticFile);
         server.addStaticFileResponseHandler("/user/{path+}", response::staticFile);

@@ -1,4 +1,5 @@
 #include "netdisk-cpp/utils/compression/CompressUtil.hpp"
+#include "ExtractionDirectory.hpp"
 
 #include <algorithm>
 #include <array>
@@ -332,12 +333,12 @@ namespace netdisk::utils::compression
         {
             if ((name == nullptr) || ((*name) == 0u))
             {
-                throw std::runtime_error("Missing archive pathname");
+                throw InvalidArchive("Missing archive pathname");
             }
             fs::path path(name);
             if (path.has_root_path())
             {
-                throw std::runtime_error("Absolute archive pathname");
+                throw InvalidArchive("Absolute archive pathname");
             }
             for (const auto& part : path)
             {
@@ -349,9 +350,14 @@ namespace netdisk::utils::compression
                 if (part == ".." || text.find_first_of(L":\\") != std::wstring::npos ||
                     text.back() == L'.' || text.back() == L' ')
                 {
-                    throw std::runtime_error("Invalid archive pathname");
+                    throw InvalidArchive("Invalid archive pathname");
                 }
 #ifdef _WIN32
+                if (text.find_first_of(L"<>|\"?*") != std::wstring::npos ||
+                    std::ranges::any_of(text, [](wchar_t letter) -> bool { return letter < L' '; }))
+                {
+                    throw InvalidArchive("Invalid Windows archive pathname");
+                }
                 auto device = text.substr(0, text.find(L'.'));
                 while (!device.empty() && device.back() == L' ')
                 {
@@ -365,49 +371,107 @@ namespace netdisk::utils::compression
                      (device.starts_with(L"COM") || device.starts_with(L"LPT")) &&
                      std::wstring_view(L"0123456789¹²³").contains(device.back())))
                 {
-                    throw std::runtime_error("Reserved device name in archive");
+                    throw InvalidArchive("Reserved device name in archive");
                 }
 #endif
             }
             return path.lexically_normal();
         }
 
-        void unpack(archive* reader, const fs::path& root)
+        void checkRead(int result, archive* reader)
+        {
+            if (result != ARCHIVE_OK)
+            {
+                if (archive_errno(reader) == ENOMEM)
+                {
+                    throw std::bad_alloc();
+                }
+                const auto* message = archive_error_string(reader);
+                throw InvalidArchive(message != nullptr ? message : "Invalid archive");
+            }
+        }
+
+        void checkMethod(archive* reader, std::string_view method)
+        {
+            if (method.empty())
+            {
+                return;
+            }
+            const auto format = archive_format(reader) & ARCHIVE_FORMAT_BASE_MASK;
+            int expected = ARCHIVE_FORMAT_TAR;
+            if (method == "zip")
+            {
+                expected = ARCHIVE_FORMAT_ZIP;
+            }
+            else if (method == "7z")
+            {
+                expected = ARCHIVE_FORMAT_7ZIP;
+            }
+            // The read-side display name for the historic .Z filter is "compress (.Z)".
+            const char* filter = archive_filter_code(reader, 0) == ARCHIVE_FILTER_COMPRESS
+                                     ? "compress"
+                                     : archive_filter_name(reader, 0);
+            const bool plain = method == "zip" || method == "7z" || method == "tar";
+            if (format != expected || filter == nullptr ||
+                (plain ? std::string_view(filter) != "none" : method != filter))
+            {
+                throw InvalidArchive("Archive does not match the declared method");
+            }
+        }
+
+        void unpack(archive* reader, const fs::path& root, std::string_view method)
         {
             archive_entry* entry{};
-            int result;
-            std::array<char, block_size> buffer;
-            while ((result = archive_read_next_header(reader, &entry)) != ARCHIVE_EOF)
+            std::array<char, block_size> buffer{};
+            auto result = archive_read_next_header(reader, &entry);
+            if (result != ARCHIVE_EOF)
             {
-                check(result, reader);
-                const auto output = root / checkedRelativePath(archive_entry_pathname_w(entry));
+                checkRead(result, reader);
+            }
+            checkMethod(reader, method);
+            const detail::ExtractionDirectory destination(root);
+            for (; result != ARCHIVE_EOF; result = archive_read_next_header(reader, &entry))
+            {
+                checkRead(result, reader);
+                const auto output = checkedRelativePath(archive_entry_pathname_w(entry));
                 const auto type = archive_entry_filetype(entry);
                 if ((archive_entry_symlink_w(entry) != nullptr) ||
                     (archive_entry_hardlink_w(entry) != nullptr) ||
                     (type != AE_IFREG && type != AE_IFDIR))
                 {
-                    throw std::runtime_error("Unsupported archive entry");
+                    throw InvalidArchive("Unsupported archive entry");
                 }
                 if (type == AE_IFDIR)
                 {
-                    fs::create_directories(output);
+                    const detail::ExtractionDirectory directory(destination, output);
                     continue;
                 }
-                fs::create_directories(output.parent_path());
-                std::ofstream file(output, std::ios::binary | std::ios::noreplace);
-                file.exceptions(std::ios::failbit | std::ios::badbit);
-                la_ssize_t size;
+                if (!output.has_filename() || output == ".")
+                {
+                    throw InvalidArchive("Missing archive filename");
+                }
+                const detail::ExtractionDirectory parent(destination, output.parent_path());
+                auto file = parent.replaceFile(output.filename());
+                la_ssize_t size{};
                 while ((size = archive_read_data(reader, buffer.data(), buffer.size())) > 0)
                 {
-                    file.write(buffer.data(), size);
+                    const auto count = static_cast<std::size_t>(size);
+                    if (std::fwrite(buffer.data(), 1, count, file.get()) != count)
+                    {
+                        throw std::system_error(errno, std::generic_category(),
+                                                "Write extracted file");
+                    }
                 }
                 if (size < 0)
                 {
-                    check(ARCHIVE_FATAL, reader);
+                    checkRead(ARCHIVE_FATAL, reader);
                 }
-                file.close();
+                if (std::fclose(file.release()) != 0)
+                {
+                    throw std::system_error(errno, std::generic_category(), "Close extracted file");
+                }
             }
-            check(archive_read_close(reader), reader);
+            checkRead(archive_read_close(reader), reader);
         }
 
         struct Input
@@ -443,7 +507,7 @@ namespace netdisk::utils::compression
                 }
         };
 
-        auto makeReader(bool seekable)
+        auto makeReader(bool seekable, std::string_view method)
         {
             std::unique_ptr<archive, decltype(&archive_read_free)> reader(archive_read_new(),
                                                                           archive_read_free);
@@ -458,6 +522,13 @@ namespace netdisk::utils::compression
                 check(ARCHIVE_FATAL, reader.get());
             }
             check(archive_read_support_format_tar(reader.get()), reader.get());
+            // The Java sender uses UTF-8 in ordinary TAR headers without a PAX charset.
+            // Keep libarchive's native charset for callers auto-detecting arbitrary local archives.
+            if (!method.empty())
+            {
+                check(archive_read_set_format_option(reader.get(), "tar", "hdrcharset", "UTF-8"),
+                      reader.get());
+            }
             check(archive_read_support_format_7zip(reader.get()), reader.get());
             check(seekable ? archive_read_support_format_zip(reader.get())
                            : archive_read_support_format_zip_streamable(reader.get()),
@@ -483,12 +554,6 @@ namespace netdisk::utils::compression
         }
     }
 
-    void TemporaryDirectory::publish(const fs::path& destination)
-    {
-        fs::rename(path_, destination);
-        path_.clear();
-    }
-
     auto archiveTemporaryRoot() -> const fs::path&
     {
         static TemporaryDirectory temporary(fs::canonical(fs::temp_directory_path()));
@@ -501,7 +566,9 @@ namespace netdisk::utils::compression
         for (const auto& profile : profiles)
         {
             if (profile.method_ == method && (codec.empty() || codec == profile.codec_))
+            {
                 return &profile;
+            }
         }
         return nullptr;
     }
@@ -574,30 +641,21 @@ namespace netdisk::utils::compression
         }
     }
 
-    void extractArchive(const fs::path& archive_path, const fs::path& destination)
+    void extractArchive(const fs::path& archive_path, const fs::path& destination,
+                        std::string_view method)
     {
         const ArchiveLocale locale;
-        if (fs::exists(destination))
-        {
-            throw std::runtime_error("Extraction destination already exists");
-        }
-        TemporaryDirectory temporary(fs::absolute(destination).parent_path());
-        auto reader = makeReader(true);
-        check(
+        auto reader = makeReader(true, method);
+        checkRead(
             archive_read_open_filename_w(reader.get(), archive_path.wstring().c_str(), block_size),
             reader.get());
-        unpack(reader.get(), temporary.location());
-        temporary.publish(destination);
+        unpack(reader.get(), destination, method);
     }
 
-    void extractArchive(const ArchiveSource& source, const fs::path& destination)
+    void extractArchive(const ArchiveSource& source, const fs::path& destination,
+                        std::string_view method)
     {
         const ArchiveLocale locale;
-        if (fs::exists(destination))
-        {
-            throw std::runtime_error("Extraction destination already exists");
-        }
-        TemporaryDirectory temporary(fs::absolute(destination).parent_path());
         Input input{.source_ = source};
         constexpr std::string_view signature("7z\xbc\xaf\x27\x1c", 6);
         while (input.prefix_size_ < signature.size())
@@ -617,6 +675,7 @@ namespace netdisk::utils::compression
         }
         if (std::string_view(input.buffer_.data(), input.prefix_size_) == signature)
         {
+            TemporaryDirectory temporary(archiveTemporaryRoot());
             const auto spool = temporary.location() / "input.7z";
             std::ofstream file(spool, std::ios::binary);
             file.exceptions(std::ios::failbit | std::ios::badbit);
@@ -625,15 +684,15 @@ namespace netdisk::utils::compression
                 file.write(input.buffer_.data(), size);
             }
             file.close();
-            extractArchive(spool, destination);
+            extractArchive(spool, destination, method);
             return;
         }
-        auto reader = makeReader(false);
+        auto reader = makeReader(false, method);
         try
         {
-            check(archive_read_open(reader.get(), &input, nullptr, Input::read, nullptr),
-                  reader.get());
-            unpack(reader.get(), temporary.location());
+            checkRead(archive_read_open(reader.get(), &input, nullptr, Input::read, nullptr),
+                      reader.get());
+            unpack(reader.get(), destination, method);
         }
         catch (...)
         {
@@ -643,6 +702,5 @@ namespace netdisk::utils::compression
             }
             throw;
         }
-        temporary.publish(destination);
     }
 } // namespace netdisk::utils::compression

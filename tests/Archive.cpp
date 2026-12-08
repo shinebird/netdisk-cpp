@@ -80,6 +80,14 @@ auto main() -> int
             auto dest = temporary.location() / (std::to_string(index) + "-stream");
             compression::extractArchive(sourceFor(contents), dest);
             verify(dest, name, expected);
+            std::ofstream(dest / "unrelated.txt") << "keep";
+            std::ofstream(dest / name, std::ios::binary) << "replace";
+            compression::extractArchive(path, dest, profile.method_);
+            verify(dest, name, expected);
+            if (bytes(dest / "unrelated.txt") != std::vector<char>{'k', 'e', 'e', 'p'})
+            {
+                throw std::runtime_error("Unrelated file changed during extraction");
+            }
             dest = temporary.location() / (std::to_string(index) + "-file");
             compression::extractArchive(path, dest);
             verify(dest, name, expected);
@@ -92,7 +100,7 @@ auto main() -> int
             { batch.append_range(data); };
             compression::writeArchive(inputs, profile, profile.default_level_, append);
             dest = temporary.location() / (std::to_string(index) + "-batch");
-            compression::extractArchive(sourceFor(batch), dest);
+            compression::extractArchive(sourceFor(batch), dest, profile.method_);
             verify(dest / "source", name, expected);
             if (bytes(dest / "other.bin") != expected || fs::exists(dest / name))
             {
@@ -102,13 +110,13 @@ auto main() -> int
             compression::writeArchive(std::span<const compression::ArchiveInput>{}, profile,
                                       profile.default_level_, append);
             dest = temporary.location() / (std::to_string(index) + "-empty");
-            compression::extractArchive(sourceFor(batch), dest);
+            compression::extractArchive(sourceFor(batch), dest, profile.method_);
             if (!fs::is_empty(dest))
             {
                 throw std::runtime_error("Expected an empty batch archive");
             }
             contents.resize(contents.size() / 3);
-            auto incomplete = temporary.location() / "incomplete";
+            auto incomplete = temporary.location() / (std::to_string(index) + "-incomplete");
             bool rejected = false;
             try
             {
@@ -118,9 +126,9 @@ auto main() -> int
             {
                 rejected = true;
             }
-            if (!rejected || fs::exists(incomplete))
+            if (!rejected)
             {
-                throw std::runtime_error("Partial extraction was published");
+                throw std::runtime_error("Truncated archive was accepted");
             }
         }
         if (index != 23)
