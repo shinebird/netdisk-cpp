@@ -586,124 +586,84 @@ function parseBoolean(str)
         return false;
 }
 
-function uploadFile(event)
+async function uploadFile(event)
 {
-    if (currentPath === 'root' || currentPath === '')
+    const path = currentPath;
+    if (path === 'root' || path === '')
         return;
     const username = window.localStorage.getItem("username");
-    const Token = window.localStorage.getItem("Token");
-    if (username === null || Token === null)
+    const token = window.localStorage.getItem("Token");
+    if (username === null || token === null)
     {
         window.alert("请先登录");
-        window.location.href = "https://" + window.location.host + "/user/login";
+        window.location.href = "/user/login";
         return;
     }
-    let index;
-    const batchUpload = event.target.files.length > 1;
-    for (index = 0; index < event.target.files.length; index++)
-    {
-        const file = event.target.files[index];
-        const fileInfo = {'path': currentPath, 'confirmed': false, 'fileName': file.name, 'size': file.size};
-        fetch("https://" + window.location.host + "/service/file/checkFileExists", {
-            body: JSON.stringify({'path': currentPath + file.name}),
-            headers: {
-                'username': username,
-                'Token': Token
-            },
-            method: 'POST'
-        }).then(res => {
-            if (res.status === 200)
-                return res.json();
-            else throw new Error();
-        }).then(data => {
-            console.log(data);
-            if (data)
-            {
-                if (window.confirm("文件已存在，是否覆盖"))
-                {
-                    fileInfo.confirmed = true;
-                    sendUploadFile(username, Token, file, fileInfo, batchUpload);
-                }
-            }
-            else sendUploadFile(username, Token, file, fileInfo, batchUpload);
-        }).catch(err => {window.alert("上传失败");});
-        window.alert("上传完成");
-    }
+    const files = Array.from(event.target.files);
+    if (files.length === 0)
+        return;
+    const headers = {'username': username, 'Token': token};
+    const directory = /[\\/]$/.test(path) ? path : path + '/';
+    const results = await Promise.all(files.map(async file => {
+        try
+        {
+            const check = await fetch("/service/file/checkFileExists", {
+                method: 'POST', headers, body: JSON.stringify({path: directory + file.name})
+            });
+            if (check.status !== 200)
+                throw new Error("checkFileExists failed");
+            const exists = await check.json();
+            const confirmOverwrite = () => window.confirm(file.name + " 已存在，是否覆盖？");
+            if (exists && !confirmOverwrite())
+                return "skipped";
+            const info = {
+                path: window.btoa(encodeURIComponent(path)),
+                fileName: window.btoa(encodeURIComponent(file.name)),
+                size: file.size, confirmed: exists
+            };
+            if (await sendUploadFile(headers, file, info))
+                return "uploaded";
+            if (info.confirmed)
+                return "failed";
+            if (!confirmOverwrite())
+                return "skipped";
+            info.confirmed = true;
+            return await sendUploadFile(headers, file, info) ? "uploaded" : "failed";
+        }
+        catch
+        {
+            return "failed";
+        }
+    }));
+    const uploaded = results.filter(result => result === "uploaded").length;
+    const failed = results.filter(result => result === "failed").length;
+    if (uploaded && path === currentPath)
+        getFileInfos(path);
+    if (files.length > 1)
+        window.alert(`上传完成：成功 ${uploaded}，跳过 ${files.length - uploaded - failed}，失败 ${failed}`);
+    else if (uploaded || failed)
+        window.alert(uploaded ? "上传成功" : "上传失败");
 }
 
-function sendUploadFile(username, Token, file, fileInfo, batchUpload)
+function sendUploadFile(headers, file, info)
 {
-    const xhr = new XMLHttpRequest();
-    xhr.open('POST', "https://" + window.location.host + "/service/file/upload", true);
-    xhr.setRequestHeader('username', username);
-    xhr.setRequestHeader('Token', Token);
-    fileInfo.path = window.btoa(encodeURIComponent(fileInfo.path));
-    fileInfo.fileName = window.btoa(encodeURIComponent(fileInfo.fileName));
-    xhr.setRequestHeader('info', JSON.stringify(fileInfo));
-    xhr.onreadystatechange = function () {
-        if (xhr.readyState === 4)
-        {
-            if (xhr.status !== 200)
-            {
-                window.alert("上传失败");
-                fileInfo.confirmed = false;
-                return;
-            }
+    return new Promise((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', "/service/file/upload", true);
+        for (const [name, value] of Object.entries(headers))
+            xhr.setRequestHeader(name, value);
+        xhr.setRequestHeader('info', JSON.stringify(info));
+        xhr.onload = () => {
             const result = parseBoolean(xhr.responseText);
-            console.log(xhr.responseText);
-            if (!result)
-            {
-                if (window.confirm("文件已存在，是否覆盖"))
-                {
-                    fileInfo.confirmed = true;
-                    const xhr1 = new XMLHttpRequest();
-                    xhr1.open('POST', "https://" + window.location.host + "/service/file/upload", true);
-                    xhr1.setRequestHeader('username', username);
-                    xhr1.setRequestHeader('Token', Token);
-                    xhr1.setRequestHeader('info', JSON.stringify(fileInfo));
-                    xhr1.onreadystatechange = function () {
-                        if (xhr1.readyState === 4)
-                        {
-                            if (xhr1.status !== 200)
-                            {
-                                window.alert("上传失败");
-                                fileInfo.confirmed = false;
-                                return;
-                            }
-                            fileInfo.confirmed = false;
-                            console.log(xhr1.responseText);
-                            if (parseBoolean(xhr1.responseText))
-                            {
-                                if (!batchUpload)
-                                {
-                                    window.alert("上传成功");
-                                }
-                                getFileInfos(currentPath);
-                            }
-                            else window.alert("上传失败");
-                        }
-                    }
-                    xhr1.upload.onprogress = function (ev){
-                        showStatusBar(ev);
-                    }
-                    xhr1.send(file.slice(0, file.size));
-                }
-            }
+            if (xhr.status === 200 && typeof result === "boolean")
+                resolve(result);
             else
-            {
-                if (!batchUpload)
-                {
-                    window.alert("上传成功");
-                }
-            }
-            fileInfo.confirmed = false;
-            getFileInfos(currentPath);
-        }
-    }
-    xhr.upload.onprogress = function (ev){
-        showStatusBar(ev);
-    }
-    xhr.send(file.slice(0, file.size));
+                reject(new Error("Upload failed"));
+        };
+        xhr.onerror = xhr.onabort = () => reject(new Error("Upload interrupted"));
+        xhr.upload.onprogress = showStatusBar;
+        xhr.send(file.slice(0, file.size));
+    });
 }
 
 function showStatusBar(event)

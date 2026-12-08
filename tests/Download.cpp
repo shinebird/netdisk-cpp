@@ -38,6 +38,22 @@ namespace
         co_return data.substr(5);
     }
 
+    struct AwaitableFile
+    {
+            std::string_view data_;
+            auto read_some_at(std::uint64_t offset, asio::mutable_buffer buffer)
+                -> cobalt::task<std::size_t>
+            {
+                co_return asio::buffer_copy(buffer, asio::buffer(data_.substr(offset)));
+            }
+    };
+
+    auto byteChunks() -> cobalt::generator<std::vector<unsigned char>>
+    {
+        co_yield std::vector<unsigned char>{'a', 'b'};
+        co_return std::vector<unsigned char>{'c'};
+    }
+
     auto receiveReply(core::StreamSource source, std::optional<std::uint64_t> length,
                       unsigned version) -> cobalt::task<std::string>
     {
@@ -88,6 +104,10 @@ namespace
         cobalt::io::random_access_file cobalt_file(name, cobalt::io::file::read_only, executor);
         co_await checkReply(core::fromFile(cobalt_file, data.size() - 1),
                             std::string_view(data).substr(data.size() - 1), {}, 11);
+        AwaitableFile adapter{.data_ = data};
+        co_await checkReply(core::fromFile(adapter, 1), std::string_view(data).substr(1), {}, 11);
+        auto bytes = byteChunks();
+        co_await checkReply(core::fromGenerator(bytes), "abc", {}, 11);
         for (unsigned version : {10, 11})
         {
             auto generator = pieces(data);

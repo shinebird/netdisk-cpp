@@ -10,6 +10,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <optional>
 #include <utility>
 
 #include "netdisk-cpp/core/http/Config.hpp"
@@ -36,8 +37,11 @@ namespace netdisk::core::http
             Server(Server&& other) noexcept = delete;
             [[nodiscard]] auto getConfig() -> Config&;
             auto initSSL() -> void;
+            static constexpr std::uint64_t default_body_limit = 1024 * 1024;
             auto addRequestHandler(boost::beast::http::verb method, std::string_view pattern,
-                                   RequestHandler&& handler) -> void;
+                                   RequestHandler&& handler,
+                                   std::optional<std::uint64_t> body_limit = default_body_limit)
+                -> void;
             auto addResponseHandler(boost::beast::http::verb method, std::string_view pattern,
                                     ResponseHandler&& handler) -> void;
             auto addStaticFileRequestHandler(std::string_view pattern, RequestHandler&& handler)
@@ -51,7 +55,12 @@ namespace netdisk::core::http
 
         private:
             Config config_;
-            std::array<std::unique_ptr<boost::urls::router<RequestHandler>>,
+            struct RequestRoute
+            {
+                    RequestHandler handler_;
+                    std::optional<std::uint64_t> body_limit_;
+            };
+            std::array<std::unique_ptr<boost::urls::router<RequestRoute>>,
                        std::to_underlying(boost::beast::http::verb::unlink) + 1>
                 request_routers_;
             std::array<std::unique_ptr<boost::urls::router<ResponseHandler>>,

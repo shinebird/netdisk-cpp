@@ -16,6 +16,8 @@ import tempfile
 import time
 from urllib.parse import quote, quote_plus, urlencode
 
+from upload_http import verify_uploads
+
 
 def run(executable, bsdtar, root):
     password = secrets.token_hex(24)
@@ -91,6 +93,7 @@ def run(executable, bsdtar, root):
             json.dumps({"username":"download-test","password":password}))
         assert status == 200 and json.loads(body)["loginStatus"] == "success"
         auth.update(username="download-test", Token=json.loads(body)["Token"])
+        verify_uploads(root, connection, auth)
         for endpoint in ("/login", "/service/file/listFiles", "/service/file/checkFileExists"):
             for invalid in ("{", "{}", "[]", '{"path":3,"username":17,"password":false}'):
                 status, _, _ = request(endpoint, {"Content-Type": "application/json"}, invalid)

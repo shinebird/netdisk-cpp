@@ -14,6 +14,7 @@ namespace netdisk::controller::http
         NETDISK_CONTROLLER_REQUEST(checkFileExists);
         NETDISK_CONTROLLER_REQUEST(batchDownloadFile);
         NETDISK_CONTROLLER_REQUEST(download);
+        NETDISK_CONTROLLER_REQUEST(upload);
         NETDISK_CONTROLLER_REQUEST(capabilities);
     } // namespace request
 
@@ -23,6 +24,7 @@ namespace netdisk::controller::http
         NETDISK_CONTROLLER_RESPONSE(checkFileExists);
         NETDISK_CONTROLLER_RESPONSE(batchDownloadFile);
         NETDISK_CONTROLLER_RESPONSE(download);
+        NETDISK_CONTROLLER_RESPONSE(upload);
         NETDISK_CONTROLLER_RESPONSE(capabilities);
     } // namespace response
 } // namespace netdisk::controller::http

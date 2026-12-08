@@ -84,11 +84,11 @@ namespace netdisk::controller::http
             std::optional<std::filesystem::path> fs_path = std::nullopt;
             if (const auto* path = findStringField(json_value, "path"))
             {
-                std::string new_path = path->c_str();
+                std::u8string new_path(path->begin(), path->end());
 #ifdef _WIN32
-                if (new_path.ends_with(':'))
+                if (new_path.ends_with(u8':'))
                 {
-                    new_path += "/";
+                    new_path += u8'/';
                 }
 #endif
                 fs_path.emplace(new_path);

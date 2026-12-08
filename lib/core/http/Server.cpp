@@ -138,7 +138,7 @@ namespace netdisk::core::http
     {
         for (auto& item : request_routers_)
         {
-            item = std::make_unique<boost::urls::router<RequestHandler>>();
+            item = std::make_unique<boost::urls::router<RequestRoute>>();
         }
         for (auto& item : response_routers_)
         {
@@ -151,9 +151,11 @@ namespace netdisk::core::http
     auto Server::initSSL() -> void { utils::ssl::configureSSLContext(ssl_context_); }
 
     auto Server::addRequestHandler(boost::beast::http::verb method, std::string_view pattern,
-                                   RequestHandler&& handler) -> void
+                                   RequestHandler&& handler,
+                                   std::optional<std::uint64_t> body_limit) -> void
     {
-        request_routers_[std::to_underlying(method)]->insert(pattern, std::move(handler));
+        request_routers_[std::to_underlying(method)]->insert(
+            pattern, RequestRoute{.handler_ = std::move(handler), .body_limit_ = body_limit});
     }
 
     auto Server::addResponseHandler(boost::beast::http::verb method, std::string_view pattern,
@@ -279,6 +281,8 @@ namespace netdisk::core::http
             try
             {
                 http::request_parser<http::empty_body> header_parser;
+                // Content-Length is checked at end-of-header. Select the body limit after routing.
+                header_parser.body_limit(boost::none);
                 boost::system::error_code error_code;
                 co_await http::async_read_header(
                     stream, buffer, header_parser,
@@ -365,11 +369,20 @@ namespace netdisk::core::http
         const auto method = request_headers.method();
         boost::urls::matches url_match;
         boost::urls::url url = *boost::urls::parse_relative_ref(target);
-        if (const auto* handler = request_routers_[std::to_underlying(method)]->find(
-                url.remove_query().encoded_segments(), url_match))
+        const auto* route = request_routers_.at(static_cast<std::size_t>(method))
+                                ->find(url.remove_query().encoded_segments(), url_match);
+        if (const auto limit = route != nullptr ? route->body_limit_ : default_body_limit)
         {
-            co_return co_await (*handler)(parser, stream, buffer, url_match, config_, connection_id,
-                                          extra_data);
+            if (parser.content_length().value_or(std::uint64_t{0}) > *limit)
+            {
+                throw boost::system::system_error(boost::beast::http::error::body_limit);
+            }
+            parser.body_limit(*limit);
+        }
+        if (route != nullptr)
+        {
+            co_return co_await route->handler_(parser, stream, buffer, url_match, config_,
+                                               connection_id, extra_data);
         }
         // If there's no suitable handler, try finding suitable static-file handler
         co_return co_await handleStaticFileRequest(parser, stream, buffer, connection_id,
