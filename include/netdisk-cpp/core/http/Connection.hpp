@@ -1,5 +1,13 @@
 #pragma once
 
+#include "netdisk-cpp/core/http/Config.hpp"
+#include "netdisk-cpp/core/http/Request.hpp"
+#include "netdisk-cpp/core/http/StreamSource.hpp"
+#include "netdisk-cpp/core/http/Types.hpp"
+#include "netdisk-cpp/core/http/message/MultiPart.hpp"
+
+#include <string_view>
+
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/ssl/stream.hpp>
 #include <boost/beast/core.hpp>
@@ -7,13 +15,6 @@
 #include <boost/cobalt.hpp>
 
 #include <proxy/v4/proxy.h>
-
-#include <string_view>
-
-#include "netdisk-cpp/core/http/Config.hpp"
-#include "netdisk-cpp/core/http/Request.hpp"
-#include "netdisk-cpp/core/http/Types.hpp"
-#include "netdisk-cpp/core/http/message/MultiPart.hpp"
 
 namespace netdisk::core::http
 {
@@ -24,6 +25,11 @@ namespace netdisk::core::http
             auto stringReply(std::string_view msg, Config& config) -> boost::cobalt::task<void>;
 
             auto fileReply(std::string_view path, Config& config) -> boost::cobalt::task<void>;
+
+            auto streamReply(boost::beast::http::status status, StreamSource source,
+                             std::optional<std::uint64_t> length, std::string_view mime_type,
+                             Config& config, const boost::beast::http::fields& fields = {})
+                -> boost::cobalt::task<void>;
 
             auto errorReply(boost::beast::http::status status, std::string_view msg, Config& config)
                 -> boost::cobalt::task<void>;

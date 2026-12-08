@@ -90,28 +90,28 @@ namespace netdisk::core::http
         this->logger_ = std::move(logger);
     }
 
-    auto Server::run() -> void
+    auto Server::run(boost::asio::ip::address listen_address) -> void
     {
-        auto const address = boost::asio::ip::make_address("::");
-        boost::cobalt::spawn(io_context_,
-                             doListen(boost::asio::ip::tcp::endpoint{address, config_.getPort()}),
-                             [&](std::exception_ptr e)
-                             {
-                                 // if (e)
-                                 // {
-                                 //     try
-                                 //     {
-                                 //         std::rethrow_exception(e);
-                                 //     }
-                                 //     catch (std::exception const& e)
-                                 //     {
-                                 //         SPDLOG_LOGGER_ERROR(
-                                 //             logger_, "An error occoured in session:
-                                 //             {}\nStacktrace: \n{}", e.what(),
-                                 //             boost::stacktrace::stacktrace::from_current_exception());
-                                 //     }
-                                 // }
-                             });
+        boost::cobalt::spawn(
+            io_context_,
+            doListen(boost::asio::ip::tcp::endpoint{listen_address, config_.getPort()}),
+            [&](std::exception_ptr e) -> void
+            {
+                // if (e)
+                // {
+                //     try
+                //     {
+                //         std::rethrow_exception(e);
+                //     }
+                //     catch (std::exception const& e)
+                //     {
+                //         SPDLOG_LOGGER_ERROR(
+                //             logger_, "An error occoured in session:
+                //             {}\nStacktrace: \n{}", e.what(),
+                //             boost::stacktrace::stacktrace::from_current_exception());
+                //     }
+                // }
+            });
 
         // Run the I/O service on the requested number of threads
         boost::stacktrace::this_thread::set_capture_stacktraces_at_throw(true);
@@ -196,7 +196,7 @@ namespace netdisk::core::http
                     connection.setRequestProxy(std::move(request));
                     co_await handleResponse(std::move(connection), connection_id,
                                             connection_extra_data);
-                    if (!keep_alive)
+                    if (!keep_alive || !stream.lowest_layer().is_open())
                     {
                         // This means we should close the connection, usually because
                         // the response indicated the "Connection: close" semantic.
@@ -238,6 +238,10 @@ namespace netdisk::core::http
                         boost::stacktrace::stacktrace::from_current_exception());
                 }();
                 has_uncaught_exception = true;
+            }
+            if (!stream.lowest_layer().is_open())
+            {
+                break;
             }
             if (has_uncaught_exception)
             {

@@ -1,0 +1,191 @@
+#include "../lib/service/http/DownloadRange.hpp"
+#include "netdisk-cpp/core/http/detail/WriteStream.hpp"
+#include "netdisk-cpp/utils/compression/ArchiveStream.hpp"
+#include "netdisk-cpp/utils/compression/CompressConfig.hpp"
+#include "netdisk-cpp/utils/url/HTTPParamEncodings.hpp"
+
+#include <fstream>
+#include <future>
+#include <iostream>
+#include <stdexcept>
+
+#include <boost/asio/random_access_file.hpp>
+#include <boost/beast/_experimental/test/stream.hpp>
+#include <boost/cobalt/io/random_access_file.hpp>
+#include <boost/cobalt/run.hpp>
+
+namespace
+{
+    namespace core = netdisk::core::http;
+    namespace compression = netdisk::utils::compression;
+    namespace http = boost::beast::http;
+    namespace cobalt = boost::cobalt;
+    namespace asio = boost::asio;
+    namespace fs = std::filesystem;
+
+    void require(bool value, const char* description)
+    {
+        if (!value)
+        {
+            throw std::runtime_error(description);
+        }
+    }
+
+    auto pieces(std::string_view data) -> cobalt::generator<std::string_view>
+    {
+        co_yield data.substr(0, 5);
+        co_yield std::string_view{};
+        co_return data.substr(5);
+    }
+
+    auto receiveReply(core::StreamSource source, std::optional<std::uint64_t> length,
+                      unsigned version) -> cobalt::task<std::string>
+    {
+        const auto executor = co_await cobalt::this_coro::executor;
+        boost::beast::test::stream sender(executor), receiver(executor);
+        sender.connect(receiver);
+        sender.write_size(13);
+        http::response<http::empty_body> res{http::status::ok, version};
+        res.keep_alive(true);
+        co_await core::detail::writeStream(sender, res, source, length);
+        http::response_parser<http::string_body> parser;
+        parser.eager(true);
+        boost::system::error_code error;
+        const auto raw = receiver.str();
+        auto consumed = parser.put(asio::buffer(raw), error);
+        if (error && error != http::error::need_more)
+        {
+            throw boost::system::system_error(error);
+        }
+        if (!parser.is_done())
+        {
+            parser.put_eof(error);
+        }
+        require(!error && consumed == raw.size() && parser.is_done(), "Invalid HTTP framing");
+        require(parser.chunked() == (!length && version >= 11), "Incorrect chunking");
+        const auto parsed_length = parser.content_length();
+        require(bool(parsed_length) == length.has_value() && (!length || *parsed_length == *length),
+                "Incorrect length");
+        co_return std::move(parser.get().body());
+    }
+
+    auto checkReply(core::StreamSource source, std::string_view expected,
+                    std::optional<std::uint64_t> length, unsigned version) -> cobalt::task<void>
+    {
+        const auto body = co_await receiveReply(std::move(source), length, version);
+        require(body == expected, "Incorrect response bytes");
+    }
+
+    auto verifyStreams(const fs::path& path, const std::string& data) -> cobalt::task<void>
+    {
+        const auto executor = co_await cobalt::this_coro::executor;
+        const auto utf8 = path.u8string();
+        const char* name = reinterpret_cast<const char*>(utf8.c_str());
+        asio::random_access_file file(executor, name, asio::file_base::read_only);
+        co_await checkReply(core::fromFile(file, 3), std::string_view(data).substr(3, 10), 10, 11);
+        cobalt::io::random_access_file cobalt_file(name, cobalt::io::file::read_only, executor);
+        co_await checkReply(core::fromFile(cobalt_file, data.size() - 1),
+                            std::string_view(data).substr(data.size() - 1), {}, 11);
+        for (unsigned version : {10, 11})
+        {
+            auto generator = pieces(data);
+            co_await checkReply(core::fromGenerator(generator), data, {}, version);
+        }
+        cobalt::channel<std::optional<std::vector<char>>> channel(3);
+        co_await channel.write(std::vector<char>{'a', 'b'});
+        co_await channel.write(std::nullopt);
+        co_await checkReply(core::fromChannel(channel), "ab", {}, 11);
+        co_await checkReply(core::fromFile(file, 0), "", 0, 11);
+        boost::beast::test::stream upstream(executor);
+        upstream.append(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n");
+        boost::beast::flat_buffer buffer;
+        http::response_parser<http::buffer_body> parser;
+        co_await checkReply(core::fromHttpBody(upstream, buffer, parser), "abc", {}, 11);
+        // Exercise the same bounded worker-to-coroutine pipe used by file/download.
+        compression::CompressConfig config;
+        for (const auto& profile : compression::archiveProfiles())
+        {
+            compression::ArchiveStream archive(path, profile, profile.default_level_,
+                                               config.workers(), executor);
+            const auto body = co_await receiveReply(
+                [&archive](std::span<char> bytes) -> boost::cobalt::task<std::size_t>
+                { return archive.read(bytes); }, {}, 11);
+            compression::TemporaryDirectory temporary(fs::temp_directory_path());
+            std::string_view remaining(body);
+            const auto destination = temporary.location() / "extracted";
+            compression::extractArchive(
+                [&remaining](std::span<char> output)
+                {
+                    const auto count = remaining.copy(output.data(), output.size());
+                    remaining.remove_prefix(count);
+                    return count;
+                },
+                destination);
+            std::ifstream input(destination / path.filename(), std::ios::binary);
+            const std::string extracted{std::istreambuf_iterator<char>(input), {}};
+            require(extracted == data, "Archive download failed byte comparison");
+        }
+        {
+            const auto& profile = *compression::findProfile("tar", "");
+            compression::ArchiveStream interrupted(path, profile, 0, config.workers(), executor);
+            std::array<char, 32> prefix;
+            require(co_await interrupted.read(prefix) > 0, "Empty archive stream");
+        }
+        bool rejected = false;
+        try
+        {
+            co_await checkReply(core::fromFile(file, data.size() - 1), "", 10, 11);
+        }
+        catch (const std::runtime_error& e)
+        {
+            rejected = std::string_view(e.what()) == "Incomplete download source";
+        }
+        require(rejected, "Premature EOF accepted");
+    }
+} // namespace
+
+auto main() -> int
+{
+    try
+    {
+        using netdisk::service::http::detail::selectRange;
+        require(selectRange("bytes=0-0", 20)->count_ == 1, "Single-byte range");
+        require(selectRange("bytes=-3", 20)->offset_ == 17, "Suffix range");
+        require(selectRange("bytes=3-", 20)->count_ == 17, "Open range");
+        require(selectRange("bytes=3-900", 20)->count_ == 17, "Clamped range");
+        require(!selectRange("bytes=20-", 20) && !selectRange("bytes=0-", 0),
+                "Unsatisfiable range");
+        require(!selectRange("bytes=5-3", 20) && !selectRange("bytes=1-4,9-12", 20),
+                "Invalid range");
+        namespace url = netdisk::utils::url;
+        require(url::decodeBase64("YStiJTJCYw==", true) == "a b+c", "Java + decoding");
+        require(url::decodeBase64("YStiJTJCYw==") == "a+b+c", "Default + decoding");
+        require(!url::decodeBase64("YQ==x") && !url::decodeBase64("YQ!Z") &&
+                    !url::decodeBase64("JTI="),
+                "Invalid encoding");
+        compression::TemporaryDirectory temporary(fs::temp_directory_path());
+        std::string data(180000, 'f');
+        auto path = temporary.location() / u8"测试 +.bin";
+        std::ofstream(path, std::ios::binary).write(data.data(), data.size());
+        cobalt::run(verifyStreams(path, data));
+        compression::CompressConfig config;
+        auto pending = std::async(std::launch::async,
+                                  [&] { return config.prepareDirectory(temporary.location()); });
+        auto first = config.prepareDirectory(temporary.location());
+        auto concurrent = pending.get();
+        require(first.path() == concurrent.path(), "Duplicate cache builds");
+        std::ofstream(path, std::ios::binary | std::ios::app).put('x');
+        require(first.path() != config.prepareDirectory(temporary.location()).path() &&
+                    fs::exists(first.path()),
+                "Cache generation lifetime");
+        std::cout << "PASS: URL, Range, files, channel, generator, Beast upstream, HTTP framing "
+                     "for 23 streamed archives, cancellation and cache\n";
+        return 0;
+    }
+    catch (const std::exception& e)
+    {
+        std::cerr << e.what() << '\n';
+        return 1;
+    }
+}

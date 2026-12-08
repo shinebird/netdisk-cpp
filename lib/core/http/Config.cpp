@@ -1,4 +1,5 @@
 #include "netdisk-cpp/core/http/Config.hpp"
+#include "netdisk-cpp/utils/compression/CompressConfig.hpp"
 
 namespace netdisk::core::http
 {
@@ -9,9 +10,12 @@ namespace netdisk::core::http
                    controller::security::UserAuthenticator* user_authenticator,
                    controller::http::security::AuthorizationManager* authorization_manager)
         : port_(port), num_threads_(num_threads), database_connection_(database_connection),
-          user_authenticator_(user_authenticator), authorization_manager_(authorization_manager)
+          user_authenticator_(user_authenticator), authorization_manager_(authorization_manager),
+          compress_config_(std::make_unique<utils::compression::CompressConfig>())
     {
     }
+
+    Config::~Config() = default;
 
     auto Config::getCORS() -> config::CORS& { return this->CORS_; }
 
@@ -37,5 +41,10 @@ namespace netdisk::core::http
         -> controller::http::security::AuthorizationManager*
     {
         return this->authorization_manager_;
+    }
+
+    auto Config::getCompressConfig() const -> utils::compression::CompressConfig*
+    {
+        return compress_config_.get();
     }
 } // namespace netdisk::core::http

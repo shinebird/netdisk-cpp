@@ -10,6 +10,11 @@ set(NETDISK_REPOSITORY_DATABASE "SQLITE")
 add_subdirectory(lib)
 add_subdirectory(tools)
 
+add_executable(netdisk-archive-test EXCLUDE_FROM_ALL tests/Archive.cpp)
+target_link_libraries(netdisk-archive-test PRIVATE Netdisk::Utils)
+add_executable(netdisk-download-test EXCLUDE_FROM_ALL tests/Download.cpp)
+target_link_libraries(netdisk-download-test PRIVATE Netdisk::Utils)
+
 # find_package(Boost REQUIRED)
 # find_package(OpenSSL COMPONENTS Crypto SSL REQUIRED)
 

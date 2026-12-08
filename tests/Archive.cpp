@@ -1,0 +1,112 @@
+#include "netdisk-cpp/utils/compression/CompressUtil.hpp"
+
+#include <algorithm>
+#include <fstream>
+#include <iostream>
+#include <random>
+#include <stdexcept>
+#include <vector>
+
+namespace fs = std::filesystem;
+namespace compression = netdisk::utils::compression;
+
+namespace
+{
+    auto bytes(const fs::path& path) -> std::vector<char>
+    {
+        std::ifstream input(path, std::ios::binary);
+        if (!input)
+        {
+            throw std::runtime_error("Missing extracted file");
+        }
+        return {std::istreambuf_iterator<char>(input), {}};
+    }
+
+    void verify(const fs::path& destination, const fs::path& name,
+                const std::vector<char>& expected)
+    {
+        if (bytes(destination / name) != expected ||
+            (fs::file_size(destination / "empty.bin") != 0u) ||
+            !fs::is_directory(destination / "empty-dir"))
+        {
+            throw std::runtime_error("Extracted tree differs");
+        }
+    }
+
+    auto sourceFor(const std::vector<char>& buffer) -> compression::ArchiveSource
+    {
+        return
+            [&buffer, offset = std::size_t{}](std::span<char> block) mutable -> unsigned long long
+        {
+            const auto count = std::min({block.size(), buffer.size() - offset, std::size_t{193}});
+            std::copy_n(buffer.data() + offset, count, block.data());
+            offset += count;
+            return count;
+        };
+    }
+} // namespace
+
+auto main() -> int
+{
+    try
+    {
+        compression::TemporaryDirectory temporary(fs::temp_directory_path());
+        auto source = temporary.location() / "source";
+        fs::create_directories(source / "empty-dir");
+        fs::create_directories(source / "sub");
+        fs::path name = fs::path(u8"sub/下载 +%.bin");
+        std::vector<char> expected(170'011);
+        std::mt19937 engine(17);
+        for (auto& value : expected)
+        {
+            value = static_cast<char>(engine());
+        }
+        std::ofstream(source / name, std::ios::binary).write(expected.data(), expected.size());
+        std::ofstream(source / "empty.bin", std::ios::binary).close();
+        int index = 0;
+        for (const auto& profile : compression::archiveProfiles())
+        {
+            std::cout << profile.method_ << "/" << profile.codec_ << std::endl;
+            const auto path =
+                temporary.location() / (std::to_string(++index) + std::string(profile.extension_));
+            std::ofstream output(path, std::ios::binary);
+            output.exceptions(std::ios::badbit | std::ios::failbit);
+            compression::writeArchive(source, profile, profile.default_level_,
+                                      [&](std::span<const char> data) -> void
+                                      { output.write(data.data(), data.size()); });
+            output.close();
+            auto contents = bytes(path);
+            auto dest = temporary.location() / (std::to_string(index) + "-stream");
+            compression::extractArchive(sourceFor(contents), dest);
+            verify(dest, name, expected);
+            dest = temporary.location() / (std::to_string(index) + "-file");
+            compression::extractArchive(path, dest);
+            verify(dest, name, expected);
+            contents.resize(contents.size() / 3);
+            auto incomplete = temporary.location() / "incomplete";
+            bool rejected = false;
+            try
+            {
+                compression::extractArchive(sourceFor(contents), incomplete);
+            }
+            catch (const std::exception&)
+            {
+                rejected = true;
+            }
+            if (!rejected || fs::exists(incomplete))
+            {
+                throw std::runtime_error("Partial extraction was published");
+            }
+        }
+        if (index != 23)
+        {
+            throw std::runtime_error("Incomplete profile coverage");
+        }
+        return 0;
+    }
+    catch (const std::exception& error)
+    {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}

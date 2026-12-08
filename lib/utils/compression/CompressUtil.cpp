@@ -1,0 +1,625 @@
+#include "netdisk-cpp/utils/compression/CompressUtil.hpp"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <clocale>
+#include <cwctype>
+#include <exception>
+#include <fstream>
+#include <memory>
+#include <stdexcept>
+#include <utility>
+#include <vector>
+
+#include <boost/uuid/random_generator.hpp>
+#include <boost/uuid/uuid_io.hpp>
+
+#include <archive.h>
+#include <archive_entry.h>
+
+namespace netdisk::utils::compression
+{
+    namespace fs = std::filesystem;
+    namespace
+    {
+        constexpr ArchiveProfile profiles[] = {
+            {     .method_ = "zip",
+             .codec_ = "deflate",
+             .extension_ = ".zip",
+             .min_level_ = 0,
+             .max_level_ = 9,
+             .default_level_ = 9},
+            {     .method_ = "zip",
+             .codec_ = "store",
+             .extension_ = ".zip",
+             .min_level_ = 0,
+             .max_level_ = 0,
+             .default_level_ = 0},
+            {     .method_ = "zip",
+             .codec_ = "bzip2",
+             .extension_ = ".zip",
+             .min_level_ = 1,
+             .max_level_ = 9,
+             .default_level_ = 9},
+            {     .method_ = "zip",
+             .codec_ = "lzma",
+             .extension_ = ".zip",
+             .min_level_ = 0,
+             .max_level_ = 9,
+             .default_level_ = 6},
+            {     .method_ = "zip",
+             .codec_ = "xz",
+             .extension_ = ".zip",
+             .min_level_ = 0,
+             .max_level_ = 9,
+             .default_level_ = 6},
+            {     .method_ = "zip",
+             .codec_ = "zstd",
+             .extension_ = ".zip",
+             .min_level_ = 1,
+             .max_level_ = 9,
+             .default_level_ = 4},
+            {     .method_ = "tar",
+             .codec_ = "",
+             .extension_ = ".tar",
+             .min_level_ = 0,
+             .max_level_ = 0,
+             .default_level_ = 0},
+            {    .method_ = "gzip",
+             .codec_ = "",
+             .extension_ = ".tar.gz",
+             .min_level_ = 0,
+             .max_level_ = 9,
+             .default_level_ = 9},
+            {   .method_ = "bzip2",
+             .codec_ = "",
+             .extension_ = ".tar.bz2",
+             .min_level_ = 1,
+             .max_level_ = 9,
+             .default_level_ = 9},
+            {      .method_ = "xz",
+             .codec_ = "",
+             .extension_ = ".tar.xz",
+             .min_level_ = 0,
+             .max_level_ = 9,
+             .default_level_ = 9},
+            {    .method_ = "zstd",
+             .codec_ = "",
+             .extension_ = ".tar.zst",
+             .min_level_ = 0,
+             .max_level_ = 22,
+             .default_level_ = 4},
+            {     .method_ = "lz4",
+             .codec_ = "",
+             .extension_ = ".tar.lz4",
+             .min_level_ = 1,
+             .max_level_ = 9,
+             .default_level_ = 1},
+            {    .method_ = "lzma",
+             .codec_ = "",
+             .extension_ = ".tar.lzma",
+             .min_level_ = 0,
+             .max_level_ = 9,
+             .default_level_ = 6},
+            {    .method_ = "lzip",
+             .codec_ = "",
+             .extension_ = ".tar.lz",
+             .min_level_ = 0,
+             .max_level_ = 9,
+             .default_level_ = 6},
+            {    .method_ = "lzop",
+             .codec_ = "",
+             .extension_ = ".tar.lzo",
+             .min_level_ = 1,
+             .max_level_ = 9,
+             .default_level_ = 5},
+            {.method_ = "compress",
+             .codec_ = "",
+             .extension_ = ".tar.Z",
+             .min_level_ = 0,
+             .max_level_ = 0,
+             .default_level_ = 0},
+            {      .method_ = "7z",
+             .codec_ = "zstd",
+             .extension_ = ".7z",
+             .min_level_ = 0,
+             .max_level_ = 9,
+             .default_level_ = 2},
+            {      .method_ = "7z",
+             .codec_ = "store",
+             .extension_ = ".7z",
+             .min_level_ = 0,
+             .max_level_ = 0,
+             .default_level_ = 0},
+            {      .method_ = "7z",
+             .codec_ = "deflate",
+             .extension_ = ".7z",
+             .min_level_ = 0,
+             .max_level_ = 9,
+             .default_level_ = 6},
+            {      .method_ = "7z",
+             .codec_ = "bzip2",
+             .extension_ = ".7z",
+             .min_level_ = 1,
+             .max_level_ = 9,
+             .default_level_ = 9},
+            {      .method_ = "7z",
+             .codec_ = "lzma1",
+             .extension_ = ".7z",
+             .min_level_ = 0,
+             .max_level_ = 9,
+             .default_level_ = 6},
+            {      .method_ = "7z",
+             .codec_ = "lzma2",
+             .extension_ = ".7z",
+             .min_level_ = 0,
+             .max_level_ = 9,
+             .default_level_ = 6},
+            {      .method_ = "7z",
+             .codec_ = "ppmd",
+             .extension_ = ".7z",
+             .min_level_ = 0,
+             .max_level_ = 9,
+             .default_level_ = 6},
+        };
+        constexpr std::size_t block_size = 64 * 1024;
+
+        // libarchive converts entry names through LC_CTYPE even for wide-path APIs.
+        class ArchiveLocale
+        {
+#ifdef _WIN32
+                int previous_mode_ = _configthreadlocale(_ENABLE_PER_THREAD_LOCALE);
+                std::string previous_locale_ = std::setlocale(LC_CTYPE, nullptr);
+
+            public:
+                ArchiveLocale()
+                {
+                    if (std::setlocale(LC_CTYPE, ".UTF-8") == nullptr)
+                    {
+                        _configthreadlocale(previous_mode_);
+                        throw std::runtime_error("Could not select UTF-8 for archive filenames");
+                    }
+                }
+                ~ArchiveLocale()
+                {
+                    std::setlocale(LC_CTYPE, previous_locale_.c_str());
+                    _configthreadlocale(previous_mode_);
+                }
+#endif
+        };
+
+        void check(int result, archive* handle)
+        {
+            if (result != ARCHIVE_OK)
+            {
+                const char* reason = archive_error_string(handle);
+                throw std::runtime_error((reason != nullptr) ? reason : "archive operation failed");
+            }
+        }
+
+        struct Output
+        {
+                const ArchiveSink& sink_;
+                std::exception_ptr failure_;
+                static auto write(archive* /*unused*/, void* context, const void* bytes,
+                                  std::size_t size) noexcept -> la_ssize_t
+                {
+                    auto& output = *static_cast<Output*>(context);
+                    try
+                    {
+                        if (!output.failure_)
+                        {
+                            output.sink_({static_cast<const char*>(bytes), size});
+                            return static_cast<la_ssize_t>(size);
+                        }
+                    }
+                    catch (...)
+                    {
+                        output.failure_ = std::current_exception();
+                    }
+                    return -1;
+                }
+        };
+
+        void configure(archive* writer, const ArchiveProfile& profile, int level)
+        {
+            if (level < profile.min_level_ || level > profile.max_level_)
+            {
+                throw std::invalid_argument("Unsupported compression level");
+            }
+            const auto value = std::to_string(level);
+            if (profile.method_ == "zip" || profile.method_ == "7z")
+            {
+                const bool zip = profile.method_ == "zip";
+                check(zip ? archive_write_set_format_zip(writer)
+                          : archive_write_set_format_7zip(writer),
+                      writer);
+                const char* format = zip ? "zip" : "7zip";
+                if (profile.max_level_ != 0)
+                {
+                    check(archive_write_set_format_option(writer, format, "compression-level",
+                                                          value.c_str()),
+                          writer);
+                }
+                check(archive_write_set_format_option(writer, format, "compression",
+                                                      std::string(profile.codec_).c_str()),
+                      writer);
+            }
+            else
+            {
+                check(archive_write_set_format_pax_restricted(writer), writer);
+                if (profile.method_ != "tar")
+                {
+                    check(archive_write_add_filter_by_name(writer,
+                                                           std::string(profile.method_).c_str()),
+                          writer);
+                    if (profile.max_level_ != 0)
+                    {
+                        check(archive_write_set_filter_option(writer, nullptr, "compression-level",
+                                                              value.c_str()),
+                              writer);
+                    }
+                }
+            }
+            check(archive_write_set_bytes_in_last_block(writer, 1), writer);
+        }
+
+        void addEntry(archive* writer, const fs::path& path, const fs::path& relative,
+                      const ArchiveProfile& profile)
+        {
+            const auto status = fs::symlink_status(path);
+            const bool directory = fs::is_directory(status);
+            if (!directory && !fs::is_regular_file(status))
+            {
+                return;
+            }
+            std::unique_ptr<archive_entry, decltype(&archive_entry_free)> entry(archive_entry_new(),
+                                                                                archive_entry_free);
+            if (!entry)
+            {
+                throw std::bad_alloc();
+            }
+            archive_entry_copy_pathname_w(entry.get(), relative.generic_wstring().c_str());
+            archive_entry_set_filetype(entry.get(), directory ? AE_IFDIR : AE_IFREG);
+            archive_entry_set_perm(entry.get(), directory ? 0755 : 0644);
+            auto remaining = directory ? 0 : fs::file_size(path);
+            // This libarchive ZIP/LZMA writer emits an invalid stream for a zero-byte member.
+            if (profile.method_ == "zip" && profile.codec_ == "lzma")
+            {
+                check((remaining != 0u) ? archive_write_zip_set_compression_lzma(writer)
+                                        : archive_write_zip_set_compression_store(writer),
+                      writer);
+            }
+            archive_entry_set_size(entry.get(), static_cast<la_int64_t>(remaining));
+            const auto modified = fs::file_time_type::clock::to_sys(fs::last_write_time(path));
+            archive_entry_set_mtime(
+                entry.get(),
+                std::chrono::duration_cast<std::chrono::seconds>(modified.time_since_epoch())
+                    .count(),
+                0);
+            check(archive_write_header(writer, entry.get()), writer);
+            if (remaining != 0u)
+            {
+                std::ifstream input(path, std::ios::binary);
+                std::array<char, block_size> buffer;
+                while (remaining != 0u)
+                {
+                    auto size = std::min<std::uintmax_t>(remaining, buffer.size());
+                    if (!input.read(buffer.data(), static_cast<std::streamsize>(size)))
+                    {
+                        throw std::runtime_error(
+                            "File changed or could not be read during compression");
+                    }
+                    if (archive_write_data(writer, buffer.data(), size) !=
+                        static_cast<la_ssize_t>(size))
+                    {
+                        throw std::runtime_error("Failed to write archive entry");
+                    }
+                    remaining -= size;
+                }
+            }
+            check(archive_write_finish_entry(writer), writer);
+        }
+
+        auto checkedRelativePath(const wchar_t* name) -> fs::path
+        {
+            if ((name == nullptr) || ((*name) == 0u))
+            {
+                throw std::runtime_error("Missing archive pathname");
+            }
+            fs::path path(name);
+            if (path.has_root_path())
+            {
+                throw std::runtime_error("Absolute archive pathname");
+            }
+            for (const auto& part : path)
+            {
+                if (part.empty() || part == ".")
+                {
+                    continue;
+                }
+                auto text = part.wstring();
+                if (part == ".." || text.find_first_of(L":\\") != std::wstring::npos ||
+                    text.back() == L'.' || text.back() == L' ')
+                {
+                    throw std::runtime_error("Invalid archive pathname");
+                }
+#ifdef _WIN32
+                auto device = text.substr(0, text.find(L'.'));
+                while (!device.empty() && device.back() == L' ')
+                {
+                    device.pop_back();
+                }
+                std::ranges::transform(device, device.begin(),
+                                       [](wchar_t c) -> wint_t { return std::towupper(c); });
+                if (device == L"NUL" || device == L"CON" || device == L"AUX" || device == L"PRN" ||
+                    device == L"CONIN$" || device == L"CONOUT$" ||
+                    (device.size() == 4 &&
+                     (device.starts_with(L"COM") || device.starts_with(L"LPT")) &&
+                     std::wstring_view(L"0123456789¹²³").contains(device.back())))
+                {
+                    throw std::runtime_error("Reserved device name in archive");
+                }
+#endif
+            }
+            return path.lexically_normal();
+        }
+
+        void unpack(archive* reader, const fs::path& root)
+        {
+            archive_entry* entry{};
+            int result;
+            std::array<char, block_size> buffer;
+            while ((result = archive_read_next_header(reader, &entry)) != ARCHIVE_EOF)
+            {
+                check(result, reader);
+                const auto output = root / checkedRelativePath(archive_entry_pathname_w(entry));
+                const auto type = archive_entry_filetype(entry);
+                if ((archive_entry_symlink_w(entry) != nullptr) ||
+                    (archive_entry_hardlink_w(entry) != nullptr) ||
+                    (type != AE_IFREG && type != AE_IFDIR))
+                {
+                    throw std::runtime_error("Unsupported archive entry");
+                }
+                if (type == AE_IFDIR)
+                {
+                    fs::create_directories(output);
+                    continue;
+                }
+                fs::create_directories(output.parent_path());
+                std::ofstream file(output, std::ios::binary | std::ios::noreplace);
+                file.exceptions(std::ios::failbit | std::ios::badbit);
+                la_ssize_t size;
+                while ((size = archive_read_data(reader, buffer.data(), buffer.size())) > 0)
+                {
+                    file.write(buffer.data(), size);
+                }
+                if (size < 0)
+                {
+                    check(ARCHIVE_FATAL, reader);
+                }
+                file.close();
+            }
+            check(archive_read_close(reader), reader);
+        }
+
+        struct Input
+        {
+                const ArchiveSource& source_;
+                std::vector<char> buffer_ = std::vector<char>(block_size);
+                std::size_t prefix_size_ = 0;
+                std::exception_ptr failure_;
+                auto pull() -> std::size_t
+                {
+                    const auto size = source_(buffer_);
+                    if (size > buffer_.size())
+                    {
+                        throw std::runtime_error("Invalid archive source size");
+                    }
+                    return size;
+                }
+                static auto read(archive* /*unused*/, void* context, const void** bytes) noexcept
+                    -> la_ssize_t
+                {
+                    auto& input = *static_cast<Input*>(context);
+                    try
+                    {
+                        *bytes = input.buffer_.data();
+                        return (input.prefix_size_ != 0u) ? std::exchange(input.prefix_size_, 0)
+                                                          : input.pull();
+                    }
+                    catch (...)
+                    {
+                        input.failure_ = std::current_exception();
+                        return -1;
+                    }
+                }
+        };
+
+        auto makeReader(bool seekable)
+        {
+            std::unique_ptr<archive, decltype(&archive_read_free)> reader(archive_read_new(),
+                                                                          archive_read_free);
+            if (!reader)
+            {
+                throw std::bad_alloc();
+            }
+            // The library may warn about optional external helpers; individual reads still report
+            // errors.
+            if (archive_read_support_filter_all(reader.get()) < ARCHIVE_WARN)
+            {
+                check(ARCHIVE_FATAL, reader.get());
+            }
+            check(archive_read_support_format_tar(reader.get()), reader.get());
+            check(archive_read_support_format_7zip(reader.get()), reader.get());
+            check(seekable ? archive_read_support_format_zip(reader.get())
+                           : archive_read_support_format_zip_streamable(reader.get()),
+                  reader.get());
+            return reader;
+        }
+    } // namespace
+
+    TemporaryDirectory::TemporaryDirectory(const fs::path& parent)
+    {
+        do
+        {
+            path_ = parent / boost::uuids::to_string(boost::uuids::random_generator()());
+        }
+        while (!fs::create_directory(path_));
+    }
+    TemporaryDirectory::~TemporaryDirectory()
+    {
+        std::error_code error;
+        if (!path_.empty())
+        {
+            fs::remove_all(path_, error);
+        }
+    }
+
+    void TemporaryDirectory::publish(const fs::path& destination)
+    {
+        fs::rename(path_, destination);
+        path_.clear();
+    }
+
+    auto archiveTemporaryRoot() -> const fs::path&
+    {
+        static TemporaryDirectory temporary(fs::canonical(fs::temp_directory_path()));
+        return temporary.location();
+    }
+
+    auto archiveProfiles() -> std::span<const ArchiveProfile> { return profiles; }
+    auto findProfile(std::string_view method, std::string_view codec) -> const ArchiveProfile*
+    {
+        for (const auto& profile : profiles)
+        {
+            if (profile.method_ == method && (codec.empty() || codec == profile.codec_))
+                return &profile;
+        }
+        return nullptr;
+    }
+
+    void writeArchive(const fs::path& input, const ArchiveProfile& profile, int level,
+                      const ArchiveSink& sink)
+    {
+        const ArchiveLocale locale;
+        const auto source = fs::canonical(input);
+        if (!fs::is_directory(source) && !fs::is_regular_file(source))
+        {
+            throw std::invalid_argument("Unsupported archive input");
+        }
+        Output output{.sink_ = sink, .failure_ = {}};
+        std::unique_ptr<archive, decltype(&archive_write_free)> writer(archive_write_new(),
+                                                                       archive_write_free);
+        if (!writer)
+        {
+            throw std::bad_alloc();
+        }
+        configure(writer.get(), profile, level);
+        try
+        {
+            check(archive_write_open(writer.get(), &output, nullptr, Output::write, nullptr),
+                  writer.get());
+            if (fs::is_directory(source))
+            {
+                for (fs::recursive_directory_iterator it(source), end; it != end; ++it)
+                {
+                    if (it->path() == archiveTemporaryRoot())
+                    {
+                        it.disable_recursion_pending();
+                        continue;
+                    }
+                    addEntry(writer.get(), it->path(), it->path().lexically_relative(source),
+                             profile);
+                }
+            }
+            else
+            {
+                addEntry(writer.get(), source, source.filename(), profile);
+            }
+            check(archive_write_close(writer.get()), writer.get());
+        }
+        catch (...)
+        {
+            archive_write_fail(writer.get());
+            if (output.failure_)
+            {
+                std::rethrow_exception(output.failure_);
+            }
+            throw;
+        }
+    }
+
+    void extractArchive(const fs::path& archive_path, const fs::path& destination)
+    {
+        const ArchiveLocale locale;
+        if (fs::exists(destination))
+        {
+            throw std::runtime_error("Extraction destination already exists");
+        }
+        TemporaryDirectory temporary(fs::absolute(destination).parent_path());
+        auto reader = makeReader(true);
+        check(
+            archive_read_open_filename_w(reader.get(), archive_path.wstring().c_str(), block_size),
+            reader.get());
+        unpack(reader.get(), temporary.location());
+        temporary.publish(destination);
+    }
+
+    void extractArchive(const ArchiveSource& source, const fs::path& destination)
+    {
+        const ArchiveLocale locale;
+        if (fs::exists(destination))
+        {
+            throw std::runtime_error("Extraction destination already exists");
+        }
+        TemporaryDirectory temporary(fs::absolute(destination).parent_path());
+        Input input{.source_ = source};
+        constexpr std::string_view signature("7z\xbc\xaf\x27\x1c", 6);
+        while (input.prefix_size_ < signature.size())
+        {
+            auto tail = std::span(input.buffer_)
+                            .subspan(input.prefix_size_, signature.size() - input.prefix_size_);
+            const auto size = source(tail);
+            if (size == 0u)
+            {
+                break;
+            }
+            if (size > tail.size())
+            {
+                throw std::runtime_error("Invalid archive source size");
+            }
+            input.prefix_size_ += size;
+        }
+        if (std::string_view(input.buffer_.data(), input.prefix_size_) == signature)
+        {
+            const auto spool = temporary.location() / "input.7z";
+            std::ofstream file(spool, std::ios::binary);
+            file.exceptions(std::ios::failbit | std::ios::badbit);
+            for (auto size = input.prefix_size_; size != 0u; size = input.pull())
+            {
+                file.write(input.buffer_.data(), size);
+            }
+            file.close();
+            extractArchive(spool, destination);
+            return;
+        }
+        auto reader = makeReader(false);
+        try
+        {
+            check(archive_read_open(reader.get(), &input, nullptr, Input::read, nullptr),
+                  reader.get());
+            unpack(reader.get(), temporary.location());
+        }
+        catch (...)
+        {
+            if (input.failure_)
+            {
+                std::rethrow_exception(input.failure_);
+            }
+            throw;
+        }
+        temporary.publish(destination);
+    }
+} // namespace netdisk::utils::compression

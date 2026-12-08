@@ -1,6 +1,7 @@
 #pragma once
 
 #include <boost/asio/io_context.hpp>
+#include <boost/asio/ip/address.hpp>
 #include <boost/asio/ssl/context.hpp>
 #include <boost/cobalt.hpp>
 #include <boost/system/error_code.hpp>
@@ -45,7 +46,8 @@ namespace netdisk::core::http
                 -> void;
             auto setAuthorizationHandler(AuthorizationHandler&& handler) -> void;
             auto setLogger(std::shared_ptr<spdlog::logger> logger) -> void;
-            auto run() -> void;
+            auto run(boost::asio::ip::address listen_address = boost::asio::ip::address_v6::any())
+                -> void;
 
         private:
             Config config_;

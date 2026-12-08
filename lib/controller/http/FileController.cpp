@@ -7,6 +7,7 @@
 #include "netdisk-cpp/utils/string/StringUtils.hpp"
 #include "netdisk-cpp/utils/url/HTTPParamEncodings.hpp"
 
+#include <charconv>
 #include <expected>
 #include <filesystem>
 #include <flat_map>
@@ -149,6 +150,89 @@ namespace netdisk::controller::http
             }
             co_return pro::make_proxy<core::http::proxy::Request>(std::move(parser.get()));
         }
+
+        namespace
+        {
+            auto parseDownload(std::string_view target)
+                -> std::optional<service::http::DownloadOptions>
+            {
+                const auto url = boost::urls::parse_origin_form(target);
+                if (!url)
+                {
+                    return {};
+                }
+                // Preserve literal '+' in the outer Base64 query, including older hand-built links.
+                const auto encoded_path =
+                    getParam(url->params(boost::urls::encoding_opts{false}), "path");
+                const auto path = utils::url::decodeBase64(encoded_path, true);
+                if (!path || path->empty() || path->contains('\0'))
+                {
+                    return {};
+                }
+                const auto params = url->params();
+                service::http::DownloadOptions options;
+                try
+                {
+                    auto bytes = reinterpret_cast<const char8_t*>(path->data());
+                    options.path_ = std::u8string_view(bytes, path->size());
+                }
+                catch (const std::filesystem::filesystem_error&)
+                {
+                    return {};
+                }
+                options.alias_ = getParam(params, "alias");
+                if (getParam(params, "useZip") == "true")
+                {
+                    const auto method = getParam(params, "compressMethod");
+                    const auto codec = getParam(params, "codec");
+                    options.profile_ =
+                        utils::compression::findProfile(method.empty() ? "zip" : method, codec);
+                    if ((options.profile_ == nullptr) && codec.empty())
+                    {
+                        options.profile_ = utils::compression::findProfile("zip", "");
+                    }
+                    if (options.profile_ == nullptr)
+                    {
+                        return {};
+                    }
+                    options.level_ = options.profile_->default_level_;
+                    const auto level = getParam(params, "level");
+                    if (!level.empty())
+                    {
+                        const auto [end, error] = std::from_chars(
+                            level.data(), level.data() + level.size(), options.level_);
+                        if (error != std::errc{} || end != level.data() + level.size())
+                        {
+                            return {};
+                        }
+                        // The legacy frontend offers bzip2 level zero; bzip2's minimum is one.
+                        if (method == "bzip2" && options.level_ == 0)
+                        {
+                            options.level_ = 1;
+                        }
+                        if (options.level_ < options.profile_->min_level_ ||
+                            options.level_ > options.profile_->max_level_)
+                        {
+                            return {};
+                        }
+                    }
+                }
+                return options;
+            }
+        } // namespace
+
+        NETDISK_CONTROLLER_REQUEST(download)
+        {
+            extra_data = parseDownload(parser.get().target());
+            co_return co_await internal::defaultHandler<boost::beast::http::dynamic_body, true>(
+                parser, stream, buffer);
+        }
+
+        NETDISK_CONTROLLER_REQUEST(capabilities)
+        {
+            co_return co_await internal::defaultHandler<boost::beast::http::dynamic_body, true>(
+                parser, stream, buffer);
+        }
     } // namespace request
 
     namespace response
@@ -245,6 +329,42 @@ namespace netdisk::controller::http
                     boost::beast::http::status::ok, content, content.size(),
                     *utils::mime_type::getMimeTypes(".txt").begin(), config, extra_fields);
             }
+        }
+
+        NETDISK_CONTROLLER_RESPONSE(download)
+        {
+            const auto& options =
+                std::any_cast<const std::optional<service::http::DownloadOptions>&>(extra_data);
+            if (!options)
+            {
+                co_return co_await connection.errorReply(boost::beast::http::status::bad_request,
+                                                         "Invalid download parameters", config);
+            }
+            co_await service::http::downloadFile(*options, connection, config);
+        }
+
+        NETDISK_CONTROLLER_RESPONSE(capabilities)
+        {
+            static const std::string body = [] -> std::string
+            {
+                boost::json::array profiles;
+                for (const auto& profile : utils::compression::archiveProfiles())
+                {
+                    profiles.emplace_back(boost::json::object{
+                        {      "method",        profile.method_},
+                        {       "codec",         profile.codec_},
+                        {    "minLevel",     profile.min_level_},
+                        {    "maxLevel",     profile.max_level_},
+                        {"defaultLevel", profile.default_level_},
+                    });
+                }
+                return boost::json::serialize(boost::json::object{
+                    { "version",                   1},
+                    {"download", std::move(profiles)},
+                });
+            }();
+            co_await connection.staticBodyReply(boost::beast::http::status::ok, body, body.size(),
+                                                "application/json", config);
         }
     } // namespace response
 } // namespace netdisk::controller::http

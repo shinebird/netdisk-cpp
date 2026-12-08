@@ -1,0 +1,48 @@
+#pragma once
+
+#include <filesystem>
+#include <functional>
+#include <span>
+#include <string_view>
+
+namespace netdisk::utils::compression
+{
+    struct ArchiveProfile
+    {
+            std::string_view method_;
+            std::string_view codec_;
+            std::string_view extension_;
+            int min_level_;
+            int max_level_;
+            int default_level_;
+    };
+
+    using ArchiveSink = std::function<void(std::span<const char>)>;
+    // A blocking pull callback on the archive worker. Zero signals a clean EOF.
+    using ArchiveSource = std::function<std::size_t(std::span<char>)>;
+
+    auto archiveTemporaryRoot() -> const std::filesystem::path&;
+    auto archiveProfiles() -> std::span<const ArchiveProfile>;
+    auto findProfile(std::string_view method, std::string_view codec) -> const ArchiveProfile*;
+    void writeArchive(const std::filesystem::path& source, const ArchiveProfile& profile, int level,
+                      const ArchiveSink& sink);
+
+    // Publish the extracted tree at a new destination only after a successful read.
+    void extractArchive(const ArchiveSource& source, const std::filesystem::path& destination);
+    void extractArchive(const std::filesystem::path& archive,
+                        const std::filesystem::path& destination);
+
+    class TemporaryDirectory
+    {
+        public:
+            explicit TemporaryDirectory(const std::filesystem::path& parent);
+            ~TemporaryDirectory();
+            void publish(const std::filesystem::path& destination);
+            TemporaryDirectory(const TemporaryDirectory&) = delete;
+            auto operator=(const TemporaryDirectory&) -> TemporaryDirectory& = delete;
+            auto location() const -> const std::filesystem::path& { return path_; }
+
+        private:
+            std::filesystem::path path_;
+    };
+} // namespace netdisk::utils::compression

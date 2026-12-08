@@ -15,6 +15,7 @@ function initHandlers()
     initValue("sortMethod", "byName");
     initValue("compressOptions", JSON.stringify(defaultCompressOptions));
     initValue("showCheckbox", "true");
+    detectDownloadOptions();
 }
 
 function setShowCheckbox()
@@ -262,10 +263,8 @@ function showDownloadZipLink(Token, username, filePath)
 {
     try
     {
-        const compressOptions = JSON.parse(window.localStorage.getItem("compressOptions"));
-        const compressMethod = compressOptions.selectedMethod;
-        const compressLevel = compressOptions[compressMethod].selectedLevel;
-        const url2 = "https://" + window.location.host + "/service/file/download?token=" + Token + "&username=" + username + "&path=" + filePath + "&domain=" + window.btoa(encodeURIComponent(document.domain)) + "&useZip=true" + "&compressMethod=" + compressMethod + "&level=" + compressLevel;
+        const url2 = "/service/file/download?" + new URLSearchParams({token: Token, username, path: filePath}) +
+            "&" + downloadParameters();
         const downloadZip = document.getElementById("downloadZip");
         downloadZip.setAttribute("href", url2);
         downloadZip.setAttribute("download", fileInfos[selectedFileID[0]].fileName);
@@ -285,7 +284,7 @@ function showBatchDownloadZipLink(Token, username, paths)
 {
     try
     {
-        const compressOptions = JSON.parse(window.localStorage.getItem("compressOptions"));
+        const compressOptions = legacyDownloadOptions();
         const compressMethod = compressOptions.selectedMethod;
         const compressLevel = compressOptions[compressMethod].selectedLevel;
         const url2 = "https://" + window.location.host + "/service/file/batchDownload/zip?token=" + Token + "&username=" + username + "&path=" + paths + "&level=" + compressLevel + "&compressMethod=" + compressMethod;

@@ -3,6 +3,7 @@
 #include "netdisk-cpp/core/http/config/CORS.hpp"
 
 #include <cstdint>
+#include <memory>
 
 namespace netdisk
 {
@@ -17,6 +18,10 @@ namespace netdisk
             class AuthorizationManager;
         }
     } // namespace controller
+    namespace utils::compression
+    {
+        class CompressConfig;
+    }
     namespace repository::database
     {
 #ifdef NETDISK_REPOSITORY_DATABASE_SQLITE
@@ -38,6 +43,7 @@ namespace netdisk
 #endif
                        controller::security::UserAuthenticator* user_authenticator,
                        controller::http::security::AuthorizationManager* authorization_manager);
+                ~Config();
                 [[nodiscard]] auto getCORS() -> config::CORS&;
                 [[nodiscard]] auto getPort() const -> std::uint16_t;
                 [[nodiscard]] auto getNumThreads() const -> std::uint64_t;
@@ -49,6 +55,7 @@ namespace netdisk
                     -> controller::security::UserAuthenticator*;
                 [[nodiscard]] auto getAuthorizationManager() const
                     -> controller::http::security::AuthorizationManager*;
+                [[nodiscard]] auto getCompressConfig() const -> utils::compression::CompressConfig*;
 
             private:
                 std::uint16_t port_;
@@ -59,6 +66,7 @@ namespace netdisk
 #endif
                 controller::security::UserAuthenticator* user_authenticator_;
                 controller::http::security::AuthorizationManager* authorization_manager_;
+                std::unique_ptr<utils::compression::CompressConfig> compress_config_;
         };
     } // namespace core::http
 

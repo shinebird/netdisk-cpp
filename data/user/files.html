@@ -8,6 +8,7 @@
     <script type="text/javascript" src="/user/commonUtils.js"></script>
     <script type="text/javascript" src="/user/commonFiles.js"></script>
     <script type="text/javascript" src="/user/constants.js"></script>
+    <script src="/user/downloadOptions.js"></script>
     <script type="text/javascript" src="/user/files.js"></script>
     <link rel="icon" type="image/png" href="/user/img/logo.png">
     <script src="/user/live2d_3/js/jquery.min.js"></script>
@@ -40,6 +41,14 @@
         <div class="controlPanel">
             <span class="title">控制面板</span>
             <ul>
+                <li id="downloadOptions" hidden>
+                    <label for="downloadProfile">单项下载格式</label>
+                    <select id="downloadProfile" onchange="saveDownloadOptions(true)"></select>
+                </li>
+                <li id="downloadLevelOptions" hidden>
+                    <label for="downloadLevel">压缩等级</label>
+                    <select id="downloadLevel" onchange="saveDownloadOptions(false)"></select>
+                </li>
                 <li>
                     <label for="compressMethod">压缩方法</label>
                     <select id="compressMethod" onchange="setCompressMethod()">

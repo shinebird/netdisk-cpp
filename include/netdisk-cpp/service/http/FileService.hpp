@@ -1,12 +1,21 @@
 #pragma once
 
+#include "netdisk-cpp/core/http/Config.hpp"
 #include "netdisk-cpp/data/ShareableFile.hpp"
+#include "netdisk-cpp/utils/compression/CompressUtil.hpp"
 
 #include <expected>
 #include <filesystem>
 #include <flat_set>
 #include <string_view>
 #include <vector>
+
+#include <boost/cobalt/task.hpp>
+
+namespace netdisk::core::http
+{
+    class Connection;
+}
 
 namespace netdisk::service::http
 {
@@ -25,4 +34,14 @@ namespace netdisk::service::http
     auto pathMapping(const std::filesystem::path& file_path, const std::filesystem::path& path,
                      std::vector<std::filesystem::path>& paths,
                      std::flat_set<std::filesystem::path>& dirs) -> void;
+
+    struct DownloadOptions
+    {
+            std::filesystem::path path_;
+            std::string alias_;
+            const utils::compression::ArchiveProfile* profile_{};
+            int level_{};
+    };
+    auto downloadFile(const DownloadOptions& options, core::http::Connection& connection,
+                      core::http::Config& config) -> boost::cobalt::task<void>;
 } // namespace netdisk::service::http

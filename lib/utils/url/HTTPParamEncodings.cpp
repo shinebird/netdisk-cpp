@@ -1,40 +1,46 @@
 #include "netdisk-cpp/utils/url/HTTPParamEncodings.hpp"
 #include "netdisk-cpp/utils/string/StringUtils.hpp"
 
+#include <format>
+
 #include <boost/beast/core/detail/base64.hpp>
 #include <boost/url.hpp>
 #include <boost/url/decode_view.hpp>
 #include <boost/url/encode.hpp>
 #include <boost/url/rfc/unreserved_chars.hpp>
 
-#include <format>
 
 namespace netdisk::utils::url
 {
-    auto decodeBase64(std::string_view b64_input) -> std::optional<std::string>
+    auto decodeBase64(std::string_view b64_input, bool form_encoded) -> std::optional<std::string>
     {
-        // Step 1: Base64 解码（Beast 直接支持）
-        std::size_t max_decoded = boost::beast::detail::base64::decoded_size(b64_input.size());
-        std::string intermediate;
-        intermediate.resize(max_decoded);
-
-        auto [written, read] = boost::beast::detail::base64::decode(
-            intermediate.data(), b64_input.data(), b64_input.size());
-
-        if (read == 0 && !b64_input.empty())
+        const auto end = b64_input.find('=');
+        const auto payload = b64_input.substr(0, end);
+        const auto padding = b64_input.size() - payload.size();
+        if (payload.size() % 4 == 1 ||
+            ((padding != 0u) &&
+             (padding > 2 || ((b64_input.size() % 4) != 0u) ||
+              b64_input.substr(end).find_first_not_of('=') != std::string_view::npos)))
         {
-            return std::nullopt; // Base64 解码失败
+            return std::nullopt;
         }
-
+        std::string intermediate(boost::beast::detail::base64::decoded_size(b64_input.size()),
+                                 '\0');
+        const auto [written, consumed] = boost::beast::detail::base64::decode(
+            intermediate.data(), b64_input.data(), b64_input.size());
+        if (consumed != payload.size())
+        {
+            return std::nullopt;
+        }
         intermediate.resize(written);
-        // intermediate 现在是 encodeURIComponent 的输出，如 "E3C%2F"
-
-        // Step 2: Percent-decode 还原为原始字符串
-        std::string result;
-        result.reserve(intermediate.size());
-        const auto decode_view = boost::urls::decode_view(intermediate);
-
-        return std::string(decode_view.begin(), decode_view.end());
+        const auto encoded = boost::urls::make_pct_string_view(intermediate);
+        if (!encoded)
+        {
+            return std::nullopt;
+        }
+        boost::urls::encoding_opts options;
+        options.space_as_plus = form_encoded;
+        return encoded->decode(options);
     }
 
     auto encodeBase64(std::string_view utf8_input) -> std::optional<std::string>

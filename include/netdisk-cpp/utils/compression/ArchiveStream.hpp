@@ -1,0 +1,26 @@
+#pragma once
+
+#include "netdisk-cpp/utils/compression/CompressUtil.hpp"
+
+#include <future>
+
+#include <boost/asio/readable_pipe.hpp>
+#include <boost/asio/thread_pool.hpp>
+#include <boost/cobalt/task.hpp>
+
+namespace netdisk::utils::compression
+{
+    // Destruction closes the pipe and releases a producer blocked by backpressure.
+    class ArchiveStream
+    {
+        public:
+            ArchiveStream(const std::filesystem::path& source, const ArchiveProfile& profile,
+                          int level, boost::asio::thread_pool& workers,
+                          const boost::cobalt::executor& executor);
+            auto read(std::span<char> output) -> boost::cobalt::task<std::size_t>;
+
+        private:
+            boost::asio::readable_pipe input_;
+            std::shared_future<void> completion_;
+    };
+} // namespace netdisk::utils::compression

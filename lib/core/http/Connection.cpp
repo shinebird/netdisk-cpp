@@ -1,7 +1,12 @@
 #include "netdisk-cpp/core/http/Connection.hpp"
+#include "netdisk-cpp/core/http/detail/WriteStream.hpp"
 #include "netdisk-cpp/mime_types/MimeTypes.hpp"
 #include "netdisk-cpp/utils/Config.h"
 #include "netdisk-cpp/utils/log/Logger.hpp"
+
+#include <filesystem>
+#include <format>
+#include <vector>
 
 #include <boost/asio/redirect_error.hpp>
 #include <boost/asio/use_awaitable.hpp>
@@ -12,8 +17,6 @@
 #include <boost/beast/http/impl/write.hpp>
 #include <boost/beast/version.hpp>
 
-#include <filesystem>
-#include <format>
 
 namespace netdisk::core::http
 {
@@ -47,6 +50,41 @@ namespace netdisk::core::http
     void Connection::setRequestProxy(Request req) { request_ = std::move(req); }
 
     auto Connection::getRequestProxy() -> Request& { return request_; }
+
+    auto Connection::streamReply(boost::beast::http::status status, StreamSource source,
+                                 std::optional<std::uint64_t> length, std::string_view mime_type,
+                                 Config& config, const boost::beast::http::fields& fields)
+        -> boost::cobalt::task<void>
+    {
+        namespace http = boost::beast::http;
+        http::response<http::empty_body> res{status, request_->version()};
+        for (const auto& field : fields)
+        {
+            res.set(field.name_string(), field.value());
+        }
+        res.set(http::field::server, BOOST_BEAST_VERSION_STRING);
+        res.set(http::field::content_type, mime_type);
+        res.keep_alive(request_->keep_alive());
+        std::error_code error_code;
+        ADD_CORS_HEADERS(request_, res, error_code)
+        try
+        {
+            co_await detail::writeStream(socket_,res,source,length);
+        }
+        catch (...)
+        {
+            boost::system::error_code ignored;
+            socket_.lowest_layer().close(ignored);
+            throw;
+        }
+        if (!res.keep_alive())
+        {
+            boost::system::error_code ignored;
+            co_await socket_.async_shutdown(
+                boost::asio::redirect_error(boost::cobalt::use_op, ignored));
+            socket_.lowest_layer().close(ignored);
+        }
+    }
 
     auto Connection::staticBodyReply(boost::beast::http::status status, std::string_view msg,
                                      std::size_t msg_size, std::string_view mime_type,

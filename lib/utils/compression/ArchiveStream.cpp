@@ -1,0 +1,57 @@
+#include "netdisk-cpp/utils/compression/ArchiveStream.hpp"
+
+#include <boost/asio/as_tuple.hpp>
+#include <boost/asio/connect_pipe.hpp>
+#include <boost/asio/post.hpp>
+#include <boost/asio/writable_pipe.hpp>
+#include <boost/asio/write.hpp>
+#include <boost/cobalt/op.hpp>
+
+namespace netdisk::utils::compression
+{
+    namespace asio = boost::asio;
+    ArchiveStream::ArchiveStream(const std::filesystem::path& source, const ArchiveProfile& profile,
+                                 int level, asio::thread_pool& workers,
+                                 const boost::cobalt::executor& executor)
+        : input_(executor)
+    {
+        asio::writable_pipe output(executor);
+        asio::connect_pipe(input_, output);
+        std::promise<void> completion;
+        completion_ = completion.get_future();
+        asio::post(workers,
+                   [source, profile, level, pipe = std::move(output),
+                    done = std::move(completion)]() mutable -> void
+                   {
+                       try
+                       {
+                           writeArchive(
+                               source, profile, level, [&](std::span<const char> bytes) -> void
+                               { asio::write(pipe, asio::buffer(bytes.data(), bytes.size())); });
+                           done.set_value();
+                       }
+                       catch (...)
+                       {
+                           done.set_exception(std::current_exception());
+                       }
+                       boost::system::error_code ignored;
+                       pipe.close(ignored);
+                   });
+    }
+
+    auto ArchiveStream::read(std::span<char> output) -> boost::cobalt::task<std::size_t>
+    {
+        auto [error, size] = co_await input_.async_read_some(
+            asio::buffer(output.data(), output.size()), asio::as_tuple(boost::cobalt::use_op));
+        if (error == asio::error::eof || error == asio::error::broken_pipe)
+        {
+            completion_.get();
+            co_return 0;
+        }
+        if (error)
+        {
+            throw boost::system::system_error(error);
+        }
+        co_return size;
+    }
+} // namespace netdisk::utils::compression

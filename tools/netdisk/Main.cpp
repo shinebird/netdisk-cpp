@@ -1,3 +1,4 @@
+#include <boost/asio/ip/address.hpp>
 #include <boost/beast/http/field.hpp>
 #include <boost/program_options.hpp>
 
@@ -33,6 +34,8 @@ auto main(int argc, char* argv[]) -> int
     boost::program_options::positional_options_description positional_desc;
     desc.add_options()("help,h", "Help screen")(
         "http-port", boost::program_options::value<std::uint16_t>(), "Port to listen (HTTP)")(
+        "listen-address", boost::program_options::value<std::string>()->default_value("::"),
+        "IPv4 or IPv6 address to listen on (HTTP)")(
         "grpc-port", boost::program_options::value<std::uint16_t>(),
         "Port to listen (gRPC)")("threads,j",
                                  boost::program_options::value<std::uint64_t>()->default_value(
@@ -87,6 +90,15 @@ auto main(int argc, char* argv[]) -> int
         return 1;
     }
 
+    boost::system::error_code address_error;
+    const auto listen_address =
+        boost::asio::ip::make_address(vm.at("listen-address").as<std::string>(), address_error);
+    if (address_error)
+    {
+        std::println(std::cerr, "Invalid --listen-address: expected an IPv4 or IPv6 address");
+        return 1;
+    }
+
 #ifdef NETDISK_REPOSITORY_DATABASE_SQLITE
     netdisk::repository::database::sqlite::Connection database_connection(
         vm.at("database-path").as<std::string>());
@@ -122,7 +134,7 @@ auto main(int argc, char* argv[]) -> int
     netdisk::controller::http::registerAll(server);
 
     server.initSSL();
-    server.run();
+    server.run(listen_address);
 
     spdlog::shutdown();
 
