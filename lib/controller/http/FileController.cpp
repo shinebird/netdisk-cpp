@@ -1,5 +1,6 @@
 #include "netdisk-cpp/controller/http/FileController.hpp"
 #include "netdisk-cpp/controller/http/Common.hpp"
+#include "netdisk-cpp/core/http/Worker.hpp"
 #include "netdisk-cpp/mime_types/MimeTypes.hpp"
 #include "netdisk-cpp/service/http/FileService.hpp"
 #include "netdisk-cpp/utils/Config.h"
@@ -288,11 +289,14 @@ namespace netdisk::controller::http
                 co_return co_await connection.errorReply(boost::beast::http::status::bad_request,
                                                          msg, config);
             }
-            const auto& path =
-                std::any_cast<std::expected<std::filesystem::path, std::string>&>(extra_data);
-            auto shareable_files = service::http::getShareableFiles(path);
+            using Path = std::expected<std::filesystem::path, std::string>;
+            auto list = [path = std::any_cast<Path>(std::move(extra_data))] -> std::string
+            {
+                return boost::json::serialize(
+                    boost::json::value_from(service::http::getShareableFiles(path)));
+            };
             const auto json_string =
-                boost::json::serialize(boost::json::value_from(shareable_files));
+                co_await core::http::runOnWorker(config.getFileExecutor(), std::move(list));
             co_return co_await connection.staticBodyReply(boost::beast::http::status::ok,
                                                           json_string, json_string.size(),
                                                           "application/json", config);
@@ -323,55 +327,49 @@ namespace netdisk::controller::http
                 co_return co_await connection.errorReply(boost::beast::http::status::bad_request,
                                                          msg, config);
             }
-            const auto& params =
-                std::any_cast<std::flat_map<std::string, std::string>&>(extra_data);
-            std::filesystem::path file_path = params.at("path");
-            if (!(std::filesystem::exists(file_path) &&
-                  utils::filesystem::isDirectory(file_path).value_or(false)))
+            auto params =
+                std::any_cast<std::flat_map<std::string, std::string>>(std::move(extra_data));
+            const bool move_path = params.at("move_path") == "true";
+            auto build = [arguments = std::move(params), port = config.getPort(),
+                          move_path] -> std::optional<std::string>
             {
-                std::string_view msg = "400 Bad Request";
+                const std::filesystem::path file_path = arguments.at("path");
+                if (!(std::filesystem::exists(file_path) &&
+                      utils::filesystem::isDirectory(file_path).value_or(false)))
+                {
+                    return std::nullopt;
+                }
+                if (move_path)
+                {
+                    std::vector<std::filesystem::path> paths;
+                    std::flat_set<std::filesystem::path> dirs;
+                    service::http::pathMapping(file_path, file_path, paths, dirs);
+                    return utils::string::joinWithNewline(service::http::moveFileCmd(paths, dirs));
+                }
+                return utils::string::joinWithNewline(service::http::batchDownloadLinks(
+                    file_path, arguments.at("username"), arguments.at("token"),
+                    arguments.at("domain"), port));
+            };
+            const auto content =
+                co_await core::http::runOnWorker(config.getFileExecutor(), std::move(build));
+            if (!content)
+            {
                 co_return co_await connection.errorReply(boost::beast::http::status::bad_request,
-                                                         msg, config);
+                                                         "400 Bad Request", config);
             }
-            if (params.at("move_path") == "true")
-            {
-                std::vector<std::filesystem::path> paths;
-                std::flat_set<std::filesystem::path> dirs;
-                service::http::pathMapping(file_path, file_path, paths, dirs);
-                auto commands = service::http::moveFileCmd(paths, dirs);
-                auto content = utils::string::joinWithNewline(commands);
-                boost::beast::http::fields extra_fields;
-                extra_fields.insert(
-                    boost::beast::http::field::content_disposition,
-                    [&]() NO_INLINE
-                    {
-                        return std::format(
-                            "attachment; {}",
-                            utils::url::encodeContentDispositionFileName("move_path.ps1"));
-                    }());
-                co_return co_await connection.staticBodyReply(
-                    boost::beast::http::status::ok, content, content.size(),
-                    *utils::mime_type::getMimeTypes(".ps1").begin(), config, extra_fields);
-            }
-            else
-            {
-                auto links = service::http::batchDownloadLinks(
-                    file_path, params.at("username"), params.at("token"), params.at("domain"),
-                    config.getPort());
-                auto content = utils::string::joinWithNewline(links);
-                boost::beast::http::fields extra_fields;
-                extra_fields.insert(boost::beast::http::field::content_disposition,
-                                    [&]() NO_INLINE
-                                    {
-                                        return std::format(
-                                            "attachment; {}",
-                                            utils::url::encodeContentDispositionFileName(
-                                                "batch_download_link.txt"));
-                                    }());
-                co_return co_await connection.staticBodyReply(
-                    boost::beast::http::status::ok, content, content.size(),
-                    *utils::mime_type::getMimeTypes(".txt").begin(), config, extra_fields);
-            }
+            boost::beast::http::fields extra_fields;
+            extra_fields.insert(boost::beast::http::field::content_disposition,
+                                [&]() NO_INLINE -> std::string
+                                {
+                                    return std::format("attachment; {}",
+                                                       utils::url::encodeContentDispositionFileName(
+                                                           move_path ? "move_path.ps1"
+                                                                     : "batch_download_link.txt"));
+                                }());
+            co_return co_await connection.staticBodyReply(
+                boost::beast::http::status::ok, *content, content->size(),
+                *utils::mime_type::getMimeTypes(move_path ? ".ps1" : ".txt").begin(), config,
+                extra_fields);
         }
 
         NETDISK_CONTROLLER_RESPONSE(download)

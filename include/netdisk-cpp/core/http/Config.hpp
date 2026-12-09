@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <memory>
 
+#include <boost/asio/thread_pool.hpp>
+
 namespace netdisk
 {
     namespace controller
@@ -62,6 +64,14 @@ namespace netdisk
                     -> controller::http::security::AuthorizationManager*;
                 [[nodiscard]] auto getCompressConfig() const -> utils::compression::CompressConfig*;
                 [[nodiscard]] auto getClientTLS() -> utils::ssl::ClientTLS&;
+                [[nodiscard]] auto getFileExecutor() -> boost::asio::thread_pool::executor_type
+                {
+                    return file_workers_.get_executor();
+                }
+                [[nodiscard]] auto getLoginExecutor() -> boost::asio::thread_pool::executor_type
+                {
+                    return login_worker_.get_executor();
+                }
 
             private:
                 std::uint16_t port_;
@@ -74,6 +84,8 @@ namespace netdisk
                 controller::http::security::AuthorizationManager* authorization_manager_;
                 std::unique_ptr<utils::compression::CompressConfig> compress_config_;
                 std::unique_ptr<utils::ssl::ClientTLS> client_tls_;
+                boost::asio::thread_pool file_workers_{2};
+                boost::asio::thread_pool login_worker_{1};
         };
     } // namespace core::http
 

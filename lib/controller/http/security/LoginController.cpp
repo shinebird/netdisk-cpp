@@ -1,12 +1,16 @@
 #include "netdisk-cpp/controller/http/security/LoginController.hpp"
 #include "netdisk-cpp/controller/generic/security/UserAuthenticator.hpp"
 #include "netdisk-cpp/controller/http/Common.hpp"
+#include "netdisk-cpp/core/http/Worker.hpp"
 #include "netdisk-cpp/utils/Config.h"
 #include "netdisk-cpp/utils/jwt/JWT.hpp"
 
 #ifdef NETDISK_REPOSITORY_DATABASE_SQLITE
     #include "netdisk-cpp/repository/sqlite/UserRepository.hpp"
 #endif
+
+#include <optional>
+#include <string>
 
 #include <boost/beast/http/string_body.hpp>
 #include <boost/json.hpp>
@@ -22,15 +26,14 @@ namespace netdisk::repository
 
 namespace netdisk::controller::http::security
 {
-    namespace internal
+    namespace
     {
-        struct LoginStatus
+        struct Login
         {
-                std::string user_name_;
+                repository::User user_;
                 std::string token_;
-                bool success_{};
         };
-    } // namespace internal
+    } // namespace
 
     namespace request
     {
@@ -49,61 +52,45 @@ namespace netdisk::controller::http::security
             {
                 co_return pro::make_proxy<core::http::proxy::Request>(std::move(new_parser.get()));
             }
-            bool valid_user = false;
-            internal::LoginStatus login_status;
-            const auto user = repository::impl::queryUserByUsername(user_name_value->c_str(),
-                                                                    config.getDatabaseConnection());
-            if (user.getId() == data::User::invalid_id_)
+            auto authenticate = [username = std::string(user_name_value->c_str()),
+                                 password = std::string(password_value->c_str()),
+                                 database = config.getDatabaseConnection()] -> std::optional<Login>
             {
-                [&]() NO_INLINE -> void
+                auto user = repository::impl::queryUserByUsername(username, database);
+                if (user.getId() == data::User::invalid_id_)
                 {
                     SPDLOG_LOGGER_INFO(spdlog::get("multi_logger"), "User login: Invalid id \"{}\"",
                                        user.getId());
+                    return std::nullopt;
+                }
+                if (user.getPassword() != password)
+                {
+                    SPDLOG_LOGGER_INFO(spdlog::get("multi_logger"),
+                                       "User login: Invalid password for user \"{}\"", username);
+                    return std::nullopt;
+                }
+                auto token = utils::jwt::createUserToken(username);
+                if (!token)
+                {
+                    return std::nullopt;
+                }
+                return Login{.user_ = std::move(user), .token_ = std::move(*token)};
+            };
+            auto login = co_await core::http::runOnWorker(config.getLoginExecutor(),
+                                                          std::move(authenticate));
+            std::optional<std::string> token;
+            if (login)
+            {
+                config.getUserAuthenticator()->loginUser(login->user_, login->token_);
+                [&]() NO_INLINE -> void
+                {
+                    SPDLOG_LOGGER_INFO(spdlog::get("multi_logger"),
+                                       "User login: \"{}\" logged in successful",
+                                       user_name_value->c_str());
                 }();
-
-                valid_user = false;
+                token = std::move(login->token_);
             }
-            else // username is valid
-            {
-                if (user.getPassword() != password_value->c_str()) // password is invalid
-                {
-                    [&]() NO_INLINE -> void
-                    {
-                        SPDLOG_LOGGER_INFO(spdlog::get("multi_logger"),
-                                           "User login: Invalid password for user \"{}\"",
-                                           user_name_value->c_str());
-                    }();
-
-                    valid_user = false;
-                }
-                else // password is valid
-                {
-                    valid_user = true;
-                }
-            }
-            if (valid_user)
-            {
-                if (const auto token = utils::jwt::createUserToken(user_name_value->c_str()))
-                {
-                    config.getUserAuthenticator()->loginUser(user, token.value());
-                    [&]() NO_INLINE -> void
-                    {
-                        SPDLOG_LOGGER_INFO(spdlog::get("multi_logger"),
-                                           "User login: \"{}\" logged in successful",
-                                           user_name_value->c_str());
-                    }();
-
-                    valid_user = true;
-                    login_status.token_ = *token;
-                }
-                else
-                {
-                    valid_user = false;
-                }
-            }
-            login_status.user_name_ = user_name_value->c_str();
-            login_status.success_ = valid_user;
-            extra_data = std::move(login_status);
+            extra_data = std::move(token);
             co_return pro::make_proxy<core::http::proxy::Request>(std::move(new_parser.get()));
         }
     } // namespace request
@@ -117,20 +104,13 @@ namespace netdisk::controller::http::security
                 co_return co_await connection.errorReply(boost::beast::http::status::bad_request,
                                                          "Invalid login request", config);
             }
-            const auto& login_status = std::any_cast<internal::LoginStatus&>(extra_data);
-            boost::json::object json_value;
-            if (login_status.success_)
+            const auto& token = std::any_cast<const std::optional<std::string>&>(extra_data);
+            boost::json::object json_value{
+                {"loginStatus", token ? "success" : "fail"}
+            };
+            if (token)
             {
-                json_value = {
-                    {"loginStatus",           "success"},
-                    {      "Token", login_status.token_}
-                };
-            }
-            else
-            {
-                json_value = {
-                    {"loginStatus", "fail"}
-                };
+                json_value.emplace("Token", *token);
             }
             const auto json_string = boost::json::serialize(json_value);
             co_return co_await connection.staticBodyReply(boost::beast::http::status::ok,

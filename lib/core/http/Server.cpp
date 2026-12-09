@@ -130,13 +130,14 @@ namespace netdisk::core::http
                    controller::security::UserAuthenticator* user_authenticator_,
                    controller::http::security::AuthorizationManager* authorization_manager,
                    bool tls_verify_peer)
-        : config_(port, num_threads,
+        : io_context_(num_threads),
+          config_(port, num_threads,
 #ifdef NETDISK_REPOSITORY_DATABASE_SQLITE
 
                   database_connection,
 #endif
                   user_authenticator_, authorization_manager, tls_verify_peer),
-          io_context_(num_threads), ssl_context_(boost::asio::ssl::context::tlsv13)
+          ssl_context_(boost::asio::ssl::context::tlsv13)
     {
         for (auto& item : request_routers_)
         {

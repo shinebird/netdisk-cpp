@@ -61,9 +61,9 @@ namespace netdisk::core::http
                 -> void;
 
         private:
-            Config config_;
-            // Registered handlers may own strands created from this context.
+            // The context must outlive worker completions and registered handlers' strands.
             boost::asio::io_context io_context_;
+            Config config_;
             struct RequestRoute
             {
                     RequestHandler handler_;
