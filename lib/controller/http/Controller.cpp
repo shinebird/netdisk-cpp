@@ -1,5 +1,6 @@
 #include "netdisk-cpp/controller/http/Controller.hpp"
 #include "netdisk-cpp/controller/http/FileController.hpp"
+#include "netdisk-cpp/controller/http/SockJSController.hpp"
 #include "netdisk-cpp/controller/http/StaticFileController.hpp"
 #include "netdisk-cpp/controller/http/UserServiceController.hpp"
 #include "netdisk-cpp/controller/http/security/AuthorizationManager.hpp"
@@ -12,7 +13,8 @@
 
 namespace netdisk::controller::http
 {
-    void registerAll(::netdisk::core::http::Server& server)
+    void registerAll(core::http::Server& server,
+                     const std::shared_ptr<service::http::BatchUploadReceipts>& receipts)
     {
         using enum boost::beast::http::verb;
         server.addRequestHandler(post, "/login", security::request::login);
@@ -46,13 +48,23 @@ namespace netdisk::controller::http
         server.addResponseHandler(get, "/service/file/download", response::download);
         server.addRequestHandler(post, "/service/file/upload", request::upload, std::nullopt);
         server.addResponseHandler(post, "/service/file/upload", response::upload);
-        server.addRequestHandler(post, "/service/file/batchUploadFiles", request::batchUploadFiles,
+        server.addRequestHandler(post, "/service/file/batchUploadFiles",
+                                 std::bind_front(request::batchUploadFiles, receipts),
                                  std::nullopt);
         server.addResponseHandler(post, "/service/file/batchUploadFiles",
                                   response::batchUploadFiles);
+        server.addResponseHandler(get, "/webSocket/batchUploadFiles/info", response::sockjsInfo);
 
         server.addStaticFileRequestHandler("/user/{path+}", request::staticFile);
         server.addStaticFileResponseHandler("/user/{path+}", response::staticFile);
+
+        core::http::config::CORSRegistration cors_registration;
+        cors_registration.setAllowHeaders(boost::beast::http::field::unknown);
+        cors_registration.setAllowMethods(get, post, delete_, put, options);
+        cors_registration.setAllowOrigin("*");
+        constexpr std::uint64_t cors_max_age_seconds = 3600;
+        cors_registration.setMaxAge(cors_max_age_seconds);
+        server.getConfig().getCORS().addMapping("/{path+}", std::move(cors_registration));
 
         auto* authorization_manager = server.getConfig().getAuthorizationManager();
         authorization_manager->addAuthorizationHandler(get, "/service/{path+}",

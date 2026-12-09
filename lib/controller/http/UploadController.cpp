@@ -1,5 +1,6 @@
 #include "netdisk-cpp/controller/http/Common.hpp"
 #include "netdisk-cpp/controller/http/FileController.hpp"
+#include "netdisk-cpp/service/http/BatchUploadReceipts.hpp"
 #include "netdisk-cpp/service/http/Upload.hpp"
 #include "netdisk-cpp/utils/compression/CompressConfig.hpp"
 #include "netdisk-cpp/utils/url/HTTPParamEncodings.hpp"
@@ -170,7 +171,8 @@ namespace netdisk::controller::http
 
     namespace request
     {
-        NETDISK_CONTROLLER_REQUEST(batchUploadFiles)
+        NETDISK_CONTROLLER_REQUEST(batchUploadFiles,
+                                   std::shared_ptr<service::http::BatchUploadReceipts> receipts)
         {
             auto destination = decodePath(std::string(parser.get()["targetPath"]), true);
             auto method = std::string(parser.get()["method"]);
@@ -186,9 +188,22 @@ namespace netdisk::controller::http
                                                          body.get().version()};
                 co_await http::async_write(stream, interim, boost::cobalt::use_op);
             }
+            utils::compression::FileStarted file_started;
+            const auto header = body.get()["remoteId"];
+            if (!header.empty())
+            {
+                service::http::BatchUploadReceipts::Id session_id{};
+                const auto* end = std::to_address(header.end());
+                const auto result =
+                    std::from_chars(std::to_address(header.begin()), end, session_id);
+                if (result.ec == std::errc{} && result.ptr == end && session_id > 0)
+                {
+                    file_started = co_await receipts->fileStarted(session_id);
+                }
+            }
             extra_data = co_await service::http::receiveBatchArchive(
                 core::http::fromHttpBody(stream, buffer, body), std::move(destination),
-                std::move(method), config.getCompressConfig()->workers());
+                std::move(method), config.getCompressConfig()->workers(), std::move(file_started));
             body.get().body() = {};
             co_return pro::make_proxy<core::http::proxy::Request>(std::move(body.get()));
         }

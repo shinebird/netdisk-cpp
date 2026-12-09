@@ -21,7 +21,8 @@ namespace netdisk::service::http
         constexpr std::size_t block_size = 64U * 1024U;
 
         auto extract(asio::readable_pipe& input, const std::filesystem::path& destination,
-                     std::string_view method) -> http::status
+                     std::string_view method, const compression::FileStarted& file_started)
+            -> http::status
         {
             try
             {
@@ -38,7 +39,7 @@ namespace netdisk::service::http
                         }
                         return size;
                     },
-                    destination, method);
+                    destination, method, file_started);
             }
             catch (const compression::InvalidArchive&)
             {
@@ -64,8 +65,8 @@ namespace netdisk::service::http
     } // namespace
 
     auto receiveBatchArchive(core::http::StreamSource source, std::filesystem::path destination,
-                             std::string method, asio::thread_pool& workers)
-        -> cobalt::task<http::status>
+                             std::string method, asio::thread_pool& workers,
+                             compression::FileStarted file_started) -> cobalt::task<http::status>
     {
         const auto executor = co_await cobalt::this_coro::executor;
         asio::readable_pipe input(executor);
@@ -76,13 +77,14 @@ namespace netdisk::service::http
         auto completion = std::make_shared<Completion>(executor, 1);
         asio::post(workers,
                    [pipe = std::move(input), target = std::move(destination),
-                    format = std::move(method), completion]() mutable -> void
+                    format = std::move(method), file_started = std::move(file_started),
+                    completion]() mutable -> void
                    {
                        std::exception_ptr failure;
                        auto status = http::status::internal_server_error;
                        try
                        {
-                           status = extract(pipe, target, format);
+                           status = extract(pipe, target, format, file_started);
                        }
                        catch (...)
                        {

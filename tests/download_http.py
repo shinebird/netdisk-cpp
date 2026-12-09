@@ -1,4 +1,4 @@
-"""Run against an isolated netdisk process: python tests/download_http.py <netdisk.exe> <bsdtar.exe>."""
+"""Run against an isolated server: python tests/download_http.py <netdisk.exe> <bsdtar.exe> [threads]."""
 import base64
 import concurrent.futures
 import hashlib
@@ -19,6 +19,7 @@ import zipfile
 from urllib.parse import quote, quote_plus, unquote, urlencode
 
 from upload_http import verify_uploads
+from batch_upload_websocket import verify_receipts
 from batch_upload_http import ENDPOINT, headers as batch_upload_headers, verify_batch_uploads
 
 
@@ -111,7 +112,7 @@ def verify_batch_archives(root, request, connection, auth, profiles, bsdtar):
     assert request(batch_link([note]))[0] == 200
 
 
-def run(executable, bsdtar, root):
+def run(executable, bsdtar, root, threads=3):
     password = secrets.token_hex(24)
     database = root / "users.db"
     with sqlite3.connect(database) as db:
@@ -164,7 +165,7 @@ def run(executable, bsdtar, root):
 
     log = root / "netdisk.log"
     server = subprocess.Popen([executable, "--listen-address", listen_address,
-                               "--http-port", str(port), "--threads", "3",
+                               "--http-port", str(port), "--threads", str(threads),
                                "--database-path", database, "--log-file-path", log], cwd=root,
                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -185,6 +186,7 @@ def run(executable, bsdtar, root):
             json.dumps({"username":"download-test","password":password}))
         assert status == 200 and json.loads(body)["loginStatus"] == "success"
         auth.update(username="download-test", Token=json.loads(body)["Token"])
+        verify_receipts(root, request, connection, auth)
         verify_uploads(root, connection, auth)
         for endpoint in ("/login", "/service/file/listFiles", "/service/file/checkFileExists"):
             for invalid in ("{", "{}", "[]", '{"path":3,"username":17,"password":false}'):
@@ -269,4 +271,5 @@ def run(executable, bsdtar, root):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as temporary:
-        run(Path(sys.argv[1]).resolve(),Path(sys.argv[2]).resolve(),Path(temporary))
+        run(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve(), Path(temporary),
+            threads=int(sys.argv[3]) if len(sys.argv) > 3 else 3)

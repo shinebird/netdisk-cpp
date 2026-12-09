@@ -419,7 +419,8 @@ namespace netdisk::utils::compression
             }
         }
 
-        void unpack(archive* reader, const fs::path& root, std::string_view method)
+        void unpack(archive* reader, const fs::path& root, std::string_view method,
+                    const FileStarted& file_started)
         {
             archive_entry* entry{};
             std::array<char, block_size> buffer{};
@@ -451,6 +452,10 @@ namespace netdisk::utils::compression
                     throw InvalidArchive("Missing archive filename");
                 }
                 const detail::ExtractionDirectory parent(destination, output.parent_path());
+                if (file_started)
+                {
+                    file_started();
+                }
                 auto file = parent.replaceFile(output.filename());
                 la_ssize_t size{};
                 while ((size = archive_read_data(reader, buffer.data(), buffer.size())) > 0)
@@ -642,18 +647,18 @@ namespace netdisk::utils::compression
     }
 
     void extractArchive(const fs::path& archive_path, const fs::path& destination,
-                        std::string_view method)
+                        std::string_view method, const FileStarted& file_started)
     {
         const ArchiveLocale locale;
         auto reader = makeReader(true, method);
         checkRead(
             archive_read_open_filename_w(reader.get(), archive_path.wstring().c_str(), block_size),
             reader.get());
-        unpack(reader.get(), destination, method);
+        unpack(reader.get(), destination, method, file_started);
     }
 
     void extractArchive(const ArchiveSource& source, const fs::path& destination,
-                        std::string_view method)
+                        std::string_view method, const FileStarted& file_started)
     {
         const ArchiveLocale locale;
         Input input{.source_ = source};
@@ -684,7 +689,7 @@ namespace netdisk::utils::compression
                 file.write(input.buffer_.data(), size);
             }
             file.close();
-            extractArchive(spool, destination, method);
+            extractArchive(spool, destination, method, file_started);
             return;
         }
         auto reader = makeReader(false, method);
@@ -692,7 +697,7 @@ namespace netdisk::utils::compression
         {
             checkRead(archive_read_open(reader.get(), &input, nullptr, Input::read, nullptr),
                       reader.get());
-            unpack(reader.get(), destination, method);
+            unpack(reader.get(), destination, method, file_started);
         }
         catch (...)
         {

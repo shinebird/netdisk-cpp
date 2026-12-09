@@ -17,6 +17,11 @@ target_link_libraries(netdisk-download-test PRIVATE Netdisk::Core::HTTP Netdisk:
 add_executable(netdisk-http-error-test EXCLUDE_FROM_ALL tests/HttpErrors.cpp)
 target_compile_definitions(netdisk-http-error-test PRIVATE NETDISK_REPOSITORY_DATABASE_${NETDISK_REPOSITORY_DATABASE})
 target_link_libraries(netdisk-http-error-test PRIVATE Netdisk::Core::HTTP)
+add_executable(netdisk-client-tls-test EXCLUDE_FROM_ALL tests/ClientTLS.cpp)
+target_compile_definitions(netdisk-client-tls-test PRIVATE NETDISK_REPOSITORY_DATABASE_${NETDISK_REPOSITORY_DATABASE})
+target_link_libraries(netdisk-client-tls-test PRIVATE Netdisk::Core::HTTP)
+add_executable(netdisk-batch-receipts-test EXCLUDE_FROM_ALL tests/BatchUploadReceipts.cpp)
+target_link_libraries(netdisk-batch-receipts-test PRIVATE Netdisk::Service::HTTP)
 
 # find_package(Boost REQUIRED)
 # find_package(OpenSSL COMPONENTS Crypto SSL REQUIRED)

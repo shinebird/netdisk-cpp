@@ -1,26 +1,27 @@
-#include <boost/asio/ip/address.hpp>
-#include <boost/beast/http/field.hpp>
-#include <boost/program_options.hpp>
-
-#include <cstdint>
-#include <iostream>
-#include <print>
-#include <string>
-#include <string_view>
-
 #include "CommandLine.hpp"
-
 #include "netdisk-cpp/controller/generic/security/UserAuthenticator.hpp"
 #include "netdisk-cpp/controller/http/Controller.hpp"
 #include "netdisk-cpp/controller/http/security/AuthorizationManager.hpp"
-#include "netdisk-cpp/core/http/Config.hpp"
+#include "netdisk-cpp/controller/websocket/Controller.hpp"
 #include "netdisk-cpp/core/http/Server.hpp"
-#include "netdisk-cpp/core/http/config/CORS.hpp"
+#include "netdisk-cpp/service/http/BatchUploadReceipts.hpp"
 #include "netdisk-cpp/utils/log/Logger.hpp"
 
 #ifdef NETDISK_REPOSITORY_DATABASE_SQLITE
     #include "netdisk-cpp/repository/sqlite/DataBaseConnection.hpp"
 #endif
+
+#include <cstdint>
+#include <format>
+#include <iostream>
+#include <memory>
+#include <print>
+#include <string>
+#include <string_view>
+#include <thread>
+
+#include <boost/asio/ip/address.hpp>
+#include <boost/program_options.hpp>
 
 static void printHelpMessage(std::string_view program_name)
 {
@@ -36,6 +37,8 @@ auto main(int argc, char* argv[]) -> int
         "http-port", boost::program_options::value<std::uint16_t>(), "Port to listen (HTTP)")(
         "listen-address", boost::program_options::value<std::string>()->default_value("::"),
         "IPv4 or IPv6 address to listen on (HTTP)")(
+        "tls-verify-peer", boost::program_options::value<bool>()->default_value(true, "true"),
+        "Verify the certificate chain and host name for outgoing TLS connections")(
         "grpc-port", boost::program_options::value<std::uint16_t>(),
         "Port to listen (gRPC)")("threads,j",
                                  boost::program_options::value<std::uint64_t>()->default_value(
@@ -112,17 +115,8 @@ auto main(int argc, char* argv[]) -> int
 
         std::addressof(database_connection),
 #endif
-        std::addressof(user_authenticator), std::addressof(authorization_manager));
-
-    netdisk::core::http::config::CORSRegistration cors_registration;
-    cors_registration.setAllowHeaders(boost::beast::http::field::unknown);
-    cors_registration.setAllowMethods(boost::beast::http::verb::get, boost::beast::http::verb::post,
-                                      boost::beast::http::verb::delete_,
-                                      boost::beast::http::verb::put,
-                                      boost::beast::http::verb::options);
-    cors_registration.setAllowOrigin("*");
-    cors_registration.setMaxAge(3600);
-    server.getConfig().getCORS().addMapping("/{path+}", std::move(cors_registration));
+        std::addressof(user_authenticator), std::addressof(authorization_manager),
+        vm.at("tls-verify-peer").as<bool>());
 
     netdisk::utils::log::Logger logger;
     logger.setConsoleLogLevel(vm.at("console-logger-level").as<spdlog::level::level_enum>());
@@ -131,7 +125,10 @@ auto main(int argc, char* argv[]) -> int
     logger.init();
     server.setLogger(logger.getLogger());
 
-    netdisk::controller::http::registerAll(server);
+    const auto receipts =
+        std::make_shared<netdisk::service::http::BatchUploadReceipts>(server.getExecutor());
+    netdisk::controller::http::registerAll(server, receipts);
+    netdisk::controller::websocket::registerAll(server, receipts);
 
     server.initSSL();
     try

@@ -31,11 +31,16 @@ namespace netdisk::core::http
                    repository::database::sqlite::Connection* database_connection,
 #endif
                    controller::security::UserAuthenticator* user_authenticator_,
-                   controller::http::security::AuthorizationManager* authorization_manager);
+                   controller::http::security::AuthorizationManager* authorization_manager,
+                   bool tls_verify_peer = true);
             Server(const Server&) = delete;
             auto operator=(const Server&) -> Server& = delete;
             Server(Server&& other) noexcept = delete;
             [[nodiscard]] auto getConfig() -> Config&;
+            [[nodiscard]] auto getExecutor() -> boost::asio::io_context::executor_type
+            {
+                return io_context_.get_executor();
+            }
             auto initSSL() -> void;
             static constexpr std::uint64_t default_body_limit = 1024 * 1024;
             auto addRequestHandler(boost::beast::http::verb method, std::string_view pattern,
@@ -48,6 +53,8 @@ namespace netdisk::core::http
                 -> void;
             auto addStaticFileResponseHandler(std::string_view pattern, ResponseHandler&& handler)
                 -> void;
+            using WebsocketHandler = std::function<boost::cobalt::task<void>(WebsocketType&)>;
+            void addWebsocketHandler(std::string_view pattern, WebsocketHandler handler);
             auto setAuthorizationHandler(AuthorizationHandler&& handler) -> void;
             auto setLogger(std::shared_ptr<spdlog::logger> logger) -> void;
             auto run(boost::asio::ip::address listen_address = boost::asio::ip::address_v6::any())
@@ -55,6 +62,8 @@ namespace netdisk::core::http
 
         private:
             Config config_;
+            // Registered handlers may own strands created from this context.
+            boost::asio::io_context io_context_;
             struct RequestRoute
             {
                     RequestHandler handler_;
@@ -68,9 +77,9 @@ namespace netdisk::core::http
                 response_routers_;
             boost::urls::router<RequestHandler> static_file_request_router_;
             boost::urls::router<ResponseHandler> static_file_response_router_;
+            boost::urls::router<WebsocketHandler> websocket_router_;
             AuthorizationHandler authorization_handler_;
             boost::asio::ssl::context ssl_context_;
-            boost::asio::io_context io_context_;
             boost::system::error_code error_code_;
             std::shared_ptr<spdlog::logger> logger_;
             std::atomic_uint64_t current_connection_id_ = 0;

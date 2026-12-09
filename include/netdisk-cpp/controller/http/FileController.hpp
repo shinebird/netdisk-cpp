@@ -6,6 +6,13 @@
 #include "netdisk-cpp/core/http/Request.hpp"
 #include "netdisk-cpp/utils/url/Matches.hpp"
 
+#include <memory>
+
+namespace netdisk::service::http
+{
+    class BatchUploadReceipts;
+}
+
 namespace netdisk::controller::http
 {
     namespace request
@@ -16,7 +23,8 @@ namespace netdisk::controller::http
         NETDISK_CONTROLLER_REQUEST(batchDownloadZip);
         NETDISK_CONTROLLER_REQUEST(download);
         NETDISK_CONTROLLER_REQUEST(upload);
-        NETDISK_CONTROLLER_REQUEST(batchUploadFiles);
+        NETDISK_CONTROLLER_REQUEST(batchUploadFiles,
+                                   std::shared_ptr<service::http::BatchUploadReceipts> receipts);
         NETDISK_CONTROLLER_REQUEST(capabilities);
     } // namespace request
 

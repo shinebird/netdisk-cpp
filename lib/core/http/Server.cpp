@@ -17,6 +17,7 @@
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/redirect_error.hpp>
 #include <boost/asio/ssl.hpp>
+#include <boost/asio/strand.hpp>
 #include <boost/beast/http/read.hpp>
 #include <boost/beast/http/write.hpp>
 #include <boost/cobalt.hpp>
@@ -127,14 +128,15 @@ namespace netdisk::core::http
                    repository::database::sqlite::Connection* database_connection,
 #endif
                    controller::security::UserAuthenticator* user_authenticator_,
-                   controller::http::security::AuthorizationManager* authorization_manager)
+                   controller::http::security::AuthorizationManager* authorization_manager,
+                   bool tls_verify_peer)
         : config_(port, num_threads,
 #ifdef NETDISK_REPOSITORY_DATABASE_SQLITE
 
                   database_connection,
 #endif
-                  user_authenticator_, authorization_manager),
-          ssl_context_(boost::asio::ssl::context::tlsv13), io_context_(num_threads)
+                  user_authenticator_, authorization_manager, tls_verify_peer),
+          io_context_(num_threads), ssl_context_(boost::asio::ssl::context::tlsv13)
     {
         for (auto& item : request_routers_)
         {
@@ -179,6 +181,11 @@ namespace netdisk::core::http
     auto Server::setAuthorizationHandler(AuthorizationHandler&& handler) -> void
     {
         authorization_handler_ = std::move(handler);
+    }
+
+    void Server::addWebsocketHandler(std::string_view pattern, WebsocketHandler handler)
+    {
+        websocket_router_.insert(pattern, std::move(handler));
     }
 
     auto Server::setLogger(std::shared_ptr<spdlog::logger> logger) -> void
@@ -230,8 +237,10 @@ namespace netdisk::core::http
         for (;;)
         {
             boost::system::error_code error_code;
-            auto socket = co_await acceptor.async_accept(
-                boost::asio::redirect_error(boost::cobalt::use_op, error_code));
+            const boost::cobalt::executor session_executor = boost::asio::make_strand(executor);
+            SocketType socket{session_executor};
+            co_await acceptor.async_accept(
+                socket, boost::asio::redirect_error(boost::cobalt::use_op, error_code));
             if (error_code == boost::asio::error::connection_aborted)
             {
                 continue;
@@ -240,7 +249,7 @@ namespace netdisk::core::http
             {
                 throw boost::system::system_error(error_code);
             }
-            boost::cobalt::spawn(executor,
+            boost::cobalt::spawn(session_executor,
                                  doSession(SSLSocketType(std::move(socket), ssl_context_)),
                                  [this](const std::exception_ptr& failure) -> void
                                  {
@@ -278,6 +287,7 @@ namespace netdisk::core::http
             auto method = http::verb::unknown;
             auto status = http::status::internal_server_error;
             bool reading_request = true;
+            bool upgrading = false;
             try
             {
                 http::request_parser<http::empty_body> header_parser;
@@ -318,6 +328,32 @@ namespace netdisk::core::http
                                                         "text/plain", config_);
                     co_return;
                 }
+                if (boost::beast::websocket::is_upgrade(header_parser.get()))
+                {
+                    boost::urls::matches match;
+                    if (const auto* handler = websocket_router_.find(
+                            boost::urls::url_view(target).encoded_segments(), match))
+                    {
+                        // Clients must wait for the 101 before sending frames.
+                        if (!header_parser.is_done() || buffer.size() != 0)
+                        {
+                            throw boost::system::system_error(http::error::bad_value);
+                        }
+                        // Beast owns the handshake response, including handshake failures.
+                        upgrading = true;
+                        WebsocketType socket(std::move(stream));
+                        socket.set_option(boost::beast::websocket::stream_base::timeout::suggested(
+                            boost::beast::role_type::server));
+                        co_await socket.async_accept(
+                            header_parser.get(),
+                            boost::asio::redirect_error(boost::cobalt::use_op, error_code));
+                        if (!error_code)
+                        {
+                            co_await (*handler)(socket);
+                        }
+                        co_return;
+                    }
+                }
                 const auto connection_id = current_connection_id_.fetch_add(1);
                 const auto keep_alive = header_parser.keep_alive();
                 std::any extra_data;
@@ -351,7 +387,7 @@ namespace netdisk::core::http
             {
                 logFailure(logger_, "HTTP request", std::current_exception());
             }
-            if (!connection.responseStarted() && stream.lowest_layer().is_open())
+            if (!upgrading && !connection.responseStarted() && stream.lowest_layer().is_open())
             {
                 co_await writeError(stream, version, method, status);
             }

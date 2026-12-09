@@ -22,6 +22,10 @@ namespace netdisk
     {
         class CompressConfig;
     }
+    namespace utils::ssl
+    {
+        class ClientTLS;
+    }
     namespace repository::database
     {
 #ifdef NETDISK_REPOSITORY_DATABASE_SQLITE
@@ -42,7 +46,8 @@ namespace netdisk
                        repository::database::sqlite::Connection* database_connection,
 #endif
                        controller::security::UserAuthenticator* user_authenticator,
-                       controller::http::security::AuthorizationManager* authorization_manager);
+                       controller::http::security::AuthorizationManager* authorization_manager,
+                       bool tls_verify_peer = true);
                 ~Config();
                 [[nodiscard]] auto getCORS() -> config::CORS&;
                 [[nodiscard]] auto getPort() const -> std::uint16_t;
@@ -56,6 +61,7 @@ namespace netdisk
                 [[nodiscard]] auto getAuthorizationManager() const
                     -> controller::http::security::AuthorizationManager*;
                 [[nodiscard]] auto getCompressConfig() const -> utils::compression::CompressConfig*;
+                [[nodiscard]] auto getClientTLS() -> utils::ssl::ClientTLS&;
 
             private:
                 std::uint16_t port_;
@@ -67,6 +73,7 @@ namespace netdisk
                 controller::security::UserAuthenticator* user_authenticator_;
                 controller::http::security::AuthorizationManager* authorization_manager_;
                 std::unique_ptr<utils::compression::CompressConfig> compress_config_;
+                std::unique_ptr<utils::ssl::ClientTLS> client_tls_;
         };
     } // namespace core::http
 

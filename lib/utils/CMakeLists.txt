@@ -36,7 +36,7 @@ list(APPEND CMAKE_MODULE_PATH "${PROJECT_SOURCE_DIR}/cmake")
 string(REGEX REPLACE "/include.*$" "" Boost_ROOT ${Boost_INCLUDE_DIRS})
 set(Boost_LIBRARY_DIR "${Boost_ROOT}/lib" CACHE PATH "${Boost_ROOT}/lib")
 
-add_library(NetdiskUtils STATIC ssl/SSL.cpp url/MatchesImpl.cpp url/RouterImpl.cpp log/Logger.cpp
+add_library(NetdiskUtils STATIC ssl/SSL.cpp ssl/ClientTLS.cpp url/MatchesImpl.cpp url/RouterImpl.cpp log/Logger.cpp
     exception/SignalHandler.cpp
     log/RelativePathFormatter.cpp
     jwt/JWT.cpp

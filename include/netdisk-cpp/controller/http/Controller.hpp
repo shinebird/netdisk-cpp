@@ -1,5 +1,12 @@
 #pragma once
 
+#include <memory>
+
+namespace netdisk::service::http
+{
+    class BatchUploadReceipts;
+}
+
 namespace netdisk::core::http
 {
     class Server;
@@ -7,5 +14,6 @@ namespace netdisk::core::http
 
 namespace netdisk::controller::http
 {
-    void registerAll(::netdisk::core::http::Server& server);
+    void registerAll(core::http::Server& server,
+                     const std::shared_ptr<service::http::BatchUploadReceipts>& receipts);
 }

@@ -21,6 +21,7 @@ namespace netdisk::utils::compression
     using ArchiveSink = std::function<void(std::span<const char>)>;
     // A blocking pull callback on the archive worker. Zero signals a clean EOF.
     using ArchiveSource = std::function<std::size_t(std::span<char>)>;
+    using FileStarted = std::function<void()>;
 
     struct ArchiveInput
     {
@@ -45,9 +46,10 @@ namespace netdisk::utils::compression
 
     // Extract directly, replacing regular files in archive order. A failure leaves prior writes.
     void extractArchive(const ArchiveSource& source, const std::filesystem::path& destination,
-                        std::string_view method = {});
+                        std::string_view method = {}, const FileStarted& file_started = {});
     void extractArchive(const std::filesystem::path& archive,
-                        const std::filesystem::path& destination, std::string_view method = {});
+                        const std::filesystem::path& destination, std::string_view method = {},
+                        const FileStarted& file_started = {});
 
     class TemporaryDirectory
     {

@@ -2,6 +2,7 @@
 
 #include "netdisk-cpp/core/http/StreamSource.hpp"
 #include "netdisk-cpp/core/http/Types.hpp"
+#include "netdisk-cpp/utils/compression/CompressUtil.hpp"
 
 #include <cstdint>
 #include <filesystem>
@@ -24,6 +25,7 @@ namespace netdisk::service::http
         -> boost::cobalt::task<std::pair<core::http::Request, bool>>;
 
     auto receiveBatchArchive(core::http::StreamSource source, std::filesystem::path destination,
-                             std::string method, boost::asio::thread_pool& workers)
+                             std::string method, boost::asio::thread_pool& workers,
+                             utils::compression::FileStarted file_started = {})
         -> boost::cobalt::task<boost::beast::http::status>;
 } // namespace netdisk::service::http

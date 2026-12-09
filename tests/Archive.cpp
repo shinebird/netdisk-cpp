@@ -78,7 +78,13 @@ auto main() -> int
             output.close();
             auto contents = bytes(path);
             auto dest = temporary.location() / (std::to_string(index) + "-stream");
-            compression::extractArchive(sourceFor(contents), dest);
+            unsigned files_started{};
+            compression::extractArchive(sourceFor(contents), dest, {}, [&] { ++files_started; });
+            if (files_started != 2)
+            {
+                throw std::runtime_error(
+                    "Expected one receipt per regular file, including empty files");
+            }
             verify(dest, name, expected);
             std::ofstream(dest / "unrelated.txt") << "keep";
             std::ofstream(dest / name, std::ios::binary) << "replace";

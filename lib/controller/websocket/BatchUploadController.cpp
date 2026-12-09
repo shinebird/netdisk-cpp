@@ -1,0 +1,239 @@
+#include "netdisk-cpp/controller/websocket/BatchUploadController.hpp"
+#include "netdisk-cpp/utils/RandomId.hpp"
+
+#include <limits>
+
+#include <boost/asio/as_tuple.hpp>
+#include <boost/asio/experimental/concurrent_channel.hpp>
+#include <boost/asio/redirect_error.hpp>
+#include <boost/asio/steady_timer.hpp>
+#include <boost/beast/websocket/ssl.hpp>
+#include <boost/json.hpp>
+#include <boost/scope/scope_exit.hpp>
+
+namespace netdisk::controller::websocket
+{
+    namespace
+    {
+        namespace asio = boost::asio;
+        namespace beast = boost::beast;
+        namespace cobalt = boost::cobalt;
+        namespace json = boost::json;
+        using Receipts = service::http::BatchUploadReceipts;
+        using Id = Receipts::Id;
+        constexpr auto heartbeat_interval = std::chrono::seconds(25);
+        constexpr std::size_t mailbox_capacity = 256;
+        constexpr std::size_t max_message_size = 8192;
+        constexpr auto java_id_mask = std::numeric_limits<std::int32_t>::max();
+
+        auto fieldId(const json::value& value, std::string_view name) -> Id
+        {
+            const auto field = value.try_at(name);
+            return field && field->is_int64() ? field->as_int64() : 0;
+        }
+
+        auto frame(const json::object& message, bool sockjs) -> std::string
+        {
+            if (sockjs)
+            {
+                return "a" + json::serialize(json::array{json::serialize(message)});
+            }
+            return json::serialize(message);
+        }
+
+        struct Mailbox final : Receipts::Subscriber
+        {
+                struct Receipt
+                {
+                        Id remote_{};
+                        Id ordinal_{};
+                };
+                explicit Mailbox(const cobalt::executor& executor)
+                    : queue_(executor, mailbox_capacity), stopped_(executor)
+                {
+                }
+
+                void close() override
+                {
+                    queue_.close();
+                    stopped_.close();
+                }
+
+                auto waitClosed() -> cobalt::task<void>
+                {
+                    static_cast<void>(
+                        co_await stopped_.async_receive(asio::as_tuple(cobalt::use_op)));
+                }
+
+                void publish(Id session_id, Id ordinal) override
+                {
+                    if (!queue_.try_send(boost::system::error_code{},
+                                         Receipt{.remote_ = session_id, .ordinal_ = ordinal}))
+                    {
+                        // A stalled subscriber must not block extraction or retain unbounded
+                        // receipts.
+                        close();
+                    }
+                }
+
+                auto write(core::http::WebsocketType& socket, bool sockjs) -> cobalt::task<void>
+                {
+                    for (;;)
+                    {
+                        auto [error, receipt] =
+                            co_await queue_.async_receive(asio::as_tuple(cobalt::use_op));
+                        if (error)
+                        {
+                            co_return;
+                        }
+                        std::string text = "h";
+                        if (receipt.remote_ != 0)
+                        {
+                            const json::object message{
+                                {  "remoteId",  receipt.remote_},
+                                {"receivedId", receipt.ordinal_},
+                            };
+                            text = frame(message, sockjs);
+                        }
+                        co_await socket.async_write(asio::buffer(text),
+                                                    asio::redirect_error(cobalt::use_op, error));
+                        if (error)
+                        {
+                            co_return;
+                        }
+                    }
+                }
+
+                auto heartbeat() -> cobalt::task<void>
+                {
+                    asio::steady_timer timer(queue_.get_executor());
+                    for (;;)
+                    {
+                        timer.expires_after(heartbeat_interval);
+                        const auto [error] =
+                            co_await timer.async_wait(asio::as_tuple(cobalt::use_op));
+                        if (error)
+                        {
+                            co_return;
+                        }
+                        queue_.try_send(boost::system::error_code{}, Receipt{});
+                    }
+                }
+
+            private:
+                asio::experimental::concurrent_channel<void(boost::system::error_code, Receipt)>
+                    queue_;
+                asio::experimental::concurrent_channel<void(boost::system::error_code, bool)>
+                    stopped_;
+        };
+
+        auto read(Receipts& receipts, core::http::WebsocketType& socket,
+                  BatchUploadTransport transport, const std::shared_ptr<Mailbox>& mailbox)
+            -> cobalt::task<void>
+        {
+            auto handle = [&](const json::value& message) -> cobalt::task<void>
+            {
+                if (transport == BatchUploadTransport::forwarder)
+                {
+                    const auto remote = fieldId(message, "remoteId");
+                    const auto ordinal = fieldId(message, "receivedId");
+                    if (remote > 0 && ordinal > 0)
+                    {
+                        co_await receipts.publish(remote, ordinal);
+                    }
+                }
+                else if (const auto previous = fieldId(message, "id"); previous > 0)
+                {
+                    co_await receipts.resume(mailbox, previous);
+                }
+            };
+            beast::flat_buffer input;
+            for (;;)
+            {
+                auto [error, size] =
+                    co_await socket.async_read(input, asio::as_tuple(cobalt::use_op));
+                if (error || !socket.got_text())
+                {
+                    co_return;
+                }
+                const auto text = beast::buffers_to_string(input.data());
+                input.consume(size);
+                const auto message = json::parse(text, error);
+                if (error)
+                {
+                    co_return;
+                }
+                if (transport != BatchUploadTransport::sockjs)
+                {
+                    co_await handle(message);
+                    continue;
+                }
+                if (!message.is_array())
+                {
+                    co_return;
+                }
+                for (const auto& item : message.as_array())
+                {
+                    if (!item.is_string())
+                    {
+                        co_return;
+                    }
+                    const auto command = json::parse(item.as_string(), error);
+                    if (error)
+                    {
+                        co_return;
+                    }
+                    co_await handle(command);
+                }
+            }
+        }
+
+    } // namespace
+
+    auto batchUploadFiles(std::shared_ptr<Receipts> receipts, BatchUploadTransport transport,
+                          core::http::WebsocketType& socket) -> cobalt::task<void>
+    {
+        socket.read_message_max(max_message_size);
+        socket.text(true);
+        const bool sockjs = transport == BatchUploadTransport::sockjs;
+        if (sockjs)
+        {
+            co_await socket.async_write(asio::buffer("o", 1), cobalt::use_op);
+        }
+        // The original native Java relay casts its own currentId to a signed int.
+        auto mailbox = transport == BatchUploadTransport::forwarder
+                           ? nullptr
+                           : std::make_shared<Mailbox>(socket.get_executor());
+        const boost::scope::scope_exit cleanup(
+            [&]() -> void
+            {
+                if (mailbox)
+                {
+                    receipts->detach(mailbox);
+                }
+            });
+        const auto session_id =
+            mailbox ? co_await receipts->attach(mailbox) : utils::randomId(java_id_mask);
+        const json::object welcome{
+            {"currentId", session_id},
+        };
+        const auto greeting = frame(welcome, sockjs);
+        co_await socket.async_write(asio::buffer(greeting), cobalt::use_op);
+        auto reader = read(*receipts, socket, transport, mailbox);
+        if (!mailbox)
+        {
+            co_return co_await reader;
+        }
+        if (sockjs)
+        {
+            co_await cobalt::left_race(std::move(reader), mailbox->write(socket, true),
+                                       mailbox->heartbeat(), mailbox->waitClosed());
+        }
+        else
+        {
+            co_await cobalt::left_race(std::move(reader), mailbox->write(socket, false),
+                                       mailbox->waitClosed());
+        }
+    }
+
+} // namespace netdisk::controller::websocket
