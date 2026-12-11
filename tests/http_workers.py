@@ -15,6 +15,8 @@ import threading
 import time
 from urllib.parse import quote, urlencode
 
+from file_icon_http import icon_url
+
 
 def encode_parameter(value):
     return base64.b64encode(quote(value, safe="").encode()).decode()
@@ -90,6 +92,9 @@ def verify(executable, root, pool):
                 credentials = {"username": "existing", "password": "test"}
                 token = json.loads(read(send("/login", credentials)))["Token"]
                 headers.update(username="existing", Token=token)
+                pending_icon = icon_url(folder / "added-while-queued.txt")
+                icon = send(pending_icon)
+                accepted(pending_icon)
                 listing = send("/service/file/listFiles", {"path": str(folder)})
                 accepted("/service/file/listFiles")
                 url = "/service/file/batchDownload?" + urlencode({
@@ -106,6 +111,7 @@ def verify(executable, root, pool):
                 (folder / name).touch()
                 release()
                 assert [entry["fileName"] for entry in json.loads(read(listing))] == [name]
+                assert read(icon).startswith(b"\x89PNG\r\n\x1a\n")
                 assert read(links).count(b"/service/file/download?") == 1
                 assert name.encode() in read(commands)
             else:

@@ -26,6 +26,7 @@ namespace netdisk::controller::http
         NETDISK_CONTROLLER_REQUEST(batchUploadFiles,
                                    std::shared_ptr<service::http::BatchUploadReceipts> receipts);
         NETDISK_CONTROLLER_REQUEST(transferJson);
+        NETDISK_CONTROLLER_REQUEST(fileIcon);
         NETDISK_CONTROLLER_REQUEST(capabilities);
     } // namespace request
 
@@ -40,6 +41,7 @@ namespace netdisk::controller::http
         NETDISK_CONTROLLER_RESPONSE(downloadAndExtract);
         NETDISK_CONTROLLER_RESPONSE(sendBatchUpload);
         NETDISK_CONTROLLER_RESPONSE(stopTransfer);
+        NETDISK_CONTROLLER_RESPONSE(fileIcon);
         NETDISK_CONTROLLER_RESPONSE(capabilities);
     } // namespace response
 } // namespace netdisk::controller::http

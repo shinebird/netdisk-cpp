@@ -12,7 +12,7 @@ add_library(NetdiskControllerHTTP STATIC ${generated_sources} Controller.cpp Use
     security/AuthorizationManager.cpp
     security/LoginController.cpp
     security/AuthorizationRules.cpp
-    FileController.cpp UploadController.cpp DownloadAndExtractController.cpp SockJSController.cpp
+    PreviewController.cpp FileController.cpp UploadController.cpp DownloadAndExtractController.cpp SockJSController.cpp
     security/VerifyUserToken.cpp)
 add_library(Netdisk::Controller::HTTP ALIAS NetdiskControllerHTTP)
 target_include_directories(NetdiskControllerHTTP PUBLIC ${Boost_INCLUDE_DIRS})

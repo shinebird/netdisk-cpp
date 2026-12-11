@@ -20,6 +20,7 @@ from urllib.parse import quote, quote_plus, unquote, urlencode
 
 from download_extract_http import verify_archive_source, verify_download_extract
 from batch_send_http import verify_batch_send
+from file_icon_http import verify_icons
 from upload_http import verify_uploads
 from batch_upload_websocket import verify_receipts
 from batch_upload_http import ENDPOINT, headers as batch_upload_headers, verify_batch_uploads
@@ -188,6 +189,7 @@ def run(executable, bsdtar, root, threads=3):
             json.dumps({"username":"download-test","password":password}))
         assert status == 200 and json.loads(body)["loginStatus"] == "success"
         auth.update(username="download-test", Token=json.loads(body)["Token"])
+        verify_icons(root, request, auth)
         verify_receipts(root, request, connection, auth)
         verify_uploads(root, connection, auth)
         verify_download_extract(root, request, connection, auth, f"https://[{listen_address}]:{port}",
