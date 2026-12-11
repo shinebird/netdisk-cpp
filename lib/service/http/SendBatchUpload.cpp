@@ -135,7 +135,7 @@ namespace netdisk::service::http
                 }
                 auto open(const BatchUploadRequest& input) -> cobalt::task<std::int64_t>
                 {
-                    co_await peer_.connect(true, input.proxy_, input.port_);
+                    co_await peer_.connect(true, input.proxy_);
                     ws_.set_option(beast::websocket::stream_base::decorator(
                         [username = input.username_,
                          token = input.token_](beast::websocket::request_type& request)
@@ -183,6 +183,78 @@ namespace netdisk::service::http
             }
         }
     } // namespace
+    auto loginUploadPeer(std::string host, std::string username, std::string password,
+                         TransferProxy proxy, bool query_capabilities, core::http::Config& config)
+        -> cobalt::task<std::string>
+    {
+        const auto executor = co_await cobalt::this_coro::executor;
+        const auto authority = boost::urls::parse_authority(host);
+        if (!authority || authority->has_userinfo() || authority->host().empty() ||
+            username.find_first_of("\r\n") != std::string::npos)
+            throw std::invalid_argument("Invalid peer");
+        std::stop_source stop;
+        asio::steady_timer deadline(executor, std::chrono::seconds(30));
+        deadline.async_wait(
+            [stop](boost::system::error_code error) mutable
+            {
+                if (!error)
+                    stop.request_stop();
+            });
+        auto exchange = [&](http::request<http::string_body> request)
+            -> cobalt::task<http::response<http::string_body>>
+        {
+            TransferConnection peer(executor, config.getClientTLS(), *authority, stop.get_token());
+            co_await peer.connect(true, proxy);
+            request.set(http::field::host, host);
+            co_await http::async_write(peer.stream(), request, cobalt::use_op);
+            beast::flat_buffer buffer;
+            http::response_parser<http::string_body> parser;
+            parser.body_limit(131072);
+            co_await http::async_read(peer.stream(), buffer, parser, cobalt::use_op);
+            co_return parser.release();
+        };
+        http::request<http::string_body> login(http::verb::post, "/login", 11);
+        login.set(http::field::content_type, "application/json");
+        login.body() = json::serialize(json::object{
+            {"username", username},
+            {"password", password}
+        });
+        login.prepare_payload();
+        auto response = co_await exchange(std::move(login));
+        json::object result{
+            {"loginStatus", "fail"}
+        };
+        if (response.result() != http::status::ok)
+            co_return json::serialize(result);
+        boost::system::error_code parse_error;
+        auto document = json::parse(response.body(), parse_error);
+        const auto token = document.try_at("Token");
+        const auto status = document.try_at("loginStatus");
+        if (!status || *status != "success" || !token || !token->is_string() ||
+            token->as_string().empty() ||
+            token->as_string().find_first_of("\r\n") != json::string::npos)
+            co_return json::serialize(result);
+        result["loginStatus"] = "success";
+        result["Token"] = *token;
+        if (query_capabilities)
+        {
+            http::request<http::string_body> query(http::verb::get, "/service/capabilities", 11);
+            query.set("username", username);
+            query.set("Token", std::string_view(token->as_string()));
+            response = co_await exchange(std::move(query));
+            if (response.result() == http::status::unauthorized ||
+                response.result() == http::status::forbidden)
+                throw std::runtime_error("Peer denied capability request");
+            if (response.result() == http::status::ok)
+            {
+                document = json::parse(response.body(), parse_error);
+                if (!parse_error && document.is_object())
+                    result["capabilities"] = std::move(document);
+            }
+        }
+        co_return json::serialize(result);
+    }
+
     auto sendBatchUpload(const BatchUploadRequest& input, core::http::Config& config,
                          std::shared_ptr<TransferSession> session) -> boost::cobalt::task<void>
     {
@@ -212,7 +284,7 @@ namespace netdisk::service::http
         {
             TransferConnection probe(executor, tls,
                                      boost::urls::parse_authority(input.host_).value(), stop);
-            co_await probe.connect(true, input.proxy_, input.port_);
+            co_await probe.connect(true, input.proxy_);
             modern = co_await capabilities(probe, input);
         }
         auto method = input.profile_->method_;
@@ -241,7 +313,7 @@ namespace netdisk::service::http
             co_return;
         TransferConnection peer(executor, tls, boost::urls::parse_authority(input.host_).value(),
                                 stop);
-        co_await peer.connect(true, input.proxy_, input.port_);
+        co_await peer.connect(true, input.proxy_);
         http::request<http::buffer_body> request(http::verb::post, "/service/file/batchUploadFiles",
                                                  11);
         identify(request, input);

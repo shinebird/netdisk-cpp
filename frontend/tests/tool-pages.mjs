@@ -124,6 +124,42 @@ try{
     await page.unroute('**/service/util/'+id)
     await page.unroute('**/service/util/stopTransfer')
   }
+  await page.goto(origin+'/user/batchUploadFiles')
+  await page.getByText('传输设置').click()
+  await page.getByLabel('使用代理').check()
+  assert.equal(await page.getByLabel('代理协议').inputValue(),'http')
+  await page.getByLabel('代理协议').selectOption('socks5')
+  await page.getByLabel('代理主机').fill('127.0.0.1')
+  await page.getByLabel('端口',{exact:true}).fill('1080')
+  await page.getByLabel('代理用户名（可选）').fill('proxy-user')
+  await page.getByLabel('代理密码').fill('proxy-secret')
+  await page.getByLabel('主机地址').fill('peer.invalid:443')
+  await page.getByLabel('用户名',{exact:true}).fill(username)
+  await page.getByLabel('密码',{exact:true}).fill(password)
+  let proxiedProbes=0
+  await page.route('**/service/util/loginUploadPeer',async route=>{
+    const body=route.request().postDataJSON()
+    assert.equal(body.proxyType,'socks5')
+    assert.equal(body.proxyUsername,'proxy-user')
+    assert.equal(body.proxyPassword,'proxy-secret')
+    assert.equal(body.host,'peer.invalid')
+    assert.equal(body.queryCapabilities,true)
+    proxiedProbes++
+    await route.fulfill({json:{loginStatus:'success',Token:'test-token'}})
+  })
+  await page.getByRole('button',{name:'检测双方支持的压缩格式'}).click()
+  await page.getByRole('status').waitFor()
+  assert.equal(proxiedProbes,1)
+  assert.doesNotMatch(await page.evaluate(()=>JSON.stringify(localStorage)),/proxy-user|proxy-secret/)
+  await page.route('**/service/capabilities',route=>route.fulfill({status:404,body:''}))
+  const [legacyResponse]=await Promise.all([
+    page.waitForResponse(response=>new URL(response.url()).pathname==='/service/capabilities'),
+    page.goto(origin+'/user/downloadAndExtract')
+  ])
+  assert.equal(legacyResponse.status(),404)
+  await page.getByText('传输设置').click()
+  const socksOption=page.getByLabel('代理协议').locator('option[value=socks5]')
+  assert.equal(await socksOption.evaluate(option=>option.disabled),true)
   assert.deepEqual(errors,[])
   console.log('PASS: responsive layouts, legacy size, file upload/download, two real transfers, resume and stop')
 }finally{await close();await rm(root,{recursive:true,force:true})}

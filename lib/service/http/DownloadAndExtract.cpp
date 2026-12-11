@@ -204,11 +204,11 @@ namespace netdisk::service::http
                                     stop);
             if (stop.stop_requested())
                 throw std::runtime_error("Stopped");
-            co_await peer.connect(tls, input.proxy_, input.port_);
+            co_await peer.connect(tls, input.proxy_);
             std::string target = url.encoded_path().empty() ? "/" : std::string(url.encoded_path());
             if (url.has_query())
                 target += "?" + std::string(url.encoded_query());
-            if (!tls && !input.proxy_.empty())
+            if (!tls && input.proxy_.type_ == ProxyType::http)
                 target = url.buffer();
             http::request<http::empty_body> request(http::verb::get, target, 11);
             request.set(http::field::host, url.encoded_authority());

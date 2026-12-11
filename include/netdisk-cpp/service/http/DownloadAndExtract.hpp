@@ -2,6 +2,7 @@
 
 #include "netdisk-cpp/core/http/Config.hpp"
 
+#include "netdisk-cpp/service/http/TransferProxy.hpp"
 #include "netdisk-cpp/service/http/TransferSession.hpp"
 
 #include <filesystem>
@@ -12,8 +13,7 @@ namespace netdisk::service::http
     {
             std::string source_;
             std::filesystem::path destination_;
-            std::string proxy_;
-            std::string port_;
+            TransferProxy proxy_;
     };
     auto downloadAndExtract(const ExtractionRequest&, core::http::Config&,
                             std::shared_ptr<TransferSession>) -> boost::cobalt::task<void>;

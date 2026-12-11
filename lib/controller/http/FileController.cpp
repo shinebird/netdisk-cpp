@@ -402,6 +402,7 @@ namespace netdisk::controller::http
                 return boost::json::serialize(boost::json::object{
                     {             "version",                   1},
                     {            "download", std::move(profiles)},
+                    {         "socks5Proxy",                true},
                     {       "websocketAuth",                true},
                     {"batchDownloadArchive",                true},
                     {  "batchUploadArchive",                true},

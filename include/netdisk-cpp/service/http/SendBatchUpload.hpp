@@ -1,5 +1,6 @@
 #pragma once
 #include "netdisk-cpp/core/http/Config.hpp"
+#include "netdisk-cpp/service/http/TransferProxy.hpp"
 #include "netdisk-cpp/service/http/TransferSession.hpp"
 #include "netdisk-cpp/utils/compression/CompressUtil.hpp"
 
@@ -13,12 +14,14 @@ namespace netdisk::service::http
             std::string username_;
             std::string token_;
             std::string destination_;
-            std::string proxy_;
-            std::string port_;
+            TransferProxy proxy_;
             std::vector<std::filesystem::path> paths_;
             const utils::compression::ArchiveProfile* profile_{};
             int level_{};
     };
+    auto loginUploadPeer(std::string host, std::string username, std::string password,
+                         TransferProxy proxy, bool query_capabilities, core::http::Config& config)
+        -> boost::cobalt::task<std::string>;
     auto sendBatchUpload(const BatchUploadRequest&, core::http::Config&,
                          std::shared_ptr<TransferSession>) -> boost::cobalt::task<void>;
 } // namespace netdisk::service::http

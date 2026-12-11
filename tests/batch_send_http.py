@@ -12,6 +12,7 @@ from http.client import HTTPSConnection
 from urllib.parse import quote
 
 from batch_send_proxy import verify_proxy
+from transfer_socks5 import verify_socks5
 from batch_send_legacy import verify_legacy
 
 
@@ -59,6 +60,7 @@ def verify_batch_send(executable, root, database, request, connect, auth, passwo
     send(port, 6, profiles[0], token="invalid")
     verify_legacy(root, request, encoded)
     verify_proxy(root, connect, request, port, auth, encoded)
+    verify_socks5(root, request, encoded, port, auth, password)
     with socket.socket(socket.AF_INET6) as listener:
         listener.bind(("::1", 0))
         peer_port = listener.getsockname()[1]

@@ -14,16 +14,19 @@ export interface Profile {method:string; codec?:string; minLevel:number; maxLeve
 export const legacy:Profile[]=['zip','xz','zstd','tar','gzip','bzip2'].map(method=>({
   method,minLevel:0,maxLevel:method==='tar'?0:method==='zstd'?22:9,defaultLevel:method==='tar'?0:method==='zstd'?4:9
 }))
+export function parseCapabilities(data:any) {
+    if (data?.version===1 && Array.isArray(data.download) && data.download.length &&
+      data.download.every((p:Profile)=>typeof p?.method==='string' && typeof p.codec==='string' &&
+        [p.minLevel,p.maxLevel,p.defaultLevel].every(Number.isSafeInteger) &&
+        p.minLevel<=p.defaultLevel && p.defaultLevel<=p.maxLevel && p.maxLevel-p.minLevel<=128))
+      return data as {socks5Proxy?:boolean;websocketAuth?:boolean;download:Profile[];batchDownloadArchive:boolean;batchUploadArchive:boolean}
+}
 export async function capabilities(origin='',headers=auth()) {
   try {
     const response=await fetch(origin+'/service/capabilities',{headers,cache:'no-store',redirect:'error'})
     if (!response.ok) return
     const data=await response.json()
-    if (data.version===1 && Array.isArray(data.download) && data.download.length &&
-      data.download.every((p:Profile)=>typeof p?.method==='string' && typeof p.codec==='string' &&
-        [p.minLevel,p.maxLevel,p.defaultLevel].every(Number.isSafeInteger) &&
-        p.minLevel<=p.defaultLevel && p.defaultLevel<=p.maxLevel && p.maxLevel-p.minLevel<=128))
-      return data as {websocketAuth?:boolean;download:Profile[];batchDownloadArchive:boolean;batchUploadArchive:boolean}
+    return parseCapabilities(data)
   } catch { /* Legacy servers may return an HTML page. */ }
 }
 export function saved<T>(key:string,fallback:T):T {

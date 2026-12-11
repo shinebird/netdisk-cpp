@@ -57,6 +57,8 @@ namespace netdisk::controller::http
                                  std::nullopt);
         server.addResponseHandler(post, "/service/file/batchUploadFiles",
                                   response::batchUploadFiles);
+        server.addRequestHandler(post, "/service/util/loginUploadPeer", request::transferJson);
+        server.addResponseHandler(post, "/service/util/loginUploadPeer", response::loginUploadPeer);
         server.addRequestHandler(post, "/service/util/batchUploadFiles", request::transferJson);
         server.addResponseHandler(post, "/service/util/batchUploadFiles",
                                   response::sendBatchUpload);

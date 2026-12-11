@@ -1,4 +1,5 @@
 #pragma once
+#include "netdisk-cpp/service/http/TransferProxy.hpp"
 #include "netdisk-cpp/utils/ssl/ClientTLS.hpp"
 
 #include <functional>
@@ -18,8 +19,7 @@ namespace netdisk::service::http
         public:
             TransferConnection(const boost::cobalt::executor&, TLS&, boost::urls::authority_view,
                                std::stop_token);
-            auto connect(bool tls, const std::string& proxy, const std::string& proxy_port)
-                -> boost::cobalt::task<void>;
+            auto connect(bool tls, const TransferProxy& proxy) -> boost::cobalt::task<void>;
             auto stream() -> TLS::Stream& { return *socket_; }
 
         private:

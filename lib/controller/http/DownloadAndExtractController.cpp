@@ -4,11 +4,12 @@
 
 #include "netdisk-cpp/utils/compression/CompressUtil.hpp"
 #include "netdisk-cpp/utils/url/HTTPParamEncodings.hpp"
-#include <boost/url.hpp>
+
 #include <charconv>
 
 #include <boost/json.hpp>
 #include <boost/scope/scope_exit.hpp>
+#include <boost/url.hpp>
 
 namespace netdisk::controller::http
 {
@@ -37,6 +38,50 @@ namespace netdisk::controller::http
                 throw std::invalid_argument("Invalid encoded field");
             return *decoded;
         }
+        auto readProxy(const json::value& body) -> svc::TransferProxy
+        {
+            svc::TransferProxy result;
+            const auto host = body.try_at("proxyHostName");
+            const auto type = body.try_at("proxyType");
+            const auto user = body.try_at("proxyUsername");
+            const auto password = body.try_at("proxyPassword");
+            if (!host && !type && !user && !password && !body.try_at("proxyPort"))
+                return result;
+            if (!host || host->as_string().empty())
+                throw std::invalid_argument("Missing proxy host");
+            result.host_ = host->as_string();
+            if (result.host_.find('\0') != std::string::npos)
+                throw std::invalid_argument("Invalid proxy host");
+            if (result.host_.starts_with('[') && result.host_.ends_with(']'))
+                result.host_ = result.host_.substr(1, result.host_.size() - 2);
+            if (result.host_.empty())
+                throw std::invalid_argument("Invalid proxy host");
+            if (!type || type->as_string() == "http")
+                result.type_ = svc::ProxyType::http;
+            else if (type->as_string() == "socks5")
+                result.type_ = svc::ProxyType::socks5;
+            else
+                throw std::invalid_argument("Unknown proxy type");
+            const auto& port = body.at("proxyPort");
+            result.port_ =
+                port.is_string() ? std::string(port.as_string()) : std::to_string(port.as_int64());
+            std::uint16_t number{};
+            const auto [end, ec] = std::from_chars(
+                result.port_.data(), result.port_.data() + result.port_.size(), number);
+            if (!number || ec != std::errc{} || end != result.port_.data() + result.port_.size())
+                throw std::invalid_argument("Invalid proxy port");
+            if (user || password)
+            {
+                if (result.type_ != svc::ProxyType::socks5 || !user || !password)
+                    throw std::invalid_argument("Invalid proxy credentials");
+                result.username_ = user->as_string();
+                result.password_ = password->as_string();
+                if (result.username_.empty() || result.username_.size() > 255 ||
+                    result.password_.empty() || result.password_.size() > 255)
+                    throw std::invalid_argument("Invalid proxy credentials");
+            }
+            return result;
+        }
         auto reply(core::http::Connection& connection, core::http::Config& config,
                    std::string status, std::string reason = {}) -> boost::cobalt::task<void>
         {
@@ -63,13 +108,7 @@ namespace netdisk::controller::http
                 input.source_ = decode(body.at("URL"));
                 const auto dest = decode(body.at("outPath"));
                 input.destination_ = std::u8string(dest.begin(), dest.end());
-                if (auto host = body.try_at("proxyHostName"))
-                {
-                    input.proxy_ = host->as_string();
-                    const auto& port = body.at("proxyPort");
-                    input.port_ = port.is_string() ? std::string(port.as_string())
-                                                   : std::to_string(port.as_int64());
-                }
+                input.proxy_ = readProxy(body);
             }
             catch (const std::exception&)
             {
@@ -92,6 +131,10 @@ namespace netdisk::controller::http
             {
                 reason = "Unsupported archive";
             }
+            catch (const svc::ProxyError& error)
+            {
+                reason = error.what();
+            }
             catch (const std::invalid_argument&)
             {
                 reason = "Unsupported protocol";
@@ -113,6 +156,52 @@ namespace netdisk::controller::http
                 co_return co_await reply(connection, config, "stop succeed");
             co_await reply(connection, config, reason.empty() ? "succeed" : "fail", reason);
         }
+        NETDISK_CONTROLLER_RESPONSE(loginUploadPeer)
+        {
+            const auto& body = std::any_cast<const json::value&>(extra_data);
+            svc::TransferProxy proxy;
+            std::string host, username, password;
+            bool query_capabilities{};
+            bool valid{};
+            try
+            {
+                proxy = readProxy(body);
+                host = body.at("host").as_string();
+                username = body.at("username").as_string();
+                password = body.at("password").as_string();
+                query_capabilities = body.at("queryCapabilities").as_bool();
+                valid = proxy.type_ == svc::ProxyType::socks5;
+            }
+            catch (const std::exception&)
+            {
+            }
+            if (!valid)
+                co_return co_await connection.errorReply(http::status::bad_request,
+                                                         "Invalid proxy request", config);
+            std::string result;
+            std::string error;
+            try
+            {
+                result = co_await svc::loginUploadPeer(std::move(host), std::move(username),
+                                                       std::move(password), std::move(proxy),
+                                                       query_capabilities, config);
+            }
+            catch (const svc::ProxyError& failure)
+            {
+                error = failure.what();
+            }
+            catch (const std::exception&)
+            {
+                error = "Unable to reach upload peer";
+            }
+            if (!error.empty())
+                co_return co_await reply(connection, config, "fail", std::move(error));
+            http::fields fields;
+            fields.set(http::field::cache_control, "no-store");
+            co_await connection.staticBodyReply(http::status::ok, result, result.size(),
+                                                "application/json", config, fields);
+        }
+
         NETDISK_CONTROLLER_RESPONSE(sendBatchUpload)
         {
             const auto& body = std::any_cast<const json::value&>(extra_data);
@@ -154,13 +243,7 @@ namespace netdisk::controller::http
                     std::from_chars(number.data(), number.data() + number.size(), input.level_);
                 if (ec != std::errc{} || end != number.data() + number.size())
                     throw std::invalid_argument("Invalid level");
-                if (auto proxy = body.try_at("proxyHostName"))
-                {
-                    input.proxy_ = proxy->as_string();
-                    auto& port = body.at("proxyPort");
-                    input.port_ = port.is_string() ? std::string(port.as_string())
-                                                   : std::to_string(port.as_int64());
-                }
+                input.proxy_ = readProxy(body);
                 id = body.at("sessionID").as_int64();
             }
             catch (const std::exception&)

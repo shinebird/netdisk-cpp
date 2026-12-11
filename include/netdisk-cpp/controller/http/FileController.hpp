@@ -39,6 +39,7 @@ namespace netdisk::controller::http
         NETDISK_CONTROLLER_RESPONSE(upload);
         NETDISK_CONTROLLER_RESPONSE(batchUploadFiles);
         NETDISK_CONTROLLER_RESPONSE(downloadAndExtract);
+        NETDISK_CONTROLLER_RESPONSE(loginUploadPeer);
         NETDISK_CONTROLLER_RESPONSE(sendBatchUpload);
         NETDISK_CONTROLLER_RESPONSE(stopTransfer);
         NETDISK_CONTROLLER_RESPONSE(fileIcon);

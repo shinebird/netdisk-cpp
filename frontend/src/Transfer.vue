@@ -1,11 +1,24 @@
 <script setup lang="ts">
 import {onMounted,onBeforeUnmount,reactive,ref,watch} from 'vue'
 import ArchiveOptions from './ArchiveOptions.vue'
-import {auth,bytes,capabilities,encode,legacy,post,saved,type Profile} from './toolApi'
+import {auth,bytes,capabilities,parseCapabilities,encode,legacy,post,saved,type Profile} from './toolApi'
 const props=defineProps<{upload:boolean}>()
 const tool=props.upload?'batchUploadFiles':'downloadAndExtract'
 const fields=reactive({host:'',username:'',password:'',source:'',dest:''})
 const proxy=reactive(saved('proxyOptions',{useProxy:false,proxy:{hostname:'',port:-1}}))
+const socksSupported=ref(false)
+const proxyType=ref(saved<'http'|'socks5'>('transferProxyType','http'))
+const proxyUsername=ref(''), proxyPassword=ref('')
+watch(proxyType,value=>localStorage.setItem('transferProxyType',JSON.stringify(value)))
+function proxyOptions() {
+  if (!proxy.useProxy) return {}
+  const address={proxyHostName:proxy.proxy.hostname,proxyPort:Number(proxy.proxy.port)}
+  if (proxyType.value==='http') return address
+  if (!socksSupported.value) throw new Error('当前服务器不支持 SOCKS5 代理')
+  if (Boolean(proxyUsername.value)!==Boolean(proxyPassword.value)) throw new Error('请同时填写代理用户名和密码')
+  const credentials=proxyUsername.value?{proxyUsername:proxyUsername.value,proxyPassword:proxyPassword.value}:{}
+  return {...address,proxyType:'socks5',...credentials}
+}
 watch(proxy,()=>localStorage.setItem('proxyOptions',JSON.stringify(proxy)))
 const profiles=ref<Profile[]>(legacy), local=ref<Profile[]>([]), archive=ref<{method:string;level:number;codec?:string}>({method:'zip',level:9})
 const busy=ref(false), stopping=ref(false), started=ref(false), notice=ref(''), error=ref(''), probing=ref(false)
@@ -17,17 +30,24 @@ function origin(){
   if(!fields.host.trim()||/[/?#@\\]/.test(fields.host))throw new Error('请输入目标服务器的主机名和端口')
   return new URL('https://'+fields.host.trim()).origin
 }
-async function credentials(){
-  const data=await post(origin()+'/login',{username:fields.username,password:fields.password},{})
-  if(data.loginStatus!=='success'||!data.Token)throw new Error('目标服务器登录失败，请检查用户名和密码')
-  return {username:fields.username,Token:String(data.Token)}
+async function credentials(queryCapabilities=false){
+  const url=origin()
+  const account={username:fields.username,password:fields.password}
+  const socks=proxy.useProxy && proxyType.value==='socks5'
+  const data=socks
+    ? await post('/service/util/loginUploadPeer',{host:new URL(url).host,...account,queryCapabilities,...proxyOptions()})
+    : await post(url+'/login',account,{})
+  if(data.loginStatus!=='success'||!data.Token)throw new Error(data.reason || '目标服务器登录失败，请检查用户名和密码')
+  const headers={username:account.username,Token:String(data.Token)}
+  const remote=queryCapabilities?(socks?parseCapabilities(data.capabilities):await capabilities(url,headers)):undefined
+  return {headers,remote}
 }
-watch(()=>[fields.host,fields.username,fields.password],()=>{profiles.value=legacy;probeVersion++;probing.value=false;notice.value=''})
+watch(()=>[fields.host,fields.username,fields.password,proxy.useProxy,proxyType.value,proxy.proxy.hostname,proxy.proxy.port,proxyUsername.value,proxyPassword.value],()=>{profiles.value=legacy;probeVersion++;probing.value=false;notice.value=''})
 async function probe(){
   const version=++probeVersion
   probing.value=true;error.value=''
   try{
-    const url=origin(), headers=await credentials(), remote=await capabilities(url,headers)
+    const {remote}=await credentials(true)
     if(version!==probeVersion)return
     const matches:Profile[]=[]
     if(remote?.batchUploadArchive)for(const p of local.value){
@@ -46,10 +66,9 @@ function disconnect(){clearTimeout(timer);if(socket){socket.onclose=null;socket.
 function finish(){busy.value=false;stopping.value=false;disconnect()}
 async function submit(id:number, run:number){
   try{
-    const body:Record<string,unknown>={sessionID:id}
-    if(proxy.useProxy){body.proxyHostName=proxy.proxy.hostname;body.proxyPort=Number(proxy.proxy.port)}
+    const body:Record<string,unknown>={sessionID:id,...proxyOptions()}
     if(props.upload){
-      const headers=await credentials()
+      const {headers}=await credentials()
       if(generation!==run)return
       const paths=fields.source.replace(/"\s*"/g,'";"').split(/[;\r\n]+/).map(v=>v.trim().replace(/^"(.*)"$/,'$1')).filter(Boolean)
       Object.assign(body,{host:encode(fields.host.trim()),username:encode(headers.username),token:encode(headers.Token),
@@ -91,6 +110,7 @@ function start(){
   if(proxy.useProxy&&(!proxy.proxy.hostname.trim()||!Number.isInteger(proxy.proxy.port)||proxy.proxy.port<1||proxy.proxy.port>65535)){
     error.value='请在传输设置中填写代理地址和有效端口';return
   }
+  try{proxyOptions()}catch(e){error.value=message(e);return}
   busy.value=true;started.value=false;session.value=undefined;stats.value={};phase.value='正在建立连接'
   connect(++generation)
 }
@@ -103,7 +123,7 @@ async function stop(){
     if(data.status!=='succeed')throw new Error(data.reason||'停止传输失败')
   }catch(e){if(run===generation&&busy.value){error.value=message(e);stopping.value=false}}
 }
-onMounted(async()=>{if(props.upload){const info=await capabilities();if(info?.batchUploadArchive)local.value=info.download}})
+onMounted(async()=>{const info=await capabilities();socksSupported.value=info?.socks5Proxy===true;if(props.upload&&info?.batchUploadArchive)local.value=info.download})
 onBeforeUnmount(()=>{generation++;disconnect()})
 </script>
 <template>
@@ -118,7 +138,7 @@ onBeforeUnmount(()=>{generation++;disconnect()})
 <label class="float"><input v-model="fields.dest" placeholder="输入服务器上的保存路径" required><span>保存路径</span></label>
 <details><summary>传输设置</summary><div class="options">
 <template v-if="upload"><button v-if="local.length" type="button" :disabled="probing" @click="probe">{{ probing?'正在检测…':'检测双方支持的压缩格式' }}</button><ArchiveOptions :profiles="profiles" storage-key="uploadProfile" @change="archive=$event"/></template>
-<label><input v-model="proxy.useProxy" type="checkbox"> 使用代理</label><div v-if="proxy.useProxy" class="pair"><label>代理主机<input v-model.trim="proxy.proxy.hostname" required></label><label>端口<input type="number" v-model.number="proxy.proxy.port" min="1" max="65535" required></label></div></div></details>
+<label><input v-model="proxy.useProxy" type="checkbox"> 使用代理</label><template v-if="proxy.useProxy"><label>代理协议<select v-model="proxyType"><option value="http">HTTP</option><option value="socks5" :disabled="!socksSupported">SOCKS5</option></select></label><div class="pair"><label>代理主机<input v-model.trim="proxy.proxy.hostname" required></label><label>端口<input type="number" v-model.number="proxy.proxy.port" min="1" max="65535" required></label></div><div v-if="proxyType==='socks5'" class="pair"><label>代理用户名（可选）<input v-model="proxyUsername" autocomplete="off" :required="!!proxyPassword"></label><label>代理密码<input type="password" v-model="proxyPassword" autocomplete="off" :required="!!proxyUsername"></label></div></template></div></details>
 <p v-if="notice" role="status">{{ notice }}</p><button class="primary start" :disabled="probing">{{ upload?'开始上传':'开始下载' }}</button></fieldset></form>
 <section class="card statuscard" aria-live="polite"><h2>任务状态</h2><strong class="phase">{{ phase }}</strong><progress v-if="busy||started" :value="stats.percent" max="1"></progress><dl>
 <dt>当前文件</dt><dd>{{ stats.currentFile || '—' }}</dd><dt>文件大小</dt><dd>{{ stats.size===undefined?'—':bytes(stats.size) }}</dd><dt>传输速度</dt><dd>{{ stats.speed===undefined?'—':bytes(stats.speed)+'/s' }}</dd>
