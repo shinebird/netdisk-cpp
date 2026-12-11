@@ -27,18 +27,18 @@ namespace netdisk::service::http
                 }
                 if (file_status.type() == std::filesystem::file_type::directory)
                 {
-                    std::vector<std::filesystem::path> dir_paths;
+                    std::vector<std::filesystem::directory_entry> entries;
                     for (const auto& entry : std::filesystem::directory_iterator(
                              path.value(),
                              std::filesystem::directory_options::follow_directory_symlink |
                                  std::filesystem::directory_options::skip_permission_denied))
                     {
-                        dir_paths.emplace_back(entry);
+                        entries.push_back(entry);
                     }
-                    result.resize(dir_paths.size());
+                    result.resize(entries.size());
                     oneapi::tbb::parallel_for(
-                        std::size_t{0}, dir_paths.size(), [&](std::size_t index) -> void
-                        { result.at(index) = data::ShareableFile(dir_paths.at(index)); });
+                        std::size_t{0}, entries.size(), [&](std::size_t index) -> void
+                        { result.at(index) = data::ShareableFile(entries.at(index)); });
                 }
             }
         }

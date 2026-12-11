@@ -1,7 +1,9 @@
 #pragma once
 
+#include <cstdint>
 #include <ctime>
 #include <filesystem>
+#include <optional>
 
 #include <boost/json/fwd.hpp>
 
@@ -11,7 +13,8 @@ namespace netdisk::data
     {
             ShareableFile() = default;
             explicit ShareableFile(const std::filesystem::path& path);
-            std::size_t file_size_;
+            explicit ShareableFile(const std::filesystem::directory_entry& entry);
+            std::optional<std::uintmax_t> file_size_;
             std::filesystem::path file_name_;
             std::filesystem::path absolute_path_;
             bool is_directory_;

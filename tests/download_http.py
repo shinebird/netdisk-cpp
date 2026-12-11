@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import shutil
 import socket
 import sqlite3
 import ssl
@@ -115,6 +116,51 @@ def verify_batch_archives(root, request, connection, auth, profiles, bsdtar):
     assert request(batch_link([note]))[0] == 200
 
 
+def list_files(request, path):
+    status, _, body = request("/service/file/listFiles", {"Content-Type": "application/json"},
+                              json.dumps({"path": str(path)}))
+    assert status == 200, (path, status)
+    listing = json.loads(body)
+    for item in listing:
+        assert type(item["fileSize"]) is int and type(item["fileSizeAvailable"]) is bool, item
+    return listing
+
+
+def verify_windows_drive_listing(request):
+    if os.name != "nt":
+        return
+    from ctypes import windll
+    drives = windll.kernel32.GetLogicalDrives()
+    assert drives
+    roots = {Path(item["absolutePath"]): item for item in list_files(request, "root")}
+    for letter in ("D", "Z"):
+        if drives & (1 << (ord(letter) - ord("A"))):
+            path = Path(letter + ":\\")
+            item = roots[path]
+            try:
+                total = shutil.disk_usage(path).total
+            except OSError:
+                assert item["fileSizeAvailable"] is False and item["fileSize"] == 0, item
+            else:
+                assert item["fileSizeAvailable"] is True and item["fileSize"] == total, item
+            print(f"PASS: {path} fileSize={item['fileSize']} fileSizeAvailable={item['fileSizeAvailable']}")
+    drive = Path("D:\\")
+    if not drive.is_dir():
+        return
+    with os.scandir(drive) as entries:
+        pagefile_size = next((entry.stat(follow_symlinks=False).st_size for entry in entries
+                              if entry.name.casefold() == "pagefile.sys"), None)
+    listing = list_files(request, drive)
+    if pagefile_size is not None:
+        matches = [item for item in listing if item["fileName"].casefold() == "pagefile.sys"]
+        assert len(matches) == 1, "Missing or duplicate D drive pagefile"
+        entry = matches[0]
+        assert entry["fileSizeAvailable"] is True, entry
+        assert entry["fileSize"] == pagefile_size, (entry["fileSize"], pagefile_size)
+        assert Path(entry["absolutePath"]) == drive / "pagefile.sys" and entry["isDirectory"] is False
+        print(f"PASS: D drive listing includes pagefile.sys (reported fileSize={entry['fileSize']})")
+
+
 def run(executable, bsdtar, root, threads=3):
     password = secrets.token_hex(24)
     database = root / "users.db"
@@ -189,6 +235,11 @@ def run(executable, bsdtar, root, threads=3):
             json.dumps({"username":"download-test","password":password}))
         assert status == 200 and json.loads(body)["loginStatus"] == "success"
         auth.update(username="download-test", Token=json.loads(body)["Token"])
+        verify_windows_drive_listing(request)
+        files = {item["fileName"]: item for item in list_files(request, source)}
+        for filename, size in ((name, len(data)), ("empty", 0)):
+            item = files[filename]
+            assert item["fileSizeAvailable"] is True and item["fileSize"] == size, item
         verify_icons(root, request, auth)
         verify_receipts(root, request, connection, auth)
         verify_uploads(root, connection, auth)
@@ -211,9 +262,9 @@ def run(executable, bsdtar, root, threads=3):
         (batch / "sub").mkdir(parents=True)
         (batch / "one.txt").write_text("first", encoding="utf8")
         (batch / "sub" / "two.txt").write_text("second", encoding="utf8")
-        status, _, listing = request("/service/file/listFiles", {"Content-Type": "application/json"},
-                                     json.dumps({"path": str(batch)}))
-        assert status == 200 and {entry["fileName"] for entry in json.loads(listing)} == {"one.txt", "sub"}
+        listing = {item["fileName"]: item for item in list_files(request, batch)}
+        assert set(listing) == {"one.txt", "sub"}
+        assert listing["sub"]["fileSizeAvailable"] is False and listing["sub"]["fileSize"] == 0
         batch_options = dict(username="download-test", token=auth["Token"],
                              domain=base64.b64encode(b"localhost").decode(),
                              path=base64.b64encode(quote(str(batch), safe="").encode()).decode())

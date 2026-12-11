@@ -30,10 +30,16 @@ namespace netdisk::utils::filesystem
     {
         if (path.is_absolute() && path == path.root_path())
         {
-            return std::filesystem::space(path).capacity;
+            std::error_code ec;
+            const auto space = std::filesystem::space(path, ec);
+            if (ec)
+            {
+                return std::nullopt;
+            }
+            return space.capacity;
         }
 
-        if (isRegularFile(path))
+        if (isRegularFile(path).value_or(false))
         {
 #ifdef _WIN32
             // 1. 使用 CreateFileW 尝试获取句柄
@@ -60,10 +66,13 @@ namespace netdisk::utils::filesystem
             }
             return static_cast<std::uintmax_t>(file_size.QuadPart);
 #else
-            return std::filesystem::file_size(path);
+            std::error_code ec;
+            const auto size = std::filesystem::file_size(path, ec);
+            if (!ec)
+                return size;
 #endif
         }
-        return 0;
+        return std::nullopt;
     }
 
     auto isRegularFile(const std::filesystem::path& path) -> std::optional<bool>
@@ -103,7 +112,11 @@ namespace netdisk::utils::filesystem
                ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0U) &&
                ((attrs & FILE_ATTRIBUTE_DEVICE) == 0U);
 #else
-        return std::filesystem::is_regular_file(path);
+        std::error_code ec;
+        const bool regular = std::filesystem::is_regular_file(path, ec);
+        if (ec)
+            return std::nullopt;
+        return regular;
 #endif
     }
 
@@ -146,7 +159,8 @@ namespace netdisk::utils::filesystem
         return false;
 
 #else
-        return std::filesystem::is_directory(path);;
+        return std::filesystem::is_directory(path);
+        ;
 #endif
     }
 

@@ -41,12 +41,34 @@ try {
       page.waitForURL('**/user/files', {waitUntil: 'commit'}),
       page.getByLabel('密码').press('Enter')
     ])
-    // Verify the session independently of the legacy file panel's directory listing.
+    await page.waitForFunction(() => typeof currentPath !== 'undefined' && currentPath === 'root' && Array.isArray(fileInfos))
     const check = await context.newPage()
     await check.goto(origin + '/user/index')
     assert.equal(await check.evaluate(async () => (await fetch('/service/capabilities', {
       headers: {username: localStorage.getItem('username'), Token: localStorage.getItem('Token')}
     })).status), 200)
+    if (width === 1440) {
+      const listing = '**/service/file/listFiles'
+      const initial = await page.evaluate(() => JSON.stringify(fileInfos))
+      for (const [status, message] of [[403, '没有权限读取此目录'], [404, '找不到此目录'],
+        [500, '读取文件列表失败'], [0, '请检查网络连接'], [401, '请重新登录']]) {
+        await page.route(listing, route => status ? route.fulfill({status, body: ''}) : route.abort())
+        const dialog = page.waitForEvent('dialog').then(async alert => {
+          const text = alert.message()
+          await alert.dismiss()
+          return text
+        })
+        const redirected = status === 401 ? page.waitForURL('**/user/login') : undefined
+        await page.evaluate(() => { void getFileInfos('unavailable') })
+        assert.ok((await dialog).includes(message))
+        await redirected
+        if (status !== 401) {
+          assert.equal(new URL(page.url()).pathname, '/user/files')
+          assert.equal(await page.evaluate(() => JSON.stringify(fileInfos)), initial)
+        }
+        await page.unroute(listing)
+      }
+    }
     assert.deepEqual(errors, [])
     await context.close()
     console.log('PASS: homepage, links, login rejection and successful login at', width, height)

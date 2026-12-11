@@ -470,7 +470,7 @@ function addSelectedFile(ev)
     }
 }
 
-function getFileInfos(path="root")
+async function getFileInfos(path="root")
 {
     console.log(path);
     const username = window.localStorage.getItem("username");
@@ -482,29 +482,38 @@ function getFileInfos(path="root")
         return;
     }
     const filePath = {'path': path};
-    fetch("https://" + window.location.host + "/service/file/listFiles", {
-        body: JSON.stringify(filePath),
-        headers: {
-            'Content-Type': 'application/json',
-            'username': username,
-            'Token': Token
-        },
-        method: 'POST'
-    }).then(response => {
-        console.log(response.status)
-        if (response.status === 200)
-        {
-            return response.json();
-        }
-        else if (response.status === 404)
-        {
-            throw new Error("No such directory");
-        }
-        else
-        {
-            throw new Error();
-        }
-    }).then(data => {
+    let response;
+    try
+    {
+        response = await fetch("/service/file/listFiles", {
+            body: JSON.stringify(filePath),
+            headers: {'Content-Type': 'application/json', username, Token},
+            method: 'POST'
+        });
+    }
+    catch
+    {
+        window.alert("无法连接服务器，请检查网络连接后重试。");
+        return;
+    }
+    if (response.status === 401)
+    {
+        window.alert("登录已失效，请重新登录。");
+        window.location.href = "/user/login";
+        return;
+    }
+    if (!response.ok)
+    {
+        const message = response.status === 403 ? "没有权限读取此目录" :
+            response.status === 404 ? "找不到此目录" : "读取文件列表失败";
+        window.alert(message + "（HTTP " + response.status + "）");
+        return;
+    }
+    try
+    {
+        const data = await response.json();
+        if (!Array.isArray(data))
+            throw new TypeError("Expected a file list");
         currentPath = path;
         fileInfos = data;
         selectedFileID = [];
@@ -512,16 +521,12 @@ function getFileInfos(path="root")
         removeIconPreview();
         sortFileList();
         showFileList();
-
-    }).catch(err => {
-        if (err.message === "No such directory")
-        {
-            window.alert("找不到该文件夹");
-            return;
-        }
-        window.alert("请先登录");
-        window.location.href = "https://" + window.location.host + "/user/login";
-    })
+    }
+    catch (err)
+    {
+        console.error(err);
+        window.alert("无法显示服务器返回的文件列表，请重试。");
+    }
 }
 
 function showFileInfo(event)
