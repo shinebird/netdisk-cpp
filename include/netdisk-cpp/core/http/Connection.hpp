@@ -1,4 +1,5 @@
 #pragma once
+#include <limits>
 
 #include "netdisk-cpp/core/http/Config.hpp"
 #include "netdisk-cpp/core/http/Request.hpp"
@@ -21,6 +22,7 @@ namespace netdisk::core::http
     class Connection
     {
         public:
+            std::int64_t user_id_{std::numeric_limits<std::int64_t>::max()};
             Connection(SSLSocketType& socket) : socket_(socket) {}
             Connection(const Connection&) = delete;
             auto operator=(const Connection&) -> Connection& = delete;

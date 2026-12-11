@@ -23,7 +23,7 @@ export async function capabilities(origin='',headers=auth()) {
       data.download.every((p:Profile)=>typeof p?.method==='string' && typeof p.codec==='string' &&
         [p.minLevel,p.maxLevel,p.defaultLevel].every(Number.isSafeInteger) &&
         p.minLevel<=p.defaultLevel && p.defaultLevel<=p.maxLevel && p.maxLevel-p.minLevel<=128))
-      return data as {download:Profile[];batchDownloadArchive:boolean;batchUploadArchive:boolean}
+      return data as {websocketAuth?:boolean;download:Profile[];batchDownloadArchive:boolean;batchUploadArchive:boolean}
   } catch { /* Legacy servers may return an HTML page. */ }
 }
 export function saved<T>(key:string,fallback:T):T {

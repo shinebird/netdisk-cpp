@@ -36,7 +36,7 @@ namespace netdisk::service::http
             std::atomic_int64_t received_{};
     };
 
-    auto transferSession(TransferKind kind, std::int64_t id, bool create)
+    auto transferSession(TransferKind kind, std::int64_t owner, std::int64_t id, bool create)
         -> boost::cobalt::task<std::shared_ptr<TransferSession>>;
     struct TransferSnapshot
     {
@@ -45,7 +45,7 @@ namespace netdisk::service::http
             std::int64_t count_{-1};
             std::int64_t received_{};
     };
-    auto transferSnapshot(TransferKind kind, std::int64_t id)
+    auto transferSnapshot(TransferKind kind, std::int64_t owner, std::int64_t id)
         -> boost::cobalt::task<TransferSnapshot>;
 
 } // namespace netdisk::service::http

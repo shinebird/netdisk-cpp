@@ -63,11 +63,11 @@ class Frames:
 
 
 @contextmanager
-def websocket(connect, path, *, absolute=False):
+def websocket(connect, credentials, path, *, absolute=False):
     conn = connect()
     try:
         key = base64.b64encode(os.urandom(16)).decode()
-        conn.request("GET", path if absolute else ROOT + path, headers={"Connection": "Upgrade", "Upgrade": "websocket",
+        conn.request("GET", path if absolute else ROOT + path, headers={**credentials, "Connection": "Upgrade", "Upgrade": "websocket",
                      "Sec-WebSocket-Key": key, "Sec-WebSocket-Version": "13"})
         with conn.sock.makefile("rb") as reader:
             status = reader.readline()
@@ -83,6 +83,24 @@ def websocket(connect, path, *, absolute=False):
 def verify_receipts(root, request, connect, auth):
     status, _, info = request(ROOT + "/info?t=1")
     assert status == 200 and json.loads(info)["websocket"] is True
+    # Check the HTTP handshake before any WebSocket session is allocated.
+    upgrade = {"Connection": "Upgrade", "Upgrade": "websocket",
+               "Sec-WebSocket-Version": "13", "Sec-WebSocket-Key": base64.b64encode(os.urandom(16)).decode(),
+               "username": "", "Token": ""}
+    for path in (ROOT + "/websocket", ROOT + "/000/client/websocket", ROOT + "/receivedFiles",
+                 "/webSocket/downloadAndExtract/websocket"):
+        assert request(path, upgrade)[0] == 401
+    status, fields, _ = request("/service/websocket/ticket", body="{}")
+    assert status == 200
+    cookie = fields["Set-Cookie"]
+    assert all(flag in cookie for flag in ("Secure", "HttpOnly", "SameSite=Strict", "Path=/webSocket/"))
+    credential = {"Cookie": cookie.split(";", 1)[0]}
+    assert request(ROOT + "/websocket", {**upgrade, **credential, "Origin": "https://untrusted.invalid"})[0] == 401
+    conn = connect()
+    host = conn.host if ":" not in conn.host else "[" + conn.host + "]"
+    conn.close()
+    with websocket(connect, {**credential, "Origin": f"https://{host}:{conn.port}"}, "/websocket") as ws:
+        assert ws.message(False)["currentId"] > 0
     target = root / "receipt test"
     target.mkdir()
     data = os.urandom(256 * 1024)
@@ -97,7 +115,7 @@ def verify_receipts(root, request, connect, auth):
             archive.addfile(info, io.BytesIO(payload))
     body = buf.getvalue()
     with ExitStack() as stack:
-        with websocket(connect, "/000/first/websocket") as first:
+        with websocket(connect, auth, "/000/first/websocket") as first:
             assert first.receive(1) == b"o"
             session = first.message()["currentId"]
             assert 0 < session < 2**53
@@ -116,7 +134,7 @@ def verify_receipts(root, request, connect, auth):
         while not (target / "folder/two").exists():
             assert time.monotonic() < deadline, "Extraction stopped with the subscriber offline"
             time.sleep(.01)
-        second = stack.enter_context(websocket(connect, "/000/second/websocket"))
+        second = stack.enter_context(websocket(connect, auth, "/000/second/websocket"))
         assert second.receive(1) == b"o" and second.message()["currentId"] != session
         second.command({"id": session})
         second.sync()
@@ -127,16 +145,16 @@ def verify_receipts(root, request, connect, auth):
         assert (target / "folder/empty").read_bytes() == b""
         assert all((target / "folder" / name).read_bytes() == data for name in ("one", "two"))
 
-        relay = stack.enter_context(websocket(connect, "/receivedFiles"))
+        relay = stack.enter_context(websocket(connect, auth, "/receivedFiles"))
         assert 0 < relay.message(False)["currentId"] < 2**31
-        raw = stack.enter_context(websocket(connect, "/websocket"))
+        raw = stack.enter_context(websocket(connect, auth, "/websocket"))
         raw_id = raw.message(False)["currentId"]
         for destination, receiver, sockjs in ((raw_id, raw, False), (session, second, True)):
             receipt = {"remoteId": destination, "receivedId": 4}
             relay.command(receipt, False)
             assert receiver.message(sockjs) == receipt
         # A replacement can arrive before the original connection notices the disconnect.
-        replacement = stack.enter_context(websocket(connect, "/000/third/websocket"))
+        replacement = stack.enter_context(websocket(connect, auth, "/000/third/websocket"))
         assert replacement.receive(1) == b"o" and replacement.message()["currentId"] != raw_id
         replacement.command({"id": raw_id})
         replacement.sync()
@@ -158,7 +176,7 @@ def verify_upload_responsiveness(root, request, connect, auth):
         for index in range(count):
             archive.addfile(tarfile.TarInfo(f"entry-{index}"))
     body = buf.getvalue()
-    with websocket(connect, "/websocket") as slow:
+    with websocket(connect, auth, "/websocket") as slow:
         session = slow.message(False)["currentId"]
         # Leave this subscriber unread for the rest of the upload.
         upload = connect()

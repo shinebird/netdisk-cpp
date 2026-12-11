@@ -136,6 +136,13 @@ namespace netdisk::service::http
                 auto open(const BatchUploadRequest& input) -> cobalt::task<std::int64_t>
                 {
                     co_await peer_.connect(true, input.proxy_, input.port_);
+                    ws_.set_option(beast::websocket::stream_base::decorator(
+                        [username = input.username_,
+                         token = input.token_](beast::websocket::request_type& request)
+                        {
+                            request.set("username", username);
+                            request.set("Token", token);
+                        }));
                     co_await ws_.async_handshake(
                         input.host_, "/webSocket/batchUploadFiles/websocket", cobalt::use_op);
                     auto greeting = co_await message(ws_);

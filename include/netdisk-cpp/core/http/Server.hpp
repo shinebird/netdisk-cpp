@@ -53,7 +53,7 @@ namespace netdisk::core::http
                 -> void;
             auto addStaticFileResponseHandler(std::string_view pattern, ResponseHandler&& handler)
                 -> void;
-            using WebsocketHandler = std::function<boost::cobalt::task<void>(WebsocketType&)>;
+            using WebsocketHandler = core::websocket::Handler;
             void addWebsocketHandler(std::string_view pattern, WebsocketHandler handler);
             auto setAuthorizationHandler(AuthorizationHandler&& handler) -> void;
             auto setLogger(std::shared_ptr<spdlog::logger> logger) -> void;

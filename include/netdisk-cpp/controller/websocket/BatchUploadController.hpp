@@ -13,6 +13,6 @@ namespace netdisk::controller::websocket
     };
 
     auto batchUploadFiles(std::shared_ptr<service::http::BatchUploadReceipts> receipts,
-                          BatchUploadTransport transport, core::http::WebsocketType& socket)
-        -> boost::cobalt::task<void>;
+                          BatchUploadTransport transport, core::http::WebsocketType& socket,
+                          std::int64_t owner) -> boost::cobalt::task<void>;
 } // namespace netdisk::controller::websocket

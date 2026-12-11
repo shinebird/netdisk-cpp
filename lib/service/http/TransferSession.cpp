@@ -22,20 +22,21 @@ namespace netdisk::service::http
                 }
                 void shutdown() override { entries_.clear(); }
                 asio::strand<asio::io_context::executor_type> strand_;
-                std::map<std::pair<TransferKind, std::int64_t>, std::weak_ptr<TransferSession>>
+                std::map<std::tuple<TransferKind, std::int64_t, std::int64_t>,
+                         std::weak_ptr<TransferSession>>
                     entries_;
         };
     } // namespace
-    auto transferSession(TransferKind kind, std::int64_t id, bool create)
+    auto transferSession(TransferKind kind, std::int64_t owner, std::int64_t id, bool create)
         -> cobalt::task<std::shared_ptr<TransferSession>>
     {
         auto executor = co_await cobalt::this_coro::executor;
         auto& registry =
             asio::use_service<Sessions>(asio::query(executor, asio::execution::context));
-        auto find = [&registry, kind, id, create]() -> std::shared_ptr<TransferSession>
+        auto find = [&registry, kind, owner, id, create]() -> std::shared_ptr<TransferSession>
         {
             auto& entries = registry.entries_;
-            auto it = entries.find({kind, id});
+            auto it = entries.find({kind, owner, id});
             if (it != entries.end())
             {
                 if (auto existing = it->second.lock(); existing && (!create || existing->running_))
@@ -46,20 +47,21 @@ namespace netdisk::service::http
             std::erase_if(entries, [](const auto& item) { return item.second.expired(); });
             auto session = std::make_shared<TransferSession>();
             session->running_ = true;
-            entries[{kind, id}] = session;
+            entries[{kind, owner, id}] = session;
             return session;
         };
         co_return co_await asio::post(std::move(find), registry.strand_, cobalt::use_op);
     }
-    auto transferSnapshot(TransferKind kind, std::int64_t id) -> cobalt::task<TransferSnapshot>
+    auto transferSnapshot(TransferKind kind, std::int64_t owner, std::int64_t id)
+        -> cobalt::task<TransferSnapshot>
     {
         auto executor = co_await cobalt::this_coro::executor;
         auto& registry =
             asio::use_service<Sessions>(asio::query(executor, asio::execution::context));
-        auto sample = [&registry, kind, id]
+        auto sample = [&registry, kind, owner, id]
         {
             TransferSnapshot result;
-            if (auto it = registry.entries_.find({kind, id}); it != registry.entries_.end())
+            if (auto it = registry.entries_.find({kind, owner, id}); it != registry.entries_.end())
             {
                 if (auto session = it->second.lock())
                 {

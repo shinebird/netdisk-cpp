@@ -319,7 +319,9 @@ namespace netdisk::core::http
                     SPDLOG_LOGGER_INFO(logger_, "Processing {}",
                                        target.substr(0, target.find('?')));
                 }();
-                if (!authorization_handler_(request_view, config_))
+                const bool upgrade = boost::beast::websocket::is_upgrade(header_parser.get());
+                if (!authorization_handler_(request_view, config_, connection.user_id_) ||
+                    (upgrade && connection.user_id_ == std::numeric_limits<std::int64_t>::max()))
                 {
                     header_parser.get().keep_alive(false);
                     connection.setRequestProxy(
@@ -329,7 +331,7 @@ namespace netdisk::core::http
                                                         "text/plain", config_);
                     co_return;
                 }
-                if (boost::beast::websocket::is_upgrade(header_parser.get()))
+                if (upgrade)
                 {
                     boost::urls::matches match;
                     if (const auto* handler = websocket_router_.find(
@@ -342,16 +344,8 @@ namespace netdisk::core::http
                         }
                         // Beast owns the handshake response, including handshake failures.
                         upgrading = true;
-                        WebsocketType socket(std::move(stream));
-                        socket.set_option(boost::beast::websocket::stream_base::timeout::suggested(
-                            boost::beast::role_type::server));
-                        co_await socket.async_accept(
-                            header_parser.get(),
-                            boost::asio::redirect_error(boost::cobalt::use_op, error_code));
-                        if (!error_code)
-                        {
-                            co_await (*handler)(socket);
-                        }
+                        co_await core::websocket::accept(std::move(stream), header_parser.get(),
+                                                         *handler, connection.user_id_);
                         co_return;
                     }
                 }

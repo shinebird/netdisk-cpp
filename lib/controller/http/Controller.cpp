@@ -17,6 +17,8 @@ namespace netdisk::controller::http
                      const std::shared_ptr<service::http::BatchUploadReceipts>& receipts)
     {
         using enum boost::beast::http::verb;
+        server.addRequestHandler(post, "/service/websocket/ticket", request::transferJson);
+        server.addResponseHandler(post, "/service/websocket/ticket", response::websocketTicket);
         server.addRequestHandler(post, "/login", security::request::login);
         server.addResponseHandler(post, "/login", security::response::login);
 
@@ -82,6 +84,13 @@ namespace netdisk::controller::http
                                                        security::authorization_rules::serviceGet);
         authorization_manager->addAuthorizationHandler(post, "/service/{path+}",
                                                        security::authorization_rules::servicePost);
+        for (const auto pattern : {"/webSocket/downloadAndExtract/websocket",
+                                   "/webSocket/downloadAndExtract/{server}/{session}/websocket",
+                                   "/webSocket/batchUploadFiles/websocket",
+                                   "/webSocket/batchUploadFiles/{server}/{session}/websocket",
+                                   "/webSocket/batchUploadFiles/receivedFiles"})
+            authorization_manager->addAuthorizationHandler(
+                get, pattern, security::authorization_rules::serviceGet);
         server.setAuthorizationHandler(security::verifyUserToken);
     }
 } // namespace netdisk::controller::http

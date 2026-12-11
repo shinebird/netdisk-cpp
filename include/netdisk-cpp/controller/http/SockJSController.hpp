@@ -4,5 +4,6 @@
 
 namespace netdisk::controller::http::response
 {
+    NETDISK_CONTROLLER_RESPONSE(websocketTicket);
     NETDISK_CONTROLLER_RESPONSE(sockjsInfo);
-}
+} // namespace netdisk::controller::http::response

@@ -63,8 +63,10 @@ async function submit(id:number, run:number){
   }catch(e){if(generation===run){phase.value='传输失败';error.value=message(e)}}
   finally{if(generation===run)finish()}
 }
-function connect(run:number){
+async function connect(run:number){
   try{
+    if ((await capabilities())?.websocketAuth) await post('/service/websocket/ticket', {})
+    if (generation!==run || !busy.value) return
     const channel=new SockJS(location.origin+'/webSocket/'+tool)
     socket=channel
     channel.onopen=()=>{if(session.value!==undefined){channel.send(JSON.stringify({id:session.value}));phase.value='传输中'}}

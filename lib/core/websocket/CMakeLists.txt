@@ -1,0 +1,6 @@
+find_package(Boost REQUIRED)
+find_package(OpenSSL REQUIRED)
+add_library(NetdiskCoreWebSocket STATIC Session.cpp Message.cpp)
+add_library(Netdisk::Core::WebSocket ALIAS NetdiskCoreWebSocket)
+target_include_directories(NetdiskCoreWebSocket PUBLIC ${CMAKE_SOURCE_DIR}/include ${Boost_INCLUDE_DIRS})
+target_link_libraries(NetdiskCoreWebSocket PUBLIC OpenSSL::SSL)

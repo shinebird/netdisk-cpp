@@ -62,7 +62,7 @@ def verify_proxy(root, connect, request, host_port, auth, encoded):
             assert code == 200
             return json.loads(result)
         try:
-            with websocket(connect,"/000/sender/websocket") as ws:
+            with websocket(connect, auth, "/000/sender/websocket") as ws:
                 assert ws.receive(1) == b"o"
                 job = ws.message()["currentId"]
                 body = dict(host=encoded(f"[::1]:{host_port}"),username=encoded(auth["username"]),
@@ -81,7 +81,7 @@ def verify_proxy(root, connect, request, host_port, auth, encoded):
                 assert progress["receivedId"] == 1
                 drop_receipts.set()
                 assert dropped.wait(5)
-            with websocket(connect,"/000/resumed/websocket") as ws:
+            with websocket(connect, auth, "/000/resumed/websocket") as ws:
                 assert ws.receive(1) == b"o"
                 ws.message()
                 ws.command({"id":job})

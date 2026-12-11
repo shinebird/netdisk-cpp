@@ -1,13 +1,14 @@
+#include "netdisk-cpp/core/http/Worker.hpp"
 #include "netdisk-cpp/service/http/Upload.hpp"
 #include "netdisk-cpp/utils/compression/CompressUtil.hpp"
 
 #include <array>
 
 #include <boost/asio/connect_pipe.hpp>
-#include <boost/asio/experimental/concurrent_channel.hpp>
 #include <boost/asio/readable_pipe.hpp>
 #include <boost/asio/writable_pipe.hpp>
 #include <boost/asio/write.hpp>
+#include <boost/cobalt/promise.hpp>
 
 namespace netdisk::service::http
 {
@@ -62,6 +63,21 @@ namespace netdisk::service::http
             }
             return http::status::ok;
         }
+        auto startExtraction(asio::executor_arg_t, cobalt::executor, asio::thread_pool& workers,
+                             asio::readable_pipe input, std::filesystem::path destination,
+                             std::string method, compression::FileStarted started,
+                             compression::ExtractionProgress progress)
+            -> cobalt::promise<http::status>
+        {
+            auto work = [input = std::move(input), destination = std::move(destination),
+                         method = std::move(method), started = std::move(started),
+                         progress = std::move(progress)]() mutable
+            {
+                auto pipe = std::move(input);
+                return extract(pipe, destination, method, started, progress);
+            };
+            co_return co_await core::http::runOnWorker(workers.get_executor(), std::move(work));
+        }
     } // namespace
 
     auto receiveBatchArchive(core::http::StreamSource source, std::filesystem::path destination,
@@ -73,28 +89,9 @@ namespace netdisk::service::http
         asio::readable_pipe input(executor);
         asio::writable_pipe output(executor);
         asio::connect_pipe(input, output);
-        using Completion = asio::experimental::concurrent_channel<void(
-            boost::system::error_code, std::exception_ptr, http::status)>;
-        auto completion = std::make_shared<Completion>(executor, 1);
-        asio::post(workers,
-                   [pipe = std::move(input), target = std::move(destination),
-                    format = std::move(method), file_started = std::move(file_started),
-                    progress = std::move(progress), completion]() mutable -> void
-                   {
-                       std::exception_ptr failure;
-                       auto status = http::status::internal_server_error;
-                       try
-                       {
-                           status = extract(pipe, target, format, file_started, progress);
-                       }
-                       catch (...)
-                       {
-                           failure = std::current_exception();
-                       }
-                       boost::system::error_code ignored;
-                       static_cast<void>(pipe.close(ignored));
-                       completion->try_send(boost::system::error_code{}, failure, status);
-                   });
+        auto extraction = startExtraction(asio::executor_arg, executor, workers, std::move(input),
+                                          std::move(destination), std::move(method),
+                                          std::move(file_started), std::move(progress));
 
         std::array<char, block_size> block{};
         boost::system::error_code ignored;
@@ -132,20 +129,21 @@ namespace netdisk::service::http
         {
             static_cast<void>(output.close(ignored));
         }
-        auto [error, worker_failure, status] =
-            co_await completion->async_receive(asio::as_tuple(cobalt::use_op));
+        co_await cobalt::this_coro::reset_cancellation_state(asio::disable_cancellation());
+        std::exception_ptr worker_failure;
+        http::status status{};
+        try
+        {
+            status = co_await extraction;
+        }
+        catch (...)
+        {
+            worker_failure = std::current_exception();
+        }
         if (read_failure)
-        {
             std::rethrow_exception(read_failure);
-        }
-        if (error)
-        {
-            throw boost::system::system_error(error);
-        }
         if (worker_failure)
-        {
             std::rethrow_exception(worker_failure);
-        }
         co_return status;
     }
 } // namespace netdisk::service::http

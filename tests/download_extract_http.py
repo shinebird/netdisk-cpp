@@ -127,7 +127,7 @@ def verify_download_extract(root, request, connect, auth, self_url, download_url
                             proxyPort=server.server_port) == {"status":"succeed"}
             check(root / "tunnel")
             with ThreadPoolExecutor(1) as pool:
-                with websocket(connect, ws_path, absolute=True) as ws:
+                with websocket(connect, auth, ws_path, absolute=True) as ws:
                     assert ws.receive(1) == b"o"
                     previous = ws.message()["currentId"]
                     copying = pool.submit(transfer, url + "/progress", root / "live", previous)
@@ -136,7 +136,7 @@ def verify_download_extract(root, request, connect, auth, self_url, download_url
                     assert initial["currentFile"] == "progress.bin" and initial["size"] == len(expected)
                     assert initial["id"] == 1 and 0 < initial["percent"] < 1
                 try:
-                    with websocket(connect, ws_path, absolute=True) as ws:
+                    with websocket(connect, auth, ws_path, absolute=True) as ws:
                         assert ws.receive(1) == b"o"
                         ws.message()
                         ws.command({"id": previous})
@@ -147,7 +147,7 @@ def verify_download_extract(root, request, connect, auth, self_url, download_url
                     finish.set()
                 assert copying.result(10) == {"status":"succeed"}
                 assert (root / "live" / "progress.bin").read_bytes() == expected
-            with websocket(connect, ws_path, absolute=True) as ws:
+            with websocket(connect, auth, ws_path, absolute=True) as ws:
                 assert ws.receive(1) == b"o"
                 session = ws.message()["currentId"]
             interrupted = transfer(url + "/cut", root / "cut")
@@ -175,7 +175,7 @@ def verify_download_extract(root, request, connect, auth, self_url, download_url
                 try:
                     assert arrived.wait(10)
                     assert transfer(url + "/pause", root / "cancelled", session) == {"status":"running"}
-                    with websocket(connect, ws_path, absolute=True) as ws:
+                    with websocket(connect, auth, ws_path, absolute=True) as ws:
                         assert ws.receive(1) == b"o"
                         ws.message()
                         ws.command({"id":session})

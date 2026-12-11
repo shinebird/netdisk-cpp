@@ -1,5 +1,7 @@
 #include "netdisk-cpp/controller/http/Common.hpp"
 #include "netdisk-cpp/controller/http/FileController.hpp"
+#include "netdisk-cpp/controller/http/security/VerifyUserToken.hpp"
+#include "netdisk-cpp/data/User.hpp"
 #include "netdisk-cpp/service/http/BatchUploadReceipts.hpp"
 #include "netdisk-cpp/service/http/Upload.hpp"
 #include "netdisk-cpp/utils/compression/CompressConfig.hpp"
@@ -198,7 +200,11 @@ namespace netdisk::controller::http
                     std::from_chars(std::to_address(header.begin()), end, session_id);
                 if (result.ec == std::errc{} && result.ptr == end && session_id > 0)
                 {
-                    file_started = co_await receipts->fileStarted(session_id);
+                    auto view = pro::make_proxy_view<core::http::proxy::Request>(body.get());
+                    std::int64_t owner = data::User::invalid_id_;
+                    if (security::verifyUserToken(view, config, owner) &&
+                        owner != data::User::invalid_id_)
+                        file_started = co_await receipts->fileStarted(owner, session_id);
                 }
             }
             extra_data = co_await service::http::receiveBatchArchive(

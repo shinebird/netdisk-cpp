@@ -1,5 +1,6 @@
 #include "netdisk-cpp/service/http/DownloadAndExtract.hpp"
 #include "netdisk-cpp/controller/websocket/Controller.hpp"
+#include "netdisk-cpp/core/websocket/Message.hpp"
 #include "netdisk-cpp/utils/RandomId.hpp"
 
 #include <boost/asio/steady_timer.hpp>
@@ -12,20 +13,19 @@ namespace netdisk::controller::websocket
     namespace asio = boost::asio;
     namespace cobalt = boost::cobalt;
     namespace json = boost::json;
-    auto downloadAndExtract(bool sockjs, core::http::WebsocketType& socket) -> cobalt::task<void>
+    auto downloadAndExtract(bool sockjs, core::http::WebsocketType& socket, std::int64_t owner)
+        -> cobalt::task<void>
     {
         namespace svc = service::http;
         socket.text(true);
-        socket.read_message_max(8192);
+        socket.read_message_max(core::websocket::max_command_size);
         if (sockjs)
-            co_await socket.async_write(asio::buffer("o", 1), cobalt::use_op);
+            co_await socket.async_write(asio::buffer(core::websocket::open_frame), cobalt::use_op);
         const auto id = utils::randomId(INT32_MAX);
         auto observed_id = id;
         auto send = [&](json::object message) -> cobalt::task<void>
         {
-            auto text = json::serialize(message);
-            if (sockjs)
-                text = "a" + json::serialize(json::array{text});
+            auto text = core::websocket::frame(message, sockjs);
             co_await socket.async_write(asio::buffer(text), cobalt::use_op);
         };
         co_await send({
@@ -37,20 +37,22 @@ namespace netdisk::controller::websocket
             for (;;)
             {
                 co_await socket.async_read(buffer, cobalt::use_op);
-                auto value = json::parse(boost::beast::buffers_to_string(buffer.data()));
+                auto text = boost::beast::buffers_to_string(buffer.data());
                 buffer.consume(buffer.size());
                 auto resume = [&](const json::value& command) -> cobalt::task<void>
                 {
                     if (auto previous = command.try_at("id"); previous && previous->is_int64())
                         if (auto existing = co_await svc::transferSession(
-                                svc::TransferKind::download, previous->as_int64(), false))
+                                svc::TransferKind::download, owner, previous->as_int64(), false))
                             observed_id = previous->as_int64();
                 };
-                if (sockjs)
-                    for (const auto& item : value.as_array())
-                        co_await resume(json::parse(item.as_string()));
-                else
-                    co_await resume(value);
+                boost::system::error_code error;
+                core::websocket::Commands commands(text, sockjs, error);
+                json::value command;
+                while (commands.next(command, error))
+                    co_await resume(command);
+                if (error)
+                    throw boost::system::system_error(error);
             }
         };
         auto write = [&]() -> cobalt::task<void>
@@ -64,7 +66,7 @@ namespace netdisk::controller::websocket
                 timer.expires_after(std::chrono::milliseconds(250));
                 co_await timer.async_wait(cobalt::use_op);
                 auto snapshot =
-                    co_await svc::transferSnapshot(svc::TransferKind::download, observed_id);
+                    co_await svc::transferSnapshot(svc::TransferKind::download, owner, observed_id);
                 auto file = snapshot.file_;
                 auto total = snapshot.total_;
                 if (!file)
@@ -72,7 +74,8 @@ namespace netdisk::controller::websocket
                     if (sockjs && ++idle == 100)
                     {
                         idle = 0;
-                        co_await socket.async_write(asio::buffer("h", 1), cobalt::use_op);
+                        co_await socket.async_write(asio::buffer(core::websocket::heartbeat_frame),
+                                                    cobalt::use_op);
                     }
                     continue;
                 }

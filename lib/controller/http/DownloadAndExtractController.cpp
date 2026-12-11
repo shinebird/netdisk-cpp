@@ -78,7 +78,8 @@ namespace netdisk::controller::http
             if (id <= 0)
                 co_return co_await connection.errorReply(http::status::bad_request,
                                                          "Invalid transfer request", config);
-            auto session = co_await svc::transferSession(svc::TransferKind::download, id, true);
+            auto session = co_await svc::transferSession(svc::TransferKind::download,
+                                                         connection.user_id_, id, true);
             if (!session)
                 co_return co_await reply(connection, config, "running");
             const boost::scope::scope_exit clear([&] { session->running_ = false; });
@@ -172,7 +173,8 @@ namespace netdisk::controller::http
             if (!input.profile_ || input.level_ < input.profile_->min_level_ ||
                 input.level_ > input.profile_->max_level_)
                 co_return co_await reply(connection, config, "fail", "Unsupported archive");
-            auto session = co_await svc::transferSession(svc::TransferKind::upload, id, true);
+            auto session = co_await svc::transferSession(svc::TransferKind::upload,
+                                                         connection.user_id_, id, true);
             if (!session)
                 co_return co_await reply(connection, config, "running");
             const boost::scope::scope_exit clear([&] { session->running_ = false; });
@@ -202,14 +204,15 @@ namespace netdisk::controller::http
             const auto& body = std::any_cast<const json::value&>(extra_data);
             auto id = body.try_at("sessionID");
             auto type = body.try_at("type");
-            auto session = id && id->is_int64() && id->as_int64() > 0 && type &&
-                                   (*type == "transferCompressedFiles" ||
-                                    *type == "batchUploadCompressedFiles")
-                               ? co_await svc::transferSession(*type == "batchUploadCompressedFiles"
-                                                                   ? svc::TransferKind::upload
-                                                                   : svc::TransferKind::download,
-                                                               id->as_int64(), false)
-                               : nullptr;
+            auto session =
+                id && id->is_int64() && id->as_int64() > 0 && type &&
+                        (*type == "transferCompressedFiles" ||
+                         *type == "batchUploadCompressedFiles")
+                    ? co_await svc::transferSession(*type == "batchUploadCompressedFiles"
+                                                        ? svc::TransferKind::upload
+                                                        : svc::TransferKind::download,
+                                                    connection.user_id_, id->as_int64(), false)
+                    : nullptr;
             if (session && session->running_)
             {
                 session->stop_.request_stop();

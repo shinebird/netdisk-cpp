@@ -24,6 +24,7 @@ namespace netdisk::service::http
     struct BatchUploadReceipts::Subscription
     {
             std::shared_ptr<Subscriber> subscriber_;
+            Id owner_{};
             Clock::time_point expires_;
             std::uint64_t last_generation_{};
             // Workers read this single value. Zero means that receipts are being discarded.
@@ -112,11 +113,12 @@ namespace netdisk::service::http
     {
     }
 
-    auto BatchUploadReceipts::attach(std::shared_ptr<Subscriber> subscriber) -> cobalt::task<Id>
+    auto BatchUploadReceipts::attach(Id owner, std::shared_ptr<Subscriber> subscriber)
+        -> cobalt::task<Id>
     {
         co_return co_await asio::co_spawn(
             strand_,
-            [this, subscriber = std::move(subscriber)]() -> asio::awaitable<Id>
+            [this, owner, subscriber = std::move(subscriber)]() -> asio::awaitable<Id>
             {
                 const auto now = Clock::now();
                 if (now >= next_cleanup_)
@@ -131,6 +133,7 @@ namespace netdisk::service::http
                     id = utils::randomId(javascript_id_mask);
                 }
                 auto state = std::make_shared<Subscription>();
+                state->owner_ = owner;
                 subscriptions_.emplace(id, state);
                 state->bind(subscriber);
                 subscriber->session_id_ = id;
@@ -164,7 +167,9 @@ namespace netdisk::service::http
                 const auto old = subscriptions_.find(previous);
                 const auto current = subscriptions_.find(subscriber->session_id_);
                 if (current == old || old == subscriptions_.end() ||
-                    current == subscriptions_.end() || current->second->subscriber_ != subscriber ||
+                    current == subscriptions_.end() ||
+                    old->second->owner_ != current->second->owner_ ||
+                    current->second->subscriber_ != subscriber ||
                     Subscription::expired(old->second, Clock::now()))
                 {
                     co_return;
@@ -180,13 +185,15 @@ namespace netdisk::service::http
             cobalt::use_op);
     }
 
-    auto BatchUploadReceipts::publish(Id session_id, Id ordinal) -> cobalt::task<void>
+    auto BatchUploadReceipts::publish(Id owner, Id session_id, Id ordinal) -> cobalt::task<void>
     {
         co_await asio::co_spawn(strand_,
-                                [this, session_id, ordinal]() -> asio::awaitable<void>
+                                [this, owner, session_id, ordinal]() -> asio::awaitable<void>
                                 {
                                     const auto found = subscriptions_.find(session_id);
-                                    if (found != subscriptions_.end() && found->second->subscriber_)
+                                    if (found != subscriptions_.end() &&
+                                        found->second->owner_ == owner &&
+                                        found->second->subscriber_)
                                     {
                                         found->second->subscriber_->publish(session_id, ordinal);
                                     }
@@ -195,15 +202,15 @@ namespace netdisk::service::http
                                 cobalt::use_op);
     }
 
-    auto BatchUploadReceipts::fileStarted(Id session_id)
+    auto BatchUploadReceipts::fileStarted(Id owner, Id session_id)
         -> cobalt::task<utils::compression::FileStarted>
     {
         co_return co_await asio::co_spawn(
             strand_,
-            [this, session_id]() -> asio::awaitable<utils::compression::FileStarted>
+            [this, owner, session_id]() -> asio::awaitable<utils::compression::FileStarted>
             {
                 const auto found = subscriptions_.find(session_id);
-                if (found == subscriptions_.end() ||
+                if (found == subscriptions_.end() || found->second->owner_ != owner ||
                     Subscription::expired(found->second, Clock::now()))
                 {
                     co_return utils::compression::FileStarted{};

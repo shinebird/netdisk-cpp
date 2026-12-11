@@ -37,12 +37,14 @@ namespace netdisk::service::http
                     Id session_id_{}; // Accessed only on the receipt strand.
             };
 
-            auto fileStarted(Id session_id) -> boost::cobalt::task<utils::compression::FileStarted>;
-            auto attach(std::shared_ptr<Subscriber> subscriber) -> boost::cobalt::task<Id>;
+            auto fileStarted(Id owner, Id session_id)
+                -> boost::cobalt::task<utils::compression::FileStarted>;
+            auto attach(Id owner, std::shared_ptr<Subscriber> subscriber)
+                -> boost::cobalt::task<Id>;
             void detach(std::shared_ptr<Subscriber> subscriber);
             auto resume(std::shared_ptr<Subscriber> subscriber, Id previous)
                 -> boost::cobalt::task<void>;
-            auto publish(Id session_id, Id ordinal) -> boost::cobalt::task<void>;
+            auto publish(Id owner, Id session_id, Id ordinal) -> boost::cobalt::task<void>;
 
         private:
             struct Subscription;

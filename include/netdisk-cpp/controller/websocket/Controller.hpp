@@ -16,7 +16,7 @@ namespace netdisk::core::http
 
 namespace netdisk::controller::websocket
 {
-    auto downloadAndExtract(bool sockjs, core::http::WebsocketType& socket)
+    auto downloadAndExtract(bool sockjs, core::http::WebsocketType& socket, std::int64_t owner)
         -> boost::cobalt::task<void>;
     void registerAll(core::http::Server& server,
                      const std::shared_ptr<service::http::BatchUploadReceipts>& receipts);

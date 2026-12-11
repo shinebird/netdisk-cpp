@@ -62,8 +62,15 @@ namespace
     auto verify(std::shared_ptr<Receipts> receipts) -> cobalt::task<void>
     {
         auto first = std::make_shared<Recorder>();
-        const auto session_id = co_await receipts->attach(first);
-        auto next = co_await receipts->fileStarted(session_id);
+        const auto session_id = co_await receipts->attach(1, first);
+        auto other = std::make_shared<Recorder>();
+        static_cast<void>(co_await receipts->attach(2, other));
+        co_await receipts->resume(other, session_id);
+        co_await receipts->publish(2, session_id, 1);
+        require(first->ordinals_.empty() && other->ordinals_.empty(), "Receipt crossed accounts");
+        require(!static_cast<bool>(co_await receipts->fileStarted(2, session_id)),
+                "Foreign upload obtained receipt callback");
+        auto next = co_await receipts->fileStarted(1, session_id);
         require(static_cast<bool>(next), "Missing callback for attached session");
         // Keep the single I/O thread busy until the bounded queue has filled.
         constexpr int burst = 1024;
@@ -75,19 +82,19 @@ namespace
                            "Full queue did not close the subscriber");
         next(); // While disconnected, the file still counts towards the upload ordinal.
         auto second = std::make_shared<Recorder>();
-        static_cast<void>(co_await receipts->attach(second));
+        static_cast<void>(co_await receipts->attach(1, second));
         co_await receipts->resume(second, session_id);
         receipts->detach(first); // Late cleanup from the original connection.
         next();
         co_await waitUntil([&second] { return !second->ordinals_.empty(); },
                            "Missing first resumed receipt");
-        co_await receipts->publish(session_id, burst + 3);
+        co_await receipts->publish(1, session_id, burst + 3);
         require(second->ordinals_ == std::vector<Receipts::Id>{burst + 2, burst + 3},
                 "Reconnect replayed stale receipts or lost its subscription");
         // Fill the old queue while resume() is replacing its subscriber. The queued drain
         // must see the new generation and must not close it for the previous overflow.
         auto third = std::make_shared<Recorder>();
-        static_cast<void>(co_await receipts->attach(third));
+        static_cast<void>(co_await receipts->attach(1, third));
         second->on_close_ = [&next]
         {
             for (int i = 0; i < burst; ++i)
