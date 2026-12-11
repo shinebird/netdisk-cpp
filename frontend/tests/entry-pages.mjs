@@ -41,7 +41,7 @@ try {
       page.waitForURL('**/user/files', {waitUntil: 'commit'}),
       page.getByLabel('密码').press('Enter')
     ])
-    await page.waitForFunction(() => typeof currentPath !== 'undefined' && currentPath === 'root' && Array.isArray(fileInfos))
+    await page.locator('.fileline .name button').first().waitFor()
     const check = await context.newPage()
     await check.goto(origin + '/user/index')
     assert.equal(await check.evaluate(async () => (await fetch('/service/capabilities', {
@@ -49,22 +49,17 @@ try {
     })).status), 200)
     if (width === 1440) {
       const listing = '**/service/file/listFiles'
-      const initial = await page.evaluate(() => JSON.stringify(fileInfos))
+      const initial = await page.locator('.filegrid').innerText()
       for (const [status, message] of [[403, '没有权限读取此目录'], [404, '找不到此目录'],
         [500, '读取文件列表失败'], [0, '请检查网络连接'], [401, '请重新登录']]) {
         await page.route(listing, route => status ? route.fulfill({status, body: ''}) : route.abort())
-        const dialog = page.waitForEvent('dialog').then(async alert => {
-          const text = alert.message()
-          await alert.dismiss()
-          return text
-        })
-        const redirected = status === 401 ? page.waitForURL('**/user/login') : undefined
-        await page.evaluate(() => { void getFileInfos('unavailable') })
-        assert.ok((await dialog).includes(message))
-        await redirected
-        if (status !== 401) {
+        await page.getByLabel('目录路径').fill('unavailable')
+        await page.getByRole('button',{name:'转到'}).click()
+        if (status === 401) await page.waitForURL(url=>url.pathname==='/user/login' && url.searchParams.get('next')==='/user/files')
+        else {
+          await page.getByRole('alert').filter({hasText:message}).waitFor()
           assert.equal(new URL(page.url()).pathname, '/user/files')
-          assert.equal(await page.evaluate(() => JSON.stringify(fileInfos)), initial)
+          assert.equal(await page.locator('.filegrid').innerText(), initial)
         }
         await page.unroute(listing)
       }

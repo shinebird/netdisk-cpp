@@ -1,0 +1,31 @@
+export const auth = () => ({username:localStorage.getItem('username') || '', Token:localStorage.getItem('Token') || ''})
+export const encode = (value:string) => btoa(encodeURIComponent(value))
+export function bytes(value:number) {
+  const units=['B','KiB','MiB','GiB','TiB','PiB']
+  const n=Math.min(units.length-1,Math.max(0,Math.floor(Math.log2(value || 1)/10)))
+  return (value / 1024**n).toLocaleString('zh-CN',{maximumFractionDigits:2})+' '+units[n]
+}
+export async function post(path:string, body:unknown, headers:Record<string,string>=auth()) {
+  const response=await fetch(path,{method:'POST',headers:{...headers,'Content-Type':'application/json'},body:JSON.stringify(body),redirect:'error'})
+  if (!response.ok) throw new Error('HTTP '+response.status)
+  return response.json()
+}
+export interface Profile {method:string; codec?:string; minLevel:number; maxLevel:number; defaultLevel:number}
+export const legacy:Profile[]=['zip','xz','zstd','tar','gzip','bzip2'].map(method=>({
+  method,minLevel:0,maxLevel:method==='tar'?0:method==='zstd'?22:9,defaultLevel:method==='tar'?0:method==='zstd'?4:9
+}))
+export async function capabilities(origin='',headers=auth()) {
+  try {
+    const response=await fetch(origin+'/service/capabilities',{headers,cache:'no-store',redirect:'error'})
+    if (!response.ok) return
+    const data=await response.json()
+    if (data.version===1 && Array.isArray(data.download) && data.download.length &&
+      data.download.every((p:Profile)=>typeof p?.method==='string' && typeof p.codec==='string' &&
+        [p.minLevel,p.maxLevel,p.defaultLevel].every(Number.isSafeInteger) &&
+        p.minLevel<=p.defaultLevel && p.defaultLevel<=p.maxLevel && p.maxLevel-p.minLevel<=128))
+      return data as {download:Profile[];batchDownloadArchive:boolean;batchUploadArchive:boolean}
+  } catch { /* Legacy servers may return an HTML page. */ }
+}
+export function saved<T>(key:string,fallback:T):T {
+  try { return JSON.parse(localStorage.getItem(key) || 'null') ?? fallback } catch { return fallback }
+}

@@ -3,7 +3,7 @@ let v;
 $(document).ready(() => {
     v = new Viewer('live2d_3/model');
     window.addEventListener("resize", (event) => {
-        adjustElementSize()
+        window.adjustElementSize?.()
     })
 });
 
@@ -13,9 +13,14 @@ class Viewer {
 
         this.canvas = $(".Canvas");
         this.l2d.load("Azue Lane(JP)/biaoqiang_3", this)
-        let width = window.innerWidth * 0.2;
+        let width = window.innerWidth * (window.frameElement ? 1 : 0.2);
         let height = width / 16 * 9;
-        this.app = new PIXI.Application(width, height, { backgroundColor: 0xffffff });
+        const embedded = Boolean(window.frameElement);
+        this.app = new PIXI.Application(width, height, {
+            transparent: embedded,
+            // A fully transparent premultiplied pixel must also have zero RGB.
+            backgroundColor: embedded ? 0x000000 : 0xffffff
+        });
 
         this.app.view.style.width = width + "px";
         this.app.view.style.height = height + "px";
@@ -77,7 +82,7 @@ class Viewer {
     onresize(event)
     {
         if (event === void 0) { event = null; }
-        let width = window.innerWidth  * 0.2;
+        let width = window.innerWidth * (window.frameElement ? 1 : 0.2);
         let height = width / 16 * 9;
         this.app.view.style.width = width + "px";
         this.app.view.style.height = height + "px";

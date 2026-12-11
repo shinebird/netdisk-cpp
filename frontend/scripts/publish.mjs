@@ -5,7 +5,7 @@ import {join} from 'node:path'
 const dist = fileURLToPath(new URL('../dist/', import.meta.url))
 const target = fileURLToPath(new URL('../../data/user/', import.meta.url))
 const assets = 'desk-assets'
-const pages = ['index.html', 'login.html']
+const pages = ['index.html', 'login.html', 'files.html', 'downloadAndExtract.html', 'batchUploadFiles.html']
 const names = await readdir(join(dist, assets))
 const entries = await Promise.all(pages.map(name => readFile(join(dist, name), 'utf8')))
 for (const html of entries) {
