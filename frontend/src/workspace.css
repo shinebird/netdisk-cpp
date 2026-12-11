@@ -1,0 +1,38 @@
+* { box-sizing: border-box }
+:root { color: #183653; background: #f4f8ff; font: 100%/1.55 "Segoe UI", "Microsoft YaHei", sans-serif }
+body { margin: 0 }
+a { color: inherit; text-decoration: none }
+header { border-bottom: 1px solid #d6e4f4; background: white }
+nav, main { width: min(100% - 2rem, 68rem); margin-inline: auto }
+nav { min-height: 4rem; display: flex; justify-content: space-between; align-items: center }
+nav a { display: inline-flex; align-items: center; min-height: 44px; padding-inline: .5rem }
+.brand { font-size: 1.25rem; font-weight: 700; gap: .7rem }
+.brand img { width: 2rem }
+main { padding-block: clamp(2rem, 7vw, 5rem) }
+h1 { font-size: clamp(2rem, 5vw, 3.75rem); line-height: 1.15; margin: 0 0 2rem }
+.tools { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(16rem, 100%), 1fr)); gap: 1rem }
+.tools a, form { background: white; border: 1px solid #ccdff2; border-radius: .85rem; padding: clamp(1.25rem, 3vw, 2rem) }
+.tools a:first-child { background: #eaf4ff; border-color: #9dc9fa }
+.tools img { width: 2.5rem; height: 2.5rem }
+h2 { font-size: 1.35rem; margin: 1.2rem 0 .5rem }
+p { margin: 0; color: #48627a }
+.login { max-width: 28rem }
+form { display: grid; gap: .5rem }
+form h1 { font-size: 2rem; margin-bottom: 1rem }
+input, button { font: inherit; border-radius: .4rem; min-height: 46px }
+.credential { display: grid; grid-template-columns: 1.3rem minmax(0, 1fr); align-items: center; gap: .8rem; margin: .55rem 0 }
+.credential img { width: 100% }
+.field { position: relative }
+.field input { width: 100%; color: inherit; background: white; padding: .65rem .75rem; border: 1px solid transparent; border-bottom-color: #93abc1; transition: border-color .5s }
+.field input:focus { outline: none; border-color: dodgerblue }
+.field input::placeholder { color: #586b7e }
+.field input:focus::placeholder { opacity: 0 }
+.field label { position: absolute; left: .5rem; top: 50%; transform: translateY(-50%); padding-inline: .3rem; background: white; color: #1269bd; opacity: 0; pointer-events: none; font-size: .875rem; transition: top .5s, opacity .5s }
+.field input:focus + label { top: 0; opacity: 1 }
+.tools h2, nav a { color: #1269bd }
+@media (prefers-reduced-motion: reduce) { .field input, .field label { transition: none } }
+button { color: white; background: #1269bd; border: 0; margin-top: .5rem; cursor: pointer }
+button:disabled { opacity: .65 }
+:focus-visible { outline: 3px solid dodgerblue; outline-offset: 3px }
+[role=alert] { color: #992c20 }
+@media (hover: hover) { .tools a:hover { border-color: dodgerblue } }

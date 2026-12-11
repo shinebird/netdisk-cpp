@@ -1,42 +1,13 @@
-<!DOCTYPE html>
-<html lang="zh">
+<!doctype html>
+<html lang="zh-CN">
 <head>
-    <meta charset="UTF-8">
-    <title>主页</title>
-    <link rel="stylesheet" type="text/css" href="/user/index.css">
-    <script src="/user/index.js"></script>
-    <link rel="icon" type="image/png" href="/user/img/logo.png">
-    <script src="/user/live2d_3/js/jquery.min.js"></script>
-    <script src="/user/live2d_3/js/bootstrap.min.js"></script>
-    <!-- Live2DCubismCore -->
-    <script src="/user/live2d_3/js/live2dcubismcore.min.js"></script>
-    <!-- Include Pixi. -->
-    <script src="/user/live2d_3/js/pixi.min.js"></script>
-    <!-- Include Cubism Components. -->
-    <script src="/user/live2d_3/js/live2dcubismframework.js"></script>
-    <script src="/user/live2d_3/js/live2dcubismpixi.js"></script>
-    <!-- User's Script -->
-    <script src="/user/live2d_3/js/charData.js"></script>
-    <script src="/user/live2d_3/js/l2d.js"></script>
-    <script src="/user/live2d_3/js/main.js"></script>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>主页 · Netdisk</title>
+  <script type="module" crossorigin src="/user/desk-assets/main-DDMKXhLx.js"></script>
+  <link rel="stylesheet" crossorigin href="/user/desk-assets/main-_9133uI7.css">
 </head>
-<body onload="adjustElementSize(); setLinks();">
-    <div class="extensions">
-        <div class="extension" id="netdisk">
-            <img class="extensionIcon" src="/user/img/netdisk.svg" alt="网盘">
-            <span>网盘</span>
-        </div>
-        <div class="extension" id="downloadAndExtract">
-            <img class="extensionIcon" src="/user/img/download_and_extract.svg" alt="批量下载">
-            <span>批量下载</span>
-        </div>
-        <div class="extension" id="batchUploadFiles">
-            <img class="extensionIcon" src="/user/img/batch_upload_files.svg" alt="批量上传">
-            <span>批量上传</span>
-        </div>
-    </div>
-    <div class="Canvas left" style="position: absolute; margin-top: 75vh; margin-left: -3%; z-index: 2">
-        <canvas width="400" height="300" style="touch-action: none; width: 20vw; height: 11.25vw; cursor: inherit;"></canvas>
-    </div>
+<body>
+  <div id="app" data-page="home"></div>
 </body>
 </html>
