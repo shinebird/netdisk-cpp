@@ -1,9 +1,11 @@
 #pragma once
 
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <span>
 #include <stdexcept>
+#include <stop_token>
 #include <string_view>
 
 namespace netdisk::utils::compression
@@ -22,6 +24,13 @@ namespace netdisk::utils::compression
     // A blocking pull callback on the archive worker. Zero signals a clean EOF.
     using ArchiveSource = std::function<std::size_t(std::span<char>)>;
     using FileStarted = std::function<void()>;
+
+    struct ExtractionProgress
+    {
+            std::stop_token stop_;
+            // Called on the archive worker before opening each regular file and after each write.
+            std::function<void(const std::filesystem::path&, std::int64_t, std::uint64_t)> update_;
+    };
 
     struct ArchiveInput
     {
@@ -46,10 +55,12 @@ namespace netdisk::utils::compression
 
     // Extract directly, replacing regular files in archive order. A failure leaves prior writes.
     void extractArchive(const ArchiveSource& source, const std::filesystem::path& destination,
-                        std::string_view method = {}, const FileStarted& file_started = {});
+                        std::string_view method = {}, const FileStarted& file_started = {},
+                        const ExtractionProgress& progress = {});
     void extractArchive(const std::filesystem::path& archive,
                         const std::filesystem::path& destination, std::string_view method = {},
-                        const FileStarted& file_started = {});
+                        const FileStarted& file_started = {},
+                        const ExtractionProgress& progress = {});
 
     class TemporaryDirectory
     {

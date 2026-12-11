@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <memory>
 
+#include <boost/asio/experimental/concurrent_channel.hpp>
 #include <boost/asio/thread_pool.hpp>
 
 namespace netdisk
@@ -64,6 +65,14 @@ namespace netdisk
                     -> controller::http::security::AuthorizationManager*;
                 [[nodiscard]] auto getCompressConfig() const -> utils::compression::CompressConfig*;
                 [[nodiscard]] auto getClientTLS() -> utils::ssl::ClientTLS&;
+                using ExtractionSlots = boost::asio::experimental::concurrent_channel<void(
+                    boost::system::error_code, bool)>;
+                auto extractionSlots() -> ExtractionSlots& { return extraction_slots_; }
+                static constexpr unsigned extraction_capacity = 2;
+                auto extractionWorkers() -> boost::asio::thread_pool&
+                {
+                    return extraction_workers_;
+                }
                 [[nodiscard]] auto getFileExecutor() -> boost::asio::thread_pool::executor_type
                 {
                     return file_workers_.get_executor();
@@ -84,6 +93,9 @@ namespace netdisk
                 controller::http::security::AuthorizationManager* authorization_manager_;
                 std::unique_ptr<utils::compression::CompressConfig> compress_config_;
                 std::unique_ptr<utils::ssl::ClientTLS> client_tls_;
+                boost::asio::thread_pool extraction_workers_{extraction_capacity};
+                ExtractionSlots extraction_slots_{extraction_workers_.get_executor(),
+                                                  extraction_capacity};
                 boost::asio::thread_pool file_workers_{2};
                 boost::asio::thread_pool login_worker_{1};
         };

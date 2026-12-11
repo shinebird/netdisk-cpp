@@ -107,6 +107,7 @@ function stopTransferInternal(sessionId, functionName)
 {
     const info = {'sessionID': sessionId, 'type': functionName};
     fetch("https://" + window.location.host + "/service/util/stopTransfer", {
+        headers: {username: localStorage.getItem("username"), Token: localStorage.getItem("Token")},
         body: JSON.stringify(info),
         method: 'POST'
     }).then(res => {

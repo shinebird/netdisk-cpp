@@ -77,7 +77,8 @@ function sendTransferRequest(downloadLink, path)
     fetch("https://" + window.location.host + "/service/util/downloadAndExtract", {
         body: JSON.stringify(info),
         headers: {
-            'Content-Type': 'application/json'
+            'Content-Type': 'application/json',
+            username: localStorage.getItem('username'), Token: localStorage.getItem('Token')
         },
         method: 'POST'
     }).then(response => {

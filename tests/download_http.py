@@ -18,6 +18,7 @@ import time
 import zipfile
 from urllib.parse import quote, quote_plus, unquote, urlencode
 
+from download_extract_http import verify_archive_source, verify_download_extract
 from upload_http import verify_uploads
 from batch_upload_websocket import verify_receipts
 from batch_upload_http import ENDPOINT, headers as batch_upload_headers, verify_batch_uploads
@@ -165,7 +166,7 @@ def run(executable, bsdtar, root, threads=3):
 
     log = root / "netdisk.log"
     server = subprocess.Popen([executable, "--listen-address", listen_address,
-                               "--http-port", str(port), "--threads", str(threads),
+                               "--http-port", str(port), "--threads", str(threads), "--tls-verify-peer", "false",
                                "--database-path", database, "--log-file-path", log], cwd=root,
                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -188,6 +189,8 @@ def run(executable, bsdtar, root, threads=3):
         auth.update(username="download-test", Token=json.loads(body)["Token"])
         verify_receipts(root, request, connection, auth)
         verify_uploads(root, connection, auth)
+        verify_download_extract(root, request, connection, auth, f"https://[{listen_address}]:{port}",
+                                link(source, useZip="true", compressMethod="7z"), data)
         for endpoint in ("/login", "/service/file/listFiles", "/service/file/checkFileExists"):
             for invalid in ("{", "{}", "[]", '{"path":3,"username":17,"password":false}'):
                 status, _, _ = request(endpoint, {"Content-Type": "application/json"}, invalid)
@@ -249,6 +252,10 @@ def run(executable, bsdtar, root, threads=3):
             assert status == 200 and headers["Transfer-Encoding"] == "chunked", profile
             sample = root / "test.archive"
             sample.write_bytes(archive)
+            verify_archive_source(request, sample, root / "local-extract", name, data)
+            remote = f"https://[{listen_address}]:{port}" + link(source, **params) + "&" + urlencode(
+                {"username": auth["username"], "token": auth["Token"]})
+            verify_archive_source(request, remote, root / "remote-extract", name, data)
             # ASCII member selection avoids bsdtar's console code-page conversion.
             output = subprocess.run([bsdtar,"-xOf",sample],capture_output=True,timeout=30,check=True)
             assert output.stdout == data, profile

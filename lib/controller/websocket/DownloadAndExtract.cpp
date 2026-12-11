@@ -1,0 +1,93 @@
+#include "netdisk-cpp/service/http/DownloadAndExtract.hpp"
+#include "netdisk-cpp/controller/websocket/Controller.hpp"
+#include "netdisk-cpp/utils/RandomId.hpp"
+
+#include <boost/asio/steady_timer.hpp>
+#include <boost/beast/websocket/ssl.hpp>
+#include <boost/cobalt/race.hpp>
+#include <boost/json.hpp>
+
+namespace netdisk::controller::websocket
+{
+    namespace asio = boost::asio;
+    namespace cobalt = boost::cobalt;
+    namespace json = boost::json;
+    auto downloadAndExtract(bool sockjs, core::http::WebsocketType& socket) -> cobalt::task<void>
+    {
+        namespace svc = service::http;
+        socket.text(true);
+        socket.read_message_max(8192);
+        if (sockjs)
+            co_await socket.async_write(asio::buffer("o", 1), cobalt::use_op);
+        const auto id = utils::randomId(INT32_MAX);
+        auto observed_id = id;
+        auto send = [&](json::object message) -> cobalt::task<void>
+        {
+            auto text = json::serialize(message);
+            if (sockjs)
+                text = "a" + json::serialize(json::array{text});
+            co_await socket.async_write(asio::buffer(text), cobalt::use_op);
+        };
+        co_await send({
+            {"currentId", id}
+        });
+        auto read = [&]() -> cobalt::task<void>
+        {
+            boost::beast::flat_buffer buffer;
+            for (;;)
+            {
+                co_await socket.async_read(buffer, cobalt::use_op);
+                auto value = json::parse(boost::beast::buffers_to_string(buffer.data()));
+                buffer.consume(buffer.size());
+                auto resume = [&](const json::value& command) -> cobalt::task<void>
+                {
+                    if (auto previous = command.try_at("id"); previous && previous->is_int64())
+                        if (auto existing =
+                                co_await svc::extractionSession(previous->as_int64(), false))
+                            observed_id = previous->as_int64();
+                };
+                if (sockjs)
+                    for (const auto& item : value.as_array())
+                        co_await resume(json::parse(item.as_string()));
+                else
+                    co_await resume(value);
+            }
+        };
+        auto write = [&]() -> cobalt::task<void>
+        {
+            asio::steady_timer timer(socket.get_executor());
+            auto last = std::chrono::steady_clock::now();
+            std::uint64_t previous{};
+            unsigned idle{};
+            for (;;)
+            {
+                timer.expires_after(std::chrono::milliseconds(250));
+                co_await timer.async_wait(cobalt::use_op);
+                auto [file, total] = co_await svc::extractionSnapshot(observed_id);
+                if (!file)
+                {
+                    if (sockjs && ++idle == 100)
+                    {
+                        idle = 0;
+                        co_await socket.async_write(asio::buffer("h", 1), cobalt::use_op);
+                    }
+                    continue;
+                }
+                auto now = std::chrono::steady_clock::now();
+                double seconds = std::chrono::duration<double>(now - last).count();
+                co_await send({
+                    {"currentFile", file->name_},
+                    {"size", file->size_},
+                    {"id", file->id_},
+                    {"percent", file->size_ > 0
+                                    ? static_cast<double>(file->written_.load()) / file->size_
+                                    : 1.0},
+                    {"speed", (total - std::min(total, previous)) / seconds}
+                });
+                last = now;
+                previous = total;
+            }
+        };
+        co_await cobalt::left_race(read(), write());
+    }
+} // namespace netdisk::controller::websocket

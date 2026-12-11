@@ -26,6 +26,7 @@ namespace netdisk::service::http
 
     auto receiveBatchArchive(core::http::StreamSource source, std::filesystem::path destination,
                              std::string method, boost::asio::thread_pool& workers,
-                             utils::compression::FileStarted file_started = {})
+                             utils::compression::FileStarted file_started = {},
+                             utils::compression::ExtractionProgress progress = {})
         -> boost::cobalt::task<boost::beast::http::status>;
 } // namespace netdisk::service::http

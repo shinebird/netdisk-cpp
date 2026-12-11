@@ -21,8 +21,8 @@ namespace netdisk::service::http
         constexpr std::size_t block_size = 64U * 1024U;
 
         auto extract(asio::readable_pipe& input, const std::filesystem::path& destination,
-                     std::string_view method, const compression::FileStarted& file_started)
-            -> http::status
+                     std::string_view method, const compression::FileStarted& file_started,
+                     const compression::ExtractionProgress& progress) -> http::status
         {
             try
             {
@@ -39,7 +39,7 @@ namespace netdisk::service::http
                         }
                         return size;
                     },
-                    destination, method, file_started);
+                    destination, method, file_started, progress);
             }
             catch (const compression::InvalidArchive&)
             {
@@ -66,7 +66,8 @@ namespace netdisk::service::http
 
     auto receiveBatchArchive(core::http::StreamSource source, std::filesystem::path destination,
                              std::string method, asio::thread_pool& workers,
-                             compression::FileStarted file_started) -> cobalt::task<http::status>
+                             compression::FileStarted file_started,
+                             compression::ExtractionProgress progress) -> cobalt::task<http::status>
     {
         const auto executor = co_await cobalt::this_coro::executor;
         asio::readable_pipe input(executor);
@@ -78,13 +79,13 @@ namespace netdisk::service::http
         asio::post(workers,
                    [pipe = std::move(input), target = std::move(destination),
                     format = std::move(method), file_started = std::move(file_started),
-                    completion]() mutable -> void
+                    progress = std::move(progress), completion]() mutable -> void
                    {
                        std::exception_ptr failure;
                        auto status = http::status::internal_server_error;
                        try
                        {
-                           status = extract(pipe, target, format, file_started);
+                           status = extract(pipe, target, format, file_started, progress);
                        }
                        catch (...)
                        {

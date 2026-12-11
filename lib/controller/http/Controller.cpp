@@ -53,6 +53,12 @@ namespace netdisk::controller::http
                                  std::nullopt);
         server.addResponseHandler(post, "/service/file/batchUploadFiles",
                                   response::batchUploadFiles);
+        server.addRequestHandler(post, "/service/util/downloadAndExtract", request::transferJson);
+        server.addResponseHandler(post, "/service/util/downloadAndExtract",
+                                  response::downloadAndExtract);
+        server.addRequestHandler(post, "/service/util/stopTransfer", request::transferJson);
+        server.addResponseHandler(post, "/service/util/stopTransfer", response::stopTransfer);
+        server.addResponseHandler(get, "/webSocket/downloadAndExtract/info", response::sockjsInfo);
         server.addResponseHandler(get, "/webSocket/batchUploadFiles/info", response::sockjsInfo);
 
         server.addStaticFileRequestHandler("/user/{path+}", request::staticFile);

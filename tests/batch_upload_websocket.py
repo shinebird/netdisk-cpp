@@ -63,11 +63,11 @@ class Frames:
 
 
 @contextmanager
-def websocket(connect, path):
+def websocket(connect, path, *, absolute=False):
     conn = connect()
     try:
         key = base64.b64encode(os.urandom(16)).decode()
-        conn.request("GET", ROOT + path, headers={"Connection": "Upgrade", "Upgrade": "websocket",
+        conn.request("GET", path if absolute else ROOT + path, headers={"Connection": "Upgrade", "Upgrade": "websocket",
                      "Sec-WebSocket-Key": key, "Sec-WebSocket-Version": "13"})
         with conn.sock.makefile("rb") as reader:
             status = reader.readline()

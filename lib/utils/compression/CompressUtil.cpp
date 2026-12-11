@@ -420,7 +420,7 @@ namespace netdisk::utils::compression
         }
 
         void unpack(archive* reader, const fs::path& root, std::string_view method,
-                    const FileStarted& file_started)
+                    const FileStarted& file_started, const ExtractionProgress& progress)
         {
             archive_entry* entry{};
             std::array<char, block_size> buffer{};
@@ -433,6 +433,8 @@ namespace netdisk::utils::compression
             const detail::ExtractionDirectory destination(root);
             for (; result != ARCHIVE_EOF; result = archive_read_next_header(reader, &entry))
             {
+                if (progress.stop_.stop_requested())
+                    throw std::runtime_error("Extraction stopped");
                 checkRead(result, reader);
                 const auto output = checkedRelativePath(archive_entry_pathname_w(entry));
                 const auto type = archive_entry_filetype(entry);
@@ -456,6 +458,18 @@ namespace netdisk::utils::compression
                 {
                     file_started();
                 }
+                std::uint64_t written = 0;
+                const auto report = [&]
+                {
+                    if (progress.stop_.stop_requested())
+                        throw std::runtime_error("Extraction stopped");
+                    if (progress.update_)
+                        progress.update_(
+                            output,
+                            archive_entry_size_is_set(entry) ? archive_entry_size(entry) : -1,
+                            written);
+                };
+                report();
                 auto file = parent.replaceFile(output.filename());
                 la_ssize_t size{};
                 while ((size = archive_read_data(reader, buffer.data(), buffer.size())) > 0)
@@ -466,6 +480,8 @@ namespace netdisk::utils::compression
                         throw std::system_error(errno, std::generic_category(),
                                                 "Write extracted file");
                     }
+                    written += count;
+                    report();
                 }
                 if (size < 0)
                 {
@@ -647,18 +663,20 @@ namespace netdisk::utils::compression
     }
 
     void extractArchive(const fs::path& archive_path, const fs::path& destination,
-                        std::string_view method, const FileStarted& file_started)
+                        std::string_view method, const FileStarted& file_started,
+                        const ExtractionProgress& progress)
     {
         const ArchiveLocale locale;
         auto reader = makeReader(true, method);
         checkRead(
             archive_read_open_filename_w(reader.get(), archive_path.wstring().c_str(), block_size),
             reader.get());
-        unpack(reader.get(), destination, method, file_started);
+        unpack(reader.get(), destination, method, file_started, progress);
     }
 
     void extractArchive(const ArchiveSource& source, const fs::path& destination,
-                        std::string_view method, const FileStarted& file_started)
+                        std::string_view method, const FileStarted& file_started,
+                        const ExtractionProgress& progress)
     {
         const ArchiveLocale locale;
         Input input{.source_ = source};
@@ -689,7 +707,7 @@ namespace netdisk::utils::compression
                 file.write(input.buffer_.data(), size);
             }
             file.close();
-            extractArchive(spool, destination, method, file_started);
+            extractArchive(spool, destination, method, file_started, progress);
             return;
         }
         auto reader = makeReader(false, method);
@@ -697,7 +715,7 @@ namespace netdisk::utils::compression
         {
             checkRead(archive_read_open(reader.get(), &input, nullptr, Input::read, nullptr),
                       reader.get());
-            unpack(reader.get(), destination, method, file_started);
+            unpack(reader.get(), destination, method, file_started, progress);
         }
         catch (...)
         {
