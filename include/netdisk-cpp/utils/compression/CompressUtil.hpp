@@ -45,7 +45,7 @@ namespace netdisk::utils::compression
     void writeArchive(const std::filesystem::path& input, const ArchiveProfile& profile, int level,
                       const ArchiveSink& sink);
     void writeArchive(std::span<const ArchiveInput> inputs, const ArchiveProfile& profile,
-                      int level, const ArchiveSink& sink);
+                      int level, const ArchiveSink& sink, const ExtractionProgress& progress = {});
 
     class InvalidArchive : public std::runtime_error
     {

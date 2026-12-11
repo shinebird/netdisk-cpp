@@ -1,7 +1,11 @@
 #include "netdisk-cpp/controller/http/FileController.hpp"
 #include "netdisk-cpp/service/http/DownloadAndExtract.hpp"
+#include "netdisk-cpp/service/http/SendBatchUpload.hpp"
+
 #include "netdisk-cpp/utils/compression/CompressUtil.hpp"
 #include "netdisk-cpp/utils/url/HTTPParamEncodings.hpp"
+#include <boost/url.hpp>
+#include <charconv>
 
 #include <boost/json.hpp>
 #include <boost/scope/scope_exit.hpp>
@@ -74,7 +78,7 @@ namespace netdisk::controller::http
             if (id <= 0)
                 co_return co_await connection.errorReply(http::status::bad_request,
                                                          "Invalid transfer request", config);
-            auto session = co_await svc::extractionSession(id, true);
+            auto session = co_await svc::transferSession(svc::TransferKind::download, id, true);
             if (!session)
                 co_return co_await reply(connection, config, "running");
             const boost::scope::scope_exit clear([&] { session->running_ = false; });
@@ -108,13 +112,103 @@ namespace netdisk::controller::http
                 co_return co_await reply(connection, config, "stop succeed");
             co_await reply(connection, config, reason.empty() ? "succeed" : "fail", reason);
         }
+        NETDISK_CONTROLLER_RESPONSE(sendBatchUpload)
+        {
+            const auto& body = std::any_cast<const json::value&>(extra_data);
+            svc::BatchUploadRequest input;
+            std::int64_t id{};
+            try
+            {
+                input.host_ = decode(body.at("host"));
+                auto authority = boost::urls::parse_authority(input.host_);
+                if (!authority || authority->has_userinfo() || authority->host().empty())
+                    throw std::invalid_argument("Invalid host");
+                input.username_ = decode(body.at("username"));
+                input.token_ = decode(body.at("token"));
+                if (input.username_.find_first_of("\r\n") != std::string::npos ||
+                    input.token_.find_first_of("\r\n") != std::string::npos)
+                    throw std::invalid_argument("Invalid credentials");
+                decode(body.at("targetPath"));
+                input.destination_ = body.at("targetPath").as_string();
+                auto paths = json::parse(decode(body.at("sourcePath")));
+                for (auto& item : paths.as_array())
+                {
+                    std::string path(item.as_string());
+                    auto first = path.find_first_not_of(" \t\r\n\"'");
+                    if (first == path.npos || path.contains('\0'))
+                        throw std::invalid_argument("Empty path");
+                    path = path.substr(first, path.find_last_not_of(" \t\r\n\"'") - first + 1);
+                    input.paths_.emplace_back(std::u8string(path.begin(), path.end()));
+                }
+                if (input.paths_.empty())
+                    throw std::invalid_argument("Missing sources");
+                auto codec = body.try_at("codec");
+                input.profile_ = utils::compression::findProfile(
+                    body.at("method").as_string(),
+                    codec ? std::string(codec->as_string()) : std::string{});
+                auto& level = body.at("level");
+                std::string number = level.is_string() ? std::string(level.as_string())
+                                                       : std::to_string(level.as_int64());
+                auto [end, ec] =
+                    std::from_chars(number.data(), number.data() + number.size(), input.level_);
+                if (ec != std::errc{} || end != number.data() + number.size())
+                    throw std::invalid_argument("Invalid level");
+                if (auto proxy = body.try_at("proxyHostName"))
+                {
+                    input.proxy_ = proxy->as_string();
+                    auto& port = body.at("proxyPort");
+                    input.port_ = port.is_string() ? std::string(port.as_string())
+                                                   : std::to_string(port.as_int64());
+                }
+                id = body.at("sessionID").as_int64();
+            }
+            catch (const std::exception&)
+            {
+                id = 0;
+            }
+            if (id <= 0)
+                co_return co_await connection.errorReply(http::status::bad_request,
+                                                         "Invalid batch upload request", config);
+            if (!input.profile_ || input.level_ < input.profile_->min_level_ ||
+                input.level_ > input.profile_->max_level_)
+                co_return co_await reply(connection, config, "fail", "Unsupported archive");
+            auto session = co_await svc::transferSession(svc::TransferKind::upload, id, true);
+            if (!session)
+                co_return co_await reply(connection, config, "running");
+            const boost::scope::scope_exit clear([&] { session->running_ = false; });
+            std::string reason;
+            try
+            {
+                co_await svc::sendBatchUpload(input, config, session);
+            }
+            catch (const boost::system::system_error&)
+            {
+                reason = "Not connected";
+            }
+            catch (const utils::compression::InvalidArchive&)
+            {
+                reason = "Unsupported archive";
+            }
+            catch (const std::runtime_error& error)
+            {
+                reason = error.what();
+            }
+            if (session->stop_.stop_requested())
+                co_return co_await reply(connection, config, "stop succeed");
+            co_await reply(connection, config, reason.empty() ? "succeed" : "fail", reason);
+        }
         NETDISK_CONTROLLER_RESPONSE(stopTransfer)
         {
             const auto& body = std::any_cast<const json::value&>(extra_data);
             auto id = body.try_at("sessionID");
             auto type = body.try_at("type");
-            auto session = id && id->is_int64() && type && *type == "transferCompressedFiles"
-                               ? co_await svc::extractionSession(id->as_int64(), false)
+            auto session = id && id->is_int64() && id->as_int64() > 0 && type &&
+                                   (*type == "transferCompressedFiles" ||
+                                    *type == "batchUploadCompressedFiles")
+                               ? co_await svc::transferSession(*type == "batchUploadCompressedFiles"
+                                                                   ? svc::TransferKind::upload
+                                                                   : svc::TransferKind::download,
+                                                               id->as_int64(), false)
                                : nullptr;
             if (session && session->running_)
             {

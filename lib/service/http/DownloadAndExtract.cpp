@@ -1,13 +1,9 @@
 #include "netdisk-cpp/service/http/DownloadAndExtract.hpp"
+#include "TransferConnection.hpp"
 #include "netdisk-cpp/core/http/Worker.hpp"
 #include "netdisk-cpp/service/http/Upload.hpp"
-#include "netdisk-cpp/utils/ssl/ClientTLS.hpp"
-
-#include <map>
 
 #include <boost/asio/bind_cancellation_slot.hpp>
-#include <boost/asio/connect.hpp>
-#include <boost/asio/strand.hpp>
 #include <boost/asio/stream_file.hpp>
 #include <boost/asio/write.hpp>
 #include <boost/scope/scope_exit.hpp>
@@ -19,69 +15,6 @@ namespace netdisk::service::http
     namespace cobalt = boost::cobalt;
     namespace http = boost::beast::http;
     namespace archive = utils::compression;
-    using tcp = asio::ip::tcp;
-
-    namespace
-    {
-        class Sessions : public asio::execution_context::service
-        {
-            public:
-                static inline asio::execution_context::id id;
-                explicit Sessions(asio::execution_context& owner)
-                    : service(owner),
-                      strand_(asio::make_strand(static_cast<asio::io_context&>(owner)))
-                {
-                }
-                void shutdown() override { entries_.clear(); }
-                asio::strand<asio::io_context::executor_type> strand_;
-                std::map<std::int64_t, std::weak_ptr<ExtractionSession>> entries_;
-        };
-    } // namespace
-    auto extractionSession(std::int64_t id, bool create)
-        -> cobalt::task<std::shared_ptr<ExtractionSession>>
-    {
-        auto executor = co_await cobalt::this_coro::executor;
-        auto& registry =
-            asio::use_service<Sessions>(asio::query(executor, asio::execution::context));
-        auto find = [&registry, id, create]() -> std::shared_ptr<ExtractionSession>
-        {
-            auto& entries = registry.entries_;
-            auto it = entries.find(id);
-            if (it != entries.end())
-            {
-                if (auto existing = it->second.lock(); existing && (!create || existing->running_))
-                    return create ? nullptr : existing;
-            }
-            if (!create)
-                return {};
-            std::erase_if(entries, [](const auto& item) { return item.second.expired(); });
-            auto session = std::make_shared<ExtractionSession>();
-            session->running_ = true;
-            entries[id] = session;
-            return session;
-        };
-        co_return co_await asio::post(std::move(find), registry.strand_, cobalt::use_op);
-    }
-    auto extractionSnapshot(std::int64_t id) -> cobalt::task<ExtractionSnapshot>
-    {
-        auto executor = co_await cobalt::this_coro::executor;
-        auto& registry =
-            asio::use_service<Sessions>(asio::query(executor, asio::execution::context));
-        auto sample = [&registry, id]
-        {
-            ExtractionSnapshot result;
-            if (auto it = registry.entries_.find(id); it != registry.entries_.end())
-            {
-                if (auto session = it->second.lock())
-                {
-                    session->file_.read(result.file_);
-                    result.total_ = session->total_.load();
-                }
-            }
-            return result;
-        };
-        co_return co_await asio::post(std::move(sample), registry.strand_, cobalt::use_op);
-    }
 
     namespace
     {
@@ -203,7 +136,7 @@ namespace netdisk::service::http
     } // namespace
 
     auto downloadAndExtract(const ExtractionRequest& input, core::http::Config& config,
-                            std::shared_ptr<ExtractionSession> session) -> cobalt::task<void>
+                            std::shared_ptr<TransferSession> session) -> cobalt::task<void>
     {
         auto stop = session->stop_.get_token();
         auto strand = co_await cobalt::this_coro::executor;
@@ -223,13 +156,13 @@ namespace netdisk::service::http
             co_return;
         archive::ExtractionProgress progress{
             .stop_ = stop,
-            .update_ = [session, file = std::shared_ptr<ExtractedFile>{},
+            .update_ = [session, file = std::shared_ptr<TransferFile>{},
                         ordinal = std::uint64_t{}](const std::filesystem::path& path,
                                                    std::int64_t size, std::uint64_t written) mutable
             {
                 if (!written)
                 {
-                    file = std::make_shared<ExtractedFile>();
+                    file = std::make_shared<TransferFile>();
                     auto name = path.generic_u8string();
                     file->name_.assign(name.begin(), name.end());
                     file->size_ = size;
@@ -266,56 +199,12 @@ namespace netdisk::service::http
             if ((!tls && url.scheme() != "http") || url.has_userinfo() || url.host().empty())
                 throw std::invalid_argument("Invalid URL");
             url.remove_fragment();
-            auto host = url.host_address();
-            std::string port = url.has_port() ? std::string(url.port()) : (tls ? "443" : "80");
-            auto resolver = std::make_shared<tcp::resolver>(executor);
-            auto socket = std::make_shared<utils::ssl::ClientTLS::Stream>(
-                config.getClientTLS().makeStream(tcp::socket(executor), host));
-            std::stop_callback cancel(stop,
-                                      [=]
-                                      {
-                                          asio::post(executor,
-                                                     [=]
-                                                     {
-                                                         resolver->cancel();
-                                                         boost::system::error_code ignored;
-                                                         socket->next_layer().close(ignored);
-                                                     });
-                                      });
+            TransferConnection peer(executor, config.getClientTLS(),
+                                    boost::urls::parse_authority(url.encoded_authority()).value(),
+                                    stop);
             if (stop.stop_requested())
                 throw std::runtime_error("Stopped");
-            tcp::resolver::results_type endpoints;
-            auto resolve =
-                asio::async_initiate<decltype(cobalt::use_op), void(boost::system::error_code)>(
-                    [&](auto complete)
-                    {
-                        resolver->async_resolve(input.proxy_.empty() ? host : input.proxy_,
-                                                input.proxy_.empty() ? port : input.port_,
-                                                [&, complete = std::move(complete)](
-                                                    boost::system::error_code ec,
-                                                    tcp::resolver::results_type results) mutable
-                                                {
-                                                    endpoints = std::move(results);
-                                                    std::move(complete)(ec);
-                                                });
-                    },
-                    cobalt::use_op);
-            co_await resolve;
-            co_await asio::async_connect(socket->next_layer(), endpoints, cobalt::use_op);
-            if (tls && !input.proxy_.empty())
-            {
-                std::string authority = std::string(url.encoded_host()) + ":" + port;
-                http::request<http::empty_body> tunnel(http::verb::connect, authority, 11);
-                tunnel.set(http::field::host, authority);
-                co_await http::async_write(socket->next_layer(), tunnel, cobalt::use_op);
-                boost::beast::flat_buffer buffer;
-                http::response_parser<http::empty_body> response;
-                response.skip(true);
-                co_await http::async_read_header(socket->next_layer(), buffer, response,
-                                                 cobalt::use_op);
-                if (response.get().result_int() / 100 != 2)
-                    throw std::runtime_error("Proxy rejected CONNECT");
-            }
+            co_await peer.connect(tls, input.proxy_, input.port_);
             std::string target = url.encoded_path().empty() ? "/" : std::string(url.encoded_path());
             if (url.has_query())
                 target += "?" + std::string(url.encoded_query());
@@ -326,12 +215,11 @@ namespace netdisk::service::http
             std::optional<std::string> location;
             if (tls)
             {
-                co_await socket->async_handshake(asio::ssl::stream_base::client, cobalt::use_op);
-                location = co_await fetch(*socket, request, input, config, progress, stop);
+                location = co_await fetch(peer.stream(), request, input, config, progress, stop);
             }
             else
-                location =
-                    co_await fetch(socket->next_layer(), request, input, config, progress, stop);
+                location = co_await fetch(peer.stream().next_layer(), request, input, config,
+                                          progress, stop);
             if (!location)
                 co_return;
             url.resolve(boost::urls::parse_uri_reference(*location).value()).value();

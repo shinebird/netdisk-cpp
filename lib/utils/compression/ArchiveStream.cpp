@@ -23,31 +23,33 @@ namespace netdisk::utils::compression
 
     ArchiveStream::ArchiveStream(std::vector<ArchiveInput> inputs, const ArchiveProfile& profile,
                                  int level, asio::thread_pool& workers,
-                                 const boost::cobalt::executor& executor)
+                                 const boost::cobalt::executor& executor,
+                                 ExtractionProgress progress)
         : input_(executor)
     {
         asio::writable_pipe output(executor);
         asio::connect_pipe(input_, output);
         std::promise<void> completion;
         completion_ = completion.get_future();
-        asio::post(workers,
-                   [sources = std::move(inputs), profile, pipe = std::move(output),
-                    done = std::move(completion), level]() mutable -> void
-                   {
-                       try
-                       {
-                           writeArchive(
-                               sources, profile, level, [&](std::span<const char> bytes) -> void
-                               { asio::write(pipe, asio::buffer(bytes.data(), bytes.size())); });
-                           done.set_value();
-                       }
-                       catch (...)
-                       {
-                           done.set_exception(std::current_exception());
-                       }
-                       boost::system::error_code ignored;
-                       pipe.close(ignored);
-                   });
+        asio::post(
+            workers,
+            [sources = std::move(inputs), profile, pipe = std::move(output),
+             done = std::move(completion), level, progress = std::move(progress)]() mutable -> void
+            {
+                try
+                {
+                    writeArchive(
+                        sources, profile, level, [&](std::span<const char> bytes) -> void
+                        { asio::write(pipe, asio::buffer(bytes.data(), bytes.size())); }, progress);
+                    done.set_value();
+                }
+                catch (...)
+                {
+                    done.set_exception(std::current_exception());
+                }
+                boost::system::error_code ignored;
+                pipe.close(ignored);
+            });
     }
 
     auto ArchiveStream::read(std::span<char> output) -> boost::cobalt::task<std::size_t>

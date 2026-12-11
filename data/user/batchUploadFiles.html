@@ -52,6 +52,8 @@
             <ul>
                 <li>
                     <label for="compressMethod">压缩方法</label>
+                    <button type="button" id="probeUpload" hidden>检测两端支持的压缩格式</button>
+                    <select id="uploadProfile" aria-label="双方支持的压缩格式" hidden></select>
                     <select id="compressMethod" onchange="setCompressMethod()">
                         <option value="zip">ZIP</option>
                         <option value="xz">XZ</option>
@@ -63,7 +65,7 @@
                 </li>
                 <li>
                     <label for="compressLevel">压缩等级</label>
-                    <select id="compressLevel" onchange="setCompressLevel()">
+                    <select id="compressLevel" onchange="if (!uploadProfiles.length) setCompressLevel()">
                         <option value="0">0</option>
                         <option value="1">1</option>
                         <option value="2">2</option>

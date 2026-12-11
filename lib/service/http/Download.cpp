@@ -1,3 +1,4 @@
+#include "ArchiveName.hpp"
 #include "DownloadRange.hpp"
 #include "netdisk-cpp/core/http/Connection.hpp"
 #include "netdisk-cpp/mime_types/MimeTypes.hpp"
@@ -20,6 +21,16 @@
 
 namespace netdisk::service::http
 {
+    auto archiveNameLess(const std::filesystem::path& left, const std::filesystem::path& right)
+        -> bool
+    {
+#ifdef _WIN32
+        return CompareStringOrdinal(left.c_str(), -1, right.c_str(), -1, TRUE) == CSTR_LESS_THAN;
+#else
+        return left < right;
+#endif
+    }
+
     namespace asio = boost::asio;
     namespace cobalt = boost::cobalt;
     namespace http = boost::beast::http;
@@ -48,16 +59,6 @@ namespace netdisk::service::http
                        std::format("attachment; {}",
                                    utils::url::encodeContentDispositionFileName(name, fallback)));
             return fields;
-        }
-
-        auto archiveNameLess(const fs::path& left, const fs::path& right) -> bool
-        {
-#ifdef _WIN32
-            return CompareStringOrdinal(left.c_str(), -1, right.c_str(), -1, TRUE) ==
-                   CSTR_LESS_THAN;
-#else
-            return left < right;
-#endif
         }
 
         auto batchInputs(const std::vector<fs::path>& paths)

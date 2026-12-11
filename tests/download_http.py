@@ -19,6 +19,7 @@ import zipfile
 from urllib.parse import quote, quote_plus, unquote, urlencode
 
 from download_extract_http import verify_archive_source, verify_download_extract
+from batch_send_http import verify_batch_send
 from upload_http import verify_uploads
 from batch_upload_websocket import verify_receipts
 from batch_upload_http import ENDPOINT, headers as batch_upload_headers, verify_batch_uploads
@@ -226,6 +227,7 @@ def run(executable, bsdtar, root, threads=3):
         assert capabilities["batchDownloadArchive"] is True
         profiles = capabilities["download"]
         assert len(profiles) == 23
+        verify_batch_send(executable, root, database, request, connection, auth, password, port, profiles)
         verify_batch_archives(root, request, connection, auth, profiles, bsdtar)
         verify_batch_uploads(root, request, connection, auth)
         assert b"detectDownloadOptions" in request("/user/downloadOptions.js")[2]

@@ -42,8 +42,8 @@ namespace netdisk::controller::websocket
                 auto resume = [&](const json::value& command) -> cobalt::task<void>
                 {
                     if (auto previous = command.try_at("id"); previous && previous->is_int64())
-                        if (auto existing =
-                                co_await svc::extractionSession(previous->as_int64(), false))
+                        if (auto existing = co_await svc::transferSession(
+                                svc::TransferKind::download, previous->as_int64(), false))
                             observed_id = previous->as_int64();
                 };
                 if (sockjs)
@@ -63,7 +63,10 @@ namespace netdisk::controller::websocket
             {
                 timer.expires_after(std::chrono::milliseconds(250));
                 co_await timer.async_wait(cobalt::use_op);
-                auto [file, total] = co_await svc::extractionSnapshot(observed_id);
+                auto snapshot =
+                    co_await svc::transferSnapshot(svc::TransferKind::download, observed_id);
+                auto file = snapshot.file_;
+                auto total = snapshot.total_;
                 if (!file)
                 {
                     if (sockjs && ++idle == 100)

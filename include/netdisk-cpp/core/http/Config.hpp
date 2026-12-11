@@ -67,6 +67,8 @@ namespace netdisk
                 [[nodiscard]] auto getClientTLS() -> utils::ssl::ClientTLS&;
                 using ExtractionSlots = boost::asio::experimental::concurrent_channel<void(
                     boost::system::error_code, bool)>;
+                auto uploadSlots() -> ExtractionSlots& { return upload_slots_; }
+                auto uploadWorkers() -> boost::asio::thread_pool& { return upload_workers_; }
                 auto extractionSlots() -> ExtractionSlots& { return extraction_slots_; }
                 static constexpr unsigned extraction_capacity = 2;
                 auto extractionWorkers() -> boost::asio::thread_pool&
@@ -96,6 +98,8 @@ namespace netdisk
                 boost::asio::thread_pool extraction_workers_{extraction_capacity};
                 ExtractionSlots extraction_slots_{extraction_workers_.get_executor(),
                                                   extraction_capacity};
+                boost::asio::thread_pool upload_workers_{extraction_capacity};
+                ExtractionSlots upload_slots_{upload_workers_.get_executor(), extraction_capacity};
                 boost::asio::thread_pool file_workers_{2};
                 boost::asio::thread_pool login_worker_{1};
         };

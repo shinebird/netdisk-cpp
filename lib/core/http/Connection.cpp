@@ -18,7 +18,6 @@
 #include <boost/beast/http/impl/write.hpp>
 #include <boost/beast/version.hpp>
 
-
 namespace netdisk::core::http
 {
 #define ADD_CORS_HEADERS(request, res, error_code)                                                 \
@@ -37,7 +36,9 @@ namespace netdisk::core::http
 #define COMMON_SHUTDOWN_SSL                                                                        \
     if (!request_->keep_alive())                                                                   \
     {                                                                                              \
-        if (socket_.shutdown(this->error_code_))                                                   \
+        co_await socket_.async_shutdown(                                                           \
+            boost::asio::redirect_error(boost::cobalt::use_op, error_code_));                      \
+        if (error_code_)                                                                           \
         {                                                                                          \
             [&]() NO_INLINE                                                                        \
             {                                                                                      \

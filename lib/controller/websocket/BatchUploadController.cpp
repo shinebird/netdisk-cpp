@@ -1,4 +1,5 @@
 #include "netdisk-cpp/controller/websocket/BatchUploadController.hpp"
+#include "netdisk-cpp/service/http/TransferSession.hpp"
 #include "netdisk-cpp/utils/RandomId.hpp"
 
 #include <limits>
@@ -43,6 +44,7 @@ namespace netdisk::controller::websocket
 
         struct Mailbox final : Receipts::Subscriber
         {
+                Id observed_{};
                 struct Receipt
                 {
                         Id remote_{};
@@ -78,6 +80,9 @@ namespace netdisk::controller::websocket
 
                 auto write(core::http::WebsocketType& socket, bool sockjs) -> cobalt::task<void>
                 {
+                    auto last = std::chrono::steady_clock::now();
+                    auto last_heartbeat = last;
+                    std::uint64_t bytes{};
                     for (;;)
                     {
                         auto [error, receipt] =
@@ -95,6 +100,39 @@ namespace netdisk::controller::websocket
                             };
                             text = frame(message, sockjs);
                         }
+                        else
+                        {
+                            auto now = std::chrono::steady_clock::now();
+                            auto sample = co_await service::http::transferSnapshot(
+                                service::http::TransferKind::upload, observed_);
+                            if (sample.count_ >= 0)
+                            {
+                                json::object message{
+                                    {"fileTotalNum", sample.count_},
+                                    {"speed",
+                                     (sample.total_ - std::min(bytes, sample.total_)) /
+                                         std::chrono::duration<double>(now - last).count()}
+                                };
+                                if (auto file = sample.file_)
+                                {
+                                    message["currentFile"] = file->name_;
+                                    message["size"] = file->size_;
+                                    message["id"] = file->id_;
+                                    message["percent"] =
+                                        file->size_ ? static_cast<double>(file->written_.load()) /
+                                                          file->size_
+                                                    : 1.0;
+                                }
+                                if (sample.received_)
+                                    message["receivedId"] = sample.received_;
+                                bytes = sample.total_;
+                                last = now;
+                                text = frame(message, sockjs);
+                            }
+                            else if (now - last_heartbeat < heartbeat_interval || !sockjs)
+                                continue;
+                            last_heartbeat = now;
+                        }
                         co_await socket.async_write(asio::buffer(text),
                                                     asio::redirect_error(cobalt::use_op, error));
                         if (error)
@@ -109,7 +147,7 @@ namespace netdisk::controller::websocket
                     asio::steady_timer timer(queue_.get_executor());
                     for (;;)
                     {
-                        timer.expires_after(heartbeat_interval);
+                        timer.expires_after(std::chrono::milliseconds(500));
                         const auto [error] =
                             co_await timer.async_wait(asio::as_tuple(cobalt::use_op));
                         if (error)
@@ -145,6 +183,9 @@ namespace netdisk::controller::websocket
                 else if (const auto previous = fieldId(message, "id"); previous > 0)
                 {
                     co_await receipts.resume(mailbox, previous);
+                    if (co_await service::http::transferSession(service::http::TransferKind::upload,
+                                                                previous, false))
+                        mailbox->observed_ = previous;
                 }
             };
             beast::flat_buffer input;
@@ -214,6 +255,8 @@ namespace netdisk::controller::websocket
             });
         const auto session_id =
             mailbox ? co_await receipts->attach(mailbox) : utils::randomId(java_id_mask);
+        if (mailbox)
+            mailbox->observed_ = session_id;
         const json::object welcome{
             {"currentId", session_id},
         };
@@ -224,15 +267,9 @@ namespace netdisk::controller::websocket
         {
             co_return co_await reader;
         }
-        if (sockjs)
         {
-            co_await cobalt::left_race(std::move(reader), mailbox->write(socket, true),
+            co_await cobalt::left_race(std::move(reader), mailbox->write(socket, sockjs),
                                        mailbox->heartbeat(), mailbox->waitClosed());
-        }
-        else
-        {
-            co_await cobalt::left_race(std::move(reader), mailbox->write(socket, false),
-                                       mailbox->waitClosed());
         }
     }
 

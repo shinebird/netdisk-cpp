@@ -273,8 +273,10 @@ namespace netdisk::utils::compression
         }
 
         void addEntry(archive* writer, const fs::path& path, const fs::path& relative,
-                      const ArchiveProfile& profile)
+                      const ArchiveProfile& profile, const ExtractionProgress& progress)
         {
+            if (progress.stop_.stop_requested())
+                throw std::runtime_error("Compression stopped");
             const auto status = fs::symlink_status(path);
             const bool directory = fs::is_directory(status);
             if (!directory && !fs::is_regular_file(status))
@@ -291,6 +293,9 @@ namespace netdisk::utils::compression
             archive_entry_set_filetype(entry.get(), directory ? AE_IFDIR : AE_IFREG);
             archive_entry_set_perm(entry.get(), directory ? 0755 : 0644);
             auto remaining = directory ? 0 : fs::file_size(path);
+            const auto size_before = remaining;
+            if (!directory && progress.update_)
+                progress.update_(relative, size_before, 0);
             // This libarchive ZIP/LZMA writer emits an invalid stream for a zero-byte member.
             if (profile.method_ == "zip" && profile.codec_ == "lzma")
             {
@@ -324,6 +329,10 @@ namespace netdisk::utils::compression
                         throw std::runtime_error("Failed to write archive entry");
                     }
                     remaining -= size;
+                    if (progress.stop_.stop_requested())
+                        throw std::runtime_error("Compression stopped");
+                    if (progress.update_)
+                        progress.update_(relative, size_before, size_before - remaining);
                 }
             }
             check(archive_write_finish_entry(writer), writer);
@@ -602,7 +611,7 @@ namespace netdisk::utils::compression
     }
 
     void writeArchive(std::span<const ArchiveInput> inputs, const ArchiveProfile& profile,
-                      int level, const ArchiveSink& sink)
+                      int level, const ArchiveSink& sink, const ExtractionProgress& progress)
     {
         const ArchiveLocale locale;
         Output output{.sink_ = sink, .failure_ = {}};
@@ -626,8 +635,8 @@ namespace netdisk::utils::compression
                 }
                 if (fs::is_regular_file(source))
                 {
-                    addEntry(writer.get(), source, name.empty() ? source.filename() : name,
-                             profile);
+                    addEntry(writer.get(), source, name.empty() ? source.filename() : name, profile,
+                             progress);
                     continue;
                 }
                 if (!fs::is_directory(source))
@@ -636,7 +645,7 @@ namespace netdisk::utils::compression
                 }
                 if (!name.empty())
                 {
-                    addEntry(writer.get(), source, name, profile);
+                    addEntry(writer.get(), source, name, profile, progress);
                 }
                 for (fs::recursive_directory_iterator it(source), end; it != end; ++it)
                 {
@@ -646,7 +655,7 @@ namespace netdisk::utils::compression
                         continue;
                     }
                     addEntry(writer.get(), it->path(), name / it->path().lexically_relative(source),
-                             profile);
+                             profile, progress);
                 }
             }
             check(archive_write_close(writer.get()), writer.get());

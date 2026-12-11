@@ -17,7 +17,10 @@ namespace netdisk::core::http
           client_tls_(std::make_unique<utils::ssl::ClientTLS>(tls_verify_peer))
     {
         for (unsigned i = 0; i < extraction_capacity; ++i)
+        {
             extraction_slots_.try_send(boost::system::error_code{}, true);
+            upload_slots_.try_send(boost::system::error_code{}, true);
+        }
     }
 
     Config::~Config() = default;

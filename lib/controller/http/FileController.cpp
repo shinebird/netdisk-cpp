@@ -403,6 +403,7 @@ namespace netdisk::controller::http
                     {             "version",                   1},
                     {            "download", std::move(profiles)},
                     {"batchDownloadArchive",                true},
+                    {  "batchUploadArchive",                true},
                 });
             }();
             co_await connection.staticBodyReply(boost::beast::http::status::ok, body, body.size(),

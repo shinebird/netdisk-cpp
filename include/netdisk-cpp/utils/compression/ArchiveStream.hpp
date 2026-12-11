@@ -20,7 +20,8 @@ namespace netdisk::utils::compression
                           const boost::cobalt::executor& executor);
             ArchiveStream(std::vector<ArchiveInput> inputs, const ArchiveProfile& profile,
                           int level, boost::asio::thread_pool& workers,
-                          const boost::cobalt::executor& executor);
+                          const boost::cobalt::executor& executor,
+                          ExtractionProgress progress = {});
             auto read(std::span<char> output) -> boost::cobalt::task<std::size_t>;
 
         private:
