@@ -1,16 +1,23 @@
 #include "../lib/service/http/DownloadRange.hpp"
+#include "netdisk-cpp/core/http/detail/ChunkBuffer.hpp"
 #include "netdisk-cpp/core/http/detail/WriteStream.hpp"
 #include "netdisk-cpp/utils/compression/ArchiveStream.hpp"
 #include "netdisk-cpp/utils/compression/CompressConfig.hpp"
 #include "netdisk-cpp/utils/url/HTTPParamEncodings.hpp"
 
+#include <algorithm>
+#include <cstddef>
 #include <fstream>
 #include <future>
 #include <iostream>
+#include <span>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 
 #include <boost/asio/random_access_file.hpp>
 #include <boost/beast/_experimental/test/stream.hpp>
+#include <boost/beast/core/buffers_to_string.hpp>
 #include <boost/cobalt/io/random_access_file.hpp>
 #include <boost/cobalt/run.hpp>
 
@@ -23,12 +30,41 @@ namespace
     namespace asio = boost::asio;
     namespace fs = std::filesystem;
 
+    constexpr unsigned http_1_1 = 11;
+    constexpr std::size_t partial_write_size = 13;
+
     void require(bool value, const char* description)
     {
         if (!value)
         {
             throw std::runtime_error(description);
         }
+    }
+
+    void verifyChunkBuffer()
+    {
+        constexpr std::string_view data = "0123456789abcdef";
+        core::detail::ChunkBuffer block(data.size());
+        const auto payload = block.payload();
+        require(payload.size() == data.size(), "Incorrect payload capacity");
+        data.copy(payload.data(), data.size());
+        using boost::beast::buffers_to_string;
+        const auto full = block.frame(data.size());
+        constexpr std::string_view header = "10\r\n";
+        require(buffers_to_string(full) == "10\r\n0123456789abcdef\r\n" &&
+                    (full + header.size()).data() == payload.data(),
+                "Chunk payload was copied or framed incorrectly");
+        require(buffers_to_string(block.frame(1)) == "1\r\n0\r\n",
+                "Short chunk retained previous data");
+        require(buffers_to_string(block.frame(0)) == "0\r\n\r\n", "Missing final chunk");
+
+        constexpr auto size = core::detail::download_block_size;
+        const core::detail::WriteRemaining remaining{size};
+        require(remaining({}, 0) == size &&
+                    remaining({}, partial_write_size) == size - partial_write_size &&
+                    remaining({}, size) == 0 &&
+                    remaining(asio::error::operation_aborted, partial_write_size) == 0,
+                "Incorrect completion condition for a partial write");
     }
 
     auto pieces(std::string_view data) -> cobalt::generator<std::string_view>
@@ -60,7 +96,7 @@ namespace
         const auto executor = co_await cobalt::this_coro::executor;
         boost::beast::test::stream sender(executor), receiver(executor);
         sender.connect(receiver);
-        sender.write_size(13);
+        sender.write_size(partial_write_size);
         http::response<http::empty_body> res{http::status::ok, version};
         res.keep_alive(true);
         bool started = false;
@@ -80,7 +116,9 @@ namespace
             parser.put_eof(error);
         }
         require(!error && consumed == raw.size() && parser.is_done(), "Invalid HTTP framing");
-        require(parser.chunked() == (!length && version >= 11), "Incorrect chunking");
+        require(parser.chunked() == (!length && version >= http_1_1), "Incorrect chunking");
+        require(parser.keep_alive() == (length.has_value() || version >= http_1_1),
+                "Incorrect response connection lifetime");
         const auto parsed_length = parser.content_length();
         require(bool(parsed_length) == length.has_value() && (!length || *parsed_length == *length),
                 "Incorrect length");
@@ -96,6 +134,24 @@ namespace
 
     auto verifyStreams(const fs::path& path, const std::string& data) -> cobalt::task<void>
     {
+        constexpr auto block_size = core::detail::download_block_size;
+        constexpr auto tail = 37U;
+        const std::string ranged(block_size + tail, 'r');
+        AwaitableFile multi_block{.data_ = ranged};
+        std::size_t position = 0;
+        auto read_range = [&](std::span<char> output) -> cobalt::task<std::size_t>
+        {
+            require(position < ranged.size() &&
+                        output.size() == std::min(block_size, ranged.size() - position),
+                    "Read exceeded the block or remaining range");
+            const auto offset = position;
+            position += output.size();
+            return multi_block.read_some_at(offset, asio::buffer(output.data(), output.size()));
+        };
+        co_await checkReply(read_range, ranged, ranged.size(), http_1_1);
+        co_await checkReply(read_range, "", 0, http_1_1);
+        co_await checkReply(core::fromFile(multi_block, 0), ranged, {}, http_1_1);
+
         const auto executor = co_await cobalt::this_coro::executor;
         const auto utf8 = path.u8string();
         const char* name = reinterpret_cast<const char*>(utf8.c_str());
@@ -164,6 +220,17 @@ namespace
             rejected = std::string_view(e.what()) == "Incomplete download source";
         }
         require(rejected, "Premature EOF accepted");
+        rejected = false;
+        try
+        {
+            co_await checkReply([](std::span<char> output) -> cobalt::task<std::size_t>
+                                { co_return output.size() + 1; }, "", 1, http_1_1);
+        }
+        catch (const std::runtime_error& e)
+        {
+            rejected = std::string_view(e.what()) == "Incomplete download source";
+        }
+        require(rejected, "Oversized source result accepted");
     }
 } // namespace
 
@@ -171,6 +238,7 @@ auto main() -> int
 {
     try
     {
+        verifyChunkBuffer();
         using netdisk::service::http::detail::selectRange;
         require(selectRange("bytes=0-0", 20)->count_ == 1, "Single-byte range");
         require(selectRange("bytes=-3", 20)->offset_ == 17, "Suffix range");

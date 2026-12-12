@@ -49,7 +49,7 @@ def verify_batch_uploads(root, request, connect, auth):
     # consumed before the next request on this same TLS connection.
     conn = connect()
     try:
-        conn.request("POST", ENDPOINT, iter([archive[:3], archive[3:], bytes(200000)]),
+        conn.request("POST", ENDPOINT, iter([archive[:3], archive[3:], bytes(2 * 1024 * 1024)]),
                      {**auth, **fields, "remoteId": "42"}, encode_chunked=True)
         response = conn.getresponse()
         assert response.status == 200 and response.read() == b""

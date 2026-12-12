@@ -20,6 +20,13 @@ namespace netdisk::utils::compression
             int default_level_;
     };
 
+    enum class TarBlockSize : int
+    {
+        regular = 64 * 1024,
+        medium = 256 * 1024,
+        large = 1024 * 1024,
+    };
+
     using ArchiveSink = std::function<void(std::span<const char>)>;
     // A blocking pull callback on the archive worker. Zero signals a clean EOF.
     using ArchiveSource = std::function<std::size_t(std::span<char>)>;
@@ -45,7 +52,8 @@ namespace netdisk::utils::compression
     void writeArchive(const std::filesystem::path& input, const ArchiveProfile& profile, int level,
                       const ArchiveSink& sink);
     void writeArchive(std::span<const ArchiveInput> inputs, const ArchiveProfile& profile,
-                      int level, const ArchiveSink& sink, const ExtractionProgress& progress = {});
+                      int level, const ArchiveSink& sink, const ExtractionProgress& progress = {},
+                      TarBlockSize tar_block_size = TarBlockSize::regular);
 
     class InvalidArchive : public std::runtime_error
     {

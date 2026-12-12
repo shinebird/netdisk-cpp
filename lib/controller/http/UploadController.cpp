@@ -207,6 +207,7 @@ namespace netdisk::controller::http
                         file_started = co_await receipts->fileStarted(owner, session_id);
                 }
             }
+            buffer.reserve(64U * 1024U);
             extra_data = co_await service::http::receiveBatchArchive(
                 core::http::fromHttpBody(stream, buffer, body), std::move(destination),
                 std::move(method), config.getCompressConfig()->workers(), std::move(file_started));

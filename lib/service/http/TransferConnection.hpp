@@ -2,6 +2,7 @@
 #include "netdisk-cpp/service/http/TransferProxy.hpp"
 #include "netdisk-cpp/utils/ssl/ClientTLS.hpp"
 
+#include <cstddef>
 #include <functional>
 #include <memory>
 #include <stop_token>
@@ -18,7 +19,7 @@ namespace netdisk::service::http
 
         public:
             TransferConnection(const boost::cobalt::executor&, TLS&, boost::urls::authority_view,
-                               std::stop_token);
+                               std::stop_token, std::size_t tls_output_size = 0);
             auto connect(bool tls, const TransferProxy& proxy) -> boost::cobalt::task<void>;
             auto stream() -> TLS::Stream& { return *socket_; }
 

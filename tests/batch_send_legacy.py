@@ -13,7 +13,6 @@ import zipfile
 
 def verify_legacy(root, request, encoded):
     file = root / "legacy source+.txt"
-    file.write_bytes(b"batch sender")
     seen = []
 
     class Receiver(BaseHTTPRequestHandler):
@@ -74,6 +73,8 @@ def verify_legacy(root, request, encoded):
                 assert status == 200
                 return json.loads(body)
             for method in ("zip","tar","xz","gzip","bzip2","zstd"):
+                # Exercise multiple full tar blocks and a short final block.
+                file.write_bytes(os.urandom(2 * 1024 * 1024 + 317) if method == "tar" else b"batch sender")
                 data.update(method=method,level="0" if method=="tar" else "6")
                 assert send() == {"status":"succeed"}, method
             failure = send()

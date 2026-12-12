@@ -129,6 +129,7 @@ namespace netdisk::service::http
             }
             if (code < 200 || code >= 300)
                 throw std::runtime_error("Upstream HTTP error");
+            buffer.reserve(64U * 1024U);
             co_await consume(core::http::fromHttpBody(stream, buffer, parser), input, config,
                              progress, stop);
             co_return std::nullopt;

@@ -223,7 +223,8 @@ namespace netdisk::utils::compression
                 }
         };
 
-        void configure(archive* writer, const ArchiveProfile& profile, int level)
+        void configure(archive* writer, const ArchiveProfile& profile, int level,
+                       TarBlockSize tar_block_size)
         {
             if (level < profile.min_level_ || level > profile.max_level_)
             {
@@ -268,6 +269,11 @@ namespace netdisk::utils::compression
                               writer);
                     }
                 }
+            }
+            if (profile.method_ == "tar")
+            {
+                check(archive_write_set_bytes_per_block(writer, std::to_underlying(tar_block_size)),
+                      writer);
             }
             check(archive_write_set_bytes_in_last_block(writer, 1), writer);
         }
@@ -611,7 +617,8 @@ namespace netdisk::utils::compression
     }
 
     void writeArchive(std::span<const ArchiveInput> inputs, const ArchiveProfile& profile,
-                      int level, const ArchiveSink& sink, const ExtractionProgress& progress)
+                      int level, const ArchiveSink& sink, const ExtractionProgress& progress,
+                      TarBlockSize tar_block_size)
     {
         const ArchiveLocale locale;
         Output output{.sink_ = sink, .failure_ = {}};
@@ -621,7 +628,7 @@ namespace netdisk::utils::compression
         {
             throw std::bad_alloc();
         }
-        configure(writer.get(), profile, level);
+        configure(writer.get(), profile, level, tar_block_size);
         try
         {
             check(archive_write_open(writer.get(), &output, nullptr, Output::write, nullptr),

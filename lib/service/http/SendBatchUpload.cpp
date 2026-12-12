@@ -2,18 +2,25 @@
 #include "ArchiveName.hpp"
 #include "TransferConnection.hpp"
 #include "netdisk-cpp/core/http/Worker.hpp"
+#include "netdisk-cpp/core/http/detail/ChunkBuffer.hpp"
 #include "netdisk-cpp/utils/compression/ArchiveStream.hpp"
 #include "netdisk-cpp/utils/ssl/ClientTLS.hpp"
 
-#include <boost/asio/as_tuple.hpp>
+#include <cstddef>
+#include <map>
+#include <memory>
+#include <string_view>
+#include <utility>
+#include <vector>
+
 #include <boost/asio/bind_cancellation_slot.hpp>
 #include <boost/asio/connect.hpp>
+#include <boost/asio/write.hpp>
 #include <boost/beast/websocket/ssl.hpp>
 #include <boost/cobalt.hpp>
 #include <boost/json.hpp>
 #include <boost/scope/scope_exit.hpp>
 #include <boost/url.hpp>
-#include <map>
 
 namespace netdisk::service::http
 {
@@ -22,12 +29,14 @@ namespace netdisk::service::http
         namespace asio = boost::asio;
         namespace beast = boost::beast;
         namespace http = beast::http;
+        namespace http_detail = core::http::detail;
         namespace cobalt = boost::cobalt;
         namespace json = boost::json;
         namespace fs = std::filesystem;
         namespace archive = utils::compression;
         using tcp = asio::ip::tcp;
         using TLS = utils::ssl::ClientTLS;
+
         void identify(http::fields& fields, const BatchUploadRequest& input)
         {
             fields.set(http::field::host, input.host_);
@@ -311,11 +320,16 @@ namespace netdisk::service::http
         }
         if (stop.stop_requested())
             co_return;
+        const bool tar = method == "tar";
+        const auto block = tar ? archive::TarBlockSize::large : archive::TarBlockSize::regular;
+        const auto capacity = static_cast<std::size_t>(block);
+        // Allow for the HTTP framing and TLS record overhead on the data connection only.
+        const auto tls_output_size = tar ? capacity + http_detail::tls_output_overhead : 0;
         TransferConnection peer(executor, tls, boost::urls::parse_authority(input.host_).value(),
-                                stop);
+                                stop, tls_output_size);
         co_await peer.connect(true, input.proxy_);
-        http::request<http::buffer_body> request(http::verb::post, "/service/file/batchUploadFiles",
-                                                 11);
+        http::request<http::empty_body> request(http::verb::post, "/service/file/batchUploadFiles",
+                                                11);
         identify(request, input);
         request.set("method", method);
         request.set("targetPath", input.destination_);
@@ -323,7 +337,7 @@ namespace netdisk::service::http
             request.set("remoteId", std::to_string(remote));
         request.set(http::field::content_type, "application/octet-stream");
         request.chunked(true);
-        http::request_serializer<http::buffer_body> serializer(request);
+        http::request_serializer<http::empty_body> serializer(request);
         co_await http::async_write_header(peer.stream(), serializer, cobalt::use_op);
         auto transfer = [&]() -> cobalt::task<void>
         {
@@ -346,18 +360,20 @@ namespace netdisk::service::http
                         file->written_ = written;
                 }};
             archive::ArchiveStream source(std::move(files), *input.profile_, input.level_,
-                                          config.uploadWorkers(), executor, std::move(progress));
-            std::array<char, 65536> buffer;
-            while (!serializer.is_done())
+                                          config.uploadWorkers(), executor, std::move(progress),
+                                          block);
+            http_detail::ChunkBuffer buffer(capacity);
+            for (;;)
             {
-                auto size = co_await source.read(buffer);
-                request.body().data = buffer.data();
-                request.body().size = size;
-                request.body().more = size != 0;
-                auto [ec, bytes] = co_await http::async_write(peer.stream(), serializer,
-                                                              asio::as_tuple(cobalt::use_op));
-                if (ec && ec != http::error::need_buffer)
-                    throw boost::system::system_error(ec);
+                const auto size = co_await source.read(buffer.payload());
+                const auto frame = buffer.frame(size);
+                co_await asio::async_write(peer.stream(), frame,
+                                           http_detail::WriteRemaining{frame.size()},
+                                           cobalt::use_op);
+                if (size == 0)
+                {
+                    break;
+                }
                 session->total_ += size;
             }
         };

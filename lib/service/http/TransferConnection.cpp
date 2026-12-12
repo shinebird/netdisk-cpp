@@ -109,10 +109,10 @@ namespace netdisk::service::http
     } // namespace
     TransferConnection::TransferConnection(const cobalt::executor& executor, TLS& tls,
                                            boost::urls::authority_view authority,
-                                           std::stop_token stop)
+                                           std::stop_token stop, std::size_t tls_output_size)
         : authority_(authority), resolver_(std::make_shared<tcp::resolver>(executor)),
           socket_(std::make_shared<TLS::Stream>(
-              tls.makeStream(tcp::socket(executor), authority_.host_address()))),
+              tls.makeStream(tcp::socket(executor), authority_.host_address(), tls_output_size))),
           stop_(stop), cancel_(stop,
                                [executor, resolver = resolver_, socket = socket_]
                                {

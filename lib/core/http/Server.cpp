@@ -1,6 +1,7 @@
 #include "netdisk-cpp/core/http/Server.hpp"
 #include "netdisk-cpp/core/http/Connection.hpp"
 #include "netdisk-cpp/core/http/Request.hpp"
+#include "netdisk-cpp/core/http/detail/ChunkBuffer.hpp"
 #include "netdisk-cpp/utils/Config.h"
 #include "netdisk-cpp/utils/log/Logger.hpp"
 #include "netdisk-cpp/utils/log/formatter/boost/stacktrace/stacktrace.hpp"
@@ -250,15 +251,18 @@ namespace netdisk::core::http
             {
                 throw boost::system::system_error(error_code);
             }
-            boost::cobalt::spawn(session_executor,
-                                 doSession(SSLSocketType(std::move(socket), ssl_context_)),
-                                 [this](const std::exception_ptr& failure) -> void
-                                 {
-                                     if (failure)
-                                     {
-                                         logFailure(logger_, "HTTP session", failure);
-                                     }
-                                 });
+            // Allocated before routing, including on idle keep-alive and WebSocket connections.
+            constexpr auto output_size = detail::download_block_size + detail::tls_output_overhead;
+            boost::cobalt::spawn(
+                session_executor,
+                doSession(SSLSocketType(std::move(socket), ssl_context_, 0, output_size)),
+                [this](const std::exception_ptr& failure) -> void
+                {
+                    if (failure)
+                    {
+                        logFailure(logger_, "HTTP session", failure);
+                    }
+                });
         }
     }
 

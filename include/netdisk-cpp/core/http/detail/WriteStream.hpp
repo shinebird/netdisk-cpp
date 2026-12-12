@@ -1,7 +1,11 @@
 #pragma once
 
 #include "netdisk-cpp/core/http/StreamSource.hpp"
+#include "netdisk-cpp/core/http/detail/ChunkBuffer.hpp"
 
+#include <algorithm>
+#include <cstdint>
+#include <optional>
 #include <stdexcept>
 
 #include <boost/asio/write.hpp>
@@ -26,15 +30,18 @@ namespace netdisk::core::http::detail
             res.chunked(true);
         }
         http::response_serializer<http::empty_body> serializer(res);
-        std::vector<char> block(64 * 1024);
+        const auto capacity =
+            length ? std::min<std::uint64_t>(*length, download_block_size) : download_block_size;
+        ChunkBuffer block(capacity);
+        const auto payload = block.payload();
         auto remaining = length.value_or(0);
         response_started = true;
         co_await http::async_write_header(stream, serializer, boost::cobalt::use_op);
         while (!length || remaining)
         {
             const auto limit =
-                length ? std::min<std::uint64_t>(remaining, block.size()) : block.size();
-            const auto size = co_await source(std::span(block).first(limit));
+                length ? std::min<std::uint64_t>(remaining, payload.size()) : payload.size();
+            const auto size = co_await source(payload.first(limit));
             if (size > limit || (length && !size))
             {
                 throw std::runtime_error("Incomplete download source");
@@ -43,16 +50,10 @@ namespace netdisk::core::http::detail
             {
                 break;
             }
-            auto bytes = boost::asio::buffer(block.data(), size);
-            if (chunked)
-            {
-                co_await boost::asio::async_write(stream, http::make_chunk(bytes),
-                                                  boost::cobalt::use_op);
-            }
-            else
-            {
-                co_await boost::asio::async_write(stream, bytes, boost::cobalt::use_op);
-            }
+            const auto frame =
+                chunked ? block.frame(size) : boost::asio::const_buffer(payload.data(), size);
+            co_await boost::asio::async_write(stream, frame, WriteRemaining{frame.size()},
+                                              boost::cobalt::use_op);
             if (length)
             {
                 remaining -= size;
@@ -60,8 +61,7 @@ namespace netdisk::core::http::detail
         }
         if (chunked)
         {
-            co_await boost::asio::async_write(stream, http::make_chunk_last(),
-                                              boost::cobalt::use_op);
+            co_await boost::asio::async_write(stream, block.frame(0), boost::cobalt::use_op);
         }
     }
 } // namespace netdisk::core::http::detail

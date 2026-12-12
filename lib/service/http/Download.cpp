@@ -1,6 +1,7 @@
 #include "ArchiveName.hpp"
 #include "DownloadRange.hpp"
 #include "netdisk-cpp/core/http/Connection.hpp"
+#include "netdisk-cpp/core/http/detail/ChunkBuffer.hpp"
 #include "netdisk-cpp/mime_types/MimeTypes.hpp"
 #include "netdisk-cpp/service/http/FileService.hpp"
 #include "netdisk-cpp/utils/Config.h"
@@ -119,9 +120,16 @@ namespace netdisk::service::http
         {
             name += options.profile_->extension_;
             auto fields = attachment(name);
+            // A larger pipe read alone cannot coalesce smaller writes from the tar producer.
+            static_assert(static_cast<std::size_t>(compression::TarBlockSize::medium) ==
+                          core::http::detail::download_block_size);
+            const auto tar_block_size = options.profile_->method_ == "tar"
+                                            ? compression::TarBlockSize::medium
+                                            : compression::TarBlockSize::regular;
             compression::ArchiveStream archive(std::move(inputs), *options.profile_, options.level_,
                                                config.getCompressConfig()->workers(),
-                                               co_await cobalt::this_coro::executor);
+                                               co_await cobalt::this_coro::executor, {},
+                                               tar_block_size);
             const auto type =
                 contentType(std::string("download") + std::string(options.profile_->extension_));
             co_await connection.streamReply(
