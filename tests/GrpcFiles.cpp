@@ -1,4 +1,5 @@
 #include "GrpcFiles.hpp"
+#include "GrpcDownload.hpp"
 
 #include <chrono>
 #include <deque>
@@ -120,9 +121,16 @@ namespace file_tests
         void waitFor(work::WorkManager& workers, unsigned count)
         {
             const auto end = std::chrono::steady_clock::now() + 3s;
-            while (workers.statistics().outstanding() != count)
+            // Removing a cancelled waiter precedes resuming its RPC and releasing the transfer.
+            for (;;)
             {
-                require(std::chrono::steady_clock::now() < end, "Unexpected worker occupancy");
+                const auto stats = workers.statistics();
+                if (stats.outstanding() == count && !stats.transfers_)
+                    return;
+                if (std::chrono::steady_clock::now() >= end)
+                    throw std::runtime_error("Unexpected worker occupancy " +
+                                             std::to_string(stats.outstanding()) + ", transfers " +
+                                             std::to_string(stats.transfers_));
                 std::this_thread::sleep_for(2ms);
             }
         }
@@ -153,11 +161,18 @@ namespace file_tests
             waitFor(workers, 1);
             require(workers.statistics().general_.cancelled_ > before,
                     "Deadline did not remove waiter");
+            const auto previous = workers.statistics().general_;
+            download_tests::reject(stub, "Bearer test", DEADLINE_EXCEEDED);
+            waitFor(workers, 1);
+            const auto current = workers.statistics().general_;
+            require(current.submitted_ == previous.submitted_ + 1, "Download was not queued");
+            require(current.cancelled_ == previous.cancelled_ + 1, "Download waiter not cancelled");
             std::deque<Stream> blocked;
             for (int i = 0; i < 9; ++i)
                 blocked.emplace_back(stub, "Bearer test", path);
             waitFor(workers, 10);
             reject(stub, "Bearer test", RESOURCE_EXHAUSTED, path);
+            download_tests::reject(stub, "Bearer test", RESOURCE_EXHAUSTED);
             for (auto& stream : blocked)
                 stream.cancel();
             waitFor(workers, 1);

@@ -11,6 +11,12 @@
 
 namespace netdisk::service::grpc
 {
+    namespace detail
+    {
+        auto absolutePath(std::string_view text) -> std::filesystem::path;
+        auto checkedStatus(const std::filesystem::path& path) -> std::filesystem::file_status;
+    } // namespace detail
+
     auto getFileInfo(std::string_view path) -> transfer::v1::GetFileInfoResponse;
 
     // Construct and advance on a file worker. A single RPC owns the cursor.

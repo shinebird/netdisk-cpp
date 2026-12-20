@@ -12,11 +12,11 @@
 
 namespace netdisk::service::grpc
 {
-    namespace
-    {
-        namespace fs = std::filesystem;
-        namespace v1 = transfer::v1;
+    namespace fs = std::filesystem;
+    namespace v1 = transfer::v1;
 
+    namespace detail
+    {
         auto absolutePath(std::string_view text) -> fs::path
         {
             if (text.empty() || text.contains('\0'))
@@ -40,6 +40,10 @@ namespace netdisk::service::grpc
             return status;
         }
 
+    } // namespace detail
+
+    namespace
+    {
         auto utf8(const fs::path& path) -> std::string
         {
             const auto text = path.generic_u8string();
@@ -69,8 +73,8 @@ namespace netdisk::service::grpc
 
     auto getFileInfo(std::string_view path) -> transfer::v1::GetFileInfoResponse
     {
-        const auto file = absolutePath(path);
-        const auto status = checkedStatus(file);
+        const auto file = detail::absolutePath(path);
+        const auto status = detail::checkedStatus(file);
         transfer::v1::GetFileInfoResponse response;
         *response.mutable_file() = describe(data::ShareableFile(file));
         response.set_is_regular_file(fs::is_regular_file(status) &&
@@ -85,8 +89,8 @@ namespace netdisk::service::grpc
             paths_ = utils::filesystem::listRoots();
             return;
         }
-        auto file = absolutePath(path);
-        const auto status = checkedStatus(file);
+        auto file = detail::absolutePath(path);
+        const auto status = detail::checkedStatus(file);
         if (fs::is_directory(status))
             directory_ = fs::directory_iterator(file);
         else if (fs::is_regular_file(status))

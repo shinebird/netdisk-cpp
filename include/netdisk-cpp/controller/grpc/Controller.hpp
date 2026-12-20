@@ -33,11 +33,16 @@ namespace netdisk::controller::grpc
                              transfer::v1::GetFileInfoResponse* response)
                 -> ::grpc::ServerUnaryReactor* override;
 
+            auto DownloadFile(::grpc::CallbackServerContext* context,
+                              const transfer::v1::DownloadFileRequest* request)
+                -> ::grpc::ServerWriteReactor<transfer::v1::DownloadFileResponse>* override;
+
         private:
             boost::asio::any_io_executor executor_;
             security::Authentication& authentication_;
             core::work::WorkManager& workers_;
             std::counting_semaphore<32> listings_{32};
+            std::counting_semaphore<32> downloads_{32};
             std::atomic_bool ready_{};
     };
 

@@ -1,10 +1,12 @@
 #include "netdisk-cpp/controller/grpc/Controller.hpp"
 #include "netdisk-cpp/core/work/Worker.hpp"
 #include "netdisk-cpp/service/grpc/Capabilities.hpp"
+#include "netdisk-cpp/service/grpc/Download.hpp"
 #include "netdisk-cpp/service/grpc/FileService.hpp"
 
 #include <cstdint>
 #include <iterator>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <stop_token>
@@ -52,12 +54,13 @@ namespace netdisk::controller::grpc
         {
             query_capabilities,
             query_files,
+            download_file,
         };
         auto allowed(const security::Principal& principal, Permission permission) -> bool
         {
             if (principal.id_ == data::User::invalid_id_ ||
                 (permission != Permission::query_capabilities &&
-                 permission != Permission::query_files))
+                 permission != Permission::query_files && permission != Permission::download_file))
             {
                 return false;
             }
@@ -136,6 +139,7 @@ namespace netdisk::controller::grpc
                 work::WorkManager& workers_;
                 bool ready_;
                 std::string token_;
+                Permission permission_ = Permission::query_files;
 
                 void check(std::stop_token stop) const
                 {
@@ -149,7 +153,7 @@ namespace netdisk::controller::grpc
         using Writer = agrpc::ServerWriteReactor<v1::ListFilesResponse>;
 
         auto listFiles(Writer& reactor, Request& call, std::stop_token stop, std::string_view path,
-                       std::counting_semaphore<32>& listings) -> cobalt::task<void>
+                       std::counting_semaphore<32>& listings) -> cobalt::task<::grpc::Status>
         {
             if (!listings.try_acquire())
                 throw work::WorkException(work::WorkError::busy);
@@ -177,10 +181,11 @@ namespace netdisk::controller::grpc
                     throw work::WorkException(work::WorkError::cancelled);
             }
             while (!cursor->done());
+            co_return ::grpc::Status::OK;
         }
 
         auto getFileInfo(Request& call, std::stop_token stop, std::string_view path,
-                         v1::GetFileInfoResponse& response) -> cobalt::task<void>
+                         v1::GetFileInfoResponse& response) -> cobalt::task<::grpc::Status>
         {
             auto query = [&]
             {
@@ -189,6 +194,67 @@ namespace netdisk::controller::grpc
             };
             response =
                 co_await work::run(call.workers_, work::WorkKind::file, std::move(query), stop);
+            co_return ::grpc::Status::OK;
+        }
+
+        using DownloadWriter = agrpc::ServerWriteReactor<v1::DownloadFileResponse>;
+
+        auto downloadFile(DownloadWriter& reactor, Request& call, std::stop_token stop,
+                          const v1::DownloadFileRequest& request,
+                          std::counting_semaphore<32>& downloads) -> cobalt::task<::grpc::Status>
+        {
+            if (!downloads.try_acquire())
+                throw work::WorkException(work::WorkError::busy);
+            boost::scope::scope_exit release([&] { downloads.release(); });
+            const auto active = call.workers_.trackTransfer();
+            const auto executor = co_await cobalt::this_coro::executor;
+            auto file = std::make_shared<service::grpc::Download>(executor);
+            v1::DownloadFileResponse message;
+            auto open = [&]
+            {
+                call.check(stop);
+                return file->open(request, *message.mutable_header());
+            };
+            auto status = co_await work::run(call.workers_, work::WorkKind::file, open, stop);
+            if (!status.ok())
+                co_return status;
+
+            {
+                // Cancellation may originate on the shutdown thread. Only the strand can
+                // interrupt a read, and a posted cancellation must not keep a file open.
+                std::stop_callback cancel(stop,
+                                          [executor, weak = std::weak_ptr(file)]
+                                          {
+                                              asio::post(executor,
+                                                         [weak]
+                                                         {
+                                                             if (auto current = weak.lock())
+                                                                 current->cancel();
+                                                         });
+                                          });
+                for (;;)
+                {
+                    call.check(stop);
+                    reactor.initiate_write(message);
+                    if (!(co_await reactor.wait_for_write(cobalt::use_op)))
+                        throw work::WorkException(work::WorkError::cancelled);
+                    if (file->done())
+                        break;
+
+                    // Replace the header or reuse the last payload only after OnWriteDone.
+                    call.check(stop);
+                    status = co_await file->read(*message.mutable_chunk());
+                    if (!status.ok())
+                        co_return status;
+                }
+            }
+            call.check(stop);
+            auto verify = [&]
+            {
+                call.check(stop);
+                return file->verify();
+            };
+            co_return co_await work::run(call.workers_, work::WorkKind::file, verify, stop);
         }
 
         // asio-grpc signals the finish event from OnCancel as well as OnDone. Register
@@ -213,13 +279,13 @@ namespace netdisk::controller::grpc
             ::grpc::Status status;
             try
             {
-                status = authorize(call.authentication_, call.token_, call.ready_,
-                                   Permission::query_files);
+                status =
+                    authorize(call.authentication_, call.token_, call.ready_, call.permission_);
                 if (status.ok())
                 {
                     call.check(stop.get_token());
                     activity = call.workers_.admit(executor);
-                    co_await query(*reactor, call, stop.get_token());
+                    status = co_await query(*reactor, call, stop.get_token());
                     call.check(stop.get_token());
                 }
             }
@@ -320,6 +386,19 @@ namespace netdisk::controller::grpc
             executor_, {*context, authentication_, workers_, ready_.load(), bearer(*context)},
             [request, response](agrpc::ServerUnaryReactor&, Request& call, std::stop_token stop)
             { return getFileInfo(call, stop, request->path(), *response); });
+    }
+
+    auto TransferController::DownloadFile(::grpc::CallbackServerContext* context,
+                                          const transfer::v1::DownloadFileRequest* request)
+        -> ::grpc::ServerWriteReactor<transfer::v1::DownloadFileResponse>*
+    {
+        return startQuery<DownloadWriter>(
+            executor_,
+            {*context, authentication_, workers_, ready_.load(), bearer(*context),
+             Permission::download_file},
+            [request, slots = &downloads_](DownloadWriter& reactor, Request& call,
+                                           std::stop_token stop)
+            { return downloadFile(reactor, call, stop, *request, *slots); });
     }
 
     void registerAll(::grpc::ServerBuilder& builder, TransferController& controller)

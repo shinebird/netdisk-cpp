@@ -7,6 +7,8 @@ service Transfer {
   // A listing is complete only if the stream ends with OK.
   rpc ListFiles(ListFilesRequest) returns (stream ListFilesResponse);
   rpc GetFileInfo(GetFileInfoRequest) returns (GetFileInfoResponse);
+  // One header, then contiguous chunks. Only a final OK confirms completion.
+  rpc DownloadFile(DownloadFileRequest) returns (stream DownloadFileResponse);
 }
 
 message GetCapabilitiesRequest {}
@@ -16,6 +18,7 @@ message GetCapabilitiesResponse {
   repeated ArchiveProfile download = 2;
   bool list_files = 3;
   bool get_file_info = 4;
+  bool download_file = 5;
 }
 
 message ArchiveProfile {
@@ -53,4 +56,43 @@ message GetFileInfoRequest {
 message GetFileInfoResponse {
   FileInfo file = 1;
   bool is_regular_file = 2;
+}
+
+message ByteRange {
+  // Inclusive, zero-based. Omit last to read through EOF.
+  uint64 first = 1;
+  optional uint64 last = 2;
+}
+
+message DownloadFileRequest {
+  // Absolute UTF-8 path of a regular file.
+  string path = 1;
+  // Omit both fields to download the entire file, including an empty file.
+  oneof selection {
+    ByteRange range = 2;
+    uint64 suffix_length = 3;
+  }
+  // When resuming, supply the opaque version from the original header.
+  optional string if_version = 4;
+}
+
+message DownloadHeader {
+  uint64 file_size = 1;
+  uint64 offset = 2;
+  uint64 length = 3;
+  // Derived from file identity, size and modification time. Not a content digest.
+  string version = 4;
+}
+
+message DownloadChunk {
+  // Absolute offset within the file, including for a partial download.
+  uint64 offset = 1;
+  bytes data = 2;
+}
+
+message DownloadFileResponse {
+  oneof payload {
+    DownloadHeader header = 1;
+    DownloadChunk chunk = 2;
+  }
 }

@@ -20,7 +20,8 @@ if(NETDISK_ENABLE_GRPC)
     add_subdirectory(lib/controller/grpc)
     add_subdirectory(lib/core/grpc)
 
-    add_executable(netdisk-grpc-capabilities-test EXCLUDE_FROM_ALL tests/GrpcCapabilities.cpp tests/GrpcFiles.cpp)
+    add_executable(netdisk-grpc-capabilities-test EXCLUDE_FROM_ALL
+        tests/GrpcCapabilities.cpp tests/GrpcFiles.cpp tests/GrpcDownload.cpp)
     target_link_libraries(netdisk-grpc-capabilities-test PRIVATE Netdisk::Controller::GRPC Netdisk::Utils)
 endif()
 

@@ -1,3 +1,4 @@
+#include "GrpcDownload.hpp"
 #include "GrpcFiles.hpp"
 #include "netdisk-cpp/controller/grpc/Controller.hpp"
 #include "netdisk-cpp/utils/compression/CompressUtil.hpp"
@@ -86,7 +87,8 @@ namespace
         }
         const auto profiles = netdisk::utils::compression::archiveProfiles();
         if (response.version() != 1 || !response.list_files() || !response.get_file_info() ||
-            profiles.empty() || response.download_size() != static_cast<int>(profiles.size()))
+            !response.download_file() || profiles.empty() ||
+            response.download_size() != static_cast<int>(profiles.size()))
         {
             throw std::runtime_error("Unexpected version or number of profiles");
         }
@@ -162,10 +164,12 @@ namespace
                     auto stub = makeClient(cert, port);
                     checkCapabilities(*stub, "Bearer test", grpc::UNAVAILABLE);
                     file_tests::reject(*stub, "Bearer test", grpc::UNAVAILABLE);
+                    download_tests::reject(*stub, "Bearer test", grpc::UNAVAILABLE);
                     controller.setReady(true);
                     checkLogin(*stub, "test");
                     checkCapabilities(*stub, "Bearer unknown-role", grpc::PERMISSION_DENIED);
                     file_tests::exercise(*stub, workers, context.get_executor());
+                    download_tests::exercise(*stub, workers);
                     controller.setReady(false);
                     checkCapabilities(*stub, "Bearer test", grpc::UNAVAILABLE);
                 }
@@ -205,6 +209,15 @@ auto main(int argc, char* argv[]) -> int
                 {
                     checkCapabilities(*stub, "Bearer " + token, grpc::UNAUTHENTICATED);
                     file_tests::reject(*stub, "Bearer " + token, grpc::UNAUTHENTICATED);
+                    download_tests::reject(*stub, "Bearer " + token, grpc::UNAUTHENTICATED);
+                }
+                else if (action == "download")
+                {
+                    download_tests::compare(*stub, "Bearer " + token);
+                }
+                else if (action == "stall-download")
+                {
+                    download_tests::stall(*stub, "Bearer " + token);
                 }
                 else if (action == "files")
                 {

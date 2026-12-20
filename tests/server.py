@@ -16,6 +16,7 @@ import time
 
 from batch_upload_websocket import websocket
 from grpc_capabilities import certificate, file_tree
+from grpc_download import compare_downloads
 
 HOST = "127.0.0.1"
 
@@ -176,6 +177,7 @@ def run(args, root):
         file_reference(latest)
         verify(("files", latest), ("files", admin))
         print("PASS HTTPS/gRPC file metadata, ordinary and admin roles, three batches")
+        compare_downloads(root, connect, latest, admin, verify)
     print("PASS explicit listener, HTTPS login, Bearer, parallel RPCs, roles, restart and cross-protocol LRU")
 
     for threads, command in [(1, "stop"), (3, "signal")]:
@@ -186,11 +188,18 @@ def run(args, root):
             token = login()
             verify(("reject", latest), ("check", token))
             with (process([args.client, str(rpc)], root) as stream,
+                  process([args.client, str(rpc)], root) as download,
                   socket.create_connection((HOST, https), 3), closing(connect()) as idle,
                   closing(connect()) as stalled, closing(connect()) as active):
                 stream.stdin.write(f"stall {token}\n")
                 stream.stdin.flush()
                 assert stream.stdout.readline().strip() == "reading"
+                download.stdin.write(f"stall-download {token}\n")
+                download.stdin.flush()
+                assert download.stdout.readline().strip() == "reading"
+                child.stdin.write("mode compact\n")
+                child.stdin.flush()
+                assert child.stdout.readline().strip() == "busy"
                 idle.request("GET", "/service/capabilities", headers={"username": "user", "Token": token})
                 assert idle.getresponse().read()
                 stalled.connect()
@@ -214,9 +223,11 @@ def run(args, root):
                     assert time.monotonic() - start < 5
                     output, errors = stream.communicate("resume\n", timeout=6)
                     assert stream.returncode == 0 and output.strip() == "ok", errors[-300:]
+                    output, errors = download.communicate("resume\n", timeout=6)
+                    assert download.returncode == 0 and output.strip() == "ok", errors[-300:]
             released(https)
             released(rpc)
-        print("PASS shutdown", threads, command, "idle TLS, active reply, stalled body and gRPC list, WSS close 1001, listener release")
+        print("PASS shutdown", threads, command, "idle TLS, active reply, stalled body, gRPC list and download, WSS close 1001, listener release")
 
 
 if __name__ == "__main__":

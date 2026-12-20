@@ -1,6 +1,7 @@
 """Run the native gRPC tests with a temporary loopback certificate and file tree."""
 
 import argparse
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -18,6 +19,7 @@ def certificate(root, openssl):
 
 
 def file_tree(root):
+    (root / "download.bin").write_bytes(os.urandom(4 * 1024 * 1024 + 377))
     files = root / "files"
     files.mkdir()
     (files / "empty").mkdir()

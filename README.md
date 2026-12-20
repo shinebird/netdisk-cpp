@@ -4,7 +4,7 @@
 
 ## 服务启动与停止
 
-[Server](include/netdisk-cpp/server/Server.hpp) 统一管理 HTTPS、WSS 和可选的 gRPC 监听。HTTPS 和 WSS 共用端口。gRPC 使用单独的 TLS 端口，支持能力查询、文件列表和文件属性查询。上传、下载和回执仍通过原有的 HTTPS、WSS 接口完成。
+[Server](include/netdisk-cpp/server/Server.hpp) 统一管理 HTTPS、WSS 和可选的 gRPC 监听。HTTPS 和 WSS 共用端口。gRPC 使用单独的 TLS 端口，支持能力查询、文件列表、文件属性和普通文件下载。原有的 HTTPS/WSS 接口和网页传输方式保持不变。
 
 `NETDISK_ENABLE_GRPC` 默认关闭，与历史探针的 `NETDISK_BUILD_GRPC_PROBE` 独立。开启编译选项后仍需显式传入 `--grpc-port` 才会启动 gRPC。以下示例使用已有的 SQLite 数据库和匹配的 PEM 证书链、无口令私钥。
 
@@ -53,11 +53,11 @@ netdisk --database-path users.db --listen-address 127.0.0.1 --http-port 8443 --g
 
 `Server::workStatistics()` 提供最近的 CPU 忙碌率（万分比）、冷却秒数、模式和目标变更次数，以及各池的线程、许可、队列、峰值、累计结果、平均和最长等待时间。计数按许可统计，一次传输的多个子任务只计一次。完成表示工作调用正常结束，协议级失败以业务回执为准。停机首先关闭新请求入口，已受理请求在截止前可完成必要的后续工作。到期取消剩余等待，运行中的阻塞调用安全返回后再回收工作线程。
 
-## 登录与 gRPC 只读查询
+## 登录与 gRPC 只读访问
 
 1. 通过 HTTPS `POST /login` 提交 `username` 和 `password`，从成功响应取出 `Token`。HTTPS 和 WSS 保留原有请求头及浏览器票据用法。
 2. 建立信任服务端证书的 gRPC TLS 通道。每次调用添加唯一的 `authorization` 元数据，值为 `Bearer <Token>`。只传令牌，不另传用户名。请勿将令牌写入命令行或日志。
-3. 使用空请求调用 [Transfer.GetCapabilities](proto/netdisk/transfer/v1/transfer.proto)。普通用户和管理员均可查询。返回版本 1、`download` 列表以及 `list_files`、`get_file_info` 两个开关。旧服务未返回的开关按关闭处理。`download` 与 HTTPS `GET /service/capabilities` 共用 `archiveProfiles()`，按归档方法和编解码器匹配最低、最高及默认压缩等级。
+3. 使用空请求调用 [Transfer.GetCapabilities](proto/netdisk/transfer/v1/transfer.proto)。普通用户和管理员均可查询。返回版本 1、`download` 列表以及 `list_files`、`get_file_info`、`download_file` 三个开关。旧服务未返回的开关按关闭处理。`download` 与 HTTPS `GET /service/capabilities` 共用 `archiveProfiles()`，按归档方法和编解码器匹配最低、最高及默认压缩等级。
 
 签名密钥与活跃会话只保存在当前 Server 实例内。令牌有效期为两小时，每位用户最多保留十个，成功认证会刷新最近使用顺序。退出重启后需重新登录。缺少凭据、重复头、校验失败、过期或已淘汰时返回 `UNAUTHENTICATED`。已认证但无权限返回 `PERMISSION_DENIED`。启动和停止期间尚能到达控制器的请求返回 `UNAVAILABLE`。
 
@@ -76,6 +76,29 @@ netdisk --database-path users.db --listen-address 127.0.0.1 --http-port 8443 --g
 
 空路径、相对路径和内嵌 NUL 返回 `INVALID_ARGUMENT`。路径不存在返回 `NOT_FOUND`，无权访问返回 `PERMISSION_DENIED`。工作队列或游标已满、单项超过批次限制时返回 `RESOURCE_EXHAUSTED`。
 
+### 普通文件下载与续传
+
+当 `download_file` 为真时，普通用户和管理员均可调用 [Transfer.DownloadFile](proto/netdisk/transfer/v1/transfer.proto)。传入服务端普通文件的 UTF-8 绝对路径和同一套 Bearer 凭据。服务账号可读取的普通文件均在此功能的访问范围内。目录下载和归档仍走 HTTPS。
+
+每次请求至多选一个字节范围，偏移从 0 开始，终点包含在内。
+
+| 请求字段 | 返回内容 |
+| --- | --- |
+| 只传 `path` | 整个文件。空文件只返回头消息 |
+| `range.first = 100` | 从偏移 100 读到末尾 |
+| `range.first = 0`、`range.last = 0` | 第一个字节。省略 `last` 和显式传 0 含义不同 |
+| `suffix_length = 377` | 最后 377 字节，文件较短时返回整个文件 |
+
+终点超出文件时截到末尾。反向范围或零后缀返回 `INVALID_ARGUMENT`，起点到达或越过文件末尾、对空文件指定范围返回 `OUT_OF_RANGE`。非普通文件返回 `FAILED_PRECONDITION`。
+
+1. 第一条响应是 `header`，记录全长 `file_size`、实际起点 `offset`、本次长度 `length` 和版本 `version`。随后每条 `chunk` 含文件内的绝对偏移 `offset` 和最多 256 KiB 的非空 `data`。
+2. 客户端应设置截止时间，逐块核对偏移并写入临时文件。只在收到的字节连续、总数等于 `length` 且最终状态为 `OK` 时确认完成。提前 EOF 返回 `DATA_LOSS`，收尾时发现版本变化返回 `ABORTED`。
+3. 中断后用原 `version` 作为 `if_version`，将新的 `range.first` 设为原 `offset` 加已确认写入的字节数。只要原请求还有字节未写，就可以续传到 `offset + length - 1`，后缀请求也按这个绝对范围恢复。若已收齐但未取得最终成功状态，请重新请求原范围。版本不符在发送头消息前返回 `FAILED_PRECONDITION`，应丢弃旧进度并重新下载。
+
+同一次下载使用同一个打开的句柄。版本标记来自文件标识、大小和高精度修改时间，只能检测这些属性发生的变化。内容被改写而属性保持不变时，仍需独立的内容摘要来验证完整性。
+
+下载和列表各有 32 个并发名额。名额或工作队列已满时返回 `RESOURCE_EXHAUSTED`。服务端等上一次写入完成再读下一块，网络等待期间不占用文件工作许可。客户端提前退出时应取消 RPC。下载活动期间切换工作模式返回 `busy`。
+
 ### 本机功能测试
 
 在项目构建依赖外准备支持回调 Reactor 的 asio-grpc、gRPC、Protobuf 及代码生成工具、Boost.Cobalt、Python 3 和 OpenSSL 命令行。示例使用独立的单配置构建目录。
@@ -87,7 +110,7 @@ python -B tests/grpc_capabilities.py build/grpc-functional/netdisk-grpc-capabili
 python -B tests/server.py build/grpc-functional/tools/netdisk/netdisk build/grpc-functional/netdisk-grpc-capabilities-test build/grpc-functional/netdisk-server-test
 ```
 
-Windows 下给可执行文件路径加上 `.exe`。两个脚本均支持 `--openssl` 指定程序路径。[只读查询测试](tests/grpc_capabilities.py) 覆盖能力字段、长路径分批、慢读、过载、取消、截止时间及错误状态。[集成测试](tests/server.py) 使用临时数据库、一次性证书和 IPv4 回环端口，验证真实登录、跨协议会话、HTTPS 与 gRPC 文件属性一致性、端口冲突回滚和活动停机。可加 `--off <另一个关闭 gRPC 构建的主程序路径>` 检验关闭构建对显式启用请求的拒绝。
+Windows 下给可执行文件路径加上 `.exe`。两个脚本均支持 `--openssl` 指定程序路径。[只读访问测试](tests/grpc_capabilities.py) 覆盖能力字段、长路径分批、慢读、过载、取消、续传、文件变更及截止时间。[集成测试](tests/server.py) 使用临时数据库、一次性证书和 IPv4 回环端口，验证真实登录、跨协议会话、HTTPS 与 gRPC 文件属性一致性、端口冲突回滚和活动停机。[下载对照](tests/grpc_download.py) 逐字节比较 HTTPS 与 gRPC 的结果并核对 SHA-256，临时目录需支持稀疏文件，以检查超过 4 GiB 的偏移。可加 `--off <另一个关闭 gRPC 构建的主程序路径>` 检验关闭构建对显式启用请求的拒绝。
 
 ### 工作池回归
 

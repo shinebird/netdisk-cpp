@@ -9,6 +9,7 @@ namespace netdisk::service::grpc
         response.set_version(1);
         response.set_list_files(true);
         response.set_get_file_info(true);
+        response.set_download_file(true);
         for (const auto& profile : utils::compression::archiveProfiles())
         {
             auto* item = response.add_download();
