@@ -21,7 +21,7 @@ target_include_directories(NetdiskMimeTypes PRIVATE "${CMAKE_BINARY_DIR}/mime_ty
 add_custom_target(NetdiskMimeTypesSources DEPENDS "${CMAKE_BINARY_DIR}/netdisk-cpp/mime_types/MimeTypes.cpp" "${CMAKE_BINARY_DIR}/netdisk-cpp/mime_types/MimeTypes.hpp"
 )
 
-find_package(Boost REQUIRED)
+find_package(Boost CONFIG REQUIRED COMPONENTS stacktrace_from_exception charconv)
 find_package(OpenSSL COMPONENTS Crypto SSL REQUIRED)
 find_package(spdlog REQUIRED)
 find_package(jwt-cpp REQUIRED)
@@ -51,6 +51,8 @@ add_library(Netdisk::Utils ALIAS NetdiskUtils)
 target_include_directories(NetdiskUtils PUBLIC ${Boost_INCLUDE_DIRS})
 target_include_directories(NetdiskUtils PUBLIC ${CMAKE_SOURCE_DIR}/include)
 target_link_directories(NetdiskUtils PUBLIC ${Boost_LIBRARY_DIR})
+# Boost.JSON's MSVC auto-link does not pull in Boost.Charconv.
+target_link_libraries(NetdiskUtils PUBLIC Boost::stacktrace_from_exception PRIVATE Boost::charconv)
 target_link_libraries(NetdiskUtils PUBLIC OpenSSL::SSL OpenSSL::Crypto)
 target_link_libraries(NetdiskUtils PUBLIC spdlog::spdlog)
 target_link_libraries(NetdiskUtils PUBLIC Netdisk::EmbedData)
@@ -92,6 +94,10 @@ target_compile_definitions(NetdiskUtils PUBLIC SPDLOG_ACTIVE_LEVEL=SPDLOG_LEVEL_
 target_compile_definitions(NetdiskUtils PRIVATE NETDISK_BASE_DIR="${CMAKE_SOURCE_DIR}")
 
 if(MSVC)
+    find_package(Boost CONFIG REQUIRED COMPONENTS stacktrace_windbg_cached)
     target_compile_definitions(NetdiskUtils PUBLIC BOOST_STACKTRACE_USE_WINDBG_CACHED)
-    target_link_libraries(NetdiskUtils PUBLIC dbgeng)
+    target_link_libraries(NetdiskUtils PUBLIC Boost::stacktrace_windbg_cached dbgeng)
+else()
+    find_package(Boost CONFIG REQUIRED COMPONENTS stacktrace_basic)
+    target_link_libraries(NetdiskUtils PUBLIC Boost::stacktrace_basic)
 endif()
