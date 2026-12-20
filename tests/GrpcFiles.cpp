@@ -1,5 +1,6 @@
 #include "GrpcFiles.hpp"
 #include "GrpcDownload.hpp"
+#include "GrpcUpload.hpp"
 
 #include <chrono>
 #include <deque>
@@ -167,12 +168,19 @@ namespace file_tests
             const auto current = workers.statistics().general_;
             require(current.submitted_ == previous.submitted_ + 1, "Download was not queued");
             require(current.cancelled_ == previous.cancelled_ + 1, "Download waiter not cancelled");
+            upload_tests::reject(stub, "Bearer test", DEADLINE_EXCEEDED);
+            waitFor(workers, 1);
+            const auto after_upload = workers.statistics().general_;
+            require(after_upload.submitted_ == current.submitted_ + 1, "Upload was not queued");
+            require(after_upload.cancelled_ == current.cancelled_ + 1,
+                    "Upload waiter not cancelled");
             std::deque<Stream> blocked;
             for (int i = 0; i < 9; ++i)
                 blocked.emplace_back(stub, "Bearer test", path);
             waitFor(workers, 10);
             reject(stub, "Bearer test", RESOURCE_EXHAUSTED, path);
             download_tests::reject(stub, "Bearer test", RESOURCE_EXHAUSTED);
+            upload_tests::reject(stub, "Bearer test", RESOURCE_EXHAUSTED);
             for (auto& stream : blocked)
                 stream.cancel();
             waitFor(workers, 1);

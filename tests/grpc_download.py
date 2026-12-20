@@ -25,7 +25,7 @@ def sparse_file(path):
     return path
 
 
-def compare_downloads(root, connect, user_token, admin_token, verify):
+def compare_downloads(root, connect, user_token, admin_token, verify, uploaded=()):
     source = root / "download.bin"
     size = source.stat().st_size
     sparse = sparse_file(root / "sparse.bin")
@@ -58,6 +58,8 @@ def compare_downloads(root, connect, user_token, admin_token, verify):
         references.append(data)
 
     case(source, 0, size)
+    for path in uploaded:
+        case(path, 0, size)
     case(root / "files" / "zero", 0, 0)
     case(root / "files" / "中文 +%20.txt", 0, 7)
     case(source, 0, 1, first=0, last=0)

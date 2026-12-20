@@ -9,6 +9,8 @@ service Transfer {
   rpc GetFileInfo(GetFileInfoRequest) returns (GetFileInfoResponse);
   // One header, then contiguous chunks. Only a final OK confirms completion.
   rpc DownloadFile(DownloadFileRequest) returns (stream DownloadFileResponse);
+  // Header, contiguous chunks, commit, then half-close. Only OK confirms publication.
+  rpc UploadFile(stream UploadFileRequest) returns (UploadFileResponse);
 }
 
 message GetCapabilitiesRequest {}
@@ -19,6 +21,7 @@ message GetCapabilitiesResponse {
   bool list_files = 3;
   bool get_file_info = 4;
   bool download_file = 5;
+  bool upload_file = 6;
 }
 
 message ArchiveProfile {
@@ -95,4 +98,35 @@ message DownloadFileResponse {
     DownloadHeader header = 1;
     DownloadChunk chunk = 2;
   }
+}
+
+message UploadHeader {
+  // Absolute UTF-8 directory and a single file name.
+  string directory = 1;
+  string file_name = 2;
+  // Required, including for an empty file.
+  optional uint64 file_size = 3;
+  // Allow replacement of an existing file.
+  bool confirmed = 4;
+}
+
+message UploadChunk {
+  // Starts at zero and increases by the length of each nonempty chunk.
+  uint64 offset = 1;
+  bytes data = 2;
+}
+
+// Required even for an empty file. No further messages may follow.
+message UploadCommit {}
+
+message UploadFileRequest {
+  oneof payload {
+    UploadHeader header = 1;
+    UploadChunk chunk = 2;
+    UploadCommit commit = 3;
+  }
+}
+
+message UploadFileResponse {
+  uint64 bytes_written = 1;
 }

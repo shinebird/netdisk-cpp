@@ -18,7 +18,8 @@ namespace netdisk::controller::grpc
         public:
             TransferController(boost::asio::any_io_executor executor,
                                security::Authentication& authentication,
-                               netdisk::core::work::WorkManager& workers);
+                               netdisk::core::work::WorkManager& workers,
+                               bool allow_upload = false);
             void setReady(bool ready) noexcept { ready_ = ready; }
 
             auto GetCapabilities(::grpc::CallbackServerContext* context,
@@ -37,12 +38,18 @@ namespace netdisk::controller::grpc
                               const transfer::v1::DownloadFileRequest* request)
                 -> ::grpc::ServerWriteReactor<transfer::v1::DownloadFileResponse>* override;
 
+            auto UploadFile(::grpc::CallbackServerContext* context,
+                            transfer::v1::UploadFileResponse* response)
+                -> ::grpc::ServerReadReactor<transfer::v1::UploadFileRequest>* override;
+
         private:
             boost::asio::any_io_executor executor_;
             security::Authentication& authentication_;
             core::work::WorkManager& workers_;
             std::counting_semaphore<32> listings_{32};
             std::counting_semaphore<32> downloads_{32};
+            std::counting_semaphore<32> uploads_{32};
+            const bool allow_upload_;
             std::atomic_bool ready_{};
     };
 

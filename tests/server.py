@@ -118,6 +118,7 @@ def run(args, root):
         released(https)
 
     for invalid, reason in (
+        (["--grpc-allow-upload"], b"requires --grpc-port"),
         (grpc, b"requires explicit TLS"), (["--work-mode", "adaptive"], b"--work-mode"), (["--threads", "0"], b"--threads"),
         (["--shutdown-timeout", "0"], b"--shutdown-timeout"), (tls[:2], b"must be paired"),
         ([*tls, "--grpc-port", str(https)], b"separate ports"),
@@ -175,22 +176,54 @@ def run(args, root):
         admin = login("admin")
         verify(("reject", tokens[1]), ("check", latest), ("check", admin))
         file_reference(latest)
-        verify(("files", latest), ("files", admin))
+        verify(("files", latest), ("files", admin), ("readonly", latest), ("readonly", admin))
+        assert not (root / "incoming").exists()
         print("PASS HTTPS/gRPC file metadata, ordinary and admin roles, three batches")
-        compare_downloads(root, connect, latest, admin, verify)
-    print("PASS explicit listener, HTTPS login, Bearer, parallel RPCs, roles, restart and cross-protocol LRU")
+    print("PASS explicit listener, HTTPS login, Bearer, parallel RPCs, roles, restart, read-only and cross-protocol LRU")
+
+    incoming = root / "incoming"
+    target = incoming / "上传 +%20.bin"
+    interrupted = incoming / "interrupted"
+    with process([args.app, *base, *tls, *grpc, "--grpc-allow-upload", "--threads", "1"], root) as child:
+        ready(child)
+        latest, admin = login(), login("admin")
+        for token in (latest, admin):
+            verify(("upload", token))
+            assert target.read_bytes() == (root / "download.bin").read_bytes()
+            if token == latest:
+                target.rename(incoming / "user.bin")
+        compare_downloads(root, connect, latest, admin, verify, uploaded=(incoming / "user.bin", target))
+        interrupted.write_bytes(b"old")
+        with process([args.client, str(rpc)], root) as upload:
+            upload.stdin.write(f"stall-upload {latest}\n")
+            upload.stdin.flush()
+            assert upload.stdout.readline().strip() == "writing"
+            upload.kill()
+            upload.wait(timeout=4)
+        deadline = time.monotonic() + 5
+        while list(incoming.glob("*.upload")) and time.monotonic() < deadline:
+            time.sleep(.02)
+        assert interrupted.read_bytes() == b"old" and not list(incoming.glob("*.upload"))
+        target.unlink()
+        verify(("upload", latest))
+        assert target.read_bytes() == (root / "download.bin").read_bytes()
+    print("PASS upload opt-in, both roles, abrupt disconnect before half-close, cleanup and recovery")
 
     for threads, command in [(1, "stop"), (3, "signal")]:
-        with process([args.lifecycle], root) as child:
+        with process([args.lifecycle, "--grpc-allow-upload"], root) as child:
             child.stdin.write(f"{https} {rpc} {threads}\n")
             child.stdin.flush()
             assert child.stdout.readline().strip() == "ready"
             token = login()
-            verify(("reject", latest), ("check", token))
+            verify(("reject", latest))
             with (process([args.client, str(rpc)], root) as stream,
+                  process([args.client, str(rpc)], root) as upload,
                   process([args.client, str(rpc)], root) as download,
                   socket.create_connection((HOST, https), 3), closing(connect()) as idle,
                   closing(connect()) as stalled, closing(connect()) as active):
+                upload.stdin.write(f"stall-upload {token}\n")
+                upload.stdin.flush()
+                assert upload.stdout.readline().strip() == "writing"
                 stream.stdin.write(f"stall {token}\n")
                 stream.stdin.flush()
                 assert stream.stdout.readline().strip() == "reading"
@@ -221,13 +254,16 @@ def run(args, root):
                     assert reply.status == 200 and json.loads(reply.read())["loginStatus"] == "success"
                     assert child.wait(timeout=6) == 0
                     assert time.monotonic() - start < 5
+                    output, errors = upload.communicate("resume\n", timeout=6)
+                    assert upload.returncode == 0 and output.strip() == "ok", errors[-300:]
+                    assert interrupted.read_bytes() == b"old" and not list(incoming.glob("*.upload"))
                     output, errors = stream.communicate("resume\n", timeout=6)
                     assert stream.returncode == 0 and output.strip() == "ok", errors[-300:]
                     output, errors = download.communicate("resume\n", timeout=6)
                     assert download.returncode == 0 and output.strip() == "ok", errors[-300:]
             released(https)
             released(rpc)
-        print("PASS shutdown", threads, command, "idle TLS, active reply, stalled body, gRPC list and download, WSS close 1001, listener release")
+        print("PASS shutdown", threads, command, "idle TLS, active reply, stalled body, gRPC list, download and upload, WSS close 1001, listener release")
 
 
 if __name__ == "__main__":

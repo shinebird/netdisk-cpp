@@ -11,8 +11,8 @@ namespace netdisk::core::grpc
 {
     Server::Server(boost::asio::any_io_executor executor,
                    controller::security::Authentication& authentication,
-                   netdisk::core::work::WorkManager& workers)
-        : controller_(std::move(executor), authentication, workers)
+                   netdisk::core::work::WorkManager& workers, bool allow_upload)
+        : controller_(std::move(executor), authentication, workers, allow_upload)
     {
     }
 

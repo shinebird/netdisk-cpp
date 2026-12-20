@@ -4,7 +4,7 @@
 
 ## 服务启动与停止
 
-[Server](include/netdisk-cpp/server/Server.hpp) 统一管理 HTTPS、WSS 和可选的 gRPC 监听。HTTPS 和 WSS 共用端口。gRPC 使用单独的 TLS 端口，支持能力查询、文件列表、文件属性和普通文件下载。原有的 HTTPS/WSS 接口和网页传输方式保持不变。
+[Server](include/netdisk-cpp/server/Server.hpp) 统一管理 HTTPS、WSS 和可选的 gRPC 监听。HTTPS 和 WSS 共用端口。gRPC 使用单独的 TLS 端口，默认提供能力查询、文件列表、文件属性和普通文件下载。管理员可在启动时显式开启普通文件上传。原有的 HTTPS/WSS 接口和网页传输方式保持不变。
 
 `NETDISK_ENABLE_GRPC` 默认关闭，与历史探针的 `NETDISK_BUILD_GRPC_PROBE` 独立。开启编译选项后仍需显式传入 `--grpc-port` 才会启动 gRPC。以下示例使用已有的 SQLite 数据库和匹配的 PEM 证书链、无口令私钥。
 
@@ -16,6 +16,7 @@ netdisk --database-path users.db --listen-address 127.0.0.1 --http-port 8443 --g
 | --- | --- |
 | `--listen-address`、`--http-port` | HTTPS/WSS 默认监听 `::`，必须指定端口 |
 | `--grpc-listen-address`、`--grpc-port` | gRPC 默认地址为 `127.0.0.1`，启用后端口必须与 HTTPS 不同 |
+| `--grpc-allow-upload` | 允许通过 gRPC 上传普通文件，默认关闭。需要同时指定 `--grpc-port`。仅影响 gRPC |
 | `--tls-cert-chain`、`--tls-private-key` | 两项成对提供，两个入站监听共用。启用 gRPC 时必填。仅 HTTPS/WSS 可沿用内置测试证书 |
 | `--tls-verify-peer` | 仅控制出站 TLS 校验，默认开启 |
 | `--threads` | 共享应用层网络线程数，默认为硬件并发数，探测不到时为 1。必须为正数 |
@@ -53,11 +54,11 @@ netdisk --database-path users.db --listen-address 127.0.0.1 --http-port 8443 --g
 
 `Server::workStatistics()` 提供最近的 CPU 忙碌率（万分比）、冷却秒数、模式和目标变更次数，以及各池的线程、许可、队列、峰值、累计结果、平均和最长等待时间。计数按许可统计，一次传输的多个子任务只计一次。完成表示工作调用正常结束，协议级失败以业务回执为准。停机首先关闭新请求入口，已受理请求在截止前可完成必要的后续工作。到期取消剩余等待，运行中的阻塞调用安全返回后再回收工作线程。
 
-## 登录与 gRPC 只读访问
+## 登录与 gRPC 文件访问
 
 1. 通过 HTTPS `POST /login` 提交 `username` 和 `password`，从成功响应取出 `Token`。HTTPS 和 WSS 保留原有请求头及浏览器票据用法。
 2. 建立信任服务端证书的 gRPC TLS 通道。每次调用添加唯一的 `authorization` 元数据，值为 `Bearer <Token>`。只传令牌，不另传用户名。请勿将令牌写入命令行或日志。
-3. 使用空请求调用 [Transfer.GetCapabilities](proto/netdisk/transfer/v1/transfer.proto)。普通用户和管理员均可查询。返回版本 1、`download` 列表以及 `list_files`、`get_file_info`、`download_file` 三个开关。旧服务未返回的开关按关闭处理。`download` 与 HTTPS `GET /service/capabilities` 共用 `archiveProfiles()`，按归档方法和编解码器匹配最低、最高及默认压缩等级。
+3. 使用空请求调用 [Transfer.GetCapabilities](proto/netdisk/transfer/v1/transfer.proto)。普通用户和管理员均可查询。返回版本 1、`download` 列表以及 `list_files`、`get_file_info`、`download_file`、`upload_file` 四个开关。旧服务未返回的开关按关闭处理。`download` 与 HTTPS `GET /service/capabilities` 共用 `archiveProfiles()`，按归档方法和编解码器匹配最低、最高及默认压缩等级。
 
 签名密钥与活跃会话只保存在当前 Server 实例内。令牌有效期为两小时，每位用户最多保留十个，成功认证会刷新最近使用顺序。退出重启后需重新登录。缺少凭据、重复头、校验失败、过期或已淘汰时返回 `UNAUTHENTICATED`。已认证但无权限返回 `PERMISSION_DENIED`。启动和停止期间尚能到达控制器的请求返回 `UNAVAILABLE`。
 
@@ -99,6 +100,20 @@ netdisk --database-path users.db --listen-address 127.0.0.1 --http-port 8443 --g
 
 下载和列表各有 32 个并发名额。名额或工作队列已满时返回 `RESOURCE_EXHAUSTED`。服务端等上一次写入完成再读下一块，网络等待期间不占用文件工作许可。客户端提前退出时应取消 RPC。下载活动期间切换工作模式返回 `busy`。
 
+### 普通文件上传
+
+gRPC 默认只读。在上面的启动命令中增加 `--grpc-allow-upload` 后，`GetCapabilities` 返回 `upload_file = true`。**启用后，普通用户和管理员均可向服务进程有权限写入的目录上传文件，也可以明确请求覆盖。** 部署时请限制服务账号的文件权限和监听范围。关闭上传时，已通过鉴权的调用返回 `PERMISSION_DENIED`。此开关不会关闭原来的 HTTPS 上传。
+
+[Transfer.UploadFile](proto/netdisk/transfer/v1/transfer.proto) 采用客户端流。使用同一套 Bearer 凭据并设置截止时间。按以下顺序发送消息。
+
+1. 先发送一条 `header`，其中 `directory` 为服务端 UTF-8 绝对目录，`file_name` 是单个文件名，`file_size` 为必填字节数，范围为 0 至 2⁶³−1。目录不存在时创建。默认 `confirmed = false`，普通文件已存在或其他上传抢先发布时返回 `ALREADY_EXISTS`。只有允许覆盖时才传 `confirmed = true`。
+2. 从 0 开始发送连续的 `chunk`。每次 `offset` 等于之前已发送的字节数，`data` 为 1 至 262144 字节。空文件跳过这一步。
+3. 发送一条空的 `commit` 消息，随后半关闭发送端（C++ 同步客户端调用 `WritesDone()`）。空文件也必须提交。只有最终状态为 `OK` 且回执 `bytes_written` 等于声明长度，才可确认上传成功。
+
+每个实例最多同时接收 32 路普通文件上传。每次写完一块再请求下一块，等待客户端期间释放文件工作许可。单块过大、并发名额或工作队列已满会返回 `RESOURCE_EXHAUSTED`。消息顺序错误、偏移不连续、长度不符、缺少提交或提交后又发送消息会返回 `INVALID_ARGUMENT`。
+
+服务端在目标目录创建独占临时文件，收齐字节、收到提交并读到流末尾后关闭文件，再发布到目标路径。发布前发现取消、超时或写入失败时清理临时文件，保留原目标。若发布成功但客户端没有收到回执，文件可能已经生效，请先核对目标内容。重试需要从头上传，请勿自动开启覆盖。此接口只处理单个普通文件，批量归档上传仍走 HTTPS。
+
 ### 本机功能测试
 
 在项目构建依赖外准备支持回调 Reactor 的 asio-grpc、gRPC、Protobuf 及代码生成工具、Boost.Cobalt、Python 3 和 OpenSSL 命令行。示例使用独立的单配置构建目录。
@@ -110,7 +125,7 @@ python -B tests/grpc_capabilities.py build/grpc-functional/netdisk-grpc-capabili
 python -B tests/server.py build/grpc-functional/tools/netdisk/netdisk build/grpc-functional/netdisk-grpc-capabilities-test build/grpc-functional/netdisk-server-test
 ```
 
-Windows 下给可执行文件路径加上 `.exe`。两个脚本均支持 `--openssl` 指定程序路径。[只读访问测试](tests/grpc_capabilities.py) 覆盖能力字段、长路径分批、慢读、过载、取消、续传、文件变更及截止时间。[集成测试](tests/server.py) 使用临时数据库、一次性证书和 IPv4 回环端口，验证真实登录、跨协议会话、HTTPS 与 gRPC 文件属性一致性、端口冲突回滚和活动停机。[下载对照](tests/grpc_download.py) 逐字节比较 HTTPS 与 gRPC 的结果并核对 SHA-256，临时目录需支持稀疏文件，以检查超过 4 GiB 的偏移。可加 `--off <另一个关闭 gRPC 构建的主程序路径>` 检验关闭构建对显式启用请求的拒绝。
+Windows 下给可执行文件路径加上 `.exe`。两个脚本均支持 `--openssl` 指定程序路径。[文件访问测试](tests/grpc_capabilities.py) 覆盖能力字段、长路径分批、慢读、过载、取消、续传、文件变更、上传顺序、并发覆盖冲突及截止时间。[集成测试](tests/server.py) 使用临时数据库、一次性证书和 IPv4 回环端口，验证真实登录、跨协议会话、HTTPS 与 gRPC 文件属性一致性、上传授权、断连清理、端口冲突回滚和活动停机。[下载对照](tests/grpc_download.py) 逐字节比较 HTTPS 与 gRPC 的结果并核对 SHA-256，临时目录需支持稀疏文件，以检查超过 4 GiB 的偏移。可加 `--off <另一个关闭 gRPC 构建的主程序路径>` 检验关闭构建对显式启用请求的拒绝。
 
 ### 工作池回归
 

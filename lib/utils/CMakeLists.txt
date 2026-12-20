@@ -42,6 +42,7 @@ add_library(NetdiskUtils STATIC ssl/SSL.cpp ssl/ClientTLS.cpp url/MatchesImpl.cp
     jwt/JWT.cpp
     filesystem/ListRoots.cpp
     filesystem/FileQuery.cpp
+    filesystem/TemporaryUpload.cpp
     url/HTTPParamEncodings.cpp
     string/StringUtils.cpp
     compression/ArchiveStream.cpp

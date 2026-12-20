@@ -5,11 +5,12 @@
 #include <csignal>
 #include <iostream>
 #include <stdexcept>
+#include <string_view>
 #include <thread>
 
 #include <spdlog/spdlog.h>
 
-auto main() -> int
+auto main(int argc, char* argv[]) -> int
 {
     using netdisk::server::Server;
     using namespace std::chrono_literals;
@@ -18,6 +19,7 @@ auto main() -> int
     options.tls_cert_chain_ = "grpc-test-cert.pem";
     options.tls_private_key_ = "grpc-test-key.pem";
     options.shutdown_timeout_ = 1s;
+    options.grpc_allow_upload_ = argc == 2 && std::string_view(argv[1]) == "--grpc-allow-upload";
     std::uint16_t rpc{};
     if (!(std::cin >> options.http_port_ >> rpc >> options.threads_))
     {
@@ -82,6 +84,7 @@ auto main() -> int
                 {
                     auto other = options;
                     other.grpc_port_.reset();
+                    other.grpc_allow_upload_ = false;
                     std::cin >> other.http_port_;
                     other.work_.mode_ = WorkMode::compact;
                     netdisk::repository::database::sqlite::Connection second_db("peer.db");

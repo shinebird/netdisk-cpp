@@ -4,6 +4,7 @@
 #include "netdisk-cpp/data/User.hpp"
 #include "netdisk-cpp/service/http/BatchUploadReceipts.hpp"
 #include "netdisk-cpp/service/http/Upload.hpp"
+#include "netdisk-cpp/utils/filesystem/TemporaryUpload.hpp"
 #include "netdisk-cpp/utils/url/HTTPParamEncodings.hpp"
 
 #include <algorithm>
@@ -56,47 +57,6 @@ namespace netdisk::controller::http
             return decodePath(std::string(field->data(), field->size()), key == "path");
         }
 
-        auto validFileName(const fs::path& name) -> bool
-        {
-            if (name != name.filename() || name == "." || name == "..")
-            {
-                return false;
-            }
-#ifdef _WIN32
-            const auto& text = name.native();
-            if (text.find_first_of(L"<>:\"|?*") != std::wstring::npos || text.back() == L'.' ||
-                text.back() == L' ' ||
-                std::ranges::any_of(text, [](wchar_t letter) { return letter < L' '; }))
-            {
-                return false;
-            }
-            // The Windows device-name rules also apply before an extension.
-            auto stem = text.substr(0, text.find(L'.'));
-            while (stem.ends_with(L' '))
-            {
-                stem.pop_back();
-            }
-            for (auto& letter : stem)
-            {
-                if (letter >= L'a' && letter <= L'z')
-                {
-                    letter -= L'a' - L'A';
-                }
-            }
-            if (stem == L"CON" || stem == L"NUL" || stem == L"AUX" || stem == L"PRN" ||
-                stem == L"CONIN$" || stem == L"CONOUT$")
-            {
-                return false;
-            }
-            if (stem.size() == 4 && (stem.starts_with(L"COM") || stem.starts_with(L"LPT")) &&
-                std::wstring_view(L"0123456789\u00b9\u00b2\u00b3").contains(stem.back()))
-            {
-                return false;
-            }
-#endif
-            return true;
-        }
-
         auto parseUploadInfo(std::string_view raw) -> service::http::UploadOptions
         {
             boost::system::error_code error;
@@ -107,7 +67,7 @@ namespace netdisk::controller::http
             }
             auto directory = decodePath(info, "path");
             const auto name = decodePath(info, "fileName");
-            if (!validFileName(name))
+            if (!utils::filesystem::validUploadFileName(name))
             {
                 invalidInfo();
             }

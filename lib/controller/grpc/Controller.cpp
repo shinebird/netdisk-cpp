@@ -3,7 +3,9 @@
 #include "netdisk-cpp/service/grpc/Capabilities.hpp"
 #include "netdisk-cpp/service/grpc/Download.hpp"
 #include "netdisk-cpp/service/grpc/FileService.hpp"
+#include "netdisk-cpp/service/grpc/Upload.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <iterator>
 #include <memory>
@@ -55,12 +57,14 @@ namespace netdisk::controller::grpc
             query_capabilities,
             query_files,
             download_file,
+            upload_file,
         };
         auto allowed(const security::Principal& principal, Permission permission) -> bool
         {
             if (principal.id_ == data::User::invalid_id_ ||
                 (permission != Permission::query_capabilities &&
-                 permission != Permission::query_files && permission != Permission::download_file))
+                 permission != Permission::query_files && permission != Permission::download_file &&
+                 permission != Permission::upload_file))
             {
                 return false;
             }
@@ -122,6 +126,8 @@ namespace netdisk::controller::grpc
                 if (code == std::errc::invalid_argument || code == std::errc::filename_too_long ||
                     code == std::errc::illegal_byte_sequence)
                     return {INVALID_ARGUMENT, "Invalid path"};
+                if (code == std::errc::no_space_on_device)
+                    return {RESOURCE_EXHAUSTED, "Insufficient disk space"};
                 if (code == std::errc::operation_not_supported)
                     return {FAILED_PRECONDITION, "Unsupported file type"};
             }
@@ -129,7 +135,7 @@ namespace netdisk::controller::grpc
             {
             }
             // Filesystem exceptions may contain the complete path.
-            return {INTERNAL, "File query failed"};
+            return {INTERNAL, "File operation failed"};
         }
 
         struct Request
@@ -257,6 +263,76 @@ namespace netdisk::controller::grpc
             co_return co_await work::run(call.workers_, work::WorkKind::file, verify, stop);
         }
 
+        using UploadReader = agrpc::ServerReadReactor<v1::UploadFileRequest>;
+
+        auto uploadFile(UploadReader& reactor, Request& call, std::stop_token stop,
+                        v1::UploadFileResponse& response, std::counting_semaphore<32>& uploads,
+                        bool allow_upload) -> cobalt::task<::grpc::Status>
+        {
+            if (!allow_upload)
+                co_return ::grpc::Status(::grpc::PERMISSION_DENIED, "Uploads disabled");
+            if (!uploads.try_acquire())
+                throw work::WorkException(work::WorkError::busy);
+            boost::scope::scope_exit release([&] { uploads.release(); });
+            const auto active = call.workers_.trackTransfer();
+            const auto executor = co_await cobalt::this_coro::executor;
+            v1::UploadFileRequest message;
+            reactor.initiate_read(message);
+            const bool first = co_await reactor.wait_for_read(cobalt::use_op);
+            call.check(stop);
+            if (!first || !message.has_header())
+                co_return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Expected upload header");
+
+            std::optional<service::grpc::Upload> upload;
+            auto open = [&]
+            {
+                call.check(stop);
+                return upload.emplace().open(message.header(), executor);
+            };
+            auto status = co_await work::run(call.workers_, work::WorkKind::file, open, stop);
+            if (!status.ok())
+                co_return status;
+
+            try
+            {
+                while (status.ok())
+                {
+                    // Retain the protobuf storage through async_write, with only one read
+                    // outstanding. A commit still requires a clean end of stream.
+                    call.check(stop);
+                    message.Clear();
+                    reactor.initiate_read(message);
+                    const bool read = co_await reactor.wait_for_read(cobalt::use_op);
+                    call.check(stop);
+                    if (!read)
+                        break;
+                    status = co_await upload->accept(message);
+                }
+            }
+            catch (...)
+            {
+                status = failure();
+            }
+
+            // Even a cancelled reader needs cleanup. Check again after close, immediately
+            // before the no-replace move or the explicitly confirmed replacement.
+            auto finish = [&]() -> ::grpc::Status
+            {
+                boost::scope::scope_exit cleanup([&] { upload.reset(); });
+                if (!status.ok())
+                    return status;
+                call.check(stop);
+                auto closed = upload->close();
+                if (!closed.ok())
+                    return closed;
+                call.check(stop);
+                if (std::chrono::system_clock::now() >= call.context_.deadline())
+                    return {::grpc::DEADLINE_EXCEEDED, "Upload deadline exceeded"};
+                return upload->publish(response);
+            };
+            co_return co_await work::run(call.workers_, work::WorkKind::file, finish);
+        }
+
         // asio-grpc signals the finish event from OnCancel as well as OnDone. Register
         // once, before admission, so that a cancelled waiter leaves the worker queue.
         template <class Reactor>
@@ -298,7 +374,7 @@ namespace netdisk::controller::grpc
         }
 
         template <class Reactor, class Query>
-        auto startQuery(const asio::any_io_executor& executor, Request call, Query query)
+        auto startCall(const asio::any_io_executor& executor, Request call, Query query)
         {
             auto strand = asio::make_strand(executor);
             auto reactor = agrpc::make_reactor<Reactor>(strand);
@@ -317,8 +393,8 @@ namespace netdisk::controller::grpc
 
         auto respond(agrpc::ReactorPtr<agrpc::ServerUnaryReactor> reactor,
                      transfer::v1::GetCapabilitiesResponse* response,
-                     security::Authentication& authentication, std::string token, bool ready)
-            -> cobalt::task<void>
+                     security::Authentication& authentication, std::string token, bool ready,
+                     bool allow_upload) -> cobalt::task<void>
         {
             ::grpc::Status status;
             try
@@ -327,6 +403,7 @@ namespace netdisk::controller::grpc
                 if (status.ok())
                 {
                     service::grpc::getCapabilities(*response);
+                    response->set_upload_file(allow_upload);
                 }
             }
             catch (...)
@@ -340,8 +417,10 @@ namespace netdisk::controller::grpc
 
     TransferController::TransferController(boost::asio::any_io_executor executor,
                                            security::Authentication& authentication,
-                                           netdisk::core::work::WorkManager& workers)
-        : executor_(std::move(executor)), authentication_(authentication), workers_(workers)
+                                           netdisk::core::work::WorkManager& workers,
+                                           bool allow_upload)
+        : executor_(std::move(executor)), authentication_(authentication), workers_(workers),
+          allow_upload_(allow_upload)
     {
     }
 
@@ -357,12 +436,13 @@ namespace netdisk::controller::grpc
         // Construct the Cobalt task on the application executor, off the gRPC callback thread.
         asio::post(strand,
                    [strand, operation = std::move(reactor), response, auth = &authentication_,
-                    token = bearer(*context), ready = ready_.load()]() mutable -> void
+                    token = bearer(*context), ready = ready_.load(),
+                    allow_upload = allow_upload_]() mutable -> void
                    {
-                       cobalt::spawn(
-                           strand,
-                           respond(std::move(operation), response, *auth, std::move(token), ready),
-                           asio::detached);
+                       cobalt::spawn(strand,
+                                     respond(std::move(operation), response, *auth,
+                                             std::move(token), ready, allow_upload),
+                                     asio::detached);
                    });
         return result;
     }
@@ -371,7 +451,7 @@ namespace netdisk::controller::grpc
                                        const transfer::v1::ListFilesRequest* request)
         -> ::grpc::ServerWriteReactor<transfer::v1::ListFilesResponse>*
     {
-        return startQuery<Writer>(
+        return startCall<Writer>(
             executor_, {*context, authentication_, workers_, ready_.load(), bearer(*context)},
             [request, slots = &listings_](Writer& reactor, Request& call, std::stop_token stop)
             { return listFiles(reactor, call, stop, request->path(), *slots); });
@@ -382,7 +462,7 @@ namespace netdisk::controller::grpc
                                          transfer::v1::GetFileInfoResponse* response)
         -> ::grpc::ServerUnaryReactor*
     {
-        return startQuery<agrpc::ServerUnaryReactor>(
+        return startCall<agrpc::ServerUnaryReactor>(
             executor_, {*context, authentication_, workers_, ready_.load(), bearer(*context)},
             [request, response](agrpc::ServerUnaryReactor&, Request& call, std::stop_token stop)
             { return getFileInfo(call, stop, request->path(), *response); });
@@ -392,13 +472,26 @@ namespace netdisk::controller::grpc
                                           const transfer::v1::DownloadFileRequest* request)
         -> ::grpc::ServerWriteReactor<transfer::v1::DownloadFileResponse>*
     {
-        return startQuery<DownloadWriter>(
+        return startCall<DownloadWriter>(
             executor_,
             {*context, authentication_, workers_, ready_.load(), bearer(*context),
              Permission::download_file},
             [request, slots = &downloads_](DownloadWriter& reactor, Request& call,
                                            std::stop_token stop)
             { return downloadFile(reactor, call, stop, *request, *slots); });
+    }
+
+    auto TransferController::UploadFile(::grpc::CallbackServerContext* context,
+                                        transfer::v1::UploadFileResponse* response)
+        -> ::grpc::ServerReadReactor<transfer::v1::UploadFileRequest>*
+    {
+        return startCall<UploadReader>(
+            executor_,
+            {*context, authentication_, workers_, ready_.load(), bearer(*context),
+             Permission::upload_file},
+            [response, slots = &uploads_,
+             enabled = allow_upload_](UploadReader& reactor, Request& call, std::stop_token stop)
+            { return uploadFile(reactor, call, stop, *response, *slots, enabled); });
     }
 
     void registerAll(::grpc::ServerBuilder& builder, TransferController& controller)

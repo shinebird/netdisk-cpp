@@ -38,6 +38,7 @@ namespace netdisk::server
             bool tls_verify_peer_ = true;
             std::filesystem::path tls_cert_chain_;
             std::filesystem::path tls_private_key_;
+            bool grpc_allow_upload_{};
             void validate() const;
     };
 

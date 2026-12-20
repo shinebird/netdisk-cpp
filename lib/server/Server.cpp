@@ -63,6 +63,8 @@ namespace netdisk::server
         {
             throw std::invalid_argument("--tls-cert-chain and --tls-private-key must be paired");
         }
+        if (grpc_allow_upload_ && !grpc_port_)
+            throw std::invalid_argument("--grpc-allow-upload requires --grpc-port");
         if (!grpc_port_)
         {
             return;
@@ -204,7 +206,8 @@ namespace netdisk::server
 #ifdef NETDISK_ENABLE_GRPC
             if (options_.grpc_port_ && !stop_)
             {
-                rpc = std::make_unique<core::grpc::Server>(io.get_executor(), users, workers);
+                rpc = std::make_unique<core::grpc::Server>(io.get_executor(), users, workers,
+                                                           options_.grpc_allow_upload_);
                 rpc->start(options_.grpc_listen_address_, *options_.grpc_port_, chain, key);
             }
 #endif

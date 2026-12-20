@@ -18,7 +18,7 @@ namespace netdisk::core::grpc
         public:
             Server(boost::asio::any_io_executor executor,
                    controller::security::Authentication& authentication,
-                   netdisk::core::work::WorkManager& workers);
+                   netdisk::core::work::WorkManager& workers, bool allow_upload = false);
             void start(const boost::asio::ip::address& address, std::uint16_t port,
                        const std::string& chain, const std::string& key);
             void setReady(bool ready) noexcept { controller_.setReady(ready); }
