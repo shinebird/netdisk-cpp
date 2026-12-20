@@ -125,6 +125,19 @@ netdisk --database-path users.db --listen-address 127.0.0.1 --http-port 8443 --g
 
 上传文件夹请使用「批量上传」。网页负责提交任务和展示进度，文件读取、压缩和传输均由 exe 完成。
 
+### 原生上传客户端
+
+构建目标 `netdisk-upload` 提供 HTTPS 和可选 gRPC 两种传输方式。两者都通过 `--server` 指定的 HTTPS 服务登录。交互时按提示输入密码。下面的第二条命令需要客户端开启 `NETDISK_ENABLE_GRPC`，服务端启用 `--grpc-port 8444 --resumable-upload both`。
+
+```powershell
+netdisk-upload upload --server https://localhost:8443 --username user --source "D:\资料\文档.pdf" --destination "D:\接收"
+netdisk-upload upload --server https://localhost:8443 --username user --protocol grpc --grpc-port 8444 --resume-mode required --source "D:\资料\图片.png" --destination "D:\接收"
+netdisk-upload list
+netdisk-upload resume --task "替换为本地任务的 task"
+```
+
+默认按服务能力选择续传或普通上传。`--resume-mode required` 要求续传可用。只有新建任务可以选择普通上传。`--source` 可重复指定文件，默认不覆盖。按 Ctrl+C 退出后，用 `list` 找到本机未完成的续传任务，再用 `resume` 继续。证书信任、跨协议恢复、回执和取消见[原生客户端说明](docs/resumable-upload.md#原生客户端)。
+
 ### 本机功能测试
 
 在项目构建依赖外准备支持回调 Reactor 的 asio-grpc、gRPC、Protobuf 及代码生成工具、Boost.Cobalt、Python 3 和 OpenSSL 命令行。示例使用独立的单配置构建目录。

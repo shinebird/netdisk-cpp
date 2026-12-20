@@ -22,6 +22,52 @@
 
 第一段的摘要与前缀相同。后续段用 Web Crypto 单独计算分段 SHA-256，同时继续计算前缀。缺少 Web Crypto 时使用同一个 JavaScript 库。空文件直接提交空串的 SHA-256。提交前先持久化本地完整摘要，便于刷新后接着核实回执。生产页面不依赖外部 CDN 或 WASM。
 
+## 原生客户端
+
+`cmake --build build/grpc-functional --target netdisk-upload` 生成 `tools/netdisk-upload/netdisk-upload`，Windows 下加 `.exe`。关闭 gRPC 构建仍可使用 HTTPS。该工具只接受普通文件。上传目录或归档请使用原有批量上传功能。
+
+### 新建任务
+
+```powershell
+$server = "https://localhost:8443"
+netdisk-upload upload --server $server --username user --source "D:\照片\一.jpg" --source "D:\照片\二.jpg" --destination "E:\来件"
+netdisk-upload upload --server $server --username user --protocol grpc --grpc-port 8444 --source "D:\视频.mp4" --destination "E:\来件" --resume-mode required
+```
+
+- `--server` 是登录用的 HTTPS 源地址，不带账号、查询或路径。`--protocol http`（默认）全程使用 HTTPS。`--protocol grpc` 通过同一主机上的 `--grpc-port` 调用 gRPC。两者均验证服务端证书和主机名。使用私有 CA 时，可在启动前将 `SSL_CERT_FILE` 和 `GRPC_DEFAULT_SSL_ROOTS_FILE_PATH` 分别指向 HTTPS 和 gRPC 信任的 PEM 根证书文件。
+- 使用交互式无回显密码提示。自动化时用 `--password-stdin` 从标准输入读取一行。不要将密码写进命令行或任务文件。每次启动重新登录，单次执行中的多个文件复用登录结果。登录过期后重新调用 `resume`。
+- `--source` 是本地文件，`--destination` 是服务端的绝对目录。文件按参数顺序处理，任一失败即停止，尚未开始的文件需另行提交。`--confirmed` 允许替换同名目标，作用于该命令的所有文件。恢复时沿用创建时的覆盖决定。
+- `--resume-mode auto`（默认）在选定协议支持时使用 `STREAMING`。仅在能力明确缺失或旧版 HTTPS 能力接口返回 404 时，新文件自动走普通上传。`required` 要求支持续传，`off` 强制普通上传。登录、网络、摘要或回执错误不会让续传任务自动改走普通上传。
+- 标准输出每个成功结果一行 JSON。续传提交返回 `COMMITTED`、`uploadId`、`sha256` 和 `committedAtMs`。普通上传返回 `UPLOADED`，无可重放的回执。标准错误包含登录提示、错误和进度，`sent` 表示发送进度，`confirmed` 表示已校验的检查点。进程成功退出码为 0，失败为 1，收到中断信号并完成收尾为 130。
+
+### 继续、查询和取消
+
+```powershell
+netdisk-upload list
+$task = "替换为本地任务的 task"
+netdisk-upload status --task $task
+netdisk-upload resume --task $task --protocol grpc --grpc-port 8444
+# 如决定放弃仍未发布的任务，改用以下命令
+netdisk-upload abort --task $task
+```
+
+`list` 离线列出本机任务，无需登录。`status` 查询服务端状态，不会发布文件。`resume` 使用任务内的服务器、账号、路径和协议，可用 `--protocol http` 或 `--protocol grpc --grpc-port 8444` 切换到同一服务实例的另一协议。跨协议需服务端启用 `both`。按 Ctrl+C 请求停止，保留最后确认的检查点。`abort` 会放弃尚未发布的服务端会话，不能撤回已发布的文件。
+
+从浏览器或另一台机器接手时，同一用户也能用远端 `uploadId`。文件名和长度必须一致。请使用原始文件，前缀校验不能识别从未发送过的尾部变化。
+
+```powershell
+$id = "替换为服务端的 uploadId"
+netdisk-upload status --server $server --username user --upload-id $id
+netdisk-upload resume --server $server --username user --upload-id $id --source "D:\视频.mp4"
+```
+
+Windows 默认任务目录为 `%LOCALAPPDATA%\Netdisk\uploads`，其他平台为 `$XDG_STATE_HOME/netdisk/uploads` 或 `$HOME/.local/state/netdisk/uploads`。可用 `--state-dir` 指定私有目录，后续各命令使用同一目录。任务文件包含服务器、账号、原文件路径与标识、目标、请求 ID、已有上传 ID 和提交前的完整摘要。文件不包含密码、令牌、正文或可直接恢复的哈希内部状态。只从受信任的本机目录加载，避免多个进程同时操作同一任务。
+
+- 发送创建请求前先原子保存任务。创建回包丢失时 `status` 返回 `BEGIN_PENDING`，`resume` 重放同一请求 ID。已提交但回执丢失时，恢复先查询服务端，用保存的完整摘要核对回执，无需再发正文。普通上传在回包不明时需先核对目标。
+- 恢复以服务端偏移为准。本机任务会核对文件标识、长度和修改时间。客户端顺序重读已确认前缀并验证 SHA-256，随后只发送剩余部分。遇到可重试的传输错误，最多按 0.5、1、2 秒退避重试三次，已有上传 ID 时先重新查询进度。若仍失败，保留任务供后续处理。
+- C++ 调用方可链接 `Netdisk::Client`，使用 [UploadClient](../include/netdisk-cpp/client/UploadClient.hpp) 的 `login` 与 `execute`。遵循 K2 架构，Cobalt 协程运行在 Asio strand 上，gRPC 使用 asio-grpc 客户端 Reactor，每个 RPC 绑定独立 strand。网络调度共用一个 `asio::io_context`，无需应用侧驱动 `GrpcContext`。文件读取、任务保存及大块 SHA-256 交给现有工作池，`--work-mode` 支持 `auto`（默认）、`dedicated`、`compact` 和 `shared`。
+- 每次最多保留一个待确认段，当前上限 8 MiB。使用 OpenSSL 增量 SHA-256 的副本计算候选前缀，检查点的结束偏移和摘要均匹配后才采纳。HTTPS 以最多 1 MiB 的正文块写入，gRPC 消息最多携带 256 KiB 文件数据，等写完成再复用缓冲。每段的 gRPC 流在半关闭并收到最终状态后确认。
+
 ## 调用顺序
 
 HTTPS 路径均以 `/service/file/uploads/` 开头，使用 POST。沿用 `username` 与 `Token` 请求头。除正文写入外，传入 UTF-8 JSON 对象，控制正文上限 64 KiB。ID 和 SHA-256 各用 32 和 64 个十六进制字符，大小和偏移用十进制字符串。gRPC 使用 [transfer.proto](../proto/netdisk/transfer/v1/transfer.proto)，ID 和摘要分别为 16、32 字节原始值，大小和偏移为 uint64。
@@ -71,4 +117,11 @@ python -B tests/browser_upload.py build/https/tools/netdisk/netdisk.exe --legacy
 ```powershell
 python -B tests/resumable_upload.py build/https/tools/netdisk/netdisk.exe --lifecycle build/https/netdisk-server-test.exe
 python -B tests/resumable_upload.py build/grpc-functional/tools/netdisk/netdisk.exe --grpc --lifecycle build/grpc-functional/netdisk-server-test.exe
+```
+
+[原生客户端测试](../tests/native_upload.py) 使用真实登录和两个独立进程。检查点确认后强制结束客户端并重启服务端，双向验证跨协议恢复。另用任务文件重现创建和提交回包丢失后的本地状态。测试会核对目标字节和摘要，使用临时目录，不依赖已安装的用户数据库。可附加 `--signals` 验证受控暂停和退出码。Windows 上需要控制台，并向独立的客户端进程组发送 Ctrl+Break。
+
+```powershell
+python -B tests/native_upload.py build/https/tools/netdisk/netdisk.exe build/https/tools/netdisk-upload/netdisk-upload.exe
+python -B tests/native_upload.py build/grpc-functional/tools/netdisk/netdisk.exe build/grpc-functional/tools/netdisk-upload/netdisk-upload.exe --grpc
 ```

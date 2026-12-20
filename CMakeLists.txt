@@ -25,6 +25,7 @@ if(NETDISK_ENABLE_GRPC)
     target_link_libraries(netdisk-grpc-capabilities-test PRIVATE Netdisk::Controller::GRPC Netdisk::Utils)
 endif()
 
+add_subdirectory(lib/client)
 add_subdirectory(lib/server)
 add_subdirectory(tools)
 

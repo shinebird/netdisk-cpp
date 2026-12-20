@@ -1,0 +1,340 @@
+#include "netdisk-cpp/service/http/UploadClient.hpp"
+#include "TransferConnection.hpp"
+#include "netdisk-cpp/core/http/detail/ChunkBuffer.hpp"
+#include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
+#include "netdisk-cpp/service/generic/transfer/UploadTask.hpp"
+#include "netdisk-cpp/utils/url/HTTPParamEncodings.hpp"
+
+#include <charconv>
+#include <chrono>
+
+#include <boost/asio/steady_timer.hpp>
+#include <boost/asio/write.hpp>
+#include <boost/beast/core/flat_buffer.hpp>
+#include <boost/beast/http.hpp>
+#include <boost/cobalt.hpp>
+#include <boost/json.hpp>
+#include <boost/url.hpp>
+
+namespace netdisk::service::http
+{
+    namespace
+    {
+        namespace tx = service::transfer;
+        namespace asio = boost::asio;
+        namespace beast = boost::beast;
+        namespace wire = beast::http;
+        namespace json = boost::json;
+        namespace cobalt = boost::cobalt;
+        using tx::Operation;
+        using tx::Reply;
+        using tx::Transfer;
+        using Header = wire::request<wire::empty_body>;
+
+        auto text(const json::value& value) -> std::string
+        {
+            return std::string(value.as_string());
+        }
+        auto number(const json::value& value) -> std::uint64_t
+        {
+            const auto& s = value.as_string();
+            std::uint64_t n{};
+            auto end = s.data() + s.size();
+            const auto r = std::from_chars(s.data(), end, n);
+            if (r.ec != std::errc{} || r.ptr != end)
+                throw std::runtime_error("Invalid upload length");
+            return n;
+        }
+        auto receipt(const json::value& doc) -> Reply
+        {
+            Reply r;
+            r.state_ = "COMMITTED";
+            r.id_ = tx::binary(text(doc.at("uploadId")), 16);
+            r.size_ = r.offset_ = number(doc.at("bytesWritten"));
+            r.digest_ = tx::binary(text(doc.at("sha256")), 32);
+            r.committed_ = doc.at("committedAtMs").as_int64();
+            return r;
+        }
+        auto decode(Operation op, const json::value& doc) -> Reply
+        {
+            Reply r;
+            if (op == Operation::capabilities)
+            {
+                if (doc.at("version") != 1)
+                    throw std::runtime_error("Unsupported server version");
+                r.ordinary_ = true;
+                if (auto caps = doc.try_at("resumableUpload"))
+                {
+                    r.checkpoint_ = caps->at("checkpointBytes").to_number<unsigned>();
+                    r.chunk_ = caps->at("maxChunkBytes").to_number<unsigned>();
+                    r.cross_ = caps->at("crossProtocol").as_bool();
+                    if (!r.checkpoint_ || !r.chunk_)
+                        throw std::runtime_error("Invalid upload capabilities");
+                }
+                return r;
+            }
+            if (op == Operation::commit)
+                return receipt(doc);
+            r.state_ = text(doc.at("state"));
+            r.id_ = tx::binary(text(doc.at("uploadId")), 16);
+            r.directory_ = text(doc.at("directory"));
+            r.name_ = text(doc.at("fileName"));
+            r.size_ = number(doc.at("fileSize"));
+            r.offset_ = number(doc.at("committedOffset"));
+            r.verified_ = number(doc.at("verifiedBytes"));
+            r.prefix_ = tx::binary(text(doc.at("prefixSha256")), 32);
+            if (auto p = doc.try_at("receipt"))
+            {
+                auto original = receipt(*p);
+                if (original.id_ != r.id_ || original.size_ != r.size_)
+                    throw std::runtime_error("Wrong receipt");
+                r.committed_ = original.committed_;
+                r.digest_ = std::move(original.digest_);
+            }
+            return r;
+        }
+        class Peer
+        {
+                cobalt::executor executor_;
+                std::string authority_;
+                utils::ssl::ClientTLS tls_{true};
+                std::unique_ptr<TransferConnection> connection_;
+                std::stop_source stop_;
+                std::stop_token user_stop_;
+                beast::flat_buffer input_;
+
+            public:
+                Peer(cobalt::executor ex, const client::ClientOptions& options)
+                    : executor_(std::move(ex)), user_stop_(options.stop_)
+                {
+                    auto url = boost::urls::parse_uri(options.server_).value();
+                    if (url.scheme_id() != boost::urls::scheme::https || url.has_userinfo() ||
+                        url.host().empty() || url.has_query() || url.has_fragment() ||
+                        (!url.encoded_path().empty() && url.encoded_path() != "/") ||
+                        (url.has_port() && !url.port_number()))
+                        throw std::invalid_argument("Expected https://host[:port]");
+                    authority_ = url.encoded_authority();
+                }
+                auto request(Header& header, std::string_view body, Transfer* x = nullptr)
+                    -> cobalt::task<wire::response<wire::string_body>>
+                {
+                    if (user_stop_.stop_requested())
+                        throw std::runtime_error("Transfer stopped");
+                    if (!connection_)
+                    {
+                        stop_ = std::stop_source{};
+                        connection_ = std::make_unique<TransferConnection>(
+                            executor_, tls_, boost::urls::parse_authority(authority_).value(),
+                            stop_.get_token(), 1028 * 1024);
+                    }
+                    std::stop_callback cancel(user_stop_, [source = stop_]() mutable
+                                              { source.request_stop(); });
+                    asio::steady_timer deadline(
+                        executor_, std::chrono::seconds(x ? (body.empty() ? 7200 : 180) : 60));
+                    deadline.async_wait(
+                        [source = stop_](boost::system::error_code ec) mutable
+                        {
+                            if (!ec)
+                                source.request_stop();
+                        });
+                    try
+                    {
+                        auto& socket = connection_->stream();
+                        if (!socket.next_layer().is_open())
+                            co_await connection_->connect(true, {});
+                        header.set(wire::field::host, authority_);
+                        wire::request_serializer<wire::empty_body> writer(header);
+                        co_await wire::async_write_header(socket, writer, cobalt::use_op);
+                        const bool ordinary = x && body.empty();
+                        std::uint64_t sent = 0;
+                        while (ordinary ? sent < x->task_.size_ : sent < body.size())
+                        {
+                            if (x)
+                                x->check();
+                            constexpr std::size_t block = 1024 * 1024;
+                            std::string_view bytes;
+                            if (ordinary)
+                                bytes = co_await x->read(block);
+                            else
+                                bytes = body.substr(static_cast<std::size_t>(sent), block);
+                            sent += co_await asio::async_write(
+                                socket, asio::buffer(bytes),
+                                core::http::detail::WriteRemaining(bytes.size()), cobalt::use_op);
+                            if (x)
+                            {
+                                const auto start = ordinary ? 0 : x->source_->offset();
+                                x->progress("sending", start + sent, start);
+                            }
+                        }
+                        wire::response_parser<wire::string_body> response;
+                        response.body_limit(512 * 1024);
+                        co_await wire::async_read(socket, input_, response, cobalt::use_op);
+                        if (!response.keep_alive())
+                            connection_.reset();
+                        co_return response.release();
+                    }
+                    catch (const boost::system::system_error&)
+                    {
+                        connection_.reset();
+                        input_.consume(input_.size());
+                        if (user_stop_.stop_requested())
+                            throw std::runtime_error("Transfer stopped");
+                        throw tx::Retryable("HTTPS exchange failed");
+                    }
+                }
+        };
+        struct Client
+        {
+                Peer peer_;
+                const std::string& token_;
+                auto exchange(Operation op, Transfer& x) -> cobalt::task<Reply>
+                {
+                    const auto& t = x.task_;
+                    Header header;
+                    header.method(op == Operation::capabilities ? wire::verb::get
+                                                                : wire::verb::post);
+                    header.version(11);
+                    header.set("username", x.options_.username_);
+                    header.set("Token", token_);
+                    std::string control;
+                    std::string_view body;
+                    Transfer* file = nullptr;
+                    if (op == Operation::capabilities)
+                        header.target("/service/capabilities");
+                    else if (op == Operation::ordinary)
+                    {
+                        header.target("/service/file/upload");
+                        header.set("info",
+                                   json::serialize(json::object{
+                                       {     "path", utils::url::encodeBase64(t.directory_).value()},
+                                       { "fileName",      utils::url::encodeBase64(t.name_).value()},
+                                       {     "size",                                        t.size_},
+                                       {"confirmed",                                   t.confirmed_}
+                        }));
+                        header.content_length(t.size_);
+                        file = &x;
+                    }
+                    else if (op == Operation::write)
+                    {
+                        file = &x;
+                        body = x.source_->data();
+                        header.target("/service/file/uploads/write");
+                        header.set(wire::field::content_type, "application/octet-stream");
+                        header.set("Upload-Id", tx::hex(t.id_));
+                        header.set("Upload-Offset", std::to_string(x.source_->offset()));
+                        header.set("Upload-Part-Length", std::to_string(body.size()));
+                        header.set("Upload-Part-SHA256", tx::hex(x.source_->part()));
+                        header.content_length(body.size());
+                    }
+                    else
+                    {
+                        json::object data;
+                        if (op == Operation::begin)
+                        {
+                            header.target("/service/file/uploads/begin");
+                            data = {
+                                { "requestId",                 t.task_},
+                                { "directory",            t.directory_},
+                                {  "fileName",                 t.name_},
+                                {  "fileSize", std::to_string(t.size_)},
+                                { "confirmed",            t.confirmed_},
+                                {"digestMode",             "STREAMING"}
+                            };
+                        }
+                        else
+                        {
+                            data["uploadId"] = tx::hex(t.id_);
+                            if (op == Operation::commit)
+                            {
+                                header.target("/service/file/uploads/commit");
+                                data["sha256"] = tx::hex(t.digest_);
+                            }
+                            else
+                                header.target(op == Operation::status
+                                                  ? "/service/file/uploads/status"
+                                                  : "/service/file/uploads/abort");
+                        }
+                        control = json::serialize(data);
+                        body = control;
+                        header.set(wire::field::content_type, "application/json");
+                        header.content_length(body.size());
+                    }
+                    auto response = co_await peer_.request(header, body, file);
+                    const auto code = response.result_int();
+                    if (code == 404 && op == Operation::capabilities)
+                    {
+                        Reply legacy;
+                        legacy.ordinary_ = true;
+                        co_return legacy;
+                    }
+                    if (code == 401)
+                        throw std::runtime_error("Login expired; sign in again");
+                    if (code >= 500 || code == 408)
+                        throw tx::Retryable("HTTPS server unavailable");
+                    if (code == 400)
+                        throw tx::UploadError(tx::Issue::invalid, "Invalid upload parameters");
+                    if (code == 403)
+                        throw tx::UploadError(tx::Issue::denied, "Upload denied");
+                    if (code == 429)
+                        throw tx::UploadError(tx::Issue::limit, "Upload limit exceeded");
+                    if (code == 409)
+                    {
+                        boost::system::error_code ec;
+                        auto detail = json::parse(response.body(), ec);
+                        if (!ec && detail.try_at("error") && detail.at("error") == "Upload busy")
+                            throw tx::Retryable("Upload busy");
+                        if (!ec && detail.try_at("error") &&
+                            detail.at("error") == "File already exists")
+                            throw tx::UploadError(tx::Issue::exists, "File already exists");
+                    }
+                    if (code != 200)
+                        throw std::runtime_error("Upload HTTP " + std::to_string(code));
+                    auto doc = json::parse(response.body());
+                    if (op == Operation::ordinary)
+                    {
+                        if (doc == false)
+                            throw tx::UploadError(tx::Issue::exists, "File already exists");
+                        if (doc != true)
+                            throw std::runtime_error("Invalid ordinary upload response");
+                        Reply ok;
+                        ok.state_ = "UPLOADED";
+                        ok.size_ = ok.offset_ = t.size_;
+                        co_return ok;
+                    }
+                    co_return decode(op, doc);
+                }
+        };
+    } // namespace
+    auto login(const client::ClientOptions& options, const std::string& password)
+        -> cobalt::task<std::string>
+    {
+        if (options.username_.empty() ||
+            options.username_.find_first_of("\r\n") != std::string::npos)
+            throw std::invalid_argument("Invalid username");
+        Peer peer(co_await cobalt::this_coro::executor, options);
+        Header header(wire::verb::post, "/login", 11);
+        header.set(wire::field::content_type, "application/json");
+        const auto data = json::serialize(json::object{
+            {"username", options.username_},
+            {"password",          password}
+        });
+        header.content_length(data.size());
+        auto response = co_await peer.request(header, data);
+        if (response.result_int() != 200)
+            throw std::runtime_error("Login failed");
+        auto doc = json::parse(response.body());
+        if (doc.at("loginStatus") != "success")
+            throw std::runtime_error("Login failed");
+        auto token = text(doc.at("Token"));
+        if (token.empty() || token.find_first_of("\r\n") != std::string::npos)
+            throw std::runtime_error("Invalid login response");
+        co_return token;
+    }
+    auto upload(Transfer& transfer, const client::Request& request, const std::string& token)
+        -> cobalt::task<client::Result>
+    {
+        Client peer{Peer(co_await cobalt::this_coro::executor, transfer.options_), token};
+        co_return co_await tx::runUpload(pro::make_proxy_view<tx::UploadTransport>(peer), transfer,
+                                         request);
+    }
+} // namespace netdisk::service::http

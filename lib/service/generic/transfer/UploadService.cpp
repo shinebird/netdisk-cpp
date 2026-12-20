@@ -1,5 +1,6 @@
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/repository/sqlite/UploadRepository.hpp"
+#include "netdisk-cpp/utils/Sha256.hpp"
 #include "netdisk-cpp/utils/filesystem/TemporaryUpload.hpp"
 
 #include <algorithm>
@@ -14,8 +15,6 @@
 
 #include <boost/scope/scope_exit.hpp>
 #include <boost/uuid/random_generator.hpp>
-
-#include <openssl/evp.h>
 
 #ifdef _WIN32
     #include <io.h>
@@ -115,34 +114,7 @@ namespace netdisk::service::transfer
             return fs::exists(fs::symlink_status(p)) ? snapshot(p).version() : std::string{};
         }
 
-        struct Hash
-        {
-                std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx_{EVP_MD_CTX_new(),
-                                                                             EVP_MD_CTX_free};
-                static void verify(bool ok)
-                {
-                    if (!ok)
-                        throw std::runtime_error("SHA-256 failed");
-                }
-                Hash()
-                {
-                    verify(ctx_ && EVP_DigestInit_ex(ctx_.get(), EVP_sha256(), nullptr) == 1);
-                }
-                void add(std::string_view bytes)
-                {
-                    verify(EVP_DigestUpdate(ctx_.get(), bytes.data(), bytes.size()) == 1);
-                }
-                auto digest() const -> std::string
-                {
-                    Hash copy;
-                    verify(EVP_MD_CTX_copy_ex(copy.ctx_.get(), ctx_.get()) == 1);
-                    std::string result(32, '\0');
-                    verify(EVP_DigestFinal_ex(copy.ctx_.get(),
-                                              reinterpret_cast<unsigned char*>(result.data()),
-                                              nullptr) == 1);
-                    return result;
-                }
-        };
+        using Hash = utils::Sha256;
 
         [[noreturn]] void ioError() { throw std::system_error(errno, std::generic_category()); }
         using File = std::unique_ptr<std::FILE, decltype(&std::fclose)>;
@@ -209,37 +181,6 @@ namespace netdisk::service::transfer
             r.expires_ = r.committed_ + receipt_seconds * 1000LL;
         }
     } // namespace
-
-    auto hex(std::string_view raw) -> std::string
-    {
-        constexpr std::string_view digits = "0123456789abcdef";
-        std::string text;
-        text.reserve(2 * raw.size());
-        for (unsigned char b : raw)
-        {
-            text += digits[b >> 4];
-            text += digits[b & 15];
-        }
-        return text;
-    }
-    auto binary(std::string_view text, std::size_t bytes) -> std::string
-    {
-        require(text.size() == 2 * bytes);
-        auto value = [](char c) -> int
-        {
-            if (c >= '0' && c <= '9')
-                return c - '0';
-            if (c >= 'A' && c <= 'F')
-                return c - 'A' + 10;
-            if (c >= 'a' && c <= 'f')
-                return c - 'a' + 10;
-            throw UploadError(Issue::invalid, "Invalid hex");
-        };
-        std::string result;
-        for (std::size_t i = 0; i < text.size(); i += 2)
-            result += static_cast<char>((value(text[i]) << 4) | value(text[i + 1]));
-        return result;
-    }
 
     struct Sessions
     {

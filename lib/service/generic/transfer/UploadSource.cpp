@@ -1,0 +1,143 @@
+#include "netdisk-cpp/service/generic/transfer/UploadSource.hpp"
+#include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
+
+#include <algorithm>
+#include <format>
+#include <stdexcept>
+#include <tuple>
+#include <utility>
+
+#ifdef _WIN32
+    #include <io.h>
+    #include <share.h>
+    #include <windows.h>
+#else
+    #include <sys/stat.h>
+    #include <unistd.h>
+#endif
+
+namespace netdisk::service::transfer
+{
+    auto pathText(const std::filesystem::path& p) -> std::string
+    {
+        auto u = p.u8string();
+        return {u.begin(), u.end()};
+    }
+    auto localPath(std::string_view s) -> std::filesystem::path
+    {
+        if (s.contains('\0'))
+            throw std::invalid_argument("Invalid path");
+        return std::u8string(s.begin(), s.end());
+    }
+    namespace
+    {
+        auto inspect(std::FILE* f) -> std::pair<std::string, std::uint64_t>
+        {
+#ifdef _WIN32
+            BY_HANDLE_FILE_INFORMATION info{};
+            if (!GetFileInformationByHandle(reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(f))),
+                                            &info) ||
+                (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_DEVICE)))
+                throw std::runtime_error("Cannot inspect source");
+            return {
+                std::format("{}:{}:{}:{}:{}:{}:{}", info.dwVolumeSerialNumber, info.nFileIndexHigh,
+                            info.nFileIndexLow, info.ftCreationTime.dwHighDateTime,
+                            info.ftCreationTime.dwLowDateTime, info.ftLastWriteTime.dwHighDateTime,
+                            info.ftLastWriteTime.dwLowDateTime),
+                (std::uint64_t(info.nFileSizeHigh) << 32) | info.nFileSizeLow};
+#else
+            struct stat st{};
+            if (fstat(fileno(f), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0)
+                throw std::runtime_error("Cannot inspect source");
+            return {std::format("{}:{}:{}:{}", st.st_dev, st.st_ino, st.st_mtim.tv_sec,
+                                st.st_mtim.tv_nsec),
+                    static_cast<std::uint64_t>(st.st_size)};
+#endif
+        }
+    } // namespace
+    UploadSource::UploadSource(const std::filesystem::path& path)
+    {
+        if (!std::filesystem::is_regular_file(path))
+            throw std::invalid_argument("Expected a regular file");
+#ifdef _WIN32
+        file_.reset(_wfsopen(path.c_str(), L"rb", _SH_DENYWR));
+#else
+        file_.reset(std::fopen(path.c_str(), "rb"));
+#endif
+        if (!file_)
+            throw std::runtime_error("Cannot open source");
+        std::tie(identity_, size_) = inspect(file_.get());
+    }
+    void UploadSource::check() const
+    {
+        auto [stamp, length] = inspect(file_.get());
+        if (stamp != identity_ || length != size_)
+            throw std::runtime_error("Source changed");
+    }
+    void UploadSource::read(std::size_t n)
+    {
+        check();
+        block_.resize(n);
+        if (!n || std::fread(block_.data(), 1, n, file_.get()) != n)
+            throw std::runtime_error("Short source read");
+        check();
+    }
+    void UploadSource::restore(std::uint64_t offset, std::string_view digest, std::stop_token stop)
+    {
+        if (offset > size_)
+            throw std::runtime_error("Invalid server offset");
+        if (offset == offset_ + block_.size() && !part_.empty())
+        {
+            accept(offset, digest);
+            return;
+        }
+        if (offset < offset_)
+            throw std::runtime_error("Server offset regressed");
+        if (offset > offset_)
+        {
+            if (!part_.empty())
+                throw std::runtime_error("Unexpected concurrent write");
+            while (offset_ != offset)
+            {
+                if (stop.stop_requested())
+                    throw std::runtime_error("Paused");
+                read(static_cast<std::size_t>(
+                    std::min<std::uint64_t>(chunk_bytes, offset - offset_)));
+                confirmed_.add(data());
+                offset_ += block_.size();
+            }
+        }
+        if (confirmed_.digest() != digest)
+            throw std::runtime_error("Source prefix mismatch");
+    }
+    void UploadSource::prepare(std::size_t limit)
+    {
+        if (!part_.empty())
+            return;
+        read(static_cast<std::size_t>(std::min<std::uint64_t>(size_ - offset_, limit)));
+        candidate_ = confirmed_.clone();
+        candidate_.add(data());
+        if (!offset_)
+            part_ = candidate_.digest();
+        else
+        {
+            utils::Sha256 hash;
+            hash.add(data());
+            part_ = hash.digest();
+        }
+    }
+    void UploadSource::accept(std::uint64_t end, std::string_view digest)
+    {
+        if (part_.empty() || end != offset_ + block_.size() || digest != candidate_.digest())
+            throw std::runtime_error("Bad server checkpoint");
+        confirmed_ = std::move(candidate_);
+        offset_ = end;
+        part_.clear();
+    }
+    auto UploadSource::ordinary(std::size_t limit) -> std::string_view
+    {
+        read(static_cast<std::size_t>(std::min<std::uint64_t>(size_ - offset_, limit)));
+        offset_ += block_.size();
+        return data();
+    }
+} // namespace netdisk::service::transfer
