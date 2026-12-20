@@ -53,7 +53,81 @@ auto main() -> int
             }
             std::cout << "ready" << std::endl;
             std::string command;
-            if (std::cin >> command && command == "signal")
+            using namespace netdisk::core::work;
+            while (std::cin >> command)
+            {
+                if (command == "mode")
+                {
+                    std::string mode;
+                    std::cin >> mode;
+                    auto result = server.trySetWorkMode(parseWorkMode(mode));
+                    switch (result)
+                    {
+                    case ModeChangeResult::applied:
+                        std::cout << "applied";
+                        break;
+                    case ModeChangeResult::unchanged:
+                        std::cout << "unchanged";
+                        break;
+                    case ModeChangeResult::busy:
+                        std::cout << "busy";
+                        break;
+                    case ModeChangeResult::stopping:
+                        std::cout << "stopping";
+                        break;
+                    }
+                    std::cout << std::endl;
+                }
+                else if (command == "peer")
+                {
+                    auto other = options;
+                    other.grpc_port_.reset();
+                    std::cin >> other.http_port_;
+                    other.work_.mode_ = WorkMode::compact;
+                    netdisk::repository::database::sqlite::Connection second_db("peer.db");
+                    Server peer(other, {second_db, logger});
+                    std::jthread thread(
+                        [&]
+                        {
+                            try
+                            {
+                                peer.run();
+                            }
+                            catch (const std::exception& error)
+                            {
+                                std::cerr << error.what() << std::endl;
+                            }
+                        });
+                    while (peer.state() == Server::State::created ||
+                           peer.state() == Server::State::starting)
+                        std::this_thread::sleep_for(1ms);
+                    const auto first = server.workStatistics();
+                    const bool independent =
+                        peer.state() == Server::State::running &&
+                        peer.workStatistics().general_.threads_ == 1 &&
+                        peer.trySetWorkMode(WorkMode::shared) == ModeChangeResult::applied &&
+                        server.workStatistics().mode_ == first.mode_ &&
+                        server.workStatistics().mode_changes_ == first.mode_changes_;
+                    peer.requestStop();
+                    thread.join();
+                    std::cout << (independent && peer.state() == Server::State::stopped &&
+                                          server.state() == Server::State::running
+                                      ? "independent"
+                                      : "failed")
+                              << std::endl;
+                }
+                else if (command == "stats")
+                {
+                    const auto s = server.workStatistics();
+                    std::cout << modeName(s.mode_) << ' ' << s.general_.target_ << ' '
+                              << s.general_.threads_ << ' ' << s.shared_tasks_ << ' '
+                              << s.archive_.running_ << ' ' << s.archive_.waiting_ << ' '
+                              << s.mode_changes_ << std::endl;
+                }
+                else
+                    break;
+            }
+            if (command == "signal")
             {
                 std::raise(SIGINT);
                 return;
@@ -69,6 +143,11 @@ auto main() -> int
         {
             return 1;
         }
+        const auto s = server.workStatistics();
+        for (const auto& pool : {s.general_, s.upload_, s.extraction_, s.archive_, s.login_})
+            if (pool.threads_ || pool.running_ || pool.queued_ || pool.waiting_ ||
+                pool.submitted_ != pool.completed_ + pool.cancelled_ + pool.failed_)
+                return 1;
         try
         {
             server.run();

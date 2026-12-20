@@ -19,6 +19,7 @@
 #include <utility>
 
 #include <boost/asio/signal_set.hpp>
+#include <boost/scope/scope_exit.hpp>
 
 #include <spdlog/spdlog.h>
 
@@ -45,6 +46,7 @@ namespace netdisk::server
 
     void ServerOptions::validate() const
     {
+        work_.validate();
         if (http_port_ == 0 || grpc_port_ == 0)
         {
             throw std::invalid_argument("Invalid listening port");
@@ -82,6 +84,20 @@ namespace netdisk::server
     Server::Server(ServerOptions options, Dependencies dependencies)
         : options_(std::move(options)), dependencies_(std::move(dependencies))
     {
+    }
+
+    auto Server::trySetWorkMode(core::work::WorkMode mode) -> core::work::ModeChangeResult
+    {
+        std::lock_guard lock(mutex_);
+        if (!workers_ || stop_ || state_ != State::running)
+            return core::work::ModeChangeResult::stopping;
+        return workers_->trySetMode(mode);
+    }
+
+    auto Server::workStatistics() const -> core::work::WorkStatistics
+    {
+        std::lock_guard lock(mutex_);
+        return workers_ ? workers_->statistics() : final_stats_;
     }
 
     void Server::requestStop() noexcept
@@ -136,10 +152,18 @@ namespace netdisk::server
         auto report = [this](std::exception_ptr error) { fail(std::move(error)); };
         Runtime runtime(report);
         auto& io = runtime.context();
+        core::work::WorkManager workers(io.get_executor(), options_.work_);
+        const boost::scope::scope_exit detach(
+            [&]
+            {
+                std::lock_guard lock(mutex_);
+                final_stats_ = workers.statistics();
+                workers_ = nullptr;
+            });
         controller::security::UserAuthenticator users;
         controller::http::security::AuthorizationManager authorization;
         core::http::Config config(options_.http_port_, options_.threads_, &dependencies_.database_,
-                                  &users, &authorization, options_.tls_verify_peer_);
+                                  &users, &authorization, workers, options_.tls_verify_peer_);
         core::http::Server http(io.get_executor(), config);
         http.setLogger(dependencies_.logger_);
         const auto receipts =
@@ -180,12 +204,29 @@ namespace netdisk::server
 #ifdef NETDISK_ENABLE_GRPC
             if (options_.grpc_port_ && !stop_)
             {
-                rpc = std::make_unique<core::grpc::Server>(io.get_executor(), users);
+                rpc = std::make_unique<core::grpc::Server>(io.get_executor(), users, workers);
                 rpc->start(options_.grpc_listen_address_, *options_.grpc_port_, chain, key);
             }
 #endif
             if (!stop_)
             {
+                workers.start(
+                    [logger = dependencies_.logger_](const core::work::WorkStatistics& s)
+                    {
+                        SPDLOG_LOGGER_INFO(
+                            logger,
+                            "Work mode={} general={} target={} archive={} upload={} extraction={} "
+                            "login={} cpu_bp={} switches={} adjustments={} reason={} "
+                            "provision_failures={}",
+                            core::work::modeName(s.mode_), s.general_.threads_, s.general_.target_,
+                            s.archive_.threads_, s.upload_.threads_, s.extraction_.threads_,
+                            s.login_.threads_, s.cpu_busy_ ? static_cast<int>(*s.cpu_busy_) : -1,
+                            s.mode_changes_, s.target_changes_, s.reason_, s.provision_failures_);
+                    });
+                {
+                    std::lock_guard lock(mutex_);
+                    workers_ = &workers;
+                }
                 http.start(report);
 #ifdef NETDISK_ENABLE_GRPC
                 if (rpc)
@@ -212,6 +253,9 @@ namespace netdisk::server
             rpc->setReady(false);
         }
 #endif
+        const auto before = workers.statistics();
+        const auto draining = std::chrono::steady_clock::now();
+        workers.beginDrain(deadline);
         http.requestStop(deadline);
         service::http::stopTransfers(io);
         boost::system::error_code ignored;
@@ -224,5 +268,22 @@ namespace netdisk::server
 #endif
         state_ = State::stopping;
         runtime.join();
+        workers.requestStop();
+        workers.join();
+        const auto now = std::chrono::steady_clock::now();
+        const auto after = workers.statistics();
+        SPDLOG_LOGGER_INFO(
+            dependencies_.logger_,
+            "Worker drain outstanding={} remaining={} transfers={} elapsed_ms={} "
+            "provision_failures={}",
+            before.outstanding(), after.outstanding(), after.transfers_,
+            std::chrono::duration_cast<std::chrono::milliseconds>(now - draining).count(),
+            after.provision_failures_);
+        if (now > deadline + std::chrono::milliseconds(50))
+        {
+            SPDLOG_LOGGER_WARN(
+                dependencies_.logger_, "Shutdown finished {} ms past network deadline",
+                std::chrono::duration_cast<std::chrono::milliseconds>(now - deadline).count());
+        }
     }
 } // namespace netdisk::server

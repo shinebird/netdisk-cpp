@@ -27,6 +27,8 @@ endif()
 add_subdirectory(lib/server)
 add_subdirectory(tools)
 
+add_executable(netdisk-work-test EXCLUDE_FROM_ALL tests/WorkManager.cpp)
+target_link_libraries(netdisk-work-test PRIVATE Netdisk::Core::Work Netdisk::Utils)
 add_executable(netdisk-server-test EXCLUDE_FROM_ALL tests/Server.cpp)
 target_link_libraries(netdisk-server-test PRIVATE Netdisk::Server)
 

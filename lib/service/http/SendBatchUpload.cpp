@@ -1,8 +1,8 @@
 #include "netdisk-cpp/service/http/SendBatchUpload.hpp"
 #include "ArchiveName.hpp"
 #include "TransferConnection.hpp"
-#include "netdisk-cpp/core/http/Worker.hpp"
 #include "netdisk-cpp/core/http/detail/ChunkBuffer.hpp"
+#include "netdisk-cpp/core/work/Worker.hpp"
 #include "netdisk-cpp/utils/compression/ArchiveStream.hpp"
 #include "netdisk-cpp/utils/ssl/ClientTLS.hpp"
 
@@ -13,7 +13,6 @@
 #include <utility>
 #include <vector>
 
-#include <boost/asio/bind_cancellation_slot.hpp>
 #include <boost/asio/connect.hpp>
 #include <boost/asio/write.hpp>
 #include <boost/beast/websocket/ssl.hpp>
@@ -269,25 +268,11 @@ namespace netdisk::service::http
     {
         auto executor = co_await cobalt::this_coro::executor;
         auto stop = session->stop_.get_token();
-        auto signal = std::make_shared<asio::cancellation_signal>();
-        {
-            std::stop_callback cancel(
-                stop,
-                [=]
-                {
-                    asio::post(executor, [signal] { signal->emit(asio::cancellation_type::all); });
-                });
-            if (stop.stop_requested())
-                co_return;
-            co_await config.uploadSlots().async_receive(
-                asio::bind_cancellation_slot(signal->slot(), cobalt::use_op));
-        }
-        boost::scope::scope_exit release(
-            [&] { config.uploadSlots().try_send(boost::system::error_code{}, true); });
+        auto permit = co_await config.workers().acquire(core::work::WorkKind::upload, stop);
         if (stop.stop_requested())
             co_return;
         auto work = [&] { return prepare(input, *session); };
-        auto files = co_await core::http::runOnWorker(config.uploadWorkers().get_executor(), work);
+        auto files = co_await core::work::run(permit, work);
         auto& tls = config.getClientTLS();
         bool modern{};
         {
@@ -359,9 +344,8 @@ namespace netdisk::service::http
                     else
                         file->written_ = written;
                 }};
-            archive::ArchiveStream source(std::move(files), *input.profile_, input.level_,
-                                          config.uploadWorkers(), executor, std::move(progress),
-                                          block);
+            archive::ArchiveStream source(std::move(files), *input.profile_, input.level_, permit,
+                                          executor, std::move(progress), block);
             http_detail::ChunkBuffer buffer(capacity);
             for (;;)
             {

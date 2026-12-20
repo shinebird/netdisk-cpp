@@ -91,7 +91,8 @@ auto main(int argc, char** argv) -> int
     }
 
     boost::asio::io_context io;
-    core::Config config(port, 3, nullptr, nullptr, nullptr);
+    netdisk::core::work::WorkManager workers(io.get_executor());
+    core::Config config(port, 3, nullptr, nullptr, nullptr, workers);
     core::Server server(io.get_executor(), config);
     const auto logger = spdlog::default_logger()->clone("multi_logger");
     spdlog::register_logger(logger);

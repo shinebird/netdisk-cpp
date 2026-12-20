@@ -181,11 +181,12 @@ namespace
         http::response_parser<http::buffer_body> parser;
         co_await checkReply(core::fromHttpBody(upstream, buffer, parser), "abc", {}, 11);
         // Exercise the same bounded worker-to-coroutine pipe used by file/download.
-        compression::CompressConfig config;
+        netdisk::core::work::WorkManager workers(executor);
         for (const auto& profile : compression::archiveProfiles())
         {
-            compression::ArchiveStream archive(path, profile, profile.default_level_,
-                                               config.workers(), executor);
+            compression::ArchiveStream archive(
+                path, profile, profile.default_level_,
+                co_await workers.acquire(netdisk::core::work::WorkKind::stream_output), executor);
             const auto body = co_await receiveReply(
                 [&archive](std::span<char> bytes) -> boost::cobalt::task<std::size_t>
                 { return archive.read(bytes); }, {}, 11);
@@ -206,7 +207,9 @@ namespace
         }
         {
             const auto& profile = *compression::findProfile("tar", "");
-            compression::ArchiveStream interrupted(path, profile, 0, config.workers(), executor);
+            compression::ArchiveStream interrupted(
+                path, profile, 0,
+                co_await workers.acquire(netdisk::core::work::WorkKind::stream_output), executor);
             std::array<char, 32> prefix;
             require(co_await interrupted.read(prefix) > 0, "Empty archive stream");
         }

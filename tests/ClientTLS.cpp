@@ -32,8 +32,10 @@ auto main(int argc, char** argv) -> int
     }
     try
     {
-        netdisk::core::http::Config config(0, 1, nullptr, nullptr, nullptr, mode == "true");
         asio::io_context context;
+        netdisk::core::work::WorkManager workers(context.get_executor());
+        netdisk::core::http::Config config(0, 1, nullptr, nullptr, nullptr, workers,
+                                           mode == "true");
         asio::ip::tcp::socket socket(context);
         socket.connect({asio::ip::address_v6::loopback(), port});
         auto stream = config.getClientTLS().makeStream(std::move(socket), arguments[2]);

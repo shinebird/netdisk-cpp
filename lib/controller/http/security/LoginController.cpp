@@ -1,7 +1,7 @@
 #include "netdisk-cpp/controller/http/security/LoginController.hpp"
 #include "netdisk-cpp/controller/generic/security/UserAuthenticator.hpp"
 #include "netdisk-cpp/controller/http/Common.hpp"
-#include "netdisk-cpp/core/http/Worker.hpp"
+#include "netdisk-cpp/core/work/Worker.hpp"
 #include "netdisk-cpp/utils/Config.h"
 
 #ifdef NETDISK_REPOSITORY_DATABASE_SQLITE
@@ -63,8 +63,8 @@ namespace netdisk::controller::http::security
                 }
                 return users->loginUser(user);
             };
-            auto token = co_await core::http::runOnWorker(config.getLoginExecutor(),
-                                                          std::move(authenticate));
+            auto token = co_await core::work::run(config.workers(), core::work::WorkKind::login,
+                                                  std::move(authenticate));
             if (token)
             {
                 [&]() NO_INLINE -> void

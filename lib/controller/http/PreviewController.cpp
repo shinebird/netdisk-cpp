@@ -1,6 +1,6 @@
 #include "netdisk-cpp/controller/http/Common.hpp"
 #include "netdisk-cpp/controller/http/FileController.hpp"
-#include "netdisk-cpp/core/http/Worker.hpp"
+#include "netdisk-cpp/core/work/Worker.hpp"
 #include "netdisk-cpp/service/http/FileIcon.hpp"
 #include "netdisk-cpp/utils/url/HTTPParamEncodings.hpp"
 
@@ -47,8 +47,8 @@ namespace netdisk::controller::http
             auto load = [name = std::u8string(text->begin(), text->end()),
                          large = getParam(params, "largeIcon") == "true"]
             { return service::http::getFileIcon(name, large); };
-            const auto png =
-                co_await core::http::runOnWorker(config.getFileExecutor(), std::move(load));
+            const auto png = co_await core::work::run(config.workers(), core::work::WorkKind::file,
+                                                      std::move(load));
             if (!png)
             {
                 const auto ec = png.error();

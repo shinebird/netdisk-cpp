@@ -10,8 +10,9 @@
 namespace netdisk::core::grpc
 {
     Server::Server(boost::asio::any_io_executor executor,
-                   controller::security::Authentication& authentication)
-        : controller_(std::move(executor), authentication)
+                   controller::security::Authentication& authentication,
+                   netdisk::core::work::WorkManager& workers)
+        : controller_(std::move(executor), authentication, workers)
     {
     }
 

@@ -20,7 +20,7 @@ import zipfile
 from urllib.parse import quote, quote_plus, unquote, urlencode
 
 from download_extract_http import verify_archive_source, verify_download_extract
-from batch_send_http import verify_batch_send
+from batch_send_http import encoded, verify_batch_send
 from file_icon_http import verify_icons
 from upload_http import verify_uploads
 from batch_upload_websocket import verify_receipts
@@ -161,6 +161,35 @@ def verify_windows_drive_listing(request):
         print(f"PASS: D drive listing includes pagefile.sys (reported fileSize={entry['fileSize']})")
 
 
+def verify_bidirectional(root, request, auth, port, link, profiles):
+    source = root / "two-way.bin"
+    source.write_bytes(os.urandom(2 * 1024 * 1024 + 377))
+    digest = hashlib.sha256(source.read_bytes()).digest()
+    profile = next(p for p in profiles if p["method"] == "tar")
+    remote = f"https://[::1]:{port}" + link(source, useZip="true", compressMethod="tar")
+    remote += "&" + urlencode({"username": auth["username"], "token": auth["Token"]})
+
+    def transfer(index):
+        target = root / f"two-way-{index}"
+        if index % 2:
+            url = "/service/util/batchUploadFiles"
+            args = dict(host=encoded(f"[::1]:{port}"), username=encoded(auth["username"]),
+                        token=encoded(auth["Token"]), sourcePath=encoded(json.dumps([str(source)])),
+                        targetPath=encoded(target), method="tar", codec=profile["codec"],
+                        level=profile["defaultLevel"])
+        else:
+            url = "/service/util/downloadAndExtract"
+            args = dict(URL=encoded(remote), outPath=encoded(target))
+        args["sessionID"] = 60000 + index
+        status, _, reply = request(url, body=json.dumps(args), timeout=30)
+        assert status == 200 and json.loads(reply)["status"] == "succeed", (index, reply)
+        assert hashlib.sha256((target / source.name).read_bytes()).digest() == digest
+
+    with concurrent.futures.ThreadPoolExecutor(12) as pool:
+        list(pool.map(transfer, range(12)))
+    print("PASS six concurrent self-uploads with six self-downloads and SHA-256 verification")
+
+
 def run(executable, bsdtar, root, threads=3):
     password = secrets.token_hex(24)
     database = root / "users.db"
@@ -280,6 +309,7 @@ def run(executable, bsdtar, root, threads=3):
         assert capabilities["batchDownloadArchive"] is True
         profiles = capabilities["download"]
         assert len(profiles) == 23
+        verify_bidirectional(root, request, auth, port, link, profiles)
         verify_batch_send(executable, root, database, request, connection, auth, password, port, profiles)
         verify_batch_archives(root, request, connection, auth, profiles, bsdtar)
         verify_batch_uploads(root, request, connection, auth)
@@ -333,5 +363,8 @@ def run(executable, bsdtar, root, threads=3):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as temporary:
+        # This harness terminates the CLI processes, which cannot then release cache
+        # directories via destructors. Contain all child-process caches in the fixture.
+        os.environ.update(TMP=temporary, TEMP=temporary, TMPDIR=temporary)
         run(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve(), Path(temporary),
             threads=int(sys.argv[3]) if len(sys.argv) > 3 else 3)

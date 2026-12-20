@@ -12,9 +12,7 @@
 #include <memory>
 #include <string>
 
-#include <boost/asio/execution/occupancy.hpp>
-#include <boost/asio/post.hpp>
-#include <boost/asio/query.hpp>
+#include <boost/cobalt/spawn.hpp>
 
 #include <spdlog/spdlog.h>
 
@@ -33,7 +31,8 @@ auto main() -> int
     nd::controller::http::security::AuthorizationManager authorization;
     std::latch release{1};
     boost::asio::io_context io;
-    nd::core::http::Config config(port, 1, &database, &users, &authorization);
+    nd::core::work::WorkManager workers(io.get_executor());
+    nd::core::http::Config config(port, 1, &database, &users, &authorization, workers);
     nd::core::http::Server server(io.get_executor(), config);
     const auto receipts =
         std::make_shared<nd::service::http::BatchUploadReceipts>(server.getExecutor());
@@ -45,27 +44,34 @@ auto main() -> int
     server.setLogger(logger);
     server.initSSL();
     const bool hold_files = pool == "file";
-    const auto executor =
-        hold_files ? server.getConfig().getFileExecutor() : server.getConfig().getLoginExecutor();
-    const auto slots = boost::asio::query(executor, boost::asio::execution::occupancy);
-    std::latch occupied(static_cast<std::ptrdiff_t>(slots));
-    for (std::size_t i = 1; i < slots; ++i)
+    using nd::core::work::WorkKind;
+    const auto slots = hold_files ? 2U : 1U;
+    std::latch occupied(slots);
+    auto hold = [&](unsigned index) -> boost::cobalt::task<void>
     {
-        boost::asio::post(executor,
-                          [&release, &occupied] -> void
-                          {
-                              occupied.count_down();
-                              release.wait();
-                          });
-    }
-    boost::asio::post(executor,
-                      [&release, &occupied] -> void
-                      {
-                          occupied.count_down();
-                          std::string signal;
-                          std::cin >> signal;
-                          release.count_down();
-                      });
+        auto permit = co_await workers.acquire(hold_files ? WorkKind::file : WorkKind::login);
+        permit.startProducer(
+            [&, index]
+            {
+                occupied.count_down();
+                if (index)
+                    release.wait();
+                else
+                {
+                    std::string signal;
+                    std::cin >> signal;
+                    release.count_down();
+                }
+            });
+    };
+    for (unsigned i = 0; i < slots; ++i)
+        boost::cobalt::spawn(io, hold(i),
+                             [](std::exception_ptr error)
+                             {
+                                 if (error)
+                                     std::rethrow_exception(error);
+                             });
+    io.poll();
     occupied.wait();
     server.prepare({boost::asio::ip::address_v6::loopback(), port});
     server.start([&io](std::exception_ptr) { io.stop(); });

@@ -10,17 +10,12 @@ namespace netdisk::core::http
 #endif
                    controller::security::UserAuthenticator* user_authenticator,
                    controller::http::security::AuthorizationManager* authorization_manager,
-                   bool tls_verify_peer)
+                   work::WorkManager& workers, bool tls_verify_peer)
         : port_(port), num_threads_(num_threads), database_connection_(database_connection),
           user_authenticator_(user_authenticator), authorization_manager_(authorization_manager),
           compress_config_(std::make_unique<utils::compression::CompressConfig>()),
-          client_tls_(std::make_unique<utils::ssl::ClientTLS>(tls_verify_peer))
+          client_tls_(std::make_unique<utils::ssl::ClientTLS>(tls_verify_peer)), workers_(workers)
     {
-        for (unsigned i = 0; i < extraction_capacity; ++i)
-        {
-            extraction_slots_.try_send(boost::system::error_code{}, true);
-            upload_slots_.try_send(boost::system::error_code{}, true);
-        }
     }
 
     Config::~Config() = default;

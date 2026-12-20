@@ -90,8 +90,9 @@ namespace netdisk::controller::grpc
     } // namespace
 
     TransferController::TransferController(boost::asio::any_io_executor executor,
-                                           security::Authentication& authentication)
-        : executor_(std::move(executor)), authentication_(authentication)
+                                           security::Authentication& authentication,
+                                           netdisk::core::work::WorkManager& workers)
+        : executor_(std::move(executor)), authentication_(authentication), workers_(workers)
     {
     }
 

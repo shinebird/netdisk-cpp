@@ -3,8 +3,7 @@
 #include "netdisk-cpp/core/http/Request.hpp"
 #include "netdisk-cpp/core/http/detail/ChunkBuffer.hpp"
 #include "netdisk-cpp/utils/Config.h"
-#include "netdisk-cpp/utils/log/Logger.hpp"
-#include "netdisk-cpp/utils/log/formatter/boost/stacktrace/stacktrace.hpp"
+#include "netdisk-cpp/utils/log/formatter/boost/stacktrace/stacktrace.hpp" // IWYU pragma: keep
 #include "netdisk-cpp/utils/ssl/SSL.hpp"
 #include "netdisk-cpp/utils/url/Matches.hpp"
 
@@ -13,7 +12,6 @@
 #include <exception>
 #include <string_view>
 #include <utility>
-#include <vector>
 
 #include <boost/asio/post.hpp>
 #include <boost/asio/redirect_error.hpp>
@@ -417,6 +415,8 @@ namespace netdisk::core::http
                 {
                     throw boost::system::system_error(error_code);
                 }
+                const auto admitted =
+                    config_.workers().admit(co_await boost::cobalt::this_coro::executor);
                 auto request_view = pro::make_proxy_view<proxy::Request>(header_parser.get());
                 const auto target = request_view->target();
                 if (!boost::urls::parse_relative_ref(target))
@@ -477,6 +477,12 @@ namespace netdisk::core::http
                     co_return;
                 }
                 continue;
+            }
+            catch (const work::WorkException& error)
+            {
+                if (session->closed_ || error.code() == work::WorkError::cancelled)
+                    co_return;
+                status = http::status::service_unavailable;
             }
             catch (const boost::system::system_error& error)
             {

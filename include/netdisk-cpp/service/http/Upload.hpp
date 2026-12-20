@@ -2,13 +2,12 @@
 
 #include "netdisk-cpp/core/http/StreamSource.hpp"
 #include "netdisk-cpp/core/http/Types.hpp"
+#include "netdisk-cpp/core/work/WorkManager.hpp"
 #include "netdisk-cpp/utils/compression/CompressUtil.hpp"
 
 #include <cstdint>
 #include <filesystem>
 #include <utility>
-
-#include <boost/asio/thread_pool.hpp>
 
 namespace netdisk::service::http
 {
@@ -21,11 +20,12 @@ namespace netdisk::service::http
 
     auto uploadFile(const UploadOptions& options,
                     boost::beast::http::request_parser<boost::beast::http::empty_body>& header,
-                    core::http::SSLSocketType& stream, boost::beast::flat_buffer& buffer)
+                    core::http::SSLSocketType& stream, boost::beast::flat_buffer& buffer,
+                    core::work::WorkManager& workers)
         -> boost::cobalt::task<std::pair<core::http::Request, bool>>;
 
     auto receiveBatchArchive(core::http::StreamSource source, std::filesystem::path destination,
-                             std::string method, boost::asio::thread_pool& workers,
+                             std::string method, const core::work::WorkPermit& permit,
                              utils::compression::FileStarted file_started = {},
                              utils::compression::ExtractionProgress progress = {})
         -> boost::cobalt::task<boost::beast::http::status>;

@@ -13,7 +13,6 @@
 #include <print>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <utility>
 
 #include <boost/asio/ip/address.hpp>
@@ -49,6 +48,8 @@ auto main(int argc, char* argv[]) -> int
         "PEM private key for incoming TLS")("shutdown-timeout",
                                             boost::program_options::value<int>()->default_value(30),
                                             "Graceful network shutdown timeout in seconds")(
+        "work-mode", boost::program_options::value<std::string>()->default_value("auto"),
+        "General task scheduling (auto, dedicated, compact, shared)")(
         "threads,j",
         boost::program_options::value<int>()->default_value(static_cast<int>(options.threads_)),
         "Shared network worker count")(
@@ -148,6 +149,8 @@ auto main(int argc, char* argv[]) -> int
             throw std::invalid_argument("--threads must be positive");
         }
         options.threads_ = static_cast<unsigned>(threads);
+        options.work_.mode_ =
+            netdisk::core::work::parseWorkMode(vm.at("work-mode").as<std::string>());
         options.validate();
         if (!vm.contains("database-path"))
         {

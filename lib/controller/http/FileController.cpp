@@ -1,6 +1,6 @@
 #include "netdisk-cpp/controller/http/FileController.hpp"
 #include "netdisk-cpp/controller/http/Common.hpp"
-#include "netdisk-cpp/core/http/Worker.hpp"
+#include "netdisk-cpp/core/work/Worker.hpp"
 #include "netdisk-cpp/mime_types/MimeTypes.hpp"
 #include "netdisk-cpp/service/http/FileService.hpp"
 #include "netdisk-cpp/utils/Config.h"
@@ -8,6 +8,7 @@
 #include "netdisk-cpp/utils/string/StringUtils.hpp"
 #include "netdisk-cpp/utils/url/HTTPParamEncodings.hpp"
 
+#include <algorithm>
 #include <charconv>
 #include <expected>
 #include <filesystem>
@@ -290,13 +291,37 @@ namespace netdisk::controller::http
                                                          msg, config);
             }
             using Path = std::expected<std::filesystem::path, std::string>;
-            auto list = [path = std::any_cast<Path>(std::move(extra_data))] -> std::string
+            auto& workers = config.workers();
+            auto shared = workers.statistics().mode_ == core::work::WorkMode::shared;
+            // Keep enumeration and large replies on the worker, even in shared mode.
+            std::vector<data::ShareableFile> small;
+            auto list = [path = std::any_cast<Path>(std::move(extra_data)), shared,
+                         &small]() -> std::string
             {
-                return boost::json::serialize(
-                    boost::json::value_from(service::http::getShareableFiles(path)));
+                auto files = service::http::getShareableFiles(path);
+                if (shared && files.size() <= 32 &&
+                    std::ranges::all_of(files,
+                                        [](const auto& file)
+                                        {
+                                            return file.file_name_.native().size() <= 256 &&
+                                                   file.absolute_path_.native().size() <= 512;
+                                        }))
+                {
+                    small = std::move(files);
+                    return {};
+                }
+                return boost::json::serialize(boost::json::value_from(files));
             };
-            const auto json_string =
-                co_await core::http::runOnWorker(config.getFileExecutor(), std::move(list));
+            auto json_string =
+                co_await core::work::run(workers, core::work::WorkKind::file, std::move(list));
+            if (json_string.empty())
+            {
+                auto encode = [&]
+                { return boost::json::serialize(boost::json::value_from(small)); };
+                json_string =
+                    co_await core::work::run(workers, core::work::WorkKind::compute, encode, {},
+                                             core::work::WorkPolicy::shareable);
+            }
             co_return co_await connection.staticBodyReply(boost::beast::http::status::ok,
                                                           json_string, json_string.size(),
                                                           "application/json", config);
@@ -311,7 +336,9 @@ namespace netdisk::controller::http
                 co_return co_await connection.errorReply(boost::beast::http::status::bad_request,
                                                          msg, config);
             }
-            bool file_exists = service::http::checkFileExists(path.value());
+            auto exists = [&] { return service::http::checkFileExists(*path); };
+            const bool file_exists =
+                co_await core::work::run(config.workers(), core::work::WorkKind::file, exists);
             boost::json::value json_value = file_exists;
             const auto json_string = boost::json::serialize(json_value);
             co_return co_await connection.staticBodyReply(boost::beast::http::status::ok,
@@ -350,8 +377,8 @@ namespace netdisk::controller::http
                     file_path, arguments.at("username"), arguments.at("token"),
                     arguments.at("domain"), port));
             };
-            const auto content =
-                co_await core::http::runOnWorker(config.getFileExecutor(), std::move(build));
+            const auto content = co_await core::work::run(
+                config.workers(), core::work::WorkKind::file, std::move(build));
             if (!content)
             {
                 co_return co_await connection.errorReply(boost::beast::http::status::bad_request,

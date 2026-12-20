@@ -131,8 +131,9 @@ namespace
         boost::asio::io_context context;
         boost::cobalt::this_thread::set_executor(context.get_executor());
         TestAuthentication authentication;
+        netdisk::core::work::WorkManager workers(context.get_executor());
         netdisk::controller::grpc::TransferController controller(context.get_executor(),
-                                                                 authentication);
+                                                                 authentication, workers);
         grpc::ServerBuilder builder;
         grpc::SslServerCredentialsOptions tls;
         tls.pem_key_cert_pairs.push_back({.private_key = key, .cert_chain = cert});

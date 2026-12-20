@@ -3,6 +3,8 @@
 #include "netdisk-cpp/controller/generic/security/Authentication.hpp"
 #include "netdisk/transfer/v1/transfer.grpc.pb.h"
 
+#include "netdisk-cpp/core/work/WorkManager.hpp"
+
 #include <atomic>
 
 #include <boost/asio/any_io_executor.hpp>
@@ -15,7 +17,8 @@ namespace netdisk::controller::grpc
     {
         public:
             TransferController(boost::asio::any_io_executor executor,
-                               security::Authentication& authentication);
+                               security::Authentication& authentication,
+                               netdisk::core::work::WorkManager& workers);
             void setReady(bool ready) noexcept { ready_ = ready; }
 
             auto GetCapabilities(::grpc::CallbackServerContext* context,
@@ -26,6 +29,7 @@ namespace netdisk::controller::grpc
         private:
             boost::asio::any_io_executor executor_;
             security::Authentication& authentication_;
+            [[maybe_unused]] core::work::WorkManager& workers_;
             std::atomic_bool ready_{};
     };
 

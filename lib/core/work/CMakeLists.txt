@@ -1,0 +1,6 @@
+find_package(Boost REQUIRED)
+find_package(msft_proxy4 REQUIRED)
+add_library(NetdiskCoreWork STATIC WorkManager.cpp LoadMonitor.cpp)
+add_library(Netdisk::Core::Work ALIAS NetdiskCoreWork)
+target_include_directories(NetdiskCoreWork PUBLIC ${CMAKE_SOURCE_DIR}/include ${Boost_INCLUDE_DIRS})
+target_link_libraries(NetdiskCoreWork PUBLIC msft_proxy4::proxy)

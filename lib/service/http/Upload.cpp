@@ -1,4 +1,5 @@
 #include "netdisk-cpp/service/http/Upload.hpp"
+#include "netdisk-cpp/core/work/Worker.hpp"
 
 #include <bit>
 #include <optional>
@@ -9,6 +10,7 @@
 #include <boost/asio/write.hpp>
 #include <boost/beast/http.hpp>
 #include <boost/cobalt.hpp>
+#include <boost/scope/scope_exit.hpp>
 #include <boost/uuid/random_generator.hpp>
 #include <boost/uuid/uuid_io.hpp>
 
@@ -149,7 +151,8 @@ namespace netdisk::service::http
     } // namespace
 
     auto uploadFile(const UploadOptions& options, http::request_parser<http::empty_body>& header,
-                    core::http::SSLSocketType& stream, beast::flat_buffer& buffer)
+                    core::http::SSLSocketType& stream, beast::flat_buffer& buffer,
+                    core::work::WorkManager& workers)
         -> boost::cobalt::task<std::pair<core::http::Request, bool>>
     {
         if (!header.chunked() &&
@@ -161,59 +164,88 @@ namespace netdisk::service::http
         http::request_parser<BorrowedBody> parser{std::move(header)};
         // One body view per put(), including when multiple chunks are buffered.
         parser.eager(false);
+        const auto active = workers.trackTransfer();
+        const auto executor = co_await boost::cobalt::this_coro::executor;
+        const auto stop = workers.stopToken();
         std::optional<TemporaryUpload> temporary;
-        if (options.confirmed_ || !fs::is_regular_file(options.target_))
+        auto open = [&]
         {
-            temporary.emplace(options.target_.parent_path(),
-                              co_await boost::cobalt::this_coro::executor);
-        }
+            if (options.confirmed_ || !fs::is_regular_file(options.target_))
+                temporary.emplace(options.target_.parent_path(), executor);
+        };
+        co_await core::work::run(workers, core::work::WorkKind::file, open, stop);
+        // Do not hold a general worker or a permit while a slow peer supplies the body.
+        std::exception_ptr failure;
+        try
+        {
+            if (!parser.is_done() &&
+                beast::iequals(parser.get()[http::field::expect], "100-continue"))
+            {
+                http::response<http::empty_body> response{http::status::continue_,
+                                                          parser.get().version()};
+                co_await http::async_write(stream, response, boost::cobalt::use_op);
+            }
 
-        if (!parser.is_done() && beast::iequals(parser.get()[http::field::expect], "100-continue"))
-        {
-            http::response<http::empty_body> response{http::status::continue_,
-                                                      parser.get().version()};
-            co_await http::async_write(stream, response, boost::cobalt::use_op);
-        }
-
-        std::uint64_t received = 0;
-        constexpr std::size_t block_size = 64U * 1024U;
-        bool need_more = buffer.size() == 0;
-        while (!parser.is_done())
-        {
-            if (need_more)
+            std::uint64_t received = 0;
+            constexpr std::size_t block_size = 64U * 1024U;
+            bool need_more = buffer.size() == 0;
+            while (!parser.is_done())
             {
-                // Bound incomplete chunk metadata as well as ordinary body buffers.
-                if (buffer.size() >= block_size)
+                if (need_more)
                 {
-                    throw boost::system::system_error(http::error::header_limit);
+                    // Bound incomplete chunk metadata as well as ordinary body buffers.
+                    if (buffer.size() >= block_size)
+                    {
+                        throw boost::system::system_error(http::error::header_limit);
+                    }
+                    const auto count = co_await stream.async_read_some(
+                        buffer.prepare(block_size - buffer.size()), boost::cobalt::use_op);
+                    buffer.commit(count);
                 }
-                const auto count = co_await stream.async_read_some(
-                    buffer.prepare(block_size - buffer.size()), boost::cobalt::use_op);
-                buffer.commit(count);
-            }
-            beast::error_code error;
-            const auto used = parser.put(buffer.data(), error);
-            if (error && error != http::error::need_more)
-            {
-                throw boost::system::system_error(error);
-            }
-            const auto payload = std::exchange(parser.get().body(), {});
-            if (payload.size() != 0)
-            {
-                if (temporary)
+                beast::error_code error;
+                const auto used = parser.put(buffer.data(), error);
+                if (error && error != http::error::need_more)
                 {
-                    co_await asio::async_write(temporary->file(), payload, boost::cobalt::use_op);
+                    throw boost::system::system_error(error);
                 }
-                received += payload.size();
+                const auto payload = std::exchange(parser.get().body(), {});
+                if (payload.size() != 0)
+                {
+                    if (temporary)
+                    {
+                        co_await asio::async_write(temporary->file(), payload,
+                                                   boost::cobalt::use_op);
+                    }
+                    received += payload.size();
+                }
+                buffer.consume(used);
+                need_more = buffer.size() == 0 || error == http::error::need_more;
             }
-            buffer.consume(used);
-            need_more = buffer.size() == 0 || error == http::error::need_more;
+            if (received != options.size_)
+            {
+                throw boost::system::system_error(http::error::bad_content_length);
+            }
         }
-        if (received != options.size_)
+        catch (...)
         {
-            throw boost::system::system_error(http::error::bad_content_length);
+            failure = std::current_exception();
         }
-        const bool stored = temporary && temporary->publish(options.target_, options.confirmed_);
+        bool stored = false;
+        if (temporary)
+        {
+            auto finish = [&]
+            {
+                // The local owns cleanup even if publishing fails.
+                const boost::scope::scope_exit cleanup([&] { temporary.reset(); });
+                if (!failure && !stop.stop_requested())
+                    stored = temporary->publish(options.target_, options.confirmed_);
+            };
+            co_await core::work::run(workers, core::work::WorkKind::file, finish);
+        }
+        if (failure)
+            std::rethrow_exception(failure);
+        if (stop.stop_requested())
+            throw core::work::WorkException(core::work::WorkError::cancelled);
         co_return std::pair{pro::make_proxy<core::http::proxy::Request>(std::move(parser.get())),
                             stored};
     }

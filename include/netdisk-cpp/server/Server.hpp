@@ -1,5 +1,7 @@
 #pragma once
 
+#include "netdisk-cpp/core/work/WorkManager.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -32,6 +34,7 @@ namespace netdisk::server
             std::optional<std::uint16_t> grpc_port_;
             unsigned threads_ = std::max(1U, std::thread::hardware_concurrency());
             std::chrono::seconds shutdown_timeout_{30};
+            core::work::WorkOptions work_;
             bool tls_verify_peer_ = true;
             std::filesystem::path tls_cert_chain_;
             std::filesystem::path tls_private_key_;
@@ -61,6 +64,8 @@ namespace netdisk::server
             // Single use. Keep the database and logger alive until run() returns.
             void run();
             void requestStop() noexcept;
+            auto trySetWorkMode(core::work::WorkMode mode) -> core::work::ModeChangeResult;
+            [[nodiscard]] auto workStatistics() const -> core::work::WorkStatistics;
             [[nodiscard]] auto state() const noexcept -> State { return state_.load(); }
 
         private:
@@ -70,7 +75,9 @@ namespace netdisk::server
             Dependencies dependencies_;
             std::atomic<State> state_{State::created};
             std::atomic_bool stop_{};
-            std::mutex mutex_;
+            mutable std::mutex mutex_;
+            core::work::WorkManager* workers_{};
+            core::work::WorkStatistics final_stats_;
             std::exception_ptr failure_;
     };
 } // namespace netdisk::server

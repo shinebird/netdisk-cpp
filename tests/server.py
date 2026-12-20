@@ -96,7 +96,7 @@ def run(args, root):
         released(https)
 
     for invalid, reason in (
-        (grpc, b"requires explicit TLS"), (["--threads", "0"], b"--threads"),
+        (grpc, b"requires explicit TLS"), (["--work-mode", "adaptive"], b"--work-mode"), (["--threads", "0"], b"--threads"),
         (["--shutdown-timeout", "0"], b"--shutdown-timeout"), (tls[:2], b"must be paired"),
         ([*tls, "--grpc-port", str(https)], b"separate ports"),
         ([*tls, "--grpc-port", "-1"], b"Invalid listening port"),

@@ -2,6 +2,7 @@
 #include "DownloadRange.hpp"
 #include "netdisk-cpp/core/http/Connection.hpp"
 #include "netdisk-cpp/core/http/detail/ChunkBuffer.hpp"
+#include "netdisk-cpp/core/work/Worker.hpp"
 #include "netdisk-cpp/mime_types/MimeTypes.hpp"
 #include "netdisk-cpp/service/http/FileService.hpp"
 #include "netdisk-cpp/utils/Config.h"
@@ -12,8 +13,6 @@
 #include <format>
 #include <map>
 
-#include <boost/asio/as_tuple.hpp>
-#include <boost/asio/experimental/concurrent_channel.hpp>
 #include <boost/asio/random_access_file.hpp>
 
 #ifdef _WIN32
@@ -126,9 +125,10 @@ namespace netdisk::service::http
             const auto tar_block_size = options.profile_->method_ == "tar"
                                             ? compression::TarBlockSize::medium
                                             : compression::TarBlockSize::regular;
+            auto permit = co_await config.workers().acquire(core::work::WorkKind::stream_output);
             compression::ArchiveStream archive(std::move(inputs), *options.profile_, options.level_,
-                                               config.getCompressConfig()->workers(),
-                                               co_await cobalt::this_coro::executor, {},
+                                               permit, co_await cobalt::this_coro::executor,
+                                               {.stop_ = config.workers().stopToken()},
                                                tar_block_size);
             const auto type =
                 contentType(std::string("download") + std::string(options.profile_->extension_));
@@ -137,48 +137,18 @@ namespace netdisk::service::http
                 { return archive.read(block); }, std::nullopt, type, config, fields);
         }
 
-        auto cachedDirectory(compression::CompressConfig& config, fs::path directory)
-            -> cobalt::task<compression::CachedArchive>
-        {
-            using Channel = asio::experimental::concurrent_channel<void(
-                boost::system::error_code, std::exception_ptr, compression::CachedArchive)>;
-            const auto executor = co_await cobalt::this_coro::executor;
-            auto result = std::make_shared<Channel>(executor, 1);
-            asio::post(config.workers(),
-                       [&config, directory = std::move(directory), result] -> void
-                       {
-                           try
-                           {
-                               result->try_send(boost::system::error_code{}, std::exception_ptr{},
-                                                config.prepareDirectory(directory));
-                           }
-                           catch (...)
-                           {
-                               result->try_send(boost::system::error_code{},
-                                                std::current_exception(),
-                                                compression::CachedArchive{});
-                           }
-                       });
-            auto [ec, error, archive] =
-                co_await result->async_receive(asio::as_tuple(cobalt::use_op));
-            if (ec)
-            {
-                throw boost::system::system_error(ec);
-            }
-            if (error)
-            {
-                std::rethrow_exception(error);
-            }
-            co_return std::move(archive);
-        }
     } // namespace
 
     auto downloadFile(const DownloadOptions& options, core::http::Connection& connection,
                       core::http::Config& config) -> cobalt::task<void>
     {
+        const auto active = config.workers().trackTransfer();
+        const auto stop = config.workers().stopToken();
         if (const auto* paths = std::get_if<std::vector<fs::path>>(&options.source_))
         {
-            auto inputs = batchInputs(*paths);
+            auto prepare = [&] { return batchInputs(*paths); };
+            auto inputs = co_await core::work::run(config.workers(), core::work::WorkKind::file,
+                                                   prepare, stop);
             if (!inputs)
             {
                 co_return co_await connection.errorReply(inputs.error(),
@@ -192,7 +162,19 @@ namespace netdisk::service::http
                                            options, connection, config);
         }
         std::error_code error;
-        auto path = fs::canonical(std::get<fs::path>(options.source_), error);
+        fs::path path;
+        bool directory{}, regular{};
+        auto inspect = [&]
+        {
+            path = fs::canonical(std::get<fs::path>(options.source_), error);
+            if (!error)
+            {
+                auto status = fs::status(path);
+                directory = fs::is_directory(status);
+                regular = fs::is_regular_file(status);
+            }
+        };
+        co_await core::work::run(config.workers(), core::work::WorkKind::file, inspect, stop);
         if (error)
         {
             const auto status = error == std::errc::permission_denied ? http::status::forbidden
@@ -200,8 +182,7 @@ namespace netdisk::service::http
             co_return co_await connection.errorReply(status, "Unable to access download path",
                                                      config);
         }
-        const bool directory = fs::is_directory(path);
-        if (!directory && !fs::is_regular_file(path))
+        if (!directory && !regular)
         {
             co_return co_await connection.errorReply(http::status::bad_request,
                                                      "Unsupported file type", config);
@@ -224,7 +205,9 @@ namespace netdisk::service::http
         std::optional<compression::CachedArchive> archive;
         if (directory)
         {
-            archive = co_await cachedDirectory(*config.getCompressConfig(), path);
+            auto cache = [&] { return config.getCompressConfig()->prepareDirectory(path); };
+            archive = co_await core::work::run(config.workers(),
+                                               core::work::WorkKind::cached_directory, cache);
             path = archive->path();
             name += ".7z";
         }
@@ -232,7 +215,13 @@ namespace netdisk::service::http
         asio::random_access_file file(executor);
         const auto utf8 = path.u8string();
         boost::system::error_code ec;
-        file.open(reinterpret_cast<const char*>(utf8.c_str()), asio::file_base::read_only, ec);
+        auto open = [&]() -> std::uint64_t
+        {
+            file.open(reinterpret_cast<const char*>(utf8.c_str()), asio::file_base::read_only, ec);
+            return ec ? 0 : file.size();
+        };
+        const auto size =
+            co_await core::work::run(config.workers(), core::work::WorkKind::file, open, stop);
         if (ec)
         {
             co_return co_await connection.errorReply(ec == boost::system::errc::permission_denied
@@ -242,7 +231,6 @@ namespace netdisk::service::http
         }
         auto fields = attachment(name);
         fields.set(http::field::accept_ranges, "bytes");
-        const std::uint64_t size = file.size();
         auto header = connection.getRequestProxy()->operator[](http::field::range);
         const auto range = detail::selectRange(header, size);
         if (!range)
@@ -268,8 +256,13 @@ namespace netdisk::service::http
         if (archive)
         {
             auto timer = std::make_shared<asio::steady_timer>(executor, std::chrono::seconds(5));
+            // Cache retention is optional during shutdown. Do not keep the runtime alive for it.
+            auto cancel = [timer]
+            { asio::post(timer->get_executor(), [timer] { timer->cancel(); }); };
+            auto drain = std::make_shared<std::stop_callback<decltype(cancel)>>(
+                config.workers().drainToken(), cancel);
             timer->async_wait(
-                [timer, keep = std::move(*archive)](boost::system::error_code) -> void {});
+                [timer, drain, keep = std::move(*archive)](boost::system::error_code) {});
         }
     }
 } // namespace netdisk::service::http

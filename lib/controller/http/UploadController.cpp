@@ -4,7 +4,6 @@
 #include "netdisk-cpp/data/User.hpp"
 #include "netdisk-cpp/service/http/BatchUploadReceipts.hpp"
 #include "netdisk-cpp/service/http/Upload.hpp"
-#include "netdisk-cpp/utils/compression/CompressConfig.hpp"
 #include "netdisk-cpp/utils/url/HTTPParamEncodings.hpp"
 
 #include <algorithm>
@@ -182,6 +181,7 @@ namespace netdisk::controller::http
             {
                 invalidInfo();
             }
+            auto permit = co_await config.workers().acquire(core::work::WorkKind::stream_input);
             http::request_parser<http::buffer_body> body{std::move(parser)};
             if (!body.is_done() &&
                 boost::beast::iequals(body.get()[http::field::expect], "100-continue"))
@@ -210,7 +210,8 @@ namespace netdisk::controller::http
             buffer.reserve(64U * 1024U);
             extra_data = co_await service::http::receiveBatchArchive(
                 core::http::fromHttpBody(stream, buffer, body), std::move(destination),
-                std::move(method), config.getCompressConfig()->workers(), std::move(file_started));
+                std::move(method), permit, std::move(file_started),
+                {.stop_ = config.workers().stopToken()});
             body.get().body() = {};
             co_return pro::make_proxy<core::http::proxy::Request>(std::move(body.get()));
         }
@@ -218,8 +219,8 @@ namespace netdisk::controller::http
         NETDISK_CONTROLLER_REQUEST(upload)
         {
             const auto options = parseUploadInfo(parser.get()["info"]);
-            auto [request, stored] =
-                co_await service::http::uploadFile(options, parser, stream, buffer);
+            auto [request, stored] = co_await service::http::uploadFile(options, parser, stream,
+                                                                        buffer, config.workers());
             extra_data = stored;
             co_return std::move(request);
         }

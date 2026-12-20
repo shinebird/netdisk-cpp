@@ -1,4 +1,4 @@
-#include "netdisk-cpp/core/http/Worker.hpp"
+#include "netdisk-cpp/core/work/Worker.hpp"
 #include "netdisk-cpp/service/http/Upload.hpp"
 #include "netdisk-cpp/utils/compression/CompressUtil.hpp"
 
@@ -139,30 +139,30 @@ namespace netdisk::service::http
             }
             return http::status::ok;
         }
-        auto startExtraction(asio::executor_arg_t, cobalt::executor, asio::thread_pool& workers,
-                             std::shared_ptr<ArchiveBuffer> input,
-                             std::filesystem::path destination, std::string method,
-                             compression::FileStarted started,
-                             compression::ExtractionProgress progress)
+        auto
+        startExtraction(asio::executor_arg_t, cobalt::executor,
+                        const core::work::WorkPermit& permit, std::shared_ptr<ArchiveBuffer> input,
+                        std::filesystem::path destination, std::string method,
+                        compression::FileStarted started, compression::ExtractionProgress progress)
             -> cobalt::promise<http::status>
         {
             boost::scope::scope_exit finish([&]() -> void { input->finishReading(); });
             auto work = [input, destination = std::move(destination), method = std::move(method),
                          started = std::move(started), progress = std::move(progress)]() mutable
             { return extract(*input, destination, method, started, progress); };
-            co_return co_await core::http::runOnWorker(workers.get_executor(), std::move(work));
+            co_return co_await core::work::run(permit, std::move(work));
         }
     } // namespace
 
     auto receiveBatchArchive(core::http::StreamSource source, std::filesystem::path destination,
-                             std::string method, asio::thread_pool& workers,
+                             std::string method, const core::work::WorkPermit& permit,
                              compression::FileStarted file_started,
                              compression::ExtractionProgress progress) -> cobalt::task<http::status>
     {
         const auto executor = co_await cobalt::this_coro::executor;
         auto buffer = std::make_shared<ArchiveBuffer>(executor);
         auto extraction =
-            startExtraction(asio::executor_arg, executor, workers, buffer, std::move(destination),
+            startExtraction(asio::executor_arg, executor, permit, buffer, std::move(destination),
                             std::move(method), std::move(file_started), std::move(progress));
 
         std::array<char, block_size> block{};

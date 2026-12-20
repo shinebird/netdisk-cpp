@@ -1,12 +1,10 @@
 #include "netdisk-cpp/service/http/DownloadAndExtract.hpp"
 #include "TransferConnection.hpp"
-#include "netdisk-cpp/core/http/Worker.hpp"
+#include "netdisk-cpp/core/work/Worker.hpp"
 #include "netdisk-cpp/service/http/Upload.hpp"
 
-#include <boost/asio/bind_cancellation_slot.hpp>
 #include <boost/asio/stream_file.hpp>
 #include <boost/asio/write.hpp>
-#include <boost/scope/scope_exit.hpp>
 #include <boost/url.hpp>
 
 namespace netdisk::service::http
@@ -19,8 +17,9 @@ namespace netdisk::service::http
     namespace
     {
         auto consume(core::http::StreamSource source, const ExtractionRequest& input,
-                     core::http::Config& config, const archive::ExtractionProgress& progress,
-                     std::stop_token stop) -> cobalt::task<void>
+                     const core::work::WorkPermit& permit,
+                     const archive::ExtractionProgress& progress, std::stop_token stop)
+            -> cobalt::task<void>
         {
             std::array<char, 6> prefix{};
             std::size_t used = 0;
@@ -51,7 +50,7 @@ namespace netdisk::service::http
                 std::exception_ptr failure;
                 try
                 {
-                    co_await core::http::runOnWorker(config.getFileExecutor(), open);
+                    co_await core::work::run(permit, open);
                     co_await asio::async_write(file, asio::buffer(prefix), cobalt::use_op);
                     std::array<char, 65536> block;
                     while (auto count = co_await source(block))
@@ -68,8 +67,7 @@ namespace netdisk::service::http
                             archive::extractArchive(path, input.destination_, {}, {}, progress);
                         return true;
                     };
-                    co_await core::http::runOnWorker(config.extractionWorkers().get_executor(),
-                                                     extract);
+                    co_await core::work::run(permit, extract);
                 }
                 catch (...)
                 {
@@ -83,7 +81,7 @@ namespace netdisk::service::http
                     temp.reset();
                     return true;
                 };
-                co_await core::http::runOnWorker(config.getFileExecutor(), cleanup);
+                co_await core::work::run(permit, cleanup);
                 if (failure)
                     std::rethrow_exception(failure);
                 co_return;
@@ -102,15 +100,14 @@ namespace netdisk::service::http
                 }
                 co_return co_await source(out);
             };
-            if (co_await receiveBatchArchive(std::move(replay), input.destination_, {},
-                                             config.extractionWorkers(), {},
+            if (co_await receiveBatchArchive(std::move(replay), input.destination_, {}, permit, {},
                                              progress) != http::status::ok)
                 throw archive::InvalidArchive("Invalid archive");
         }
 
         template <class Stream>
         auto fetch(Stream& stream, const http::request<http::empty_body>& request,
-                   const ExtractionRequest& input, core::http::Config& config,
+                   const ExtractionRequest& input, const core::work::WorkPermit& permit,
                    const archive::ExtractionProgress& progress, std::stop_token stop)
             -> cobalt::task<std::optional<std::string>>
         {
@@ -130,7 +127,7 @@ namespace netdisk::service::http
             if (code < 200 || code >= 300)
                 throw std::runtime_error("Upstream HTTP error");
             buffer.reserve(64U * 1024U);
-            co_await consume(core::http::fromHttpBody(stream, buffer, parser), input, config,
+            co_await consume(core::http::fromHttpBody(stream, buffer, parser), input, permit,
                              progress, stop);
             co_return std::nullopt;
         }
@@ -140,19 +137,7 @@ namespace netdisk::service::http
                             std::shared_ptr<TransferSession> session) -> cobalt::task<void>
     {
         auto stop = session->stop_.get_token();
-        auto strand = co_await cobalt::this_coro::executor;
-        auto signal = std::make_shared<asio::cancellation_signal>();
-        {
-            std::stop_callback cancel(
-                stop, [=]
-                { asio::post(strand, [signal] { signal->emit(asio::cancellation_type::all); }); });
-            if (stop.stop_requested())
-                co_return;
-            co_await config.extractionSlots().async_receive(
-                asio::bind_cancellation_slot(signal->slot(), cobalt::use_op));
-        }
-        const boost::scope::scope_exit release(
-            [&] { config.extractionSlots().try_send(boost::system::error_code{}, true); });
+        auto permit = co_await config.workers().acquire(core::work::WorkKind::extraction, stop);
         if (stop.stop_requested())
             co_return;
         archive::ExtractionProgress progress{
@@ -189,7 +174,7 @@ namespace netdisk::service::http
                     archive::extractArchive(path, input.destination_, {}, {}, progress);
                 return true;
             };
-            co_await core::http::runOnWorker(config.extractionWorkers().get_executor(), extract);
+            co_await core::work::run(permit, extract);
             co_return;
         }
         auto executor = co_await cobalt::this_coro::executor;
@@ -216,10 +201,10 @@ namespace netdisk::service::http
             std::optional<std::string> location;
             if (tls)
             {
-                location = co_await fetch(peer.stream(), request, input, config, progress, stop);
+                location = co_await fetch(peer.stream(), request, input, permit, progress, stop);
             }
             else
-                location = co_await fetch(peer.stream().next_layer(), request, input, config,
+                location = co_await fetch(peer.stream().next_layer(), request, input, permit,
                                           progress, stop);
             if (!location)
                 co_return;
