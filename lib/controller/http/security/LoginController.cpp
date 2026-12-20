@@ -3,7 +3,6 @@
 #include "netdisk-cpp/controller/http/Common.hpp"
 #include "netdisk-cpp/core/http/Worker.hpp"
 #include "netdisk-cpp/utils/Config.h"
-#include "netdisk-cpp/utils/jwt/JWT.hpp"
 
 #ifdef NETDISK_REPOSITORY_DATABASE_SQLITE
     #include "netdisk-cpp/repository/sqlite/UserRepository.hpp"
@@ -26,15 +25,6 @@ namespace netdisk::repository
 
 namespace netdisk::controller::http::security
 {
-    namespace
-    {
-        struct Login
-        {
-                repository::User user_;
-                std::string token_;
-        };
-    } // namespace
-
     namespace request
     {
         NETDISK_CONTROLLER_REQUEST(login)
@@ -54,7 +44,9 @@ namespace netdisk::controller::http::security
             }
             auto authenticate = [username = std::string(user_name_value->c_str()),
                                  password = std::string(password_value->c_str()),
-                                 database = config.getDatabaseConnection()] -> std::optional<Login>
+                                 users = config.getUserAuthenticator(),
+                                 database =
+                                     config.getDatabaseConnection()] -> std::optional<std::string>
             {
                 auto user = repository::impl::queryUserByUsername(username, database);
                 if (user.getId() == data::User::invalid_id_)
@@ -69,26 +61,18 @@ namespace netdisk::controller::http::security
                                        "User login: Invalid password for user \"{}\"", username);
                     return std::nullopt;
                 }
-                auto token = utils::jwt::createUserToken(username);
-                if (!token)
-                {
-                    return std::nullopt;
-                }
-                return Login{.user_ = std::move(user), .token_ = std::move(*token)};
+                return users->loginUser(user);
             };
-            auto login = co_await core::http::runOnWorker(config.getLoginExecutor(),
+            auto token = co_await core::http::runOnWorker(config.getLoginExecutor(),
                                                           std::move(authenticate));
-            std::optional<std::string> token;
-            if (login)
+            if (token)
             {
-                config.getUserAuthenticator()->loginUser(login->user_, login->token_);
                 [&]() NO_INLINE -> void
                 {
                     SPDLOG_LOGGER_INFO(spdlog::get("multi_logger"),
                                        "User login: \"{}\" logged in successful",
                                        user_name_value->c_str());
                 }();
-                token = std::move(login->token_);
             }
             extra_data = std::move(token);
             co_return pro::make_proxy<core::http::proxy::Request>(std::move(new_parser.get()));

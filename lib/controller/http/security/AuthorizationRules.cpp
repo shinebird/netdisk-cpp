@@ -4,13 +4,15 @@
 
 namespace netdisk::controller::http::security::authorization_rules
 {
-    auto serviceGet(const repository::User& user, const boost::urls::matches& match) -> bool
+    auto serviceGet(const controller::security::Principal& user,
+                    const boost::urls::matches& /*match*/) -> bool
     {
-        return std::to_underlying(user.getAuth()) >= std::to_underlying(data::User::Auth::normal);
+        return std::to_underlying(user.auth_) >= std::to_underlying(data::User::Auth::normal);
     }
 
-    auto servicePost(const repository::User& user, const boost::urls::matches& match) -> bool
+    auto servicePost(const controller::security::Principal& user,
+                     const boost::urls::matches& /*match*/) -> bool
     {
-        return std::to_underlying(user.getAuth()) >= std::to_underlying(data::User::Auth::normal);
+        return std::to_underlying(user.auth_) >= std::to_underlying(data::User::Auth::normal);
     }
 } // namespace netdisk::controller::http::security::authorization_rules

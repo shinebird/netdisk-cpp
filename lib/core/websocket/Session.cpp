@@ -5,11 +5,10 @@
 
 namespace netdisk::core::websocket
 {
-    auto accept(SSLSocketType stream,
+    auto accept(Socket& socket,
                 const boost::beast::http::request<boost::beast::http::empty_body>& request,
                 const Handler& handler, std::int64_t owner) -> boost::cobalt::task<void>
     {
-        Socket socket(std::move(stream));
         socket.set_option(boost::beast::websocket::stream_base::timeout::suggested(
             boost::beast::role_type::server));
         boost::system::error_code error;

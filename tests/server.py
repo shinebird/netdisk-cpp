@@ -1,0 +1,198 @@
+"""Local TLS integration of the production CLI, shared login and Server::requestStop."""
+import argparse
+import base64
+from contextlib import closing, contextmanager
+import http.client
+import json
+from pathlib import Path
+import secrets
+import socket
+import sqlite3
+import ssl
+import struct
+import subprocess
+import tempfile
+import time
+
+from batch_upload_websocket import websocket
+from grpc_capabilities import certificate
+
+HOST = "127.0.0.1"
+
+
+def port():
+    with socket.socket() as sock:
+        sock.bind((HOST, 0))
+        return sock.getsockname()[1]
+
+
+def released(number):
+    with socket.socket() as sock:
+        sock.settimeout(1)
+        assert sock.connect_ex((HOST, number)) != 0, "listener was not closed"
+
+
+@contextmanager
+def process(command, root):
+    child = subprocess.Popen(command, cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True)
+    try:
+        yield child
+    finally:
+        if child.poll() is None:
+            child.kill()
+        child.wait(timeout=5)
+        if child.returncode not in (0, -9, 1):
+            print("Child exit", child.returncode, child.stderr.read()[-400:])
+
+
+def request(connect, token=None, username="user", password=None):
+    conn = connect()
+    try:
+        if password is not None:
+            conn.request("POST", "/login", json.dumps(dict(username=username, password=password)),
+                         {"Content-Type": "application/json"})
+        else:
+            headers = {} if token is None else {"username": username, "Token": token}
+            conn.request("GET", "/service/capabilities", headers=headers)
+        response = conn.getresponse()
+        return response.status, response.read()
+    finally:
+        conn.close()
+
+
+def run(args, root):
+    cert, key = certificate(root, args.openssl)
+    context = ssl.create_default_context(cafile=str(cert))
+    password = secrets.token_hex(24)
+    with sqlite3.connect(root / "users.db") as db:
+        db.execute("CREATE TABLE users(id INTEGER PRIMARY KEY,username TEXT,password TEXT,auth INT)")
+        db.executemany("INSERT INTO users VALUES(?,?,?,?)",
+                       [(1, "user", password, 0), (2, "admin", password, 1)])
+    db.close()
+    https, rpc = port(), port()
+    while rpc == https:
+        rpc = port()
+    base = ["--http-port", str(https), "--listen-address", HOST, "--database-path", "users.db"]
+    tls = ["--tls-cert-chain", cert, "--tls-private-key", key]
+    grpc = ["--grpc-port", str(rpc)]
+
+    def connect():
+        return http.client.HTTPSConnection(HOST, https, context=context, timeout=4)
+
+    def login(name="user"):
+        status, body = request(connect, username=name, password=password)
+        assert status == 200
+        return json.loads(body)["Token"]
+
+    def claims(token):
+        data = token.split(".")[1]
+        return json.loads(base64.urlsafe_b64decode(data + "=" * (-len(data) % 4)))
+
+    def reject(binary, extra, expected):
+        result = subprocess.run([binary, *base, *extra], cwd=root, timeout=12, capture_output=True)
+        assert result.returncode == 1, (extra, result.returncode)
+        assert expected in result.stderr, (extra, result.stderr[-160:])
+        released(https)
+
+    for invalid, reason in (
+        (grpc, b"requires explicit TLS"), (["--threads", "0"], b"--threads"),
+        (["--shutdown-timeout", "0"], b"--shutdown-timeout"), (tls[:2], b"must be paired"),
+        ([*tls, "--grpc-port", str(https)], b"separate ports"),
+        ([*tls, "--grpc-port", "-1"], b"Invalid listening port"),
+        ([*tls, *grpc, "--grpc-listen-address", "invalid"], b"Invalid --grpc-listen-address"),
+        (["--tls-cert-chain", cert, "--tls-private-key", cert], b"Server stopped"),
+    ):
+        reject(args.app, invalid, reason)
+    if args.off:
+        reject(args.off, tls + grpc, b"NETDISK_ENABLE_GRPC=ON")
+    with socket.socket() as busy:
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            busy.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        busy.bind((HOST, rpc))
+        busy.listen()
+        reject(args.app, tls + grpc, b"Unable to start gRPC TLS listener")
+    print("PASS invalid options, TLS validation and second-listener rollback")
+
+    def ready(child):
+        for _ in range(120):
+            if child.poll() is not None:
+                raise RuntimeError(child.returncode, child.stderr.read()[-400:], child.stdout.read()[-400:])
+            try:
+                assert request(connect)[0] == 401
+                return
+            except (ConnectionError, TimeoutError):
+                time.sleep(.05)
+        raise TimeoutError("HTTPS was not ready")
+
+    def verify(*actions):
+        result = subprocess.run([args.client, str(rpc)], cwd=root,
+                                input="".join(f"{action} {token}\n" for action, token in actions),
+                                capture_output=True, text=True, timeout=20)
+        assert result.returncode == 0, result.stderr[-300:]
+        assert result.stdout.splitlines() == ["ok"] * len(actions)
+
+    with process([args.app, *base, *tls, "--threads", "1"], root) as child:
+        ready(child)
+        released(rpc)
+        old = login()
+        assert request(connect, old)[0] == 200
+    with process([args.app, *base, *tls, *grpc, "--threads", "2"], root) as child:
+        ready(child)
+        tokens = [login() for _ in range(10)]
+        assert len(set(tokens)) == 10
+        fields = claims(tokens[0])
+        assert fields["sub"] == "user" and fields["exp"] - fields["iat"] == 7200
+        assert password not in str(fields)
+        assert request(connect, tokens[0], "admin")[0] == 401
+        assert request(connect, old)[0] == 401
+        verify(("reject", old), ("check", tokens[0]))
+        latest = login()
+        assert request(connect, tokens[1])[0] == 401
+        assert request(connect, tokens[0])[0] == 200
+        verify(("reject", tokens[1]), ("check", latest), ("check", login("admin")))
+    print("PASS explicit listener, HTTPS login, Bearer, parallel RPCs, roles, restart and cross-protocol LRU")
+
+    for threads, command in [(1, "stop"), (3, "signal")]:
+        with process([args.lifecycle], root) as child:
+            child.stdin.write(f"{https} {rpc} {threads}\n")
+            child.stdin.flush()
+            assert child.stdout.readline().strip() == "ready"
+            token = login()
+            verify(("reject", latest), ("check", token))
+            with (socket.create_connection((HOST, https), 3), closing(connect()) as idle,
+                  closing(connect()) as stalled, closing(connect()) as active):
+                idle.request("GET", "/service/capabilities", headers={"username": "user", "Token": token})
+                assert idle.getresponse().read()
+                stalled.connect()
+                stalled.sock.sendall(b"POST /login HTTP/1.1\r\nHost: localhost\r\nContent-Length: 512\r\n\r\n{")
+                payload = json.dumps({"username": "user", "password": password}).encode()
+                active.putrequest("POST", "/login")
+                active.putheader("Content-Length", str(len(payload)))
+                active.endheaders(payload[:-1])
+                with websocket(connect, {"username": "user", "Token": token}, "/websocket") as ws:
+                    assert ws.message(False)["currentId"] > 0
+                    start = time.monotonic()
+                    child.stdin.write(command + "\n")
+                    child.stdin.flush()
+                    assert ws.receive(8)[:2] == struct.pack(">H", 1001)
+                    ws.send(8, struct.pack(">H", 1001))
+                    # The close frame proves draining has started. An accepted request can still finish.
+                    active.send(payload[-1:])
+                    reply = active.getresponse()
+                    assert reply.status == 200 and json.loads(reply.read())["loginStatus"] == "success"
+                    assert child.wait(timeout=6) == 0
+                    assert time.monotonic() - start < 5
+            released(https)
+            released(rpc)
+        print("PASS shutdown", threads, command, "idle TLS, active reply, stalled body, WSS close 1001, listener release")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("app", "client", "lifecycle"):
+        parser.add_argument(name, type=lambda path: Path(path).resolve())
+    parser.add_argument("--off", type=lambda path: Path(path).resolve())
+    parser.add_argument("--openssl", default="openssl")
+    with tempfile.TemporaryDirectory() as work:
+        run(parser.parse_args(), Path(work))

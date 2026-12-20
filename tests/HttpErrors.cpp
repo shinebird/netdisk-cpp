@@ -90,7 +90,9 @@ auto main(int argc, char** argv) -> int
         return 1;
     }
 
-    core::Server server(port, 3, nullptr, nullptr, nullptr);
+    boost::asio::io_context io;
+    core::Config config(port, 3, nullptr, nullptr, nullptr);
+    core::Server server(io.get_executor(), config);
     const auto logger = spdlog::default_logger()->clone("multi_logger");
     spdlog::register_logger(logger);
     server.setLogger(logger);
@@ -107,6 +109,9 @@ auto main(int argc, char** argv) -> int
     server.addResponseHandler(http::verb::get, "/{path}", reply);
     server.addResponseHandler(http::verb::head, "/parallel", reply);
     server.initSSL();
-    server.run(boost::asio::ip::address_v6::loopback());
+    server.prepare({boost::asio::ip::address_v6::loopback(), port});
+    server.start([&io](std::exception_ptr) { io.stop(); });
+    std::jthread first([&io] { io.run(); }), second([&io] { io.run(); });
+    io.run();
     return 0;
 }

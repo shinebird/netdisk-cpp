@@ -8,7 +8,32 @@ set(CMAKE_C_STANDARD 23)
 
 set(NETDISK_REPOSITORY_DATABASE "SQLITE")
 add_subdirectory(lib)
+
+option(NETDISK_ENABLE_GRPC "Build gRPC transfer support" OFF)
+if(NETDISK_ENABLE_GRPC)
+    find_package(Protobuf CONFIG REQUIRED)
+    find_package(gRPC CONFIG REQUIRED)
+    find_package(asio-grpc CONFIG REQUIRED)
+    find_package(Boost CONFIG REQUIRED COMPONENTS cobalt)
+    add_subdirectory(proto)
+    add_subdirectory(lib/service/grpc)
+    add_subdirectory(lib/controller/grpc)
+    add_subdirectory(lib/core/grpc)
+
+    add_executable(netdisk-grpc-capabilities-test EXCLUDE_FROM_ALL tests/GrpcCapabilities.cpp)
+    target_link_libraries(netdisk-grpc-capabilities-test PRIVATE Netdisk::Controller::GRPC Netdisk::Utils)
+endif()
+
+add_subdirectory(lib/server)
 add_subdirectory(tools)
+
+add_executable(netdisk-server-test EXCLUDE_FROM_ALL tests/Server.cpp)
+target_link_libraries(netdisk-server-test PRIVATE Netdisk::Server)
+
+option(NETDISK_BUILD_GRPC_PROBE "Enable the isolated gRPC integration probe" OFF)
+if(NETDISK_BUILD_GRPC_PROBE)
+    add_subdirectory(tests/grpc-probe EXCLUDE_FROM_ALL)
+endif()
 
 add_executable(netdisk-archive-test EXCLUDE_FROM_ALL tests/Archive.cpp)
 target_link_libraries(netdisk-archive-test PRIVATE Netdisk::Utils)

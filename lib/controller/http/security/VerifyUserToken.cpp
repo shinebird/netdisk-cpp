@@ -1,32 +1,19 @@
 #include "netdisk-cpp/controller/http/security/VerifyUserToken.hpp"
 #include "netdisk-cpp/controller/generic/security/UserAuthenticator.hpp"
 #include "netdisk-cpp/controller/http/security/AuthorizationManager.hpp"
-#include "netdisk-cpp/utils/jwt/JWT.hpp"
+
+#include <charconv>
 
 #include <boost/url.hpp>
 
-#include <openssl/rand.h>
-
-#include <charconv>
+#include <jwt-cpp/traits/boost-json/defaults.h>
 
 namespace netdisk::controller::http::security
 {
     namespace
     {
-        const auto& ticketKey()
-        {
-            static const auto key = []
-            {
-                std::string bytes(32, '\0');
-                if (RAND_bytes(reinterpret_cast<unsigned char*>(bytes.data()), 32) != 1)
-                    throw std::runtime_error("Unable to generate WebSocket signing key");
-                return bytes;
-            }();
-            return key;
-        }
-
-        auto ticketOwner(std::string_view cookies, std::string_view authority)
-            -> std::optional<std::int64_t>
+        auto ticketOwner(core::http::Config& config, std::string_view cookies,
+                         std::string_view authority) -> std::optional<std::int64_t>
         {
             while (!cookies.empty())
             {
@@ -41,7 +28,8 @@ namespace netdisk::controller::http::security
                     {
                         const auto decoded = ::jwt::decode(std::string(item.substr(11)));
                         ::jwt::verify()
-                            .allow_algorithm(::jwt::algorithm::hs256{ticketKey()})
+                            .allow_algorithm(::jwt::algorithm::hs256{
+                                config.getAuthorizationManager()->ticketKey()})
                             .with_issuer("netdisk-websocket")
                             .with_audience(std::string(authority))
                             .verify(decoded, ec);
@@ -68,21 +56,22 @@ namespace netdisk::controller::http::security
         }
     } // namespace
 
-    auto issueWebsocketTicket(std::int64_t owner, std::string_view authority) -> std::string
+    auto issueWebsocketTicket(core::http::Config& config, std::int64_t owner,
+                              std::string_view authority) -> std::string
     {
         return ::jwt::create()
             .set_subject(std::to_string(owner))
             .set_issuer("netdisk-websocket")
             .set_audience(std::string(authority))
             .set_expires_in(std::chrono::minutes(1))
-            .sign(::jwt::algorithm::hs256{ticketKey()});
+            .sign(::jwt::algorithm::hs256{config.getAuthorizationManager()->ticketKey()});
     }
 
     auto verifyUserToken(core::http::RequestView& request, core::http::Config& config,
                          std::int64_t& owner) -> bool
     {
         auto target = request->target();
-        repository::User user;
+        controller::security::Principal user;
         if (config.getAuthorizationManager()->authorize(request->method(), target, user))
         {
             return true;
@@ -94,8 +83,9 @@ namespace netdisk::controller::http::security
             const auto origin = request->operator[]("Origin");
             if (!origin.empty() && !boost::beast::iequals(origin, "https://" + std::string(host)))
                 return false;
-            if (const auto id = origin.empty() ? std::nullopt
-                                               : ticketOwner(request->operator[]("Cookie"), host))
+            if (const auto id = origin.empty()
+                                    ? std::nullopt
+                                    : ticketOwner(config, request->operator[]("Cookie"), host))
             {
                 owner = *id;
                 return true;
@@ -111,20 +101,12 @@ namespace netdisk::controller::http::security
         auto user_name =
             !user_name_header.empty() ? user_name_header : boost::core::string_view(user_name_url);
         auto token = !token_header.empty() ? token_header : boost::core::string_view(token_url);
-        if (config.getUserAuthenticator()->hasToken(user_name, token))
-        {
-            if (utils::jwt::verifyUserToken(user_name, token))
-            {
-                const auto authenticated = config.getUserAuthenticator()->getUser(user_name);
-                if (!authenticated || !config.getAuthorizationManager()->authorize(
-                                          request->method(), target, *authenticated))
-                    return false;
-                owner = authenticated->getId();
-                return true;
-            }
-            config.getUserAuthenticator()->removeToken(user_name, token);
+        auto authenticated =
+            config.getUserAuthenticator()->authenticate(std::string(token), user_name);
+        if (!authenticated ||
+            !config.getAuthorizationManager()->authorize(request->method(), target, *authenticated))
             return false;
-        }
-        return false;
+        owner = authenticated->id_;
+        return true;
     }
 } // namespace netdisk::controller::http::security

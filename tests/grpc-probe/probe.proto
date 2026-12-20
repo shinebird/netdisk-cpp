@@ -1,0 +1,23 @@
+syntax = "proto3";
+package netdisk.probe;
+message Block { bytes data = 1; }
+service Probe {
+  rpc Echo(Block) returns (Block);
+  rpc Exchange(stream Block) returns (stream Block);
+}
+
+message PullRequest {
+  uint32 block_bytes = 1;
+  string mode = 2;
+}
+message TransferStats {
+  uint64 received = 1;
+  uint64 messages = 2;
+}
+message Receipt { uint64 received = 1; }
+
+service Benchmark {
+  rpc Push(stream Block) returns (TransferStats);
+  rpc Pull(PullRequest) returns (stream Block);
+  rpc PushWithReceipts(stream Block) returns (stream Receipt);
+}

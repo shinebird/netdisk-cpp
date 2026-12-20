@@ -1,0 +1,34 @@
+#pragma once
+
+#include "netdisk-cpp/controller/generic/security/Authentication.hpp"
+#include "netdisk/transfer/v1/transfer.grpc.pb.h"
+
+#include <atomic>
+
+#include <boost/asio/any_io_executor.hpp>
+
+#include <grpcpp/server_builder.h>
+
+namespace netdisk::controller::grpc
+{
+    class TransferController final : public transfer::v1::Transfer::CallbackService
+    {
+        public:
+            TransferController(boost::asio::any_io_executor executor,
+                               security::Authentication& authentication);
+            void setReady(bool ready) noexcept { ready_ = ready; }
+
+            auto GetCapabilities(::grpc::CallbackServerContext* context,
+                                 const transfer::v1::GetCapabilitiesRequest* request,
+                                 transfer::v1::GetCapabilitiesResponse* response)
+                -> ::grpc::ServerUnaryReactor* override;
+
+        private:
+            boost::asio::any_io_executor executor_;
+            security::Authentication& authentication_;
+            std::atomic_bool ready_{};
+    };
+
+    // The controller must outlive the server. Keep its executor running through shutdown.
+    void registerAll(::grpc::ServerBuilder& builder, TransferController& controller);
+} // namespace netdisk::controller::grpc

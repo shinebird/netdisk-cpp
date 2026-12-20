@@ -1,50 +1,57 @@
 #include "CommandLine.hpp"
-#include "netdisk-cpp/controller/generic/security/UserAuthenticator.hpp"
-#include "netdisk-cpp/controller/http/Controller.hpp"
-#include "netdisk-cpp/controller/http/security/AuthorizationManager.hpp"
-#include "netdisk-cpp/controller/websocket/Controller.hpp"
-#include "netdisk-cpp/core/http/Server.hpp"
-#include "netdisk-cpp/service/http/BatchUploadReceipts.hpp"
+#include "netdisk-cpp/server/Server.hpp"
 #include "netdisk-cpp/utils/log/Logger.hpp"
 
 #ifdef NETDISK_REPOSITORY_DATABASE_SQLITE
     #include "netdisk-cpp/repository/sqlite/DataBaseConnection.hpp"
 #endif
 
+#include <chrono>
 #include <cstdint>
 #include <format>
 #include <iostream>
-#include <memory>
 #include <print>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 
 #include <boost/asio/ip/address.hpp>
 #include <boost/program_options.hpp>
+#include <boost/scope/scope_exit.hpp>
 
 static void printHelpMessage(std::string_view program_name)
 {
-    std::println(std::cout, "Personal Netdisk Main Application\nUsage: {} [options] <input>\n",
+    std::println(std::cout,
+                 "Personal Netdisk Main Application\nUsage: {} --http-port PORT --database-path "
+                 "PATH [options]\n",
                  program_name);
 }
 
 auto main(int argc, char* argv[]) -> int
 {
+    netdisk::server::ServerOptions options;
     boost::program_options::options_description desc{"Options"};
     boost::program_options::positional_options_description positional_desc;
-    desc.add_options()("help,h", "Help screen")(
-        "http-port", boost::program_options::value<std::uint16_t>(), "Port to listen (HTTP)")(
+    desc.add_options()("help,h", "Help screen")("http-port", boost::program_options::value<int>(),
+                                                "Port to listen (HTTP)")(
         "listen-address", boost::program_options::value<std::string>()->default_value("::"),
         "IPv4 or IPv6 address to listen on (HTTP)")(
         "tls-verify-peer", boost::program_options::value<bool>()->default_value(true, "true"),
         "Verify the certificate chain and host name for outgoing TLS connections")(
-        "grpc-port", boost::program_options::value<std::uint16_t>(),
-        "Port to listen (gRPC)")("threads,j",
-                                 boost::program_options::value<std::uint64_t>()->default_value(
-                                     std::thread::hardware_concurrency(),
-                                     std::format("{}", std::thread::hardware_concurrency())),
-                                 "Number of threads to use")(
+        "grpc-port", boost::program_options::value<int>(), "Enable gRPC over TLS on this port")(
+        "grpc-listen-address",
+        boost::program_options::value<std::string>()->default_value("127.0.0.1"),
+        "IPv4 or IPv6 address to listen on (gRPC)")("tls-cert-chain",
+                                                    boost::program_options::value<std::string>(),
+                                                    "PEM certificate chain for incoming TLS")(
+        "tls-private-key", boost::program_options::value<std::string>(),
+        "PEM private key for incoming TLS")("shutdown-timeout",
+                                            boost::program_options::value<int>()->default_value(30),
+                                            "Graceful network shutdown timeout in seconds")(
+        "threads,j",
+        boost::program_options::value<int>()->default_value(static_cast<int>(options.threads_)),
+        "Shared network worker count")(
         "file-logger-level",
         boost::program_options::value<spdlog::level::level_enum>()
             ->default_value(spdlog::level::level_enum::debug, "debug")
@@ -64,7 +71,6 @@ auto main(int argc, char* argv[]) -> int
         ("database-path", boost::program_options::value<std::string>(), "Path to sqlite database")
 #endif
         ;
-    // positional_desc.add("input", -1);
     boost::program_options::command_line_parser command_line_parser{argc, argv};
     command_line_parser.options(desc)
         .style(boost::program_options::command_line_style::default_style |
@@ -82,8 +88,8 @@ auto main(int argc, char* argv[]) -> int
     }
     catch (const boost::program_options::error& e)
     {
-        std::println("An error occoured while parsing commmand-line: {}", e.what());
-        throw e;
+        std::println(std::cerr, "Invalid command line: {}", e.what());
+        return 1;
     }
 
     if (vm.contains("help") || no_option)
@@ -93,56 +99,76 @@ auto main(int argc, char* argv[]) -> int
         return 1;
     }
 
-    boost::system::error_code address_error;
-    const auto listen_address =
-        boost::asio::ip::make_address(vm.at("listen-address").as<std::string>(), address_error);
-    if (address_error)
-    {
-        std::println(std::cerr, "Invalid --listen-address: expected an IPv4 or IPv6 address");
-        return 1;
-    }
-
-#ifdef NETDISK_REPOSITORY_DATABASE_SQLITE
-    netdisk::repository::database::sqlite::Connection database_connection(
-        vm.at("database-path").as<std::string>());
-#endif
-    netdisk::controller::security::UserAuthenticator user_authenticator;
-    netdisk::controller::http::security::AuthorizationManager authorization_manager;
-
-    netdisk::core::http::Server server(
-        vm.at("http-port").as<std::uint16_t>(), vm.at("threads").as<std::uint64_t>(),
-#ifdef NETDISK_REPOSITORY_DATABASE_SQLITE
-
-        std::addressof(database_connection),
-#endif
-        std::addressof(user_authenticator), std::addressof(authorization_manager),
-        vm.at("tls-verify-peer").as<bool>());
-
-    netdisk::utils::log::Logger logger;
-    logger.setConsoleLogLevel(vm.at("console-logger-level").as<spdlog::level::level_enum>());
-    logger.setFileLogLevel(vm.at("file-logger-level").as<spdlog::level::level_enum>());
-    logger.setLogPath(vm.at("log-file-path").as<std::string>());
-    logger.init();
-    server.setLogger(logger.getLogger());
-
-    const auto receipts =
-        std::make_shared<netdisk::service::http::BatchUploadReceipts>(server.getExecutor());
-    netdisk::controller::http::registerAll(server, receipts);
-    netdisk::controller::websocket::registerAll(server, receipts);
-
-    server.initSSL();
     try
     {
-        server.run(listen_address);
+        auto address = [&vm](const char* name)
+        {
+            boost::system::error_code ec;
+            auto result = boost::asio::ip::make_address(vm.at(name).as<std::string>(), ec);
+            if (ec)
+            {
+                throw std::invalid_argument(
+                    std::format("Invalid --{}: expected an IPv4 or IPv6 address", name));
+            }
+            return result;
+        };
+        options.listen_address_ = address("listen-address");
+        options.grpc_listen_address_ = address("grpc-listen-address");
+        if (!vm.contains("http-port"))
+        {
+            throw std::invalid_argument("Missing --http-port");
+        }
+        auto port = [&vm](const char* name) -> std::uint16_t
+        {
+            const auto value = vm.at(name).as<int>();
+            if (value < 1 || !std::in_range<std::uint16_t>(value))
+            {
+                throw std::invalid_argument("Invalid listening port");
+            }
+            return static_cast<std::uint16_t>(value);
+        };
+        options.http_port_ = port("http-port");
+        if (vm.contains("grpc-port"))
+        {
+            options.grpc_port_ = port("grpc-port");
+        }
+        if (vm.contains("tls-cert-chain"))
+        {
+            options.tls_cert_chain_ = vm.at("tls-cert-chain").as<std::string>();
+        }
+        if (vm.contains("tls-private-key"))
+        {
+            options.tls_private_key_ = vm.at("tls-private-key").as<std::string>();
+        }
+        options.tls_verify_peer_ = vm.at("tls-verify-peer").as<bool>();
+        options.shutdown_timeout_ = std::chrono::seconds(vm.at("shutdown-timeout").as<int>());
+        auto threads = vm.at("threads").as<int>();
+        if (threads <= 0)
+        {
+            throw std::invalid_argument("--threads must be positive");
+        }
+        options.threads_ = static_cast<unsigned>(threads);
+        options.validate();
+        if (!vm.contains("database-path"))
+        {
+            throw std::invalid_argument("Missing --database-path");
+        }
+        netdisk::repository::database::sqlite::Connection database(
+            vm.at("database-path").as<std::string>());
+        netdisk::utils::log::Logger logger;
+        logger.setConsoleLogLevel(vm.at("console-logger-level").as<spdlog::level::level_enum>());
+        logger.setFileLogLevel(vm.at("file-logger-level").as<spdlog::level::level_enum>());
+        logger.setLogPath(vm.at("log-file-path").as<std::string>());
+        logger.init();
+        const boost::scope::scope_exit shutdown([]() -> void { spdlog::shutdown(); });
+        netdisk::server::Server server(std::move(options),
+                                       {.database_ = database, .logger_ = logger.getLogger()});
+        server.run();
     }
     catch (const std::exception& error)
     {
-        SPDLOG_LOGGER_ERROR(logger.getLogger(), "HTTP listener stopped: {}", error.what());
-        spdlog::shutdown();
+        std::println(std::cerr, "Server stopped: {}", error.what());
         return 1;
     }
-
-    spdlog::shutdown();
-
     return 0;
 }

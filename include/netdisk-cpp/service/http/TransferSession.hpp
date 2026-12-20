@@ -5,6 +5,7 @@
 #include <stop_token>
 #include <string>
 
+#include <boost/asio/io_context.hpp>
 #include <boost/cobalt/task.hpp>
 #include <boost/lockfree/spsc_value.hpp>
 
@@ -36,6 +37,7 @@ namespace netdisk::service::http
             std::atomic_int64_t received_{};
     };
 
+    void stopTransfers(boost::asio::io_context& context);
     auto transferSession(TransferKind kind, std::int64_t owner, std::int64_t id, bool create)
         -> boost::cobalt::task<std::shared_ptr<TransferSession>>;
     struct TransferSnapshot

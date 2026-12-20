@@ -1,0 +1,218 @@
+#include "netdisk-cpp/controller/grpc/Controller.hpp"
+#include "netdisk-cpp/utils/compression/CompressUtil.hpp"
+
+#include <chrono>
+#include <exception>
+#include <fstream>
+#include <future>
+#include <iostream>
+#include <iterator>
+#include <stdexcept>
+#include <string>
+#include <thread>
+
+#include <boost/asio/executor_work_guard.hpp>
+#include <boost/asio/io_context.hpp>
+#include <boost/cobalt.hpp>
+
+#include <grpc/impl/channel_arg_names.h>
+#include <grpcpp/grpcpp.h>
+
+namespace
+{
+    namespace transfer = netdisk::transfer::v1;
+    using namespace std::chrono_literals;
+    constexpr auto timeout = 5s;
+
+    auto readPem(const char* path) -> std::string
+    {
+        std::ifstream input(path, std::ios::binary);
+        if (!input)
+        {
+            throw std::runtime_error("Cannot open test PEM file");
+        }
+        return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+    }
+
+    namespace security = netdisk::controller::security;
+    class TestAuthentication final : public security::Authentication
+    {
+        public:
+            auto authenticate(const std::string& token, std::optional<std::string_view>)
+                -> std::optional<security::Principal> override
+            {
+                using Auth = netdisk::data::User::Auth;
+                if (token == "test")
+                {
+                    return security::Principal{1, "test", Auth::normal};
+                }
+                if (token == "unknown-role")
+                {
+                    return security::Principal{2, "other", static_cast<Auth>(2)};
+                }
+                return {};
+            }
+    };
+
+    void checkCapabilities(transfer::Transfer::Stub& stub, const std::string& header,
+                           grpc::StatusCode expected = grpc::StatusCode::OK, bool duplicate = false)
+    {
+        grpc::ClientContext context;
+        if (!header.empty())
+        {
+            context.AddMetadata("authorization", header);
+        }
+        if (duplicate)
+        {
+            context.AddMetadata("authorization", header);
+        }
+        context.set_deadline(std::chrono::system_clock::now() + timeout);
+        transfer::GetCapabilitiesResponse response;
+        const auto status = stub.GetCapabilities(&context, {}, &response);
+        if (status.error_code() != expected)
+        {
+            throw std::runtime_error("Unexpected gRPC status " +
+                                     std::to_string(status.error_code()) + ", expected " +
+                                     std::to_string(expected));
+        }
+        if (!status.ok())
+        {
+            if (response.download_size() != 0)
+            {
+                throw std::runtime_error("Unexpected response on failure");
+            }
+            return;
+        }
+        const auto profiles = netdisk::utils::compression::archiveProfiles();
+        if (response.version() != 1 || profiles.empty() ||
+            response.download_size() != static_cast<int>(profiles.size()))
+        {
+            throw std::runtime_error("Unexpected version or number of profiles");
+        }
+        int index = 0;
+        for (const auto& profile : profiles)
+        {
+            const auto& item = response.download(index++);
+            if (item.method() != profile.method_ || item.codec() != profile.codec_ ||
+                item.min_level() != profile.min_level_ || item.max_level() != profile.max_level_ ||
+                item.default_level() != profile.default_level_)
+            {
+                throw std::runtime_error("Archive profile mismatch at " +
+                                         std::to_string(index - 1));
+            }
+        }
+    }
+
+    auto makeClient(const std::string& cert, int port)
+    {
+        grpc::SslCredentialsOptions trust;
+        trust.pem_root_certs = cert;
+        grpc::ChannelArguments options;
+        options.SetInt(GRPC_ARG_ENABLE_HTTP_PROXY, 0);
+        auto channel = grpc::CreateCustomChannel("127.0.0.1:" + std::to_string(port),
+                                                 grpc::SslCredentials(trust), options);
+        return transfer::Transfer::NewStub(channel);
+    }
+
+    void checkLogin(transfer::Transfer::Stub& stub, const std::string& token)
+    {
+        const auto bearer = "Bearer " + token;
+        checkCapabilities(stub, "", grpc::UNAUTHENTICATED);
+        checkCapabilities(stub, "Basic " + token, grpc::UNAUTHENTICATED);
+        checkCapabilities(stub, bearer, grpc::UNAUTHENTICATED, true);
+        checkCapabilities(stub, bearer + "x", grpc::UNAUTHENTICATED);
+        auto parallel = std::async(std::launch::async, [&] { checkCapabilities(stub, bearer); });
+        checkCapabilities(stub, bearer);
+        parallel.get();
+    }
+
+    void run(const std::string& cert, const std::string& key)
+    {
+        boost::asio::io_context context;
+        boost::cobalt::this_thread::set_executor(context.get_executor());
+        TestAuthentication authentication;
+        netdisk::controller::grpc::TransferController controller(context.get_executor(),
+                                                                 authentication);
+        grpc::ServerBuilder builder;
+        grpc::SslServerCredentialsOptions tls;
+        tls.pem_key_cert_pairs.push_back({.private_key = key, .cert_chain = cert});
+        int port = 0;
+        builder.AddListeningPort("127.0.0.1:0", grpc::SslServerCredentials(tls), &port);
+        netdisk::controller::grpc::registerAll(builder, controller);
+        auto server = builder.BuildAndStart();
+        if (!server || port == 0)
+        {
+            throw std::runtime_error("Could not start loopback TLS server");
+        }
+
+        auto work = boost::asio::make_work_guard(context);
+        std::exception_ptr failure;
+        // Keep the blocking reference client and Shutdown off the server's application executor.
+        std::jthread client(
+            [&]() -> void
+            {
+                try
+                {
+                    auto stub = makeClient(cert, port);
+                    checkCapabilities(*stub, "Bearer test", grpc::UNAVAILABLE);
+                    controller.setReady(true);
+                    checkLogin(*stub, "test");
+                    checkCapabilities(*stub, "Bearer unknown-role", grpc::PERMISSION_DENIED);
+                    controller.setReady(false);
+                    checkCapabilities(*stub, "Bearer test", grpc::UNAVAILABLE);
+                }
+                catch (...)
+                {
+                    failure = std::current_exception();
+                }
+                server->Shutdown(std::chrono::system_clock::now() + timeout);
+                server->Wait();
+                work.reset();
+            });
+        context.run();
+        client.join();
+        if (failure)
+        {
+            std::rethrow_exception(failure);
+        }
+    }
+} // namespace
+
+auto main(int argc, char* argv[]) -> int
+{
+    try
+    {
+        // grpc_capabilities.py creates both files in a private working directory.
+        if (argc == 2)
+        {
+            auto stub = makeClient(readPem("grpc-test-cert.pem"), std::stoi(argv[1]));
+            std::string action, token;
+            while (std::cin >> action >> token)
+            {
+                if (action == "check")
+                {
+                    checkLogin(*stub, token);
+                }
+                else if (action == "reject")
+                {
+                    checkCapabilities(*stub, "Bearer " + token, grpc::UNAUTHENTICATED);
+                }
+                else
+                {
+                    return 1;
+                }
+                std::cout << "ok" << std::endl;
+            }
+            return 0;
+        }
+        run(readPem("grpc-test-cert.pem"), readPem("grpc-test-key.pem"));
+        std::cout << "Verified gRPC TLS capabilities, "
+                  << netdisk::utils::compression::archiveProfiles().size() << " profiles\n";
+    }
+    catch (const std::exception& error)
+    {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+    return 0;
+}

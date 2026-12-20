@@ -1,0 +1,20 @@
+#include "netdisk-cpp/service/grpc/Capabilities.hpp"
+#include "netdisk-cpp/utils/compression/CompressUtil.hpp"
+
+namespace netdisk::service::grpc
+{
+    void getCapabilities(transfer::v1::GetCapabilitiesResponse& response)
+    {
+        response.Clear();
+        response.set_version(1);
+        for (const auto& profile : utils::compression::archiveProfiles())
+        {
+            auto* item = response.add_download();
+            item->set_method(profile.method_);
+            item->set_codec(profile.codec_);
+            item->set_min_level(profile.min_level_);
+            item->set_max_level(profile.max_level_);
+            item->set_default_level(profile.default_level_);
+        }
+    }
+} // namespace netdisk::service::grpc

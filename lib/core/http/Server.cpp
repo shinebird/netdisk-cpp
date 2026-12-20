@@ -15,16 +15,19 @@
 #include <utility>
 #include <vector>
 
-#include <boost/asio/io_context.hpp>
+#include <boost/asio/post.hpp>
 #include <boost/asio/redirect_error.hpp>
 #include <boost/asio/ssl.hpp>
+#include <boost/asio/steady_timer.hpp>
 #include <boost/asio/strand.hpp>
 #include <boost/beast/http/read.hpp>
 #include <boost/beast/http/write.hpp>
+#include <boost/beast/websocket/ssl.hpp>
 #include <boost/cobalt.hpp>
 #include <boost/stacktrace/stacktrace.hpp>
-#include <boost/stacktrace/this_thread.hpp>
 #include <boost/url.hpp>
+
+#include <openssl/ssl.h>
 
 #include <proxy/v4/proxy.h>
 
@@ -123,21 +126,81 @@ namespace netdisk::core::http
         }
     } // namespace
 
-    Server::Server(std::uint16_t port, std::uint64_t num_threads,
-#ifdef NETDISK_REPOSITORY_DATABASE_SQLITE
+    struct Server::Session : std::enable_shared_from_this<Session>
+    {
+            Session(SocketType socket, boost::asio::ssl::context& context)
+                : stream_(std::move(socket), context, 0,
+                          detail::download_block_size + detail::tls_output_overhead),
+                  deadline_(stream_.get_executor())
+            {
+            }
 
-                   repository::database::sqlite::Connection* database_connection,
-#endif
-                   controller::security::UserAuthenticator* user_authenticator_,
-                   controller::http::security::AuthorizationManager* authorization_manager,
-                   bool tls_verify_peer)
-        : io_context_(num_threads),
-          config_(port, num_threads,
-#ifdef NETDISK_REPOSITORY_DATABASE_SQLITE
+            SSLSocketType stream_;
+            std::optional<WebsocketType> websocket_;
+            boost::asio::steady_timer deadline_;
+            enum class Phase : std::uint8_t
+            {
+                handshake,
+                idle,
+                active,
+                websocket,
+                finished,
+            };
+            Phase phase_ = Phase::handshake;
+            bool closed_ = false;
 
-                  database_connection,
-#endif
-                  user_authenticator_, authorization_manager, tls_verify_peer),
+            void close()
+            {
+                boost::system::error_code ignored;
+                closed_ = true;
+                auto& tls = websocket_ ? websocket_->next_layer() : stream_;
+                (void)tls.lowest_layer().close(ignored);
+            }
+
+            // Called only on this connection's strand. The close operation can outlive the handler.
+            void drain(std::chrono::steady_clock::time_point deadline)
+            {
+                if (phase_ == Phase::finished)
+                {
+                    return;
+                }
+                (void)deadline_.expires_at(deadline);
+                deadline_.async_wait(
+                    [weak = weak_from_this()](boost::system::error_code ec)
+                    {
+                        if (!ec)
+                        {
+                            if (auto session = weak.lock())
+                            {
+                                session->close();
+                            }
+                        }
+                    });
+                if (phase_ == Phase::handshake)
+                {
+                    close();
+                }
+                else if (phase_ == Phase::idle)
+                {
+                    boost::system::error_code ignored;
+                    (void)stream_.lowest_layer().cancel(ignored);
+                }
+                else if (phase_ == Phase::websocket)
+                {
+                    if (!websocket_->is_open())
+                    {
+                        return close();
+                    }
+                    websocket_->async_close(boost::beast::websocket::close_code::going_away,
+                                            [self = shared_from_this()](boost::system::error_code)
+                                            { self->close(); });
+                }
+            }
+    };
+
+    Server::Server(Executor executor, Config& config)
+        : executor_(executor), config_(config), listener_(boost::asio::make_strand(executor)),
+          acceptor_(boost::cobalt::executor(listener_)),
           ssl_context_(boost::asio::ssl::context::tlsv13)
     {
         for (auto& item : request_routers_)
@@ -152,7 +215,22 @@ namespace netdisk::core::http
 
     auto Server::getConfig() -> Config& { return config_; }
 
-    auto Server::initSSL() -> void { utils::ssl::configureSSLContext(ssl_context_); }
+    void Server::initSSL(std::string_view chain, std::string_view key)
+    {
+        namespace ssl = boost::asio::ssl;
+        if (chain.empty() && key.empty())
+        {
+            return utils::ssl::configureSSLContext(ssl_context_);
+        }
+        ssl_context_.set_password_callback([](std::size_t, ssl::context_base::password_purpose)
+                                           { return std::string{}; });
+        ssl_context_.use_certificate_chain(boost::asio::buffer(chain));
+        ssl_context_.use_private_key(boost::asio::buffer(key), ssl::context::pem);
+        if (SSL_CTX_check_private_key(ssl_context_.native_handle()) != 1)
+        {
+            throw std::runtime_error("TLS certificate and private key do not match");
+        }
+    }
 
     auto Server::addRequestHandler(boost::beast::http::verb method, std::string_view pattern,
                                    RequestHandler&& handler,
@@ -195,54 +273,65 @@ namespace netdisk::core::http
         this->logger_ = std::move(logger);
     }
 
-    auto Server::run(boost::asio::ip::address listen_address) -> void
+    void Server::prepare(boost::asio::ip::tcp::endpoint endpoint)
     {
-        std::exception_ptr listen_failure;
-        boost::cobalt::spawn(
-            io_context_,
-            doListen(boost::asio::ip::tcp::endpoint{listen_address, config_.getPort()}),
-            [this, &listen_failure](std::exception_ptr failure) -> void
-            {
-                if (failure)
-                {
-                    listen_failure = std::move(failure);
-                    io_context_.stop();
-                }
-            });
-
-        // Run the I/O service on the requested number of threads
-        boost::stacktrace::this_thread::set_capture_stacktraces_at_throw(true);
-        std::vector<std::jthread> threads;
-        threads.reserve(config_.getNumThreads() - 1);
-        for (auto i = config_.getNumThreads() - 1; i > 0; --i)
-        {
-            threads.emplace_back(
-                [&]
-                {
-                    boost::stacktrace::this_thread::set_capture_stacktraces_at_throw(true);
-                    io_context_.run();
-                });
-        }
-        io_context_.run();
-        threads.clear(); // Join workers before reading the completion result.
-        if (listen_failure)
-        {
-            std::rethrow_exception(listen_failure);
-        }
+        acceptor_.open(endpoint.protocol());
+#ifndef _WIN32
+        acceptor_.set_option(boost::asio::socket_base::reuse_address(true));
+#endif
+        acceptor_.bind(endpoint);
+        acceptor_.listen();
     }
 
-    auto Server::doListen(boost::asio::ip::tcp::endpoint endpoint) -> boost::cobalt::task<void>
+    void Server::start(std::function<void(std::exception_ptr)> on_error)
     {
-        auto executor = co_await boost::cobalt::this_coro::executor;
-        auto acceptor = AcceptorType{executor, endpoint};
+        boost::cobalt::spawn(listener_, doListen(),
+                             [report = std::move(on_error)](std::exception_ptr failure)
+                             {
+                                 if (failure)
+                                 {
+                                     report(failure);
+                                 }
+                             });
+    }
 
+    void Server::requestStop(std::chrono::steady_clock::time_point deadline)
+    {
+        if (draining_.exchange(true))
+        {
+            return;
+        }
+        boost::asio::post(listener_,
+                          [this, deadline]
+                          {
+                              boost::system::error_code ignored;
+                              (void)acceptor_.close(ignored);
+                              for (const auto& session : sessions_)
+                              {
+                                  boost::asio::post(session->deadline_.get_executor(),
+                                                    [session, deadline]
+                                                    { session->drain(deadline); });
+                              }
+                          });
+    }
+
+    auto Server::doListen() -> boost::cobalt::task<void>
+    {
         for (;;)
         {
             boost::system::error_code error_code;
-            const boost::cobalt::executor session_executor = boost::asio::make_strand(executor);
+            const boost::cobalt::executor session_executor = boost::asio::make_strand(executor_);
             SocketType socket{session_executor};
-            co_await acceptor.async_accept(
+            if (draining_)
+            {
+                co_return;
+            }
+            co_await acceptor_.async_accept(
                 socket, boost::asio::redirect_error(boost::cobalt::use_op, error_code));
+            if (draining_)
+            {
+                co_return;
+            }
             if (error_code == boost::asio::error::connection_aborted)
             {
                 continue;
@@ -251,23 +340,29 @@ namespace netdisk::core::http
             {
                 throw boost::system::system_error(error_code);
             }
-            // Allocated before routing, including on idle keep-alive and WebSocket connections.
-            constexpr auto output_size = detail::download_block_size + detail::tls_output_overhead;
-            boost::cobalt::spawn(
-                session_executor,
-                doSession(SSLSocketType(std::move(socket), ssl_context_, 0, output_size)),
-                [this](const std::exception_ptr& failure) -> void
-                {
-                    if (failure)
-                    {
-                        logFailure(logger_, "HTTP session", failure);
-                    }
-                });
+            auto session = std::make_shared<Session>(std::move(socket), ssl_context_);
+            sessions_.insert(session);
+            boost::cobalt::spawn(session_executor, doSession(session),
+                                 [this, session](const std::exception_ptr& failure)
+                                 {
+                                     boost::asio::post(listener_, [this, session]
+                                                       { sessions_.erase(session); });
+                                     if (failure && !draining_)
+                                     {
+                                         logFailure(logger_, "HTTP session", failure);
+                                     }
+                                 });
         }
     }
 
-    auto Server::doSession(SSLSocketType stream) -> boost::cobalt::task<void>
+    auto Server::doSession(std::shared_ptr<Session> session) -> boost::cobalt::task<void>
     {
+        auto& stream = session->stream_;
+        using Phase = Session::Phase;
+        if (draining_)
+        {
+            co_return;
+        }
         namespace http = boost::beast::http;
         boost::system::error_code handshake_error;
         co_await stream.async_handshake(
@@ -286,6 +381,11 @@ namespace netdisk::core::http
         boost::beast::flat_buffer buffer;
         for (;;)
         {
+            if (draining_)
+            {
+                break;
+            }
+            session->phase_ = Phase::idle;
             Connection connection(stream);
             constexpr unsigned http_1_1 = 11;
             unsigned version = http_1_1;
@@ -302,6 +402,11 @@ namespace netdisk::core::http
                 co_await http::async_read_header(
                     stream, buffer, header_parser,
                     boost::asio::redirect_error(boost::cobalt::use_op, error_code));
+                if (draining_)
+                {
+                    break;
+                }
+                session->phase_ = Phase::active;
                 version = header_parser.get().version();
                 method = header_parser.get().method();
                 if (isDisconnect(error_code))
@@ -348,7 +453,9 @@ namespace netdisk::core::http
                         }
                         // Beast owns the handshake response, including handshake failures.
                         upgrading = true;
-                        co_await core::websocket::accept(std::move(stream), header_parser.get(),
+                        session->websocket_.emplace(std::move(stream));
+                        session->phase_ = Phase::websocket;
+                        co_await core::websocket::accept(*session->websocket_, header_parser.get(),
                                                          *handler, connection.user_id_);
                         co_return;
                     }
@@ -361,6 +468,10 @@ namespace netdisk::core::http
                 connection.setRequestProxy(std::move(request));
                 reading_request = false;
                 co_await handleResponse(connection, connection_id, extra_data);
+                if (draining_)
+                {
+                    break;
+                }
                 if (!keep_alive || !stream.lowest_layer().is_open())
                 {
                     co_return;
@@ -369,6 +480,10 @@ namespace netdisk::core::http
             }
             catch (const boost::system::system_error& error)
             {
+                if (session->closed_)
+                {
+                    co_return;
+                }
                 if (isDisconnect(error.code()) && (reading_request || connection.responseStarted()))
                 {
                     co_return;
@@ -384,6 +499,10 @@ namespace netdisk::core::http
             }
             catch (...)
             {
+                if (session->closed_)
+                {
+                    co_return;
+                }
                 logFailure(logger_, "HTTP request", std::current_exception());
             }
             if (!upgrading && !connection.responseStarted() && stream.lowest_layer().is_open())
@@ -392,6 +511,9 @@ namespace netdisk::core::http
             }
             co_return;
         }
+        boost::system::error_code ignored;
+        co_await stream.async_shutdown(boost::asio::redirect_error(boost::cobalt::use_op, ignored));
+        session->phase_ = Phase::finished;
     }
 
     auto Server::handleRequest(
@@ -473,7 +595,8 @@ namespace netdisk::core::http
         [&]() NO_INLINE -> void
         {
             SPDLOG_LOGGER_INFO(logger_, "HTTP 404 (Not Found): [{}] {}",
-                               boost::beast::http::to_string(method), target);
+                               boost::beast::http::to_string(method),
+                               target.substr(0, target.find('?')));
         }();
         co_return co_await connection.errorReply(boost::beast::http::status::not_found,
                                                  "No such page", config_);

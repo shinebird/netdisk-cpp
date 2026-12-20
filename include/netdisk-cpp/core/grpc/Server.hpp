@@ -1,0 +1,30 @@
+#pragma once
+
+#include "netdisk-cpp/controller/grpc/Controller.hpp"
+
+#include <chrono>
+#include <cstdint>
+#include <memory>
+#include <string>
+
+#include <boost/asio/ip/address.hpp>
+
+#include <grpcpp/server.h>
+
+namespace netdisk::core::grpc
+{
+    class Server
+    {
+        public:
+            Server(boost::asio::any_io_executor executor,
+                   controller::security::Authentication& authentication);
+            void start(const boost::asio::ip::address& address, std::uint16_t port,
+                       const std::string& chain, const std::string& key);
+            void setReady(bool ready) noexcept { controller_.setReady(ready); }
+            void shutdown(std::chrono::steady_clock::time_point deadline);
+
+        private:
+            controller::grpc::TransferController controller_;
+            std::unique_ptr<::grpc::Server> server_;
+    };
+} // namespace netdisk::core::grpc

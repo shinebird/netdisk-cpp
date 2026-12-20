@@ -32,7 +32,9 @@ auto main() -> int
     nd::controller::security::UserAuthenticator users;
     nd::controller::http::security::AuthorizationManager authorization;
     std::latch release{1};
-    nd::core::http::Server server(port, 1, &database, &users, &authorization);
+    boost::asio::io_context io;
+    nd::core::http::Config config(port, 1, &database, &users, &authorization);
+    nd::core::http::Server server(io.get_executor(), config);
     const auto receipts =
         std::make_shared<nd::service::http::BatchUploadReceipts>(server.getExecutor());
     nd::controller::http::registerAll(server, receipts);
@@ -65,5 +67,7 @@ auto main() -> int
                           release.count_down();
                       });
     occupied.wait();
-    server.run(boost::asio::ip::address_v6::loopback());
+    server.prepare({boost::asio::ip::address_v6::loopback(), port});
+    server.start([&io](std::exception_ptr) { io.stop(); });
+    io.run();
 }

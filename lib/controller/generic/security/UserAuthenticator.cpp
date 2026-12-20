@@ -2,22 +2,46 @@
 
 namespace netdisk::controller::security
 {
-    void UserAuthenticator::loginUser(const repository::User& user, const std::string& token)
+    auto UserAuthenticator::loginUser(const repository::User& user) -> std::string
     {
+        Principal principal{
+            .id_ = user.getId(), .username_ = user.getUsername(), .auth_ = user.getAuth()};
+        if (principal.id_ == data::User::invalid_id_ || principal.username_.empty())
+        {
+            throw std::invalid_argument("Invalid login principal");
+        }
+        auto token = signer_.issue(principal.username_);
         MapType::accessor acc;
-        map_.insert(acc, user.getUsername());
-        login_users_.insert({user.getUsername(), user});
-        acc->second.add(token);
+        map_.insert(acc, principal.username_);
+        auto& entry = acc->second;
+        if (entry.principal_.id_ != principal.id_ || entry.principal_.auth_ != principal.auth_)
+        {
+            entry.tokens_.clear();
+        }
+        entry.principal_ = std::move(principal);
+        entry.tokens_.add(token);
+        return token;
     }
 
-    auto UserAuthenticator::hasToken(const std::string& username, const std::string& token) -> bool
+    auto UserAuthenticator::authenticate(const std::string& token,
+                                         std::optional<std::string_view> username)
+        -> std::optional<Principal>
     {
-        MapType::accessor acc;
-        if (!map_.find(acc, username))
+        if (token.empty())
         {
-            return false;
+            return {};
         }
-        return acc->second.validateAndRefresh(token);
+        auto subject = signer_.verify(token);
+        if (!subject || (username && *subject != *username))
+        {
+            return {};
+        }
+        MapType::accessor acc;
+        if (!map_.find(acc, *subject) || !acc->second.tokens_.validateAndRefresh(token))
+        {
+            return {};
+        }
+        return acc->second.principal_;
     }
 
     auto UserAuthenticator::getTokens(const std::string& username) const
@@ -28,7 +52,7 @@ namespace netdisk::controller::security
         {
             return std::nullopt;
         }
-        return cacc->second.getAll();
+        return cacc->second.tokens_.getAll();
     }
 
     auto UserAuthenticator::removeToken(const std::string& username, const std::string& token)
@@ -39,18 +63,7 @@ namespace netdisk::controller::security
         {
             return false;
         }
-        return acc->second.remove(token);
-    }
-
-    auto UserAuthenticator::getUser(const std::string& username) const
-        -> std::optional<const repository::User&>
-    {
-        auto iter = login_users_.find(username);
-        if (iter != login_users_.end())
-        {
-            return iter->second;
-        }
-        return std::nullopt;
+        return acc->second.tokens_.remove(token);
     }
 
     void TokenList::removeNode(TokenNode* node)

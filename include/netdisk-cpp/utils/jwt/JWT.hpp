@@ -1,15 +1,19 @@
 #pragma once
 
+#include <optional>
 #include <string>
 #include <string_view>
-#include <optional>
-
-#include <jwt-cpp/traits/boost-json/defaults.h>
-
-#include <jwt-cpp/jwt.h>
 
 namespace netdisk::utils::jwt
 {
-    auto createUserToken(std::string_view user_name) -> std::optional<std::string>;
-    auto verifyUserToken(std::string_view user_name, std::string_view token) -> bool;
+    class Signer
+    {
+        public:
+            Signer();
+            [[nodiscard]] auto issue(std::string_view username) const -> std::string;
+            [[nodiscard]] auto verify(const std::string& token) const -> std::optional<std::string>;
+
+        private:
+            std::string key_;
+    };
 } // namespace netdisk::utils::jwt

@@ -1,9 +1,11 @@
 #include "netdisk-cpp/service/http/TransferSession.hpp"
 
+#include <map>
+
 #include <boost/asio/io_context.hpp>
+#include <boost/asio/post.hpp>
 #include <boost/asio/strand.hpp>
 #include <boost/cobalt.hpp>
-#include <map>
 
 namespace netdisk::service::http
 {
@@ -20,6 +22,7 @@ namespace netdisk::service::http
                       strand_(asio::make_strand(static_cast<asio::io_context&>(owner)))
                 {
                 }
+                bool draining_{};
                 void shutdown() override { entries_.clear(); }
                 asio::strand<asio::io_context::executor_type> strand_;
                 std::map<std::tuple<TransferKind, std::int64_t, std::int64_t>,
@@ -27,6 +30,19 @@ namespace netdisk::service::http
                     entries_;
         };
     } // namespace
+    void stopTransfers(asio::io_context& context)
+    {
+        auto& registry = asio::use_service<Sessions>(context);
+        asio::post(registry.strand_,
+                   [&registry]
+                   {
+                       registry.draining_ = true;
+                       for (auto& entry : registry.entries_)
+                           if (auto session = entry.second.lock())
+                               session->stop_.request_stop();
+                   });
+    }
+
     auto transferSession(TransferKind kind, std::int64_t owner, std::int64_t id, bool create)
         -> cobalt::task<std::shared_ptr<TransferSession>>
     {
@@ -35,6 +51,8 @@ namespace netdisk::service::http
             asio::use_service<Sessions>(asio::query(executor, asio::execution::context));
         auto find = [&registry, kind, owner, id, create]() -> std::shared_ptr<TransferSession>
         {
+            if (create && registry.draining_)
+                return {};
             auto& entries = registry.entries_;
             auto it = entries.find({kind, owner, id});
             if (it != entries.end())

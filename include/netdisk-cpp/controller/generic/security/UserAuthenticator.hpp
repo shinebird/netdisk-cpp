@@ -1,19 +1,16 @@
 #pragma once
 
-#include <oneapi/tbb/concurrent_hash_map.h>
-#include <oneapi/tbb/concurrent_unordered_map.h>
+#include "netdisk-cpp/controller/generic/security/Authentication.hpp"
+#include "netdisk-cpp/repository/generic/User.hpp"
+#include "netdisk-cpp/utils/jwt/JWT.hpp"
+#include "netdisk-cpp/utils/string/StringUtils.hpp"
+
+#include <unordered_map>
+#include <vector>
 
 #include <boost/intrusive/list.hpp>
 
-#include "netdisk-cpp/repository/generic/User.hpp"
-#include "netdisk-cpp/utils/string/StringUtils.hpp"
-
-#include <mutex>
-#include <optional>
-#include <string>
-#include <string_view>
-#include <unordered_map>
-#include <vector>
+#include <oneapi/tbb/concurrent_hash_map.h>
 
 namespace bi = boost::intrusive;
 
@@ -74,28 +71,25 @@ namespace netdisk::controller::security
             void clear();
     };
 
-    // ============================================================
-    // UserTokenCache（外层接口不变）
-    // ============================================================
-    class UserAuthenticator
+    class UserAuthenticator final : public Authentication
     {
         private:
-            using MapType = oneapi::tbb::concurrent_hash_map<std::string, TokenList>;
+            struct Entry
+            {
+                    Principal principal_;
+                    TokenList tokens_;
+            };
+            using MapType = oneapi::tbb::concurrent_hash_map<std::string, Entry>;
             MapType map_;
-            oneapi::tbb::concurrent_unordered_map<std::string, repository::User> login_users_;
+            utils::jwt::Signer signer_;
 
         public:
-            void loginUser(const repository::User& user, const std::string& token);
-
-            auto hasToken(const std::string& username, const std::string& token) -> bool;
-
+            auto loginUser(const repository::User& user) -> std::string;
+            auto authenticate(const std::string& token,
+                              std::optional<std::string_view> username = {})
+                -> std::optional<Principal> override;
             auto getTokens(const std::string& username) const
                 -> std::optional<std::vector<std::string>>;
-
             auto removeToken(const std::string& username, const std::string& token) -> bool;
-
-            auto getUser(const std::string& username) const
-                -> std::optional<const repository::User&>;
     };
-
 } // namespace netdisk::controller::security

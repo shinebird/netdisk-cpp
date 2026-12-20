@@ -1,0 +1,228 @@
+#include "netdisk-cpp/server/Server.hpp"
+#include "netdisk-cpp/controller/generic/security/UserAuthenticator.hpp"
+#include "netdisk-cpp/controller/http/Controller.hpp"
+#include "netdisk-cpp/controller/http/security/AuthorizationManager.hpp"
+#include "netdisk-cpp/controller/websocket/Controller.hpp"
+#include "netdisk-cpp/core/http/Server.hpp"
+#include "netdisk-cpp/server/Runtime.hpp"
+#include "netdisk-cpp/service/http/BatchUploadReceipts.hpp"
+#include "netdisk-cpp/service/http/TransferSession.hpp"
+
+#ifdef NETDISK_ENABLE_GRPC
+    #include "netdisk-cpp/core/grpc/Server.hpp"
+#endif
+
+#include <csignal>
+#include <fstream>
+#include <iterator>
+#include <stdexcept>
+#include <utility>
+
+#include <boost/asio/signal_set.hpp>
+
+#include <spdlog/spdlog.h>
+
+namespace netdisk::server
+{
+    namespace
+    {
+        auto readPem(const std::filesystem::path& path) -> std::string
+        {
+            std::ifstream input(path, std::ios::binary);
+            if (!input)
+            {
+                throw std::runtime_error("Cannot open TLS PEM file");
+            }
+            std::string pem{std::istreambuf_iterator<char>(input),
+                            std::istreambuf_iterator<char>()};
+            if (pem.empty() || input.bad())
+            {
+                throw std::runtime_error("Cannot read TLS PEM file");
+            }
+            return pem;
+        }
+    } // namespace
+
+    void ServerOptions::validate() const
+    {
+        if (http_port_ == 0 || grpc_port_ == 0)
+        {
+            throw std::invalid_argument("Invalid listening port");
+        }
+        if (threads_ == 0)
+        {
+            throw std::invalid_argument("--threads must be positive");
+        }
+        if (shutdown_timeout_.count() <= 0 || !std::in_range<unsigned>(shutdown_timeout_.count()))
+        {
+            throw std::invalid_argument("Invalid --shutdown-timeout");
+        }
+        if (tls_cert_chain_.empty() != tls_private_key_.empty())
+        {
+            throw std::invalid_argument("--tls-cert-chain and --tls-private-key must be paired");
+        }
+        if (!grpc_port_)
+        {
+            return;
+        }
+#ifndef NETDISK_ENABLE_GRPC
+        throw std::invalid_argument("--grpc-port requires NETDISK_ENABLE_GRPC=ON");
+#else
+        if (grpc_port_ == http_port_)
+        {
+            throw std::invalid_argument("HTTPS and gRPC require separate ports");
+        }
+        if (tls_cert_chain_.empty())
+        {
+            throw std::invalid_argument("gRPC requires explicit TLS certificate and key");
+        }
+#endif
+    }
+
+    Server::Server(ServerOptions options, Dependencies dependencies)
+        : options_(std::move(options)), dependencies_(std::move(dependencies))
+    {
+    }
+
+    void Server::requestStop() noexcept
+    {
+        stop_.store(true);
+        stop_.notify_all();
+    }
+
+    void Server::fail(std::exception_ptr failure)
+    {
+        std::lock_guard lock(mutex_);
+        if (!failure_)
+        {
+            failure_ = std::move(failure);
+        }
+        requestStop();
+    }
+
+    void Server::run()
+    {
+        auto initial = State::created;
+        if (!state_.compare_exchange_strong(initial, State::starting))
+        {
+            throw std::logic_error("Server can only run once");
+        }
+        try
+        {
+            options_.validate();
+            if (!dependencies_.logger_)
+            {
+                throw std::invalid_argument("Missing server logger");
+            }
+            if (!stop_)
+            {
+                serve();
+            }
+            if (failure_)
+            {
+                std::rethrow_exception(failure_);
+            }
+            state_ = State::stopped;
+        }
+        catch (...)
+        {
+            state_ = State::failed;
+            throw;
+        }
+    }
+
+    void Server::serve()
+    {
+        auto report = [this](std::exception_ptr error) { fail(std::move(error)); };
+        Runtime runtime(report);
+        auto& io = runtime.context();
+        controller::security::UserAuthenticator users;
+        controller::http::security::AuthorizationManager authorization;
+        core::http::Config config(options_.http_port_, options_.threads_, &dependencies_.database_,
+                                  &users, &authorization, options_.tls_verify_peer_);
+        core::http::Server http(io.get_executor(), config);
+        http.setLogger(dependencies_.logger_);
+        const auto receipts =
+            std::make_shared<service::http::BatchUploadReceipts>(io.get_executor());
+        controller::http::registerAll(http, receipts);
+        controller::websocket::registerAll(http, receipts);
+        std::string chain, key;
+        if (!options_.tls_cert_chain_.empty())
+        {
+            chain = readPem(options_.tls_cert_chain_);
+            key = readPem(options_.tls_private_key_);
+        }
+        http.initSSL(chain, key);
+        try
+        {
+            http.prepare({options_.listen_address_, options_.http_port_});
+        }
+        catch (const std::exception& error)
+        {
+            SPDLOG_LOGGER_ERROR(dependencies_.logger_, "HTTP listener stopped: {}", error.what());
+            throw;
+        }
+        boost::asio::signal_set signals(io, SIGINT, SIGTERM);
+#ifdef NETDISK_ENABLE_GRPC
+        std::unique_ptr<core::grpc::Server> rpc;
+#endif
+        runtime.start(options_.threads_);
+        try
+        {
+            signals.async_wait(
+                [this](boost::system::error_code error, int)
+                {
+                    if (!error)
+                    {
+                        requestStop();
+                    }
+                });
+#ifdef NETDISK_ENABLE_GRPC
+            if (options_.grpc_port_ && !stop_)
+            {
+                rpc = std::make_unique<core::grpc::Server>(io.get_executor(), users);
+                rpc->start(options_.grpc_listen_address_, *options_.grpc_port_, chain, key);
+            }
+#endif
+            if (!stop_)
+            {
+                http.start(report);
+#ifdef NETDISK_ENABLE_GRPC
+                if (rpc)
+                {
+                    rpc->setReady(true);
+                }
+#endif
+                state_ = State::running;
+                SPDLOG_LOGGER_INFO(dependencies_.logger_,
+                                   "Server ready, HTTPS port {}, gRPC port {}", options_.http_port_,
+                                   options_.grpc_port_.value_or(0));
+                stop_.wait(false);
+            }
+        }
+        catch (...)
+        {
+            fail(std::current_exception());
+        }
+        state_ = State::draining;
+        const auto deadline = std::chrono::steady_clock::now() + options_.shutdown_timeout_;
+#ifdef NETDISK_ENABLE_GRPC
+        if (rpc)
+        {
+            rpc->setReady(false);
+        }
+#endif
+        http.requestStop(deadline);
+        service::http::stopTransfers(io);
+        boost::system::error_code ignored;
+        (void)signals.cancel(ignored);
+#ifdef NETDISK_ENABLE_GRPC
+        if (rpc)
+        {
+            rpc->shutdown(deadline);
+        }
+#endif
+        state_ = State::stopping;
+        runtime.join();
+    }
+} // namespace netdisk::server

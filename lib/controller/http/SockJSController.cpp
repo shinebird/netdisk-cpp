@@ -1,8 +1,7 @@
 #include "netdisk-cpp/controller/http/SockJSController.hpp"
+#include "netdisk-cpp/controller/http/security/VerifyUserToken.hpp"
 #include "netdisk-cpp/core/http/Connection.hpp"
 #include "netdisk-cpp/utils/RandomId.hpp"
-
-#include "netdisk-cpp/controller/http/security/VerifyUserToken.hpp"
 
 #include <limits>
 
@@ -15,7 +14,7 @@ namespace netdisk::controller::http::response
     NETDISK_CONTROLLER_RESPONSE(websocketTicket)
     {
         auto ticket = security::issueWebsocketTicket(
-            connection.user_id_, connection.getRequestProxy()->operator[]("Host"));
+            config, connection.user_id_, connection.getRequestProxy()->operator[]("Host"));
         beast::http::fields fields;
         fields.set(beast::http::field::set_cookie,
                    "netdisk_ws=" + ticket +

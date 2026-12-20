@@ -1,0 +1,76 @@
+#pragma once
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <exception>
+#include <filesystem>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <thread>
+
+#include <boost/asio/ip/address.hpp>
+
+namespace spdlog
+{
+    class logger;
+}
+namespace netdisk::repository::database::sqlite
+{
+    class Connection;
+}
+
+namespace netdisk::server
+{
+    struct ServerOptions
+    {
+            boost::asio::ip::address listen_address_ = boost::asio::ip::address_v6::any();
+            std::uint16_t http_port_{};
+            boost::asio::ip::address grpc_listen_address_ = boost::asio::ip::address_v4::loopback();
+            std::optional<std::uint16_t> grpc_port_;
+            unsigned threads_ = std::max(1U, std::thread::hardware_concurrency());
+            std::chrono::seconds shutdown_timeout_{30};
+            bool tls_verify_peer_ = true;
+            std::filesystem::path tls_cert_chain_;
+            std::filesystem::path tls_private_key_;
+            void validate() const;
+    };
+
+    struct Dependencies
+    {
+            repository::database::sqlite::Connection& database_;
+            std::shared_ptr<spdlog::logger> logger_;
+    };
+
+    class Server
+    {
+        public:
+            enum class State : std::uint8_t
+            {
+                created,
+                starting,
+                running,
+                draining,
+                stopping,
+                stopped,
+                failed,
+            };
+            Server(ServerOptions options, Dependencies dependencies);
+            // Single use. Keep the database and logger alive until run() returns.
+            void run();
+            void requestStop() noexcept;
+            [[nodiscard]] auto state() const noexcept -> State { return state_.load(); }
+
+        private:
+            void serve();
+            void fail(std::exception_ptr failure);
+            ServerOptions options_;
+            Dependencies dependencies_;
+            std::atomic<State> state_{State::created};
+            std::atomic_bool stop_{};
+            std::mutex mutex_;
+            std::exception_ptr failure_;
+    };
+} // namespace netdisk::server

@@ -1,55 +1,70 @@
 #include "netdisk-cpp/utils/jwt/JWT.hpp"
 
 #include <chrono>
-#include <optional>
+#include <stdexcept>
 
-#include <spdlog/spdlog.h>
+#include <jwt-cpp/traits/boost-json/defaults.h>
+
+#include <openssl/rand.h>
 
 namespace netdisk::utils::jwt
 {
-    auto createUserToken(std::string_view user_name) -> std::optional<std::string>
+    namespace
     {
-        auto token_builder = ::jwt::create()
-                                 .set_subject(std::string(user_name))
-                                 .set_issued_now()
-                                 .set_expires_in(std::chrono::hours(2));
-        std::error_code error_code;
-        auto token = token_builder.sign(::jwt::algorithm::hs512{"secret-key"}, error_code);
-
-        if (!error_code)
+        auto randomBytes(int size) -> std::string
         {
-            return token;
+            std::string bytes(static_cast<std::size_t>(size), '\0');
+            if (RAND_bytes(reinterpret_cast<unsigned char*>(bytes.data()), size) != 1)
+            {
+                throw std::runtime_error("Unable to generate login key material");
+            }
+            return bytes;
         }
 
-        SPDLOG_LOGGER_WARN(spdlog::get("multi_logger"),
-                           "An error occourred while creating JWT token for user \"{}\": {}",
-                           user_name, error_code.message());
-        return std::nullopt;
+        auto tokenId() -> std::string
+        {
+            constexpr std::string_view digits = "0123456789abcdef";
+            std::string identifier;
+            for (const char raw : randomBytes(16))
+            {
+                const auto byte = static_cast<unsigned char>(raw);
+                identifier += digits.at(byte >> 4);
+                identifier += digits.at(byte & 15);
+            }
+            return identifier;
+        }
+    } // namespace
+
+    Signer::Signer() : key_(randomBytes(64)) {}
+
+    auto Signer::issue(std::string_view username) const -> std::string
+    {
+        return ::jwt::create()
+            .set_subject(std::string(username))
+            .set_id(tokenId())
+            .set_issued_now()
+            .set_expires_in(std::chrono::hours(2))
+            .sign(::jwt::algorithm::hs512{key_});
     }
 
-    auto verifyUserToken(std::string_view user_name, std::string_view token) -> bool
+    auto Signer::verify(const std::string& token) const -> std::optional<std::string>
     {
         try
         {
-            auto decoded_token = ::jwt::decode(std::string(token));
-            auto verifier = ::jwt::verify().allow_algorithm(::jwt::algorithm::hs512{"secret-key"});
-            std::error_code error_code;
-            verifier.verify(decoded_token, error_code);
-            if (!error_code)
+            const auto decoded = ::jwt::decode(token);
+            std::error_code error;
+            ::jwt::verify().allow_algorithm(::jwt::algorithm::hs512{key_}).verify(decoded, error);
+            if (!error && decoded.has_expires_at() && decoded.has_subject() &&
+                decoded.get_expires_at() > std::chrono::system_clock::now())
             {
-                return true;
+                return decoded.get_subject();
             }
-
-            SPDLOG_LOGGER_INFO(spdlog::get("multi_logger"), "Invalid JWT token for user \"{}\": {}",
-                               user_name, error_code.message());
-            return false;
         }
-        catch (const std::exception& e)
+        catch (const std::exception&)
         {
-            SPDLOG_LOGGER_WARN(spdlog::get("multi_logger"),
-                               "An error occourred while verifying JWT token for user \"{}\": {}",
-                               user_name, e.what());
-            return false;
+            // Never log credentials or decoder diagnostics containing input.
+            return {};
         }
+        return {};
     }
 } // namespace netdisk::utils::jwt

@@ -1,0 +1,23 @@
+syntax = "proto3";
+
+package netdisk.transfer.v1;
+
+service Transfer {
+  // Lists archive profiles. This method does not advertise file transfer RPCs.
+  rpc GetCapabilities(GetCapabilitiesRequest) returns (GetCapabilitiesResponse);
+}
+
+message GetCapabilitiesRequest {}
+
+message GetCapabilitiesResponse {
+  uint32 version = 1;
+  repeated ArchiveProfile download = 2;
+}
+
+message ArchiveProfile {
+  string method = 1;
+  string codec = 2;
+  int32 min_level = 3;
+  int32 max_level = 4;
+  int32 default_level = 5;
+}
