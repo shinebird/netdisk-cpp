@@ -3,8 +3,10 @@ syntax = "proto3";
 package netdisk.transfer.v1;
 
 service Transfer {
-  // Lists archive profiles. This method does not advertise file transfer RPCs.
   rpc GetCapabilities(GetCapabilitiesRequest) returns (GetCapabilitiesResponse);
+  // A listing is complete only if the stream ends with OK.
+  rpc ListFiles(ListFilesRequest) returns (stream ListFilesResponse);
+  rpc GetFileInfo(GetFileInfoRequest) returns (GetFileInfoResponse);
 }
 
 message GetCapabilitiesRequest {}
@@ -12,6 +14,8 @@ message GetCapabilitiesRequest {}
 message GetCapabilitiesResponse {
   uint32 version = 1;
   repeated ArchiveProfile download = 2;
+  bool list_files = 3;
+  bool get_file_info = 4;
 }
 
 message ArchiveProfile {
@@ -20,4 +24,33 @@ message ArchiveProfile {
   int32 min_level = 3;
   int32 max_level = 4;
   int32 default_level = 5;
+}
+
+message FileInfo {
+  string file_name = 1;
+  string absolute_path = 2;
+  bool is_directory = 3;
+  // Absent if unavailable. A volume root reports its capacity.
+  optional uint64 file_size = 4;
+  int64 last_modified_ms = 5;
+}
+
+message ListFilesRequest {
+  // Absolute UTF-8 path, or "root" for the list of filesystem roots.
+  string path = 1;
+}
+
+message ListFilesResponse {
+  // Direct children in filesystem order, or the named file itself.
+  repeated FileInfo files = 1;
+}
+
+message GetFileInfoRequest {
+  // Absolute UTF-8 path of a file or directory.
+  string path = 1;
+}
+
+message GetFileInfoResponse {
+  FileInfo file = 1;
+  bool is_regular_file = 2;
 }

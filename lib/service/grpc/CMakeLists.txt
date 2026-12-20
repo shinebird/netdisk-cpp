@@ -1,4 +1,4 @@
-add_library(NetdiskServiceGRPC STATIC Capabilities.cpp)
+add_library(NetdiskServiceGRPC STATIC Capabilities.cpp FileService.cpp)
 add_library(Netdisk::Service::GRPC ALIAS NetdiskServiceGRPC)
 target_include_directories(NetdiskServiceGRPC PUBLIC "${CMAKE_SOURCE_DIR}/include")
-target_link_libraries(NetdiskServiceGRPC PUBLIC Netdisk::TransferProto PRIVATE Netdisk::Utils)
+target_link_libraries(NetdiskServiceGRPC PUBLIC Netdisk::TransferProto PRIVATE Netdisk::Utils Netdisk::Data)

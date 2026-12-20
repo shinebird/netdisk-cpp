@@ -15,7 +15,7 @@ import tempfile
 import time
 
 from batch_upload_websocket import websocket
-from grpc_capabilities import certificate
+from grpc_capabilities import certificate, file_tree
 
 HOST = "127.0.0.1"
 
@@ -63,6 +63,7 @@ def request(connect, token=None, username="user", password=None):
 
 def run(args, root):
     cert, key = certificate(root, args.openssl)
+    file_tree(root)
     context = ssl.create_default_context(cafile=str(cert))
     password = secrets.token_hex(24)
     with sqlite3.connect(root / "users.db") as db:
@@ -84,6 +85,26 @@ def run(args, root):
         status, body = request(connect, username=name, password=password)
         assert status == 200
         return json.loads(body)["Token"]
+
+    def file_reference(token):
+        def query(method, path):
+            with closing(connect()) as conn:
+                conn.request("POST", "/service/file/" + method, json.dumps({"path": str(path)}),
+                             {"Content-Type": "application/json", "username": "user", "Token": token})
+                reply = conn.getresponse()
+                assert reply.status == 200
+                return json.loads(reply.read())
+
+        files = root / "files"
+        entries = {item["absolutePath"]: item for item in query("listFiles", files)}
+        assert len(entries) == 259
+        for name, regular in [("empty", False), ("zero", True), ("中文 +%20.txt", True)]:
+            path = files / name
+            item = entries[path.as_posix()]
+            item["regular"] = query("checkFileExists", path)
+            assert item["regular"] is regular
+            assert item["fileSizeAvailable"] is regular
+        (root / "files.json").write_text(json.dumps(entries), encoding="utf-8")
 
     def claims(token):
         data = token.split(".")[1]
@@ -150,7 +171,11 @@ def run(args, root):
         latest = login()
         assert request(connect, tokens[1])[0] == 401
         assert request(connect, tokens[0])[0] == 200
-        verify(("reject", tokens[1]), ("check", latest), ("check", login("admin")))
+        admin = login("admin")
+        verify(("reject", tokens[1]), ("check", latest), ("check", admin))
+        file_reference(latest)
+        verify(("files", latest), ("files", admin))
+        print("PASS HTTPS/gRPC file metadata, ordinary and admin roles, three batches")
     print("PASS explicit listener, HTTPS login, Bearer, parallel RPCs, roles, restart and cross-protocol LRU")
 
     for threads, command in [(1, "stop"), (3, "signal")]:
@@ -160,8 +185,12 @@ def run(args, root):
             assert child.stdout.readline().strip() == "ready"
             token = login()
             verify(("reject", latest), ("check", token))
-            with (socket.create_connection((HOST, https), 3), closing(connect()) as idle,
+            with (process([args.client, str(rpc)], root) as stream,
+                  socket.create_connection((HOST, https), 3), closing(connect()) as idle,
                   closing(connect()) as stalled, closing(connect()) as active):
+                stream.stdin.write(f"stall {token}\n")
+                stream.stdin.flush()
+                assert stream.stdout.readline().strip() == "reading"
                 idle.request("GET", "/service/capabilities", headers={"username": "user", "Token": token})
                 assert idle.getresponse().read()
                 stalled.connect()
@@ -183,9 +212,11 @@ def run(args, root):
                     assert reply.status == 200 and json.loads(reply.read())["loginStatus"] == "success"
                     assert child.wait(timeout=6) == 0
                     assert time.monotonic() - start < 5
+                    output, errors = stream.communicate("resume\n", timeout=6)
+                    assert stream.returncode == 0 and output.strip() == "ok", errors[-300:]
             released(https)
             released(rpc)
-        print("PASS shutdown", threads, command, "idle TLS, active reply, stalled body, WSS close 1001, listener release")
+        print("PASS shutdown", threads, command, "idle TLS, active reply, stalled body and gRPC list, WSS close 1001, listener release")
 
 
 if __name__ == "__main__":

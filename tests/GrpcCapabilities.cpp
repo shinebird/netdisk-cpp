@@ -1,3 +1,4 @@
+#include "GrpcFiles.hpp"
 #include "netdisk-cpp/controller/grpc/Controller.hpp"
 #include "netdisk-cpp/utils/compression/CompressUtil.hpp"
 
@@ -84,8 +85,8 @@ namespace
             return;
         }
         const auto profiles = netdisk::utils::compression::archiveProfiles();
-        if (response.version() != 1 || profiles.empty() ||
-            response.download_size() != static_cast<int>(profiles.size()))
+        if (response.version() != 1 || !response.list_files() || !response.get_file_info() ||
+            profiles.empty() || response.download_size() != static_cast<int>(profiles.size()))
         {
             throw std::runtime_error("Unexpected version or number of profiles");
         }
@@ -109,6 +110,7 @@ namespace
         trust.pem_root_certs = cert;
         grpc::ChannelArguments options;
         options.SetInt(GRPC_ARG_ENABLE_HTTP_PROXY, 0);
+        options.SetInt(GRPC_ARG_HTTP2_BDP_PROBE, 0);
         auto channel = grpc::CreateCustomChannel("127.0.0.1:" + std::to_string(port),
                                                  grpc::SslCredentials(trust), options);
         return transfer::Transfer::NewStub(channel);
@@ -131,7 +133,10 @@ namespace
         boost::asio::io_context context;
         boost::cobalt::this_thread::set_executor(context.get_executor());
         TestAuthentication authentication;
-        netdisk::core::work::WorkManager workers(context.get_executor());
+        netdisk::core::work::WorkManager workers(
+            context.get_executor(),
+            {.mode_ = netdisk::core::work::WorkMode::compact, .general_capacity_ = 2});
+        workers.start();
         netdisk::controller::grpc::TransferController controller(context.get_executor(),
                                                                  authentication, workers);
         grpc::ServerBuilder builder;
@@ -156,9 +161,11 @@ namespace
                 {
                     auto stub = makeClient(cert, port);
                     checkCapabilities(*stub, "Bearer test", grpc::UNAVAILABLE);
+                    file_tests::reject(*stub, "Bearer test", grpc::UNAVAILABLE);
                     controller.setReady(true);
                     checkLogin(*stub, "test");
                     checkCapabilities(*stub, "Bearer unknown-role", grpc::PERMISSION_DENIED);
+                    file_tests::exercise(*stub, workers, context.get_executor());
                     controller.setReady(false);
                     checkCapabilities(*stub, "Bearer test", grpc::UNAVAILABLE);
                 }
@@ -197,6 +204,15 @@ auto main(int argc, char* argv[]) -> int
                 else if (action == "reject")
                 {
                     checkCapabilities(*stub, "Bearer " + token, grpc::UNAUTHENTICATED);
+                    file_tests::reject(*stub, "Bearer " + token, grpc::UNAUTHENTICATED);
+                }
+                else if (action == "files")
+                {
+                    file_tests::compare(*stub, "Bearer " + token);
+                }
+                else if (action == "stall")
+                {
+                    file_tests::stall(*stub, "Bearer " + token);
                 }
                 else
                 {
@@ -207,7 +223,8 @@ auto main(int argc, char* argv[]) -> int
             return 0;
         }
         run(readPem("grpc-test-cert.pem"), readPem("grpc-test-key.pem"));
-        std::cout << "Verified gRPC TLS capabilities, "
+        std::cout << "Verified TLS file queries, backpressure, overload, cancellation, deadlines "
+                     "and capabilities, "
                   << netdisk::utils::compression::archiveProfiles().size() << " profiles\n";
     }
     catch (const std::exception& error)

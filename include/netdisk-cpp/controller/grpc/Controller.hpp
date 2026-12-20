@@ -1,11 +1,11 @@
 #pragma once
 
 #include "netdisk-cpp/controller/generic/security/Authentication.hpp"
+#include "netdisk-cpp/core/work/WorkManager.hpp"
 #include "netdisk/transfer/v1/transfer.grpc.pb.h"
 
-#include "netdisk-cpp/core/work/WorkManager.hpp"
-
 #include <atomic>
+#include <semaphore>
 
 #include <boost/asio/any_io_executor.hpp>
 
@@ -25,11 +25,19 @@ namespace netdisk::controller::grpc
                                  const transfer::v1::GetCapabilitiesRequest* request,
                                  transfer::v1::GetCapabilitiesResponse* response)
                 -> ::grpc::ServerUnaryReactor* override;
+            auto ListFiles(::grpc::CallbackServerContext* context,
+                           const transfer::v1::ListFilesRequest* request)
+                -> ::grpc::ServerWriteReactor<transfer::v1::ListFilesResponse>* override;
+            auto GetFileInfo(::grpc::CallbackServerContext* context,
+                             const transfer::v1::GetFileInfoRequest* request,
+                             transfer::v1::GetFileInfoResponse* response)
+                -> ::grpc::ServerUnaryReactor* override;
 
         private:
             boost::asio::any_io_executor executor_;
             security::Authentication& authentication_;
-            [[maybe_unused]] core::work::WorkManager& workers_;
+            core::work::WorkManager& workers_;
+            std::counting_semaphore<32> listings_{32};
             std::atomic_bool ready_{};
     };
 

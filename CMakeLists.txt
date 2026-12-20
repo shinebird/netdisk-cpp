@@ -20,7 +20,7 @@ if(NETDISK_ENABLE_GRPC)
     add_subdirectory(lib/controller/grpc)
     add_subdirectory(lib/core/grpc)
 
-    add_executable(netdisk-grpc-capabilities-test EXCLUDE_FROM_ALL tests/GrpcCapabilities.cpp)
+    add_executable(netdisk-grpc-capabilities-test EXCLUDE_FROM_ALL tests/GrpcCapabilities.cpp tests/GrpcFiles.cpp)
     target_link_libraries(netdisk-grpc-capabilities-test PRIVATE Netdisk::Controller::GRPC Netdisk::Utils)
 endif()
 
@@ -31,6 +31,11 @@ add_executable(netdisk-work-test EXCLUDE_FROM_ALL tests/WorkManager.cpp)
 target_link_libraries(netdisk-work-test PRIVATE Netdisk::Core::Work Netdisk::Utils)
 add_executable(netdisk-server-test EXCLUDE_FROM_ALL tests/Server.cpp)
 target_link_libraries(netdisk-server-test PRIVATE Netdisk::Server)
+if(MSVC AND NETDISK_ENABLE_GRPC)
+    # Use the same long-path support as the production executable.
+    target_sources(netdisk-server-test PRIVATE misc/CommonWindows.manifest)
+    target_sources(netdisk-grpc-capabilities-test PRIVATE misc/CommonWindows.manifest)
+endif()
 
 option(NETDISK_BUILD_GRPC_PROBE "Enable the isolated gRPC integration probe" OFF)
 if(NETDISK_BUILD_GRPC_PROBE)

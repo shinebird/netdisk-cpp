@@ -1,10 +1,16 @@
 #include "netdisk-cpp/controller/grpc/Controller.hpp"
+#include "netdisk-cpp/core/work/Worker.hpp"
 #include "netdisk-cpp/service/grpc/Capabilities.hpp"
+#include "netdisk-cpp/service/grpc/FileService.hpp"
 
 #include <cstdint>
 #include <iterator>
+#include <optional>
+#include <stdexcept>
+#include <stop_token>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 
 #include <agrpc/reactor_ptr.hpp>
@@ -14,6 +20,7 @@
 #include <boost/asio/post.hpp>
 #include <boost/asio/strand.hpp>
 #include <boost/cobalt.hpp>
+#include <boost/scope/scope_exit.hpp>
 
 namespace netdisk::controller::grpc
 {
@@ -21,6 +28,8 @@ namespace netdisk::controller::grpc
     {
         namespace asio = boost::asio;
         namespace cobalt = boost::cobalt;
+        namespace v1 = transfer::v1;
+        namespace work = core::work;
 
         auto bearer(const ::grpc::CallbackServerContext& context) -> std::string
         {
@@ -42,16 +51,202 @@ namespace netdisk::controller::grpc
         enum class Permission : std::uint8_t
         {
             query_capabilities,
+            query_files,
         };
         auto allowed(const security::Principal& principal, Permission permission) -> bool
         {
             if (principal.id_ == data::User::invalid_id_ ||
-                permission != Permission::query_capabilities)
+                (permission != Permission::query_capabilities &&
+                 permission != Permission::query_files))
             {
                 return false;
             }
             return principal.auth_ == data::User::Auth::normal ||
                    principal.auth_ == data::User::Auth::administrator;
+        }
+
+        auto authorize(security::Authentication& authentication, const std::string& token,
+                       bool ready, Permission permission) -> ::grpc::Status
+        {
+            using enum ::grpc::StatusCode;
+            if (!ready)
+                return {UNAVAILABLE, "Server unavailable"};
+            auto principal = authentication.authenticate(token);
+            if (!principal)
+                return {UNAUTHENTICATED, "Authentication required"};
+            if (!allowed(*principal, permission))
+                return {PERMISSION_DENIED, "Permission denied"};
+            return ::grpc::Status::OK;
+        }
+
+        auto failure() -> ::grpc::Status
+        {
+            using enum ::grpc::StatusCode;
+            try
+            {
+                throw;
+            }
+            catch (const work::WorkException& error)
+            {
+                switch (error.code())
+                {
+                case work::WorkError::busy:
+                    return {RESOURCE_EXHAUSTED, "File service busy"};
+                case work::WorkError::cancelled:
+                    return {CANCELLED, "Request cancelled"};
+                case work::WorkError::timed_out:
+                case work::WorkError::stopping:
+                    return {UNAVAILABLE, "Server stopping"};
+                }
+            }
+            catch (const std::invalid_argument&)
+            {
+                return {INVALID_ARGUMENT, "Expected an absolute path"};
+            }
+            catch (const std::length_error&)
+            {
+                return {RESOURCE_EXHAUSTED, "File entry too large"};
+            }
+            catch (const std::system_error& error)
+            {
+                const auto code = error.code();
+                if (code == std::errc::no_such_file_or_directory ||
+                    code == std::errc::not_a_directory)
+                    return {NOT_FOUND, "Path not found"};
+                if (code == std::errc::permission_denied ||
+                    code == std::errc::operation_not_permitted)
+                    return {PERMISSION_DENIED, "Permission denied"};
+                if (code == std::errc::invalid_argument || code == std::errc::filename_too_long ||
+                    code == std::errc::illegal_byte_sequence)
+                    return {INVALID_ARGUMENT, "Invalid path"};
+                if (code == std::errc::operation_not_supported)
+                    return {FAILED_PRECONDITION, "Unsupported file type"};
+            }
+            catch (...)
+            {
+            }
+            // Filesystem exceptions may contain the complete path.
+            return {INTERNAL, "File query failed"};
+        }
+
+        struct Request
+        {
+                ::grpc::CallbackServerContext& context_;
+                security::Authentication& authentication_;
+                work::WorkManager& workers_;
+                bool ready_;
+                std::string token_;
+
+                void check(std::stop_token stop) const
+                {
+                    if (workers_.stopToken().stop_requested())
+                        throw work::WorkException(work::WorkError::stopping);
+                    if (stop.stop_requested() || context_.IsCancelled())
+                        throw work::WorkException(work::WorkError::cancelled);
+                }
+        };
+
+        using Writer = agrpc::ServerWriteReactor<v1::ListFilesResponse>;
+
+        auto listFiles(Writer& reactor, Request& call, std::stop_token stop, std::string_view path,
+                       std::counting_semaphore<32>& listings) -> cobalt::task<void>
+        {
+            if (!listings.try_acquire())
+                throw work::WorkException(work::WorkError::busy);
+            boost::scope::scope_exit release([&] { listings.release(); });
+            std::optional<service::grpc::FileListing> cursor;
+            do
+            {
+                call.check(stop);
+                auto next = [&]
+                {
+                    call.check(stop);
+                    if (!cursor)
+                        cursor.emplace(path);
+                    return cursor->next(stop);
+                };
+                auto batch =
+                    co_await work::run(call.workers_, work::WorkKind::file, std::move(next), stop);
+                call.check(stop);
+                if (batch.files_size() == 0)
+                    break;
+
+                // The file permit has been released. Keep the message alive through OnWriteDone.
+                reactor.initiate_write(batch);
+                if (!(co_await reactor.wait_for_write(cobalt::use_op)))
+                    throw work::WorkException(work::WorkError::cancelled);
+            }
+            while (!cursor->done());
+        }
+
+        auto getFileInfo(Request& call, std::stop_token stop, std::string_view path,
+                         v1::GetFileInfoResponse& response) -> cobalt::task<void>
+        {
+            auto query = [&]
+            {
+                call.check(stop);
+                return service::grpc::getFileInfo(path);
+            };
+            response =
+                co_await work::run(call.workers_, work::WorkKind::file, std::move(query), stop);
+        }
+
+        // asio-grpc signals the finish event from OnCancel as well as OnDone. Register
+        // once, before admission, so that a cancelled waiter leaves the worker queue.
+        template <class Reactor>
+        auto watchFinish(asio::executor_arg_t, cobalt::executor, Reactor& reactor,
+                         std::stop_source stop) -> cobalt::promise<void>
+        {
+            if (!(co_await reactor.wait_for_finish(cobalt::use_op)))
+                stop.request_stop();
+        }
+
+        template <class Reactor, class Query>
+        auto serve(agrpc::ReactorPtr<Reactor> reactor, Request call, Query query)
+            -> cobalt::task<void>
+        {
+            const auto executor = co_await cobalt::this_coro::executor;
+            std::stop_source stop;
+            std::stop_callback shutdown(call.workers_.stopToken(), [&] { stop.request_stop(); });
+            auto finished = watchFinish(asio::executor_arg, executor, *reactor, stop);
+            decltype(call.workers_.admit(executor)) activity;
+            ::grpc::Status status;
+            try
+            {
+                status = authorize(call.authentication_, call.token_, call.ready_,
+                                   Permission::query_files);
+                if (status.ok())
+                {
+                    call.check(stop.get_token());
+                    activity = call.workers_.admit(executor);
+                    co_await query(*reactor, call, stop.get_token());
+                    call.check(stop.get_token());
+                }
+            }
+            catch (...)
+            {
+                status = failure();
+            }
+            reactor->initiate_finish(std::move(status));
+            co_await finished;
+        }
+
+        template <class Reactor, class Query>
+        auto startQuery(const asio::any_io_executor& executor, Request call, Query query)
+        {
+            auto strand = asio::make_strand(executor);
+            auto reactor = agrpc::make_reactor<Reactor>(strand);
+            auto* result = reactor->get();
+            asio::post(strand,
+                       [strand, operation = std::move(reactor), call = std::move(call),
+                        query = std::move(query)]() mutable
+                       {
+                           cobalt::spawn(
+                               strand,
+                               serve(std::move(operation), std::move(call), std::move(query)),
+                               asio::detached);
+                       });
+            return result;
         }
 
         auto respond(agrpc::ReactorPtr<agrpc::ServerUnaryReactor> reactor,
@@ -62,20 +257,8 @@ namespace netdisk::controller::grpc
             ::grpc::Status status;
             try
             {
-                using enum ::grpc::StatusCode;
-                if (!ready)
-                {
-                    status = {UNAVAILABLE, "Server unavailable"};
-                }
-                else if (auto principal = authentication.authenticate(token); !principal)
-                {
-                    status = {UNAUTHENTICATED, "Authentication required"};
-                }
-                else if (!allowed(*principal, Permission::query_capabilities))
-                {
-                    status = {PERMISSION_DENIED, "Permission denied"};
-                }
-                else
+                status = authorize(authentication, token, ready, Permission::query_capabilities);
+                if (status.ok())
                 {
                     service::grpc::getCapabilities(*response);
                 }
@@ -116,6 +299,27 @@ namespace netdisk::controller::grpc
                            asio::detached);
                    });
         return result;
+    }
+
+    auto TransferController::ListFiles(::grpc::CallbackServerContext* context,
+                                       const transfer::v1::ListFilesRequest* request)
+        -> ::grpc::ServerWriteReactor<transfer::v1::ListFilesResponse>*
+    {
+        return startQuery<Writer>(
+            executor_, {*context, authentication_, workers_, ready_.load(), bearer(*context)},
+            [request, slots = &listings_](Writer& reactor, Request& call, std::stop_token stop)
+            { return listFiles(reactor, call, stop, request->path(), *slots); });
+    }
+
+    auto TransferController::GetFileInfo(::grpc::CallbackServerContext* context,
+                                         const transfer::v1::GetFileInfoRequest* request,
+                                         transfer::v1::GetFileInfoResponse* response)
+        -> ::grpc::ServerUnaryReactor*
+    {
+        return startQuery<agrpc::ServerUnaryReactor>(
+            executor_, {*context, authentication_, workers_, ready_.load(), bearer(*context)},
+            [request, response](agrpc::ServerUnaryReactor&, Request& call, std::stop_token stop)
+            { return getFileInfo(call, stop, request->path(), *response); });
     }
 
     void registerAll(::grpc::ServerBuilder& builder, TransferController& controller)

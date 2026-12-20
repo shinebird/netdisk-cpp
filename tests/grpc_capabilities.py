@@ -1,4 +1,4 @@
-"""Run the native gRPC capabilities test with a temporary loopback certificate."""
+"""Run the native gRPC tests with a temporary loopback certificate and file tree."""
 
 import argparse
 from pathlib import Path
@@ -17,11 +17,32 @@ def certificate(root, openssl):
     return cert, key
 
 
+def file_tree(root):
+    files = root / "files"
+    files.mkdir()
+    (files / "empty").mkdir()
+    (files / "zero").touch()
+    (files / "中文 +%20.txt").write_bytes(b"netdisk")
+    for i in range(256):
+        (files / f"item-{i}").touch()
+
+    # Force the byte cap to be reached before the entry cap. Each component
+    # stays below 255 UTF-8 bytes and the whole path below 4096 bytes.
+    deep = root / "long"
+    for _ in range(10):
+        deep /= "文" * 70
+    deep.mkdir(parents=True)
+    (root / "deep.txt").write_text(str(deep), encoding="utf-8")
+    for i in range(1200):
+        (deep / str(i)).touch()
+
+
 def run(executable, openssl):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         certificate(root, openssl)
-        subprocess.run([executable], cwd=root, check=True, timeout=30)
+        file_tree(root)
+        subprocess.run([executable], cwd=root, check=True, timeout=60)
 
 
 if __name__ == "__main__":

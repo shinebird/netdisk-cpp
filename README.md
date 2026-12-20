@@ -4,7 +4,7 @@
 
 ## 服务启动与停止
 
-[Server](include/netdisk-cpp/server/Server.hpp) 统一管理 HTTPS、WSS 和可选的 gRPC 监听。HTTPS 和 WSS 共用端口。gRPC 使用单独的 TLS 端口，当前仅提供传输能力查询。上传、下载和回执仍通过原有的 HTTPS、WSS 接口完成。
+[Server](include/netdisk-cpp/server/Server.hpp) 统一管理 HTTPS、WSS 和可选的 gRPC 监听。HTTPS 和 WSS 共用端口。gRPC 使用单独的 TLS 端口，支持能力查询、文件列表和文件属性查询。上传、下载和回执仍通过原有的 HTTPS、WSS 接口完成。
 
 `NETDISK_ENABLE_GRPC` 默认关闭，与历史探针的 `NETDISK_BUILD_GRPC_PROBE` 独立。开启编译选项后仍需显式传入 `--grpc-port` 才会启动 gRPC。以下示例使用已有的 SQLite 数据库和匹配的 PEM 证书链、无口令私钥。
 
@@ -53,13 +53,28 @@ netdisk --database-path users.db --listen-address 127.0.0.1 --http-port 8443 --g
 
 `Server::workStatistics()` 提供最近的 CPU 忙碌率（万分比）、冷却秒数、模式和目标变更次数，以及各池的线程、许可、队列、峰值、累计结果、平均和最长等待时间。计数按许可统计，一次传输的多个子任务只计一次。完成表示工作调用正常结束，协议级失败以业务回执为准。停机首先关闭新请求入口，已受理请求在截止前可完成必要的后续工作。到期取消剩余等待，运行中的阻塞调用安全返回后再回收工作线程。
 
-## 登录与 gRPC 能力查询
+## 登录与 gRPC 只读查询
 
 1. 通过 HTTPS `POST /login` 提交 `username` 和 `password`，从成功响应取出 `Token`。HTTPS 和 WSS 保留原有请求头及浏览器票据用法。
 2. 建立信任服务端证书的 gRPC TLS 通道。每次调用添加唯一的 `authorization` 元数据，值为 `Bearer <Token>`。只传令牌，不另传用户名。请勿将令牌写入命令行或日志。
-3. 使用空请求调用 [Transfer.GetCapabilities](proto/netdisk/transfer/v1/transfer.proto)。普通用户和管理员均可查询。返回版本 1 及 `download` 列表。它与 HTTPS `GET /service/capabilities` 共用 `archiveProfiles()`，按归档方法和编解码器匹配最低、最高及默认压缩等级。
+3. 使用空请求调用 [Transfer.GetCapabilities](proto/netdisk/transfer/v1/transfer.proto)。普通用户和管理员均可查询。返回版本 1、`download` 列表以及 `list_files`、`get_file_info` 两个开关。旧服务未返回的开关按关闭处理。`download` 与 HTTPS `GET /service/capabilities` 共用 `archiveProfiles()`，按归档方法和编解码器匹配最低、最高及默认压缩等级。
 
 签名密钥与活跃会话只保存在当前 Server 实例内。令牌有效期为两小时，每位用户最多保留十个，成功认证会刷新最近使用顺序。退出重启后需重新登录。缺少凭据、重复头、校验失败、过期或已淘汰时返回 `UNAUTHENTICATED`。已认证但无权限返回 `PERMISSION_DENIED`。启动和停止期间尚能到达控制器的请求返回 `UNAVAILABLE`。
+
+### 文件列表与属性
+
+两个 RPC 均使用上述凭据，接受服务端的 UTF-8 绝对路径。Windows 也接受盘符形式（如 `D:`）。无需 URL 或 Base64 编码。普通用户和管理员均可查询服务进程有权读取的路径。请按部署需要限制服务账号的文件系统权限和监听地址。
+
+| RPC | 请求与结果 |
+| --- | --- |
+| `ListFiles` | 将 `path` 设为 `root` 可枚举根目录。传入目录时仅列出直接子项，顺序由文件系统决定。普通文件返回该文件一项。空目录直接以 `OK` 结束 |
+| `GetFileInfo` | 传入文件或目录，返回 `file` 及 `is_regular_file`。后者与 HTTPS `checkFileExists` 的普通文件判定对应。虚拟路径 `root` 仅用于列表 |
+
+`FileInfo` 提供 `file_name`、`absolute_path`、`is_directory`、`file_size` 和 `last_modified_ms`。修改时间沿用 HTTPS 的毫秒值。请用字段存在性区分零字节和大小未知。盘符根目录可报告卷容量。
+
+列表按流返回，每批 `files` 最多 128 项，单批 Protobuf 消息不超过 256 KiB。每个服务实例最多同时持有 32 个列表游标。读取下一批前等待上一次写完成，网络等待期间释放文件工作许可。目录枚举期间发生的文件变化可能影响结果。客户端应设置截止时间，提前退出时取消调用，读至流末尾后检查最终状态。**仅 `OK` 表示列表完整**，出错后重新列举时不要拼接上次的部分结果。
+
+空路径、相对路径和内嵌 NUL 返回 `INVALID_ARGUMENT`。路径不存在返回 `NOT_FOUND`，无权访问返回 `PERMISSION_DENIED`。工作队列或游标已满、单项超过批次限制时返回 `RESOURCE_EXHAUSTED`。
 
 ### 本机功能测试
 
@@ -72,7 +87,7 @@ python -B tests/grpc_capabilities.py build/grpc-functional/netdisk-grpc-capabili
 python -B tests/server.py build/grpc-functional/tools/netdisk/netdisk build/grpc-functional/netdisk-grpc-capabilities-test build/grpc-functional/netdisk-server-test
 ```
 
-Windows 下给可执行文件路径加上 `.exe`。两个脚本均支持 `--openssl` 指定程序路径。[能力查询测试](tests/grpc_capabilities.py) 核对字段、并发及错误状态。[集成测试](tests/server.py) 使用临时数据库、一次性证书和 IPv4 回环端口，验证真实登录、跨协议会话、端口冲突回滚和活动停机。可加 `--off <另一个关闭 gRPC 构建的主程序路径>` 检验关闭构建对显式启用请求的拒绝。
+Windows 下给可执行文件路径加上 `.exe`。两个脚本均支持 `--openssl` 指定程序路径。[只读查询测试](tests/grpc_capabilities.py) 覆盖能力字段、长路径分批、慢读、过载、取消、截止时间及错误状态。[集成测试](tests/server.py) 使用临时数据库、一次性证书和 IPv4 回环端口，验证真实登录、跨协议会话、HTTPS 与 gRPC 文件属性一致性、端口冲突回滚和活动停机。可加 `--off <另一个关闭 gRPC 构建的主程序路径>` 检验关闭构建对显式启用请求的拒绝。
 
 ### 工作池回归
 
