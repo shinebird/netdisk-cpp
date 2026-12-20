@@ -1,40 +1,38 @@
 #pragma once
 
-#include <boost/describe.hpp>
+#include "netdisk-cpp/utils/concept/Common.hpp"
 
-#include <netdisk-cpp/utils/concept/Common.hpp>
+#include <functional>
+#include <stdexcept>
+#include <string>
+
+#include <boost/describe/enum_from_string.hpp>
+#include <boost/describe/enumerators.hpp>
+#include <boost/mp11/algorithm.hpp>
 
 namespace netdisk::utils::reflect
 {
-    template <Enum T> auto getEnumName(T t) -> std::string
+    /// @tparam F 枚举名处理函数
+    template <Enum T, typename F = std::identity>
+    auto getEnumName(T value, F transform = {}) -> std::string
     {
-        bool found = false;
-        std::string ret;
-        boost::mp11::mp_for_each<boost::describe::describe_enumerators<std::remove_reference_t<T>>>(
-            [&](auto&& D)
+        const char* name = nullptr;
+        boost::mp11::mp_for_each<boost::describe::describe_enumerators<T>>(
+            [&](auto descriptor)
             {
-                if (!found && D.value == t)
-                {
-                    found = true;
-                    ret = D.name;
-                }
+                if (!name && descriptor.value == value)
+                    name = descriptor.name;
             });
-        return ret;
+        if (!name)
+            return {};
+        return std::string(std::invoke(transform, name));
     }
 
-    template <Enum T> auto getEnumValue(const std::string& t) -> T
+    template <Enum T> auto getEnumValue(const std::string& name) -> T
     {
-        bool found = false;
-        T ret;
-        boost::mp11::mp_for_each<boost::describe::describe_enumerators<std::remove_reference_t<T>>>(
-            [&](auto&& D)
-            {
-                if (!found && D.name == t)
-                {
-                    found = true;
-                    ret = D.value;
-                }
-            });
-        return ret;
+        T value{};
+        if (!boost::describe::enum_from_string(name, value))
+            throw std::invalid_argument("Unknown enum name");
+        return value;
     }
-}
+} // namespace netdisk::utils::reflect

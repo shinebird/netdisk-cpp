@@ -4,9 +4,14 @@
 #include "netdisk-cpp/utils/filesystem/ListRoots.hpp"
 #include "netdisk-cpp/utils/url/HTTPParamEncodings.hpp"
 
+#include <bit>
+#include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <format>
 #include <iterator>
+#include <string>
+#include <system_error>
 
 #include <oneapi/tbb/parallel_for.h>
 
@@ -88,13 +93,13 @@ namespace netdisk::service::http
                         .value_or(""),
                     index + 1, std::bit_cast<char*>(path.extension().generic_u8string().data()));
             });
-        result.emplace_back(std::format(
+        result.back() = std::format(
             "https://{}:{}/service/file/"
             "batchDownload?token={}&username={}&path={}&domain={}&movePath=true",
             domain, port, token, username,
             utils::url::encodeBase64(std::bit_cast<char*>(file_path.generic_u8string().data()))
                 .value_or(""),
-            utils::url::encodeBase64(domain).value_or("")));
+            utils::url::encodeBase64(domain).value_or(""));
 
         return result;
     }
