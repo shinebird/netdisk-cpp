@@ -121,7 +121,9 @@ netdisk --database-path users.db --listen-address 127.0.0.1 --http-port 8443 --g
 
 原来的 HTTPS 上传和 gRPC `UploadFile` 仍按单次上传处理。要启用[续传接口](docs/resumable-upload.md)，在上述命令中添加 `--resumable-upload http`，或添加 `--resumable-upload both` 以允许同一用户跨协议续传。关闭 gRPC 构建时仍可启用 HTTP。**服务进程需要对可执行文件所在目录有写权限**，启用时在该目录创建或打开 `uploads.db`。它与保存用户的数据库分开。正文保存在目标目录，提交时在原目录发布。
 
-新客户端默认采用 `STREAMING`，边发送边计算 SHA-256，在提交时提供整文件摘要。可选 `PRECOMPUTED` 适合已知完整摘要的文件。两种方式均要求逐段校验并显式提交。当前网页尚未使用新接口。
+新客户端默认采用 `STREAMING`，边发送边计算 SHA-256，在提交时提供整文件摘要。可选 `PRECOMPUTED` 适合已知完整摘要的文件。两种方式均要求逐段校验并显式提交。网页的「文件管理 → 上传文件」支持一次选择一个或多个普通文件，按顺序处理。服务端启用 HTTPS 续传后，网页自动采用 `STREAMING`，支持暂停、恢复和取消。刷新后请重新选择原文件，详见[浏览器续传说明](docs/resumable-upload.md#浏览器上传)。未启用时，新文件沿用普通上传。
+
+上传文件夹请使用「批量上传」。网页负责提交任务和展示进度，文件读取、压缩和传输均由 exe 完成。
 
 ### 本机功能测试
 

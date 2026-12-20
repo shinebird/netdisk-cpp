@@ -6,6 +6,22 @@
 
 客户端先检查 HTTPS `GET /service/capabilities` 的 `resumableUpload` 或 gRPC `GetCapabilities` 的 `resumable_upload`。字段缺失表示不可用。仅 `crossProtocol` 为真时可在该实例的两个监听间接力。gRPC 普通上传 `UploadFile` 默认可用，即使未启用续传，`upload_file` 仍为真。
 
+## 浏览器上传
+
+在「文件管理」进入目标目录，点击「上传文件」选择一个或多个普通文件。每个文件有独立的目标、随机请求 ID 和回执。任务按顺序执行，暂停一项后可继续处理下一项。目标目录以选择时为准。目标重名时逐个询问，拒绝即跳过。文件夹只在「批量上传」中处理，网页发起任务并显示进度，由 exe 读取、压缩和传输。
+
+- 服务端设置为 `--resumable-upload http` 或 `both` 时，网页根据能力响应启用续传。字段缺失或旧服务端返回 404 时，新文件走原普通上传。能力查询失败会提示刷新。已开始续传的任务不会自动改用普通上传。
+- 「已发送」包括浏览器刚发出的数据。「已确认」只计算通过服务端校验的检查点。暂停不会主动放弃会话。继续前先查服务端进度，可能需要重发尚未确认的一段。取消需确认，已经发布的文件会保留。刷新前尚未开始的排队文件需要重新添加。
+- 同一页面可以直接继续。刷新、重新登录或换客户端后，先使用同一账号登录，选择原文件。浏览器核对名称、长度并提示修改时间变化，然后在本地重算已确认前缀，匹配后才发送剩余字节。文件名和时间不能证明内容相同，前缀校验也无法识别尚未上传的尾部是否变化。请保留原文件。启用 `both` 时也能接续同一实例的 gRPC 会话。
+- 浏览器使用同源 IndexedDB，按用户名保存任务标识、文件元数据、目标目录、确认进度和摘要，不保存文件内容、令牌或可执行的哈希内部状态。已结束记录在回执核验或取消后移除。登录和传输需要可用的浏览器存储。支持 Web Locks 时，同源同账号的多个标签页同时只有一个执行上传。其他客户端之间仍由服务端协调写入。
+- 网络中断时自动重试最多三次。创建请求使用原始参数和请求 ID，写入或提交丢失响应先查状态。服务器已发布时核对回执中的 ID、字节数和完整 SHA-256。发布状态存疑时先核对目标文件，避免直接覆盖。
+
+### 增量 SHA-256
+
+网页按需载入同源 Worker。正常上传时一次只处理一个文件的一段，按服务端 `checkpointBytes` 读取，当前上限为 8 MiB。Worker 用 `@noble/hashes` 的 SHA-256 保存已确认前缀的增量状态。每段在副本上继续计算，服务端的结束偏移和前缀摘要同时匹配后才采用副本。分段原始缓冲区通过可转移对象交给主线程发送。网络重试可复用待确认分段，切换文件或中断计算后按需重建状态。
+
+第一段的摘要与前缀相同。后续段用 Web Crypto 单独计算分段 SHA-256，同时继续计算前缀。缺少 Web Crypto 时使用同一个 JavaScript 库。空文件直接提交空串的 SHA-256。提交前先持久化本地完整摘要，便于刷新后接着核实回执。生产页面不依赖外部 CDN 或 WASM。
+
 ## 调用顺序
 
 HTTPS 路径均以 `/service/file/uploads/` 开头，使用 POST。沿用 `username` 与 `Token` 请求头。除正文写入外，传入 UTF-8 JSON 对象，控制正文上限 64 KiB。ID 和 SHA-256 各用 32 和 64 个十六进制字符，大小和偏移用十进制字符串。gRPC 使用 [transfer.proto](../proto/netdisk/transfer/v1/transfer.proto)，ID 和摘要分别为 16、32 字节原始值，大小和偏移为 uint64。
@@ -41,6 +57,14 @@ HTTPS 路径均以 `/service/file/uploads/` 开头，使用 POST。沿用 `usern
 - 其他用户的 ID 按不存在处理。参数无效返回 HTTP 400，偏移、写入权或目标冲突返回 409，过期返回 410，摘要不符返回 422，配额不足返回 429。gRPC 使用 INVALID_ARGUMENT、FAILED_PRECONDITION、ABORTED、ALREADY_EXISTS、DATA_LOSS、RESOURCE_EXHAUSTED 等对应状态。网络失败不能证明发布失败。
 
 ## 本机验证
+
+前端使用支持 TypeScript 类型擦除的 Node.js 24 验证。先在 `frontend` 执行 `npm ci` 和 `npm run publish`，重新构建可执行文件后从仓库根目录运行以下命令。浏览器测试默认使用 Edge，也可指定 Playwright 已安装的 `NETDISK_BROWSER_CHANNEL=chromium`。脚本生成私有测试账号和本机 TLS 证书，`--legacy` 关闭续传并运行原网页及批量传输回归。
+
+```powershell
+node frontend/tests/upload-hash.mjs
+python -B tests/browser_upload.py build/https/tools/netdisk/netdisk.exe
+python -B tests/browser_upload.py build/https/tools/netdisk/netdisk.exe --legacy
+```
 
 在 [功能测试](../README.md) 的环境中运行。脚本将程序和同目录 DLL 复制到临时位置，用不同的工作目录、临时用户库和回环 TLS 证书。加上 `--grpc` 时使用 PATH 中的 protoc 读取协议描述，并使用 Python 环境的 grpcio 和 protobuf，不需要额外生成客户端源码。
 
