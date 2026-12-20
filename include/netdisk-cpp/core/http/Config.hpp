@@ -8,6 +8,10 @@
 
 namespace netdisk
 {
+    namespace service::transfer
+    {
+        class UploadService;
+    }
     namespace controller
     {
         namespace security
@@ -50,6 +54,7 @@ namespace netdisk
                        controller::http::security::AuthorizationManager* authorization_manager,
                        work::WorkManager& workers, bool tls_verify_peer = true);
                 ~Config();
+                service::transfer::UploadService* uploads_{};
                 [[nodiscard]] auto getCORS() -> config::CORS&;
                 [[nodiscard]] auto getPort() const -> std::uint16_t;
                 [[nodiscard]] auto getNumThreads() const -> std::uint64_t;

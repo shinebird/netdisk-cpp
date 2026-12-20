@@ -1,5 +1,6 @@
 #include "netdisk-cpp/utils/compression/CompressUtil.hpp"
 #include "ExtractionDirectory.hpp"
+#include "netdisk-cpp/utils/filesystem/UploadPath.hpp"
 
 #include <algorithm>
 #include <array>
@@ -452,6 +453,8 @@ namespace netdisk::utils::compression
                     throw std::runtime_error("Extraction stopped");
                 checkRead(result, reader);
                 const auto output = checkedRelativePath(archive_entry_pathname_w(entry));
+                if (utils::filesystem::reservedUploadPath(root / output))
+                    throw InvalidArchive("Reserved upload path");
                 const auto type = archive_entry_filetype(entry);
                 if ((archive_entry_symlink_w(entry) != nullptr) ||
                     (archive_entry_hardlink_w(entry) != nullptr) ||
@@ -636,6 +639,8 @@ namespace netdisk::utils::compression
             for (const auto& [input, name] : inputs)
             {
                 const auto source = fs::canonical(input);
+                if (utils::filesystem::reservedUploadPath(source))
+                    throw std::system_error(std::make_error_code(std::errc::permission_denied));
                 if (!name.empty() && (name != name.filename() || name == "." || name == ".."))
                 {
                     throw std::invalid_argument("Invalid top-level archive name");
@@ -656,7 +661,8 @@ namespace netdisk::utils::compression
                 }
                 for (fs::recursive_directory_iterator it(source), end; it != end; ++it)
                 {
-                    if (it->path() == archiveTemporaryRoot())
+                    if (it->path() == archiveTemporaryRoot() ||
+                        utils::filesystem::reservedUploadPath(it->path()))
                     {
                         it.disable_recursion_pending();
                         continue;

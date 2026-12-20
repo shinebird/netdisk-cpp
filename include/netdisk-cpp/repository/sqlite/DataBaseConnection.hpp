@@ -33,6 +33,10 @@ namespace netdisk::repository::database::sqlite
             using RowImpl = Row;
             explicit Connection(std::string_view db_path);
             auto connect() -> void;
+            [[nodiscard]] auto filename() const -> const std::string&
+            {
+                return database_.getFilename();
+            }
             template <bool CopyArgs = true, typename... Args>
             auto exec(std::string_view command, Args... args) -> void
             {

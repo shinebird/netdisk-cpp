@@ -1,5 +1,6 @@
 #include "netdisk-cpp/controller/grpc/Controller.hpp"
 #include "netdisk-cpp/core/work/Worker.hpp"
+#include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/grpc/Capabilities.hpp"
 #include "netdisk-cpp/service/grpc/Download.hpp"
 #include "netdisk-cpp/service/grpc/FileService.hpp"
@@ -34,6 +35,7 @@ namespace netdisk::controller::grpc
         namespace cobalt = boost::cobalt;
         namespace v1 = transfer::v1;
         namespace work = core::work;
+        namespace tx = service::transfer;
 
         auto bearer(const ::grpc::CallbackServerContext& context) -> std::string
         {
@@ -73,7 +75,8 @@ namespace netdisk::controller::grpc
         }
 
         auto authorize(security::Authentication& authentication, const std::string& token,
-                       bool ready, Permission permission) -> ::grpc::Status
+                       bool ready, Permission permission, std::int64_t* owner = nullptr)
+            -> ::grpc::Status
         {
             using enum ::grpc::StatusCode;
             if (!ready)
@@ -83,6 +86,8 @@ namespace netdisk::controller::grpc
                 return {UNAUTHENTICATED, "Authentication required"};
             if (!allowed(*principal, permission))
                 return {PERMISSION_DENIED, "Permission denied"};
+            if (owner)
+                *owner = principal->id_;
             return ::grpc::Status::OK;
         }
 
@@ -92,6 +97,31 @@ namespace netdisk::controller::grpc
             try
             {
                 throw;
+            }
+            catch (const tx::UploadError& error)
+            {
+                using enum tx::Issue;
+                switch (error.issue_)
+                {
+                case invalid:
+                    return {INVALID_ARGUMENT, error.what()};
+                case missing:
+                    return {NOT_FOUND, error.what()};
+                case conflict:
+                case expired:
+                case uncertain:
+                    return {FAILED_PRECONDITION, error.what()};
+                case digest:
+                    return {DATA_LOSS, error.what()};
+                case exists:
+                    return {ALREADY_EXISTS, error.what()};
+                case busy:
+                    return {ABORTED, error.what()};
+                case limit:
+                    return {RESOURCE_EXHAUSTED, error.what()};
+                case denied:
+                    return {PERMISSION_DENIED, error.what()};
+                }
             }
             catch (const work::WorkException& error)
             {
@@ -146,6 +176,7 @@ namespace netdisk::controller::grpc
                 bool ready_;
                 std::string token_;
                 Permission permission_ = Permission::query_files;
+                std::int64_t owner_{};
 
                 void check(std::stop_token stop) const
                 {
@@ -266,11 +297,9 @@ namespace netdisk::controller::grpc
         using UploadReader = agrpc::ServerReadReactor<v1::UploadFileRequest>;
 
         auto uploadFile(UploadReader& reactor, Request& call, std::stop_token stop,
-                        v1::UploadFileResponse& response, std::counting_semaphore<32>& uploads,
-                        bool allow_upload) -> cobalt::task<::grpc::Status>
+                        v1::UploadFileResponse& response, std::counting_semaphore<32>& uploads)
+            -> cobalt::task<::grpc::Status>
         {
-            if (!allow_upload)
-                co_return ::grpc::Status(::grpc::PERMISSION_DENIED, "Uploads disabled");
             if (!uploads.try_acquire())
                 throw work::WorkException(work::WorkError::busy);
             boost::scope::scope_exit release([&] { uploads.release(); });
@@ -355,8 +384,8 @@ namespace netdisk::controller::grpc
             ::grpc::Status status;
             try
             {
-                status =
-                    authorize(call.authentication_, call.token_, call.ready_, call.permission_);
+                status = authorize(call.authentication_, call.token_, call.ready_, call.permission_,
+                                   &call.owner_);
                 if (status.ok())
                 {
                     call.check(stop.get_token());
@@ -391,10 +420,109 @@ namespace netdisk::controller::grpc
             return result;
         }
 
+        void receipt(const tx::UploadRecord& r, v1::UploadReceipt& out)
+        {
+            out.set_upload_id(r.id_);
+            out.set_bytes_written(r.size_);
+            out.set_sha256(r.digest_);
+            out.set_committed_at_ms(r.committed_);
+        }
+        void describe(const tx::UploadRecord& r, v1::UploadStatus& out)
+        {
+            out.set_upload_id(r.id_);
+            out.set_state(r.state_);
+            out.set_file_size(r.size_);
+            out.set_committed_offset(r.offset_);
+            out.set_expires_at_ms(r.expires_);
+            if (!r.digest_.empty())
+                receipt(r, *out.mutable_receipt());
+            out.set_prefix_sha256(r.prefix_);
+            out.set_directory(r.directory_);
+            out.set_file_name(r.name_);
+            out.set_digest_mode(r.expected_.empty() ? v1::STREAMING : v1::PRECOMPUTED);
+            out.set_verified_bytes(r.state_ == "VERIFYING" ? r.verified_ : r.offset_);
+        }
+        auto
+        control(Request& call, std::stop_token stop, tx::UploadService* uploads,
+                std::function<void(tx::UploadService&, std::int64_t, const std::function<void()>&)>
+                    operation) -> cobalt::task<::grpc::Status>
+        {
+            if (!uploads)
+                co_return ::grpc::Status(::grpc::PERMISSION_DENIED, "Resumable upload disabled");
+            auto invoke = [&]
+            {
+                auto check = [&]
+                {
+                    call.check(stop);
+                    if (std::chrono::system_clock::now() >= call.context_.deadline())
+                        throw work::WorkException(work::WorkError::cancelled);
+                };
+                check();
+                operation(*uploads, call.owner_, check);
+            };
+            co_await work::run(call.workers_, work::WorkKind::file, invoke, stop);
+            co_return ::grpc::Status::OK;
+        }
+        using PartReader = agrpc::ServerReadReactor<v1::WriteUploadRequest>;
+        auto writeParts(PartReader& reactor, Request& call, std::stop_token stop,
+                        tx::UploadService* uploads, v1::UploadStatus& response)
+            -> cobalt::task<::grpc::Status>
+        {
+            if (!uploads)
+                co_return ::grpc::Status(::grpc::PERMISSION_DENIED, "Resumable upload disabled");
+            if (!uploads->writers_.try_acquire())
+                throw work::WorkException(work::WorkError::busy);
+            boost::scope::scope_exit release([&] { uploads->writers_.release(); });
+            const auto active = call.workers_.trackTransfer();
+            v1::WriteUploadRequest input;
+            std::unique_ptr<tx::UploadWriter> writer;
+            ::grpc::Status result;
+            try
+            {
+                for (;;)
+                {
+                    input.Clear();
+                    reactor.initiate_read(input);
+                    bool read = co_await reactor.wait_for_read(cobalt::use_op);
+                    call.check(stop);
+                    if (!read)
+                        break;
+                    auto accept = [&]
+                    {
+                        call.check(stop);
+                        if (!writer && input.has_header() && input.header().has_offset())
+                            writer = uploads->open(call.owner_, input.header().upload_id(),
+                                                   input.header().offset());
+                        else if (writer && input.has_chunk())
+                            writer->append(input.chunk().offset(), input.chunk().data(),
+                                           [&] { call.check(stop); });
+                        else if (writer && input.has_part_digest())
+                        {
+                            const auto& d = input.part_digest();
+                            writer->checkpoint(d.offset(), d.length(), d.sha256());
+                        }
+                        else
+                            throw tx::UploadError(tx::Issue::invalid, "Invalid write sequence");
+                    };
+                    co_await work::run(call.workers_, work::WorkKind::file, accept, stop);
+                }
+                if (!writer)
+                    throw tx::UploadError(tx::Issue::invalid, "Missing header");
+                describe(writer->finish(), response);
+            }
+            catch (...)
+            {
+                result = failure();
+            }
+            auto cleanup = [&] { writer.reset(); };
+            co_await work::run(call.workers_, work::WorkKind::file, cleanup);
+            co_return result;
+        }
+
         auto respond(agrpc::ReactorPtr<agrpc::ServerUnaryReactor> reactor,
                      transfer::v1::GetCapabilitiesResponse* response,
                      security::Authentication& authentication, std::string token, bool ready,
-                     bool allow_upload) -> cobalt::task<void>
+                     tx::UploadService* uploads) -> cobalt::task<void>
         {
             ::grpc::Status status;
             try
@@ -403,7 +531,16 @@ namespace netdisk::controller::grpc
                 if (status.ok())
                 {
                     service::grpc::getCapabilities(*response);
-                    response->set_upload_file(allow_upload);
+                    if (uploads)
+                    {
+                        auto* caps = response->mutable_resumable_upload();
+                        caps->set_max_chunk_bytes(tx::chunk_bytes);
+                        caps->set_checkpoint_bytes(tx::checkpoint_bytes);
+                        caps->set_session_ttl_seconds(tx::session_seconds);
+                        caps->set_receipt_ttl_seconds(tx::receipt_seconds);
+                        caps->set_persistent(true);
+                        caps->set_cross_protocol(uploads->cross_);
+                    }
                 }
             }
             catch (...)
@@ -418,9 +555,9 @@ namespace netdisk::controller::grpc
     TransferController::TransferController(boost::asio::any_io_executor executor,
                                            security::Authentication& authentication,
                                            netdisk::core::work::WorkManager& workers,
-                                           bool allow_upload)
+                                           tx::UploadService* resumable)
         : executor_(std::move(executor)), authentication_(authentication), workers_(workers),
-          allow_upload_(allow_upload)
+          resumable_(resumable)
     {
     }
 
@@ -437,11 +574,11 @@ namespace netdisk::controller::grpc
         asio::post(strand,
                    [strand, operation = std::move(reactor), response, auth = &authentication_,
                     token = bearer(*context), ready = ready_.load(),
-                    allow_upload = allow_upload_]() mutable -> void
+                    uploads = resumable_]() mutable -> void
                    {
                        cobalt::spawn(strand,
                                      respond(std::move(operation), response, *auth,
-                                             std::move(token), ready, allow_upload),
+                                             std::move(token), ready, uploads),
                                      asio::detached);
                    });
         return result;
@@ -489,9 +626,142 @@ namespace netdisk::controller::grpc
             executor_,
             {*context, authentication_, workers_, ready_.load(), bearer(*context),
              Permission::upload_file},
-            [response, slots = &uploads_,
-             enabled = allow_upload_](UploadReader& reactor, Request& call, std::stop_token stop)
-            { return uploadFile(reactor, call, stop, *response, *slots, enabled); });
+            [response, slots = resumable_ ? &resumable_->writers_ : &uploads_](
+                UploadReader& reactor, Request& call, std::stop_token stop)
+            { return uploadFile(reactor, call, stop, *response, *slots); });
+    }
+
+    auto TransferController::BeginUpload(::grpc::CallbackServerContext* context,
+                                         const transfer::v1::BeginUploadRequest* request,
+                                         transfer::v1::UploadStatus* response)
+        -> ::grpc::ServerUnaryReactor*
+    {
+        return startCall<agrpc::ServerUnaryReactor>(
+            executor_,
+            {*context, authentication_, workers_, ready_.load(), bearer(*context),
+             Permission::upload_file},
+            [uploads = resumable_, response, request](agrpc::ServerUnaryReactor&, Request& call,
+                                                      std::stop_token stop)
+            {
+                return control(
+                    call, stop, uploads,
+                    [request, response](tx::UploadService& service, std::int64_t owner,
+                                        const std::function<void()>&)
+                    {
+                        const auto& in = *request;
+                        const auto& file = in.file();
+                        if (!file.has_file_size() || !v1::DigestMode_IsValid(in.digest_mode()) ||
+                            (in.digest_mode() == v1::PRECOMPUTED ? in.sha256().size() != 32
+                                                                 : !in.sha256().empty()))
+                            throw tx::UploadError(tx::Issue::invalid, "Invalid upload header");
+                        describe(service.begin(owner,
+                                               {in.request_id(), file.directory(), file.file_name(),
+                                                in.sha256(), file.file_size(), file.confirmed()}),
+                                 *response);
+                    });
+            });
+    }
+    auto TransferController::GetUploadStatus(::grpc::CallbackServerContext* context,
+                                             const transfer::v1::UploadReference* request,
+                                             transfer::v1::UploadStatus* response)
+        -> ::grpc::ServerUnaryReactor*
+    {
+        return startCall<agrpc::ServerUnaryReactor>(
+            executor_,
+            {*context, authentication_, workers_, ready_.load(), bearer(*context),
+             Permission::upload_file},
+            [uploads = resumable_, response, request](agrpc::ServerUnaryReactor&, Request& call,
+                                                      std::stop_token stop)
+            {
+                return control(call, stop, uploads,
+                               [request, response](tx::UploadService& service, std::int64_t owner,
+                                                   const std::function<void()>&)
+                               {
+                                   const auto& in = *request;
+                                   describe(service.get(owner, in.upload_id()), *response);
+                               });
+            });
+    }
+    auto TransferController::ListUploads(::grpc::CallbackServerContext* context,
+                                         const transfer::v1::ListUploadsRequest* request,
+                                         transfer::v1::ListUploadsResponse* response)
+        -> ::grpc::ServerUnaryReactor*
+    {
+        return startCall<agrpc::ServerUnaryReactor>(
+            executor_,
+            {*context, authentication_, workers_, ready_.load(), bearer(*context),
+             Permission::upload_file},
+            [uploads = resumable_, response, request](agrpc::ServerUnaryReactor&, Request& call,
+                                                      std::stop_token stop)
+            {
+                return control(call, stop, uploads,
+                               [request, response](tx::UploadService& service, std::int64_t owner,
+                                                   const std::function<void()>&)
+                               {
+                                   const auto& in = *request;
+                                   const auto page =
+                                       service.list(owner, in.state(), in.after_id(), in.limit());
+                                   for (const auto& item : page.items_)
+                                       describe(item, *response->add_uploads());
+                                   response->set_next_id(page.next_);
+                               });
+            });
+    }
+    auto TransferController::AbortUpload(::grpc::CallbackServerContext* context,
+                                         const transfer::v1::UploadReference* request,
+                                         transfer::v1::UploadStatus* response)
+        -> ::grpc::ServerUnaryReactor*
+    {
+        return startCall<agrpc::ServerUnaryReactor>(
+            executor_,
+            {*context, authentication_, workers_, ready_.load(), bearer(*context),
+             Permission::upload_file},
+            [uploads = resumable_, response, request](agrpc::ServerUnaryReactor&, Request& call,
+                                                      std::stop_token stop)
+            {
+                return control(call, stop, uploads,
+                               [request, response](tx::UploadService& service, std::int64_t owner,
+                                                   const std::function<void()>&)
+                               {
+                                   const auto& in = *request;
+                                   describe(service.abort(owner, in.upload_id()), *response);
+                               });
+            });
+    }
+    auto TransferController::CommitUpload(::grpc::CallbackServerContext* context,
+                                          const transfer::v1::CommitUploadRequest* request,
+                                          transfer::v1::UploadReceipt* response)
+        -> ::grpc::ServerUnaryReactor*
+    {
+        return startCall<agrpc::ServerUnaryReactor>(
+            executor_,
+            {*context, authentication_, workers_, ready_.load(), bearer(*context),
+             Permission::upload_file},
+            [uploads = resumable_, response, request](agrpc::ServerUnaryReactor&, Request& call,
+                                                      std::stop_token stop)
+            {
+                return control(call, stop, uploads,
+                               [request, response](tx::UploadService& service, std::int64_t owner,
+                                                   const std::function<void()>& check)
+                               {
+                                   const auto& in = *request;
+                                   receipt(
+                                       service.commit(owner, in.upload_id(), in.sha256(), check),
+                                       *response);
+                               });
+            });
+    }
+    auto TransferController::WriteUpload(::grpc::CallbackServerContext* context,
+                                         transfer::v1::UploadStatus* response)
+        -> ::grpc::ServerReadReactor<transfer::v1::WriteUploadRequest>*
+    {
+        return startCall<PartReader>(
+            executor_,
+            {*context, authentication_, workers_, ready_.load(), bearer(*context),
+             Permission::upload_file},
+            [uploads = resumable_, response](PartReader& reactor, Request& call,
+                                             std::stop_token stop)
+            { return writeParts(reactor, call, stop, uploads, *response); });
     }
 
     void registerAll(::grpc::ServerBuilder& builder, TransferController& controller)

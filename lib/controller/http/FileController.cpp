@@ -2,6 +2,7 @@
 #include "netdisk-cpp/controller/http/Common.hpp"
 #include "netdisk-cpp/core/work/Worker.hpp"
 #include "netdisk-cpp/mime_types/MimeTypes.hpp"
+#include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/http/FileService.hpp"
 #include "netdisk-cpp/utils/Config.h"
 #include "netdisk-cpp/utils/filesystem/FileQuery.hpp"
@@ -413,7 +414,7 @@ namespace netdisk::controller::http
 
         NETDISK_CONTROLLER_RESPONSE(capabilities)
         {
-            static const std::string body = [] -> std::string
+            const std::string body = [&] -> std::string
             {
                 boost::json::array profiles;
                 for (const auto& profile : utils::compression::archiveProfiles())
@@ -426,14 +427,27 @@ namespace netdisk::controller::http
                         {"defaultLevel", profile.default_level_},
                     });
                 }
-                return boost::json::serialize(boost::json::object{
+                boost::json::object result{
                     {             "version",                   1},
                     {            "download", std::move(profiles)},
                     {         "socks5Proxy",                true},
                     {       "websocketAuth",                true},
                     {"batchDownloadArchive",                true},
                     {  "batchUploadArchive",                true},
-                });
+                };
+                if (config.uploads_)
+                {
+                    namespace tx = service::transfer;
+                    result["resumableUpload"] = boost::json::object{
+                        {    "maxChunkBytes",         tx::chunk_bytes},
+                        {  "checkpointBytes",    tx::checkpoint_bytes},
+                        {"sessionTtlSeconds",     tx::session_seconds},
+                        {"receiptTtlSeconds",     tx::receipt_seconds},
+                        {       "persistent",                    true},
+                        {    "crossProtocol", config.uploads_->cross_}
+                    };
+                }
+                return boost::json::serialize(result);
             }();
             co_await connection.staticBodyReply(boost::beast::http::status::ok, body, body.size(),
                                                 "application/json", config);

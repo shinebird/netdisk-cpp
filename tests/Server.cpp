@@ -19,7 +19,8 @@ auto main(int argc, char* argv[]) -> int
     options.tls_cert_chain_ = "grpc-test-cert.pem";
     options.tls_private_key_ = "grpc-test-key.pem";
     options.shutdown_timeout_ = 1s;
-    options.grpc_allow_upload_ = argc == 2 && std::string_view(argv[1]) == "--grpc-allow-upload";
+    if (argc == 2 && std::string_view(argv[1]) == "--resumable-upload")
+        options.resumable_upload_ = "http";
     std::uint16_t rpc{};
     if (!(std::cin >> options.http_port_ >> rpc >> options.threads_))
     {
@@ -84,7 +85,6 @@ auto main(int argc, char* argv[]) -> int
                 {
                     auto other = options;
                     other.grpc_port_.reset();
-                    other.grpc_allow_upload_ = false;
                     std::cin >> other.http_port_;
                     other.work_.mode_ = WorkMode::compact;
                     netdisk::repository::database::sqlite::Connection second_db("peer.db");

@@ -41,8 +41,8 @@ namespace netdisk::core::http
             static constexpr std::uint64_t default_body_limit = 1024 * 1024;
             auto addRequestHandler(boost::beast::http::verb method, std::string_view pattern,
                                    RequestHandler&& handler,
-                                   std::optional<std::uint64_t> body_limit = default_body_limit)
-                -> void;
+                                   std::optional<std::uint64_t> body_limit = default_body_limit,
+                                   bool pass_identity = false) -> void;
             auto addResponseHandler(boost::beast::http::verb method, std::string_view pattern,
                                     ResponseHandler&& handler) -> void;
             auto addStaticFileRequestHandler(std::string_view pattern, RequestHandler&& handler)
@@ -70,6 +70,7 @@ namespace netdisk::core::http
             {
                     RequestHandler handler_;
                     std::optional<std::uint64_t> body_limit_;
+                    bool pass_identity_{};
             };
             std::array<std::unique_ptr<boost::urls::router<RequestRoute>>,
                        std::to_underlying(boost::beast::http::verb::unlink) + 1>
@@ -90,7 +91,8 @@ namespace netdisk::core::http
             auto handleRequest(
                 boost::beast::http::request_parser<boost::beast::http::empty_body>& parser,
                 SSLSocketType& stream, boost::beast::flat_buffer& buffer,
-                std::uint64_t connection_id, std::any& extra_data) -> boost::cobalt::task<Request>;
+                std::uint64_t connection_id, std::any& extra_data, std::int64_t user_id)
+                -> boost::cobalt::task<Request>;
             auto handleStaticFileRequest(
                 boost::beast::http::request_parser<boost::beast::http::empty_body>& parser,
                 SSLSocketType& stream, boost::beast::flat_buffer& buffer,

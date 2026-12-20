@@ -11,6 +11,13 @@ service Transfer {
   rpc DownloadFile(DownloadFileRequest) returns (stream DownloadFileResponse);
   // Header, contiguous chunks, commit, then half-close. Only OK confirms publication.
   rpc UploadFile(stream UploadFileRequest) returns (UploadFileResponse);
+
+  rpc BeginUpload(BeginUploadRequest) returns (UploadStatus);
+  rpc GetUploadStatus(UploadReference) returns (UploadStatus);
+  rpc ListUploads(ListUploadsRequest) returns (ListUploadsResponse);
+  rpc WriteUpload(stream WriteUploadRequest) returns (UploadStatus);
+  rpc CommitUpload(CommitUploadRequest) returns (UploadReceipt);
+  rpc AbortUpload(UploadReference) returns (UploadStatus);
 }
 
 message GetCapabilitiesRequest {}
@@ -22,6 +29,7 @@ message GetCapabilitiesResponse {
   bool get_file_info = 4;
   bool download_file = 5;
   bool upload_file = 6;
+  ResumableUploadCapabilities resumable_upload = 7;
 }
 
 message ArchiveProfile {
@@ -129,4 +137,87 @@ message UploadFileRequest {
 
 message UploadFileResponse {
   uint64 bytes_written = 1;
+}
+
+message ResumableUploadCapabilities {
+  uint32 max_chunk_bytes = 1;
+  uint64 checkpoint_bytes = 2;
+  uint64 session_ttl_seconds = 3;
+  uint64 receipt_ttl_seconds = 4;
+  bool persistent = 5;
+  bool cross_protocol = 6;
+}
+
+enum DigestMode {
+  DIGEST_MODE_UNSPECIFIED = 0; // Defaults to STREAMING.
+  PRECOMPUTED = 1;
+  STREAMING = 2;
+}
+
+message BeginUploadRequest {
+  bytes request_id = 1; // 16 bytes, unique per user.
+  UploadHeader file = 2;
+  bytes sha256 = 3; // 32 bytes for PRECOMPUTED only.
+  DigestMode digest_mode = 4;
+}
+
+message UploadReference {
+  bytes upload_id = 1;
+}
+
+message WriteUploadHeader {
+  bytes upload_id = 1;
+  optional uint64 offset = 2;
+}
+
+// End each part (up to 8 MiB) with its digest, even for the final short part.
+message UploadPartDigest {
+  uint64 offset = 1;
+  uint64 length = 2;
+  bytes sha256 = 3;
+}
+
+message WriteUploadRequest {
+  oneof payload {
+    WriteUploadHeader header = 1;
+    UploadChunk chunk = 2;
+    UploadPartDigest part_digest = 3;
+  }
+}
+
+message CommitUploadRequest {
+  bytes upload_id = 1;
+  bytes sha256 = 2; // Required for STREAMING.
+}
+
+message UploadReceipt {
+  bytes upload_id = 1;
+  uint64 bytes_written = 2;
+  bytes sha256 = 3;
+  int64 committed_at_ms = 4;
+}
+
+message UploadStatus {
+  bytes upload_id = 1;
+  string state = 2;
+  uint64 file_size = 3;
+  uint64 committed_offset = 4;
+  int64 expires_at_ms = 5;
+  UploadReceipt receipt = 6;
+  bytes prefix_sha256 = 7;
+  string directory = 8;
+  string file_name = 9;
+  DigestMode digest_mode = 10;
+  uint64 verified_bytes = 11;
+}
+
+message ListUploadsRequest {
+  string state = 1;
+  uint32 limit = 2;
+  bytes after_id = 3;
+}
+
+message ListUploadsResponse {
+  repeated UploadStatus uploads = 1;
+  bytes next_id = 2;
 }

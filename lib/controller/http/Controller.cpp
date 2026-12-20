@@ -50,6 +50,16 @@ namespace netdisk::controller::http
         server.addResponseHandler(get, "/service/capabilities", response::capabilities);
         server.addRequestHandler(get, "/service/file/download", request::download);
         server.addResponseHandler(get, "/service/file/download", response::download);
+        for (const auto route : {"/service/file/uploads/begin", "/service/file/uploads/status",
+                                 "/service/file/uploads/list", "/service/file/uploads/commit",
+                                 "/service/file/uploads/abort"})
+        {
+            server.addRequestHandler(post, route, request::transferJson, 64U * 1024U);
+            server.addResponseHandler(post, route, response::resumableUpload);
+        }
+        server.addRequestHandler(post, "/service/file/uploads/write", request::writeUpload,
+                                 std::nullopt, true);
+        server.addResponseHandler(post, "/service/file/uploads/write", response::resumableUpload);
         server.addRequestHandler(post, "/service/file/upload", request::upload, std::nullopt);
         server.addResponseHandler(post, "/service/file/upload", response::upload);
         server.addRequestHandler(post, "/service/file/batchUploadFiles",

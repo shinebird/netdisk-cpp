@@ -5,6 +5,7 @@
 #include <string_view>
 #include <system_error>
 
+#include <boost/dll/runtime_symbol_info.hpp>
 #include <boost/uuid/random_generator.hpp>
 #include <boost/uuid/uuid_io.hpp>
 
@@ -16,6 +17,69 @@ namespace netdisk::utils::filesystem
 {
     namespace asio = boost::asio;
     namespace fs = std::filesystem;
+
+    auto uploadDatabasePath() -> const fs::path&
+    {
+        static const auto path =
+            fs::canonical(boost::dll::program_location().native()).parent_path() / "uploads.db";
+        return path;
+    }
+
+    namespace
+    {
+        auto reservedName(const fs::path& path) -> bool
+        {
+            auto name = path.filename().native();
+#ifdef _WIN32
+            if (const auto colon = name.find(L':'); colon != name.npos)
+                name.resize(colon);
+            while (name.ends_with(L'.') || name.ends_with(L' '))
+                name.pop_back();
+            for (auto& ch : name)
+                if (ch >= L'A' && ch <= L'Z')
+                    ch += L'a' - L'A';
+#endif
+            if (name.starts_with(fs::path(".netdisk-upload-").native()))
+                return true;
+            if (name != fs::path("uploads.db").native() &&
+                !name.starts_with(fs::path("uploads.db-").native()))
+                return false;
+            std::error_code ec;
+            const auto parent = path.has_parent_path() ? path.parent_path() : fs::path(".");
+            return fs::equivalent(parent, uploadDatabasePath().parent_path(), ec) || ec;
+        }
+    } // namespace
+
+    auto reservedUploadPath(const fs::path& path) -> bool
+    {
+        if (path.empty())
+            return false;
+        if (reservedName(path))
+            return true;
+        std::error_code ec;
+        if (!fs::is_regular_file(path, ec))
+            return false;
+        const auto resolved = fs::canonical(path, ec);
+        if (!ec && resolved != path && reservedName(resolved))
+            return true;
+        if (fs::hard_link_count(path, ec) > 1 && !ec)
+        {
+            for (const auto* suffix : {"", "-journal", "-wal", "-shm"})
+            {
+                auto db = uploadDatabasePath();
+                db += suffix;
+                if (fs::equivalent(path, db, ec))
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    auto publicationMutex() -> std::mutex&
+    {
+        static std::mutex mutex;
+        return mutex;
+    }
 
     auto validUploadFileName(const fs::path& name) -> bool
     {
@@ -102,6 +166,14 @@ namespace netdisk::utils::filesystem
     {
         if (file_.is_open())
             file_.close();
+        std::lock_guard lock(publicationMutex());
+        return publishUpload(path_, target, confirmed);
+    }
+
+    auto publishUpload(fs::path& path_, const fs::path& target, bool confirmed) -> bool
+    {
+        if (reservedUploadPath(target))
+            throw std::system_error(std::make_error_code(std::errc::permission_denied));
         std::error_code error;
 #ifdef _WIN32
         if (MoveFileExW(path_.c_str(), target.c_str(), confirmed ? MOVEFILE_REPLACE_EXISTING : 0) ==

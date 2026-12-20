@@ -4,7 +4,7 @@
 
 ## 服务启动与停止
 
-[Server](include/netdisk-cpp/server/Server.hpp) 统一管理 HTTPS、WSS 和可选的 gRPC 监听。HTTPS 和 WSS 共用端口。gRPC 使用单独的 TLS 端口，默认提供能力查询、文件列表、文件属性和普通文件下载。管理员可在启动时显式开启普通文件上传。原有的 HTTPS/WSS 接口和网页传输方式保持不变。
+[Server](include/netdisk-cpp/server/Server.hpp) 统一管理 HTTPS、WSS 和可选的 gRPC 监听。HTTPS 和 WSS 共用端口。gRPC 使用单独的 TLS 端口，默认提供能力查询、文件列表、文件属性和普通文件上传、下载。原有的 HTTPS/WSS 接口和网页传输方式保持不变。
 
 `NETDISK_ENABLE_GRPC` 默认关闭，与历史探针的 `NETDISK_BUILD_GRPC_PROBE` 独立。开启编译选项后仍需显式传入 `--grpc-port` 才会启动 gRPC。以下示例使用已有的 SQLite 数据库和匹配的 PEM 证书链、无口令私钥。
 
@@ -16,7 +16,8 @@ netdisk --database-path users.db --listen-address 127.0.0.1 --http-port 8443 --g
 | --- | --- |
 | `--listen-address`、`--http-port` | HTTPS/WSS 默认监听 `::`，必须指定端口 |
 | `--grpc-listen-address`、`--grpc-port` | gRPC 默认地址为 `127.0.0.1`，启用后端口必须与 HTTPS 不同 |
-| `--grpc-allow-upload` | 允许通过 gRPC 上传普通文件，默认关闭。需要同时指定 `--grpc-port`。仅影响 gRPC |
+| `--resumable-upload` | 普通文件断点续传与回执。默认 `off`，可选 `http`、`grpc`、`both`。选择 `grpc` 或 `both` 时还需 `--grpc-port` |
+| `--upload-verification` | 续传文件校验默认 `stream`。选 `readback` 会在发布前额外重读临时文件 |
 | `--tls-cert-chain`、`--tls-private-key` | 两项成对提供，两个入站监听共用。启用 gRPC 时必填。仅 HTTPS/WSS 可沿用内置测试证书 |
 | `--tls-verify-peer` | 仅控制出站 TLS 校验，默认开启 |
 | `--threads` | 共享应用层网络线程数，默认为硬件并发数，探测不到时为 1。必须为正数 |
@@ -102,7 +103,9 @@ netdisk --database-path users.db --listen-address 127.0.0.1 --http-port 8443 --g
 
 ### 普通文件上传
 
-gRPC 默认只读。在上面的启动命令中增加 `--grpc-allow-upload` 后，`GetCapabilities` 返回 `upload_file = true`。**启用后，普通用户和管理员均可向服务进程有权限写入的目录上传文件，也可以明确请求覆盖。** 部署时请限制服务账号的文件权限和监听范围。关闭上传时，已通过鉴权的调用返回 `PERMISSION_DENIED`。此开关不会关闭原来的 HTTPS 上传。
+启用 gRPC 监听后，`GetCapabilities` 返回 `upload_file = true`。已通过 Bearer 鉴权的普通用户和管理员均可上传到服务账号有写权限的目录。普通上传无需启用断点续传，也不会创建 `uploads.db`。
+
+**升级提示**　请从旧启动命令中移除 `--grpc-allow-upload`。该参数已删除，继续传入会导致启动失败。原先只读的 gRPC 部署升级后也将允许普通文件上传。请核对服务账号的目录写权限和监听范围。
 
 [Transfer.UploadFile](proto/netdisk/transfer/v1/transfer.proto) 采用客户端流。使用同一套 Bearer 凭据并设置截止时间。按以下顺序发送消息。
 
@@ -113,6 +116,12 @@ gRPC 默认只读。在上面的启动命令中增加 `--grpc-allow-upload` 后�
 每个实例最多同时接收 32 路普通文件上传。每次写完一块再请求下一块，等待客户端期间释放文件工作许可。单块过大、并发名额或工作队列已满会返回 `RESOURCE_EXHAUSTED`。消息顺序错误、偏移不连续、长度不符、缺少提交或提交后又发送消息会返回 `INVALID_ARGUMENT`。
 
 服务端在目标目录创建独占临时文件，收齐字节、收到提交并读到流末尾后关闭文件，再发布到目标路径。发布前发现取消、超时或写入失败时清理临时文件，保留原目标。若发布成功但客户端没有收到回执，文件可能已经生效，请先核对目标内容。重试需要从头上传，请勿自动开启覆盖。此接口只处理单个普通文件，批量归档上传仍走 HTTPS。
+
+### 普通文件断点续传和幂等回执
+
+原来的 HTTPS 上传和 gRPC `UploadFile` 仍按单次上传处理。要启用[续传接口](docs/resumable-upload.md)，在上述命令中添加 `--resumable-upload http`，或添加 `--resumable-upload both` 以允许同一用户跨协议续传。关闭 gRPC 构建时仍可启用 HTTP。**服务进程需要对可执行文件所在目录有写权限**，启用时在该目录创建或打开 `uploads.db`。它与保存用户的数据库分开。正文保存在目标目录，提交时在原目录发布。
+
+新客户端默认采用 `STREAMING`，边发送边计算 SHA-256，在提交时提供整文件摘要。可选 `PRECOMPUTED` 适合已知完整摘要的文件。两种方式均要求逐段校验并显式提交。当前网页尚未使用新接口。
 
 ### 本机功能测试
 

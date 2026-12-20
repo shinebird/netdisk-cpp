@@ -39,7 +39,11 @@ auto main(int argc, char* argv[]) -> int
         "tls-verify-peer", boost::program_options::value<bool>()->default_value(true, "true"),
         "Verify the certificate chain and host name for outgoing TLS connections")(
         "grpc-port", boost::program_options::value<int>(), "Enable gRPC over TLS on this port")(
-        "grpc-allow-upload", "Allow authenticated ordinary file uploads over gRPC")(
+        "resumable-upload", boost::program_options::value<std::string>()->default_value("off"),
+        "Persistent ordinary file uploads (off, http, grpc, both)")(
+        "upload-verification",
+        boost::program_options::value<std::string>()->default_value("stream"),
+        "Verify uploads by streaming hash or additional readback (stream, readback)")(
         "grpc-listen-address",
         boost::program_options::value<std::string>()->default_value("127.0.0.1"),
         "IPv4 or IPv6 address to listen on (gRPC)")("tls-cert-chain",
@@ -130,7 +134,8 @@ auto main(int argc, char* argv[]) -> int
             return static_cast<std::uint16_t>(value);
         };
         options.http_port_ = port("http-port");
-        options.grpc_allow_upload_ = vm.contains("grpc-allow-upload");
+        options.resumable_upload_ = vm["resumable-upload"].as<std::string>();
+        options.upload_verification_ = vm["upload-verification"].as<std::string>();
         if (vm.contains("grpc-port"))
         {
             options.grpc_port_ = port("grpc-port");

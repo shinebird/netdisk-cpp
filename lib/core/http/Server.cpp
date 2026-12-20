@@ -232,10 +232,13 @@ namespace netdisk::core::http
 
     auto Server::addRequestHandler(boost::beast::http::verb method, std::string_view pattern,
                                    RequestHandler&& handler,
-                                   std::optional<std::uint64_t> body_limit) -> void
+                                   std::optional<std::uint64_t> body_limit, bool pass_identity)
+        -> void
     {
         request_routers_[std::to_underlying(method)]->insert(
-            pattern, RequestRoute{.handler_ = std::move(handler), .body_limit_ = body_limit});
+            pattern, RequestRoute{.handler_ = std::move(handler),
+                                  .body_limit_ = body_limit,
+                                  .pass_identity_ = pass_identity});
     }
 
     auto Server::addResponseHandler(boost::beast::http::verb method, std::string_view pattern,
@@ -461,10 +464,10 @@ namespace netdisk::core::http
                     }
                 }
                 const auto connection_id = current_connection_id_.fetch_add(1);
-                const auto keep_alive = header_parser.keep_alive();
                 std::any extra_data;
                 auto request = co_await handleRequest(header_parser, stream, buffer, connection_id,
-                                                      extra_data);
+                                                      extra_data, connection.user_id_);
+                const auto keep_alive = request->keep_alive();
                 connection.setRequestProxy(std::move(request));
                 reading_request = false;
                 co_await handleResponse(connection, connection_id, extra_data);
@@ -525,7 +528,7 @@ namespace netdisk::core::http
     auto Server::handleRequest(
         boost::beast::http::request_parser<boost::beast::http::empty_body>& parser,
         SSLSocketType& stream, boost::beast::flat_buffer& buffer, std::uint64_t connection_id,
-        std::any& extra_data) -> boost::cobalt::task<Request>
+        std::any& extra_data, std::int64_t user_id) -> boost::cobalt::task<Request>
     {
         auto& request_headers = parser.get();
         const auto target = request_headers.target();
@@ -544,6 +547,8 @@ namespace netdisk::core::http
         }
         if (route != nullptr)
         {
+            if (route->pass_identity_)
+                extra_data = user_id;
             co_return co_await route->handler_(parser, stream, buffer, url_match, config_,
                                                connection_id, extra_data);
         }

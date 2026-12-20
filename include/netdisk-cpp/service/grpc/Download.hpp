@@ -18,10 +18,11 @@ namespace netdisk::service::grpc
     {
         public:
             explicit Download(const boost::asio::any_io_executor& executor);
-            auto open(const transfer::v1::DownloadFileRequest& request,
-                      transfer::v1::DownloadHeader& header) -> ::grpc::Status;
+            auto open(const ::netdisk::transfer::v1::DownloadFileRequest& request,
+                      ::netdisk::transfer::v1::DownloadHeader& header) -> ::grpc::Status;
             [[nodiscard]] auto done() const noexcept -> bool { return remaining_ == 0; }
-            auto read(transfer::v1::DownloadChunk& chunk) -> boost::cobalt::task<::grpc::Status>;
+            auto read(::netdisk::transfer::v1::DownloadChunk& chunk)
+                -> boost::cobalt::task<::grpc::Status>;
             void cancel() noexcept;
             auto verify() -> ::grpc::Status;
 

@@ -1,12 +1,19 @@
 #pragma once
 
+#include "netdisk-cpp/utils/filesystem/UploadPath.hpp"
+
 #include <filesystem>
+#include <mutex>
 
 #include <boost/asio/any_io_executor.hpp>
 #include <boost/asio/stream_file.hpp>
 
 namespace netdisk::utils::filesystem
 {
+    auto publicationMutex() -> std::mutex&;
+    // Caller holds publicationMutex across conflict checks and publication.
+    auto publishUpload(std::filesystem::path& stage, const std::filesystem::path& target,
+                       bool confirmed) -> bool;
     auto validUploadFileName(const std::filesystem::path& name) -> bool;
 
     // Stage beside the target. An uncommitted file is removed on destruction.

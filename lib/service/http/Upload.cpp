@@ -70,6 +70,8 @@ namespace netdisk::service::http
         std::optional<utils::filesystem::TemporaryUpload> temporary;
         auto open = [&]
         {
+            if (utils::filesystem::reservedUploadPath(options.target_))
+                throw std::system_error(std::make_error_code(std::errc::permission_denied));
             if (options.confirmed_ || !fs::is_regular_file(options.target_))
                 temporary.emplace(options.target_.parent_path(), executor);
         };

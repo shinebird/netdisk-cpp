@@ -2,6 +2,7 @@
 #include "netdisk-cpp/data/ShareableFile.hpp"
 #include "netdisk-cpp/utils/filesystem/FileQuery.hpp"
 #include "netdisk-cpp/utils/filesystem/ListRoots.hpp"
+#include "netdisk-cpp/utils/filesystem/UploadPath.hpp"
 
 #include <stdexcept>
 #include <string>
@@ -29,6 +30,8 @@ namespace netdisk::service::grpc
             fs::path path(name);
             if (!path.is_absolute())
                 throw std::invalid_argument("Expected an absolute file path");
+            if (utils::filesystem::reservedUploadPath(path))
+                throw std::system_error(std::make_error_code(std::errc::permission_denied));
             return path;
         }
 
@@ -118,6 +121,11 @@ namespace netdisk::service::grpc
                     pending_ = describe(data::ShareableFile(paths_[index_++]));
                 else
                 {
+                    if (utils::filesystem::reservedUploadPath(directory_->path()))
+                    {
+                        ++directory_;
+                        continue;
+                    }
                     pending_ = describe(data::ShareableFile(*directory_));
                     ++directory_;
                 }

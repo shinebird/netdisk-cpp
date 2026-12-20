@@ -118,7 +118,9 @@ def run(args, root):
         released(https)
 
     for invalid, reason in (
-        (["--grpc-allow-upload"], b"requires --grpc-port"),
+        (["--grpc-allow-upload"], b"Invalid command line"),
+        (["--resumable-upload", "grpc"], b"require --grpc-port"),
+        (["--resumable-upload", "both"], b"require --grpc-port"),
         (grpc, b"requires explicit TLS"), (["--work-mode", "adaptive"], b"--work-mode"), (["--threads", "0"], b"--threads"),
         (["--shutdown-timeout", "0"], b"--shutdown-timeout"), (tls[:2], b"must be paired"),
         ([*tls, "--grpc-port", str(https)], b"separate ports"),
@@ -176,15 +178,15 @@ def run(args, root):
         admin = login("admin")
         verify(("reject", tokens[1]), ("check", latest), ("check", admin))
         file_reference(latest)
-        verify(("files", latest), ("files", admin), ("readonly", latest), ("readonly", admin))
+        verify(("files", latest), ("files", admin))
         assert not (root / "incoming").exists()
         print("PASS HTTPS/gRPC file metadata, ordinary and admin roles, three batches")
-    print("PASS explicit listener, HTTPS login, Bearer, parallel RPCs, roles, restart, read-only and cross-protocol LRU")
+    print("PASS explicit listener, HTTPS login, Bearer, parallel RPCs, roles, restart and cross-protocol LRU")
 
     incoming = root / "incoming"
     target = incoming / "上传 +%20.bin"
     interrupted = incoming / "interrupted"
-    with process([args.app, *base, *tls, *grpc, "--grpc-allow-upload", "--threads", "1"], root) as child:
+    with process([args.app, *base, *tls, *grpc, "--threads", "1"], root) as child:
         ready(child)
         latest, admin = login(), login("admin")
         for token in (latest, admin):
@@ -207,10 +209,10 @@ def run(args, root):
         target.unlink()
         verify(("upload", latest))
         assert target.read_bytes() == (root / "download.bin").read_bytes()
-    print("PASS upload opt-in, both roles, abrupt disconnect before half-close, cleanup and recovery")
+    print("PASS default gRPC upload, both roles, abrupt disconnect before half-close, cleanup and recovery")
 
     for threads, command in [(1, "stop"), (3, "signal")]:
-        with process([args.lifecycle, "--grpc-allow-upload"], root) as child:
+        with process([args.lifecycle], root) as child:
             child.stdin.write(f"{https} {rpc} {threads}\n")
             child.stdin.flush()
             assert child.stdout.readline().strip() == "ready"

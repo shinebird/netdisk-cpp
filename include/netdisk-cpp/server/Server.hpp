@@ -11,6 +11,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <thread>
 
 #include <boost/asio/ip/address.hpp>
@@ -38,7 +39,8 @@ namespace netdisk::server
             bool tls_verify_peer_ = true;
             std::filesystem::path tls_cert_chain_;
             std::filesystem::path tls_private_key_;
-            bool grpc_allow_upload_{};
+            std::string resumable_upload_{"off"};
+            std::string upload_verification_{"stream"};
             void validate() const;
     };
 

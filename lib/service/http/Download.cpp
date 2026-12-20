@@ -8,6 +8,7 @@
 #include "netdisk-cpp/utils/Config.h"
 #include "netdisk-cpp/utils/compression/ArchiveStream.hpp"
 #include "netdisk-cpp/utils/compression/CompressConfig.hpp"
+#include "netdisk-cpp/utils/filesystem/UploadPath.hpp"
 #include "netdisk-cpp/utils/url/HTTPParamEncodings.hpp"
 
 #include <format>
@@ -83,6 +84,8 @@ namespace netdisk::service::http
                 {
                     throw fs::filesystem_error("Unable to access batch download path", path, error);
                 }
+                if (utils::filesystem::reservedUploadPath(source))
+                    throw std::system_error(std::make_error_code(std::errc::permission_denied));
                 const auto status = fs::status(source);
                 if (!fs::is_regular_file(status) && !fs::is_directory(status))
                 {
@@ -167,6 +170,8 @@ namespace netdisk::service::http
         auto inspect = [&]
         {
             path = fs::canonical(std::get<fs::path>(options.source_), error);
+            if (!error && utils::filesystem::reservedUploadPath(path))
+                error = std::make_error_code(std::errc::permission_denied);
             if (!error)
             {
                 auto status = fs::status(path);

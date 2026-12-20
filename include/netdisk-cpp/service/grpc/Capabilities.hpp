@@ -4,5 +4,5 @@
 
 namespace netdisk::service::grpc
 {
-    void getCapabilities(transfer::v1::GetCapabilitiesResponse& response);
+    void getCapabilities(::netdisk::transfer::v1::GetCapabilitiesResponse& response);
 } // namespace netdisk::service::grpc

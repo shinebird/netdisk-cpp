@@ -2,6 +2,7 @@
 #include "netdisk-cpp/data/ShareableFile.hpp"
 #include "netdisk-cpp/utils/filesystem/FileQuery.hpp"
 #include "netdisk-cpp/utils/filesystem/ListRoots.hpp"
+#include "netdisk-cpp/utils/filesystem/UploadPath.hpp"
 #include "netdisk-cpp/utils/url/HTTPParamEncodings.hpp"
 
 #include <bit>
@@ -23,6 +24,8 @@ namespace netdisk::service::http
         std::vector<data::ShareableFile> result;
         if (path)
         {
+            if (utils::filesystem::reservedUploadPath(*path))
+                return result;
             const auto file_status = std::filesystem::status(path.value());
             if (std::filesystem::exists(file_status))
             {
@@ -38,7 +41,8 @@ namespace netdisk::service::http
                              std::filesystem::directory_options::follow_directory_symlink |
                                  std::filesystem::directory_options::skip_permission_denied))
                     {
-                        entries.push_back(entry);
+                        if (!utils::filesystem::reservedUploadPath(entry.path()))
+                            entries.push_back(entry);
                     }
                     result.resize(entries.size());
                     oneapi::tbb::parallel_for(
@@ -65,7 +69,8 @@ namespace netdisk::service::http
     {
         std::error_code error_code;
         const auto result = std::filesystem::exists(path, error_code);
-        return result && (!error_code) && utils::filesystem::isRegularFile(path).value_or(false);
+        return result && !utils::filesystem::reservedUploadPath(path) && (!error_code) &&
+               utils::filesystem::isRegularFile(path).value_or(false);
     }
 
     auto batchDownloadLinks(const std::filesystem::path& file_path, std::string_view username,
@@ -77,7 +82,8 @@ namespace netdisk::service::http
                  file_path, std::filesystem::directory_options::follow_directory_symlink |
                                 std::filesystem::directory_options::skip_permission_denied))
         {
-            paths.emplace_back(entry.path());
+            if (!utils::filesystem::reservedUploadPath(entry.path()))
+                paths.emplace_back(entry.path());
         }
         std::vector<std::string> result;
         result.resize(paths.size() + 1);
@@ -145,7 +151,8 @@ namespace netdisk::service::http
                  file_path, std::filesystem::directory_options::follow_directory_symlink |
                                 std::filesystem::directory_options::skip_permission_denied))
         {
-            pathMapping(entry.path(), path, paths, dirs);
+            if (!utils::filesystem::reservedUploadPath(entry.path()))
+                pathMapping(entry.path(), path, paths, dirs);
         }
         dirs.erase("");
     }

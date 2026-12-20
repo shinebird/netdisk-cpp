@@ -58,8 +58,7 @@ namespace
     };
 
     void checkCapabilities(transfer::Transfer::Stub& stub, const std::string& header,
-                           grpc::StatusCode expected = grpc::StatusCode::OK, bool duplicate = false,
-                           bool upload = false)
+                           grpc::StatusCode expected = grpc::StatusCode::OK, bool duplicate = false)
     {
         grpc::ClientContext context;
         if (!header.empty())
@@ -89,7 +88,7 @@ namespace
         }
         const auto profiles = netdisk::utils::compression::archiveProfiles();
         if (response.version() != 1 || !response.list_files() || !response.get_file_info() ||
-            !response.download_file() || response.upload_file() != upload || profiles.empty() ||
+            !response.download_file() || !response.upload_file() || profiles.empty() ||
             response.download_size() != static_cast<int>(profiles.size()))
         {
             throw std::runtime_error("Unexpected version or number of profiles");
@@ -120,16 +119,15 @@ namespace
         return transfer::Transfer::NewStub(channel);
     }
 
-    void checkLogin(transfer::Transfer::Stub& stub, const std::string& token, bool upload = false)
+    void checkLogin(transfer::Transfer::Stub& stub, const std::string& token)
     {
         const auto bearer = "Bearer " + token;
         checkCapabilities(stub, "", grpc::UNAUTHENTICATED);
         checkCapabilities(stub, "Basic " + token, grpc::UNAUTHENTICATED);
         checkCapabilities(stub, bearer, grpc::UNAUTHENTICATED, true);
         checkCapabilities(stub, bearer + "x", grpc::UNAUTHENTICATED);
-        auto parallel = std::async(std::launch::async, [&]
-                                   { checkCapabilities(stub, bearer, grpc::OK, false, upload); });
-        checkCapabilities(stub, bearer, grpc::OK, false, upload);
+        auto parallel = std::async(std::launch::async, [&] { checkCapabilities(stub, bearer); });
+        checkCapabilities(stub, bearer);
         parallel.get();
     }
 
@@ -143,7 +141,7 @@ namespace
             {.mode_ = netdisk::core::work::WorkMode::compact, .general_capacity_ = 2});
         workers.start();
         netdisk::controller::grpc::TransferController controller(context.get_executor(),
-                                                                 authentication, workers, true);
+                                                                 authentication, workers);
         grpc::ServerBuilder builder;
         grpc::SslServerCredentialsOptions tls;
         tls.pem_key_cert_pairs.push_back({.private_key = key, .cert_chain = cert});
@@ -170,7 +168,7 @@ namespace
                     download_tests::reject(*stub, "Bearer test", grpc::UNAVAILABLE);
                     upload_tests::reject(*stub, "Bearer test", grpc::UNAVAILABLE);
                     controller.setReady(true);
-                    checkLogin(*stub, "test", true);
+                    checkLogin(*stub, "test");
                     checkCapabilities(*stub, "Bearer unknown-role", grpc::PERMISSION_DENIED);
                     file_tests::exercise(*stub, workers, context.get_executor());
                     download_tests::exercise(*stub, workers);
@@ -217,18 +215,14 @@ auto main(int argc, char* argv[]) -> int
                     download_tests::reject(*stub, "Bearer " + token, grpc::UNAUTHENTICATED);
                     upload_tests::reject(*stub, "Bearer " + token, grpc::UNAUTHENTICATED);
                 }
-                else if (action == "readonly")
-                {
-                    upload_tests::reject(*stub, "Bearer " + token, grpc::PERMISSION_DENIED);
-                }
                 else if (action == "upload")
                 {
-                    checkLogin(*stub, token, true);
+                    checkLogin(*stub, token);
                     upload_tests::sendFile(*stub, "Bearer " + token);
                 }
                 else if (action == "stall-upload")
                 {
-                    checkLogin(*stub, token, true);
+                    checkLogin(*stub, token);
                     upload_tests::stall(*stub, "Bearer " + token);
                 }
                 else if (action == "download")

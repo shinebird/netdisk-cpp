@@ -4,7 +4,10 @@
 #include "netdisk-cpp/controller/http/security/AuthorizationManager.hpp"
 #include "netdisk-cpp/controller/websocket/Controller.hpp"
 #include "netdisk-cpp/core/http/Server.hpp"
+#include "netdisk-cpp/core/work/Worker.hpp"
+#include "netdisk-cpp/repository/sqlite/DataBaseConnection.hpp"
 #include "netdisk-cpp/server/Runtime.hpp"
+#include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/http/BatchUploadReceipts.hpp"
 #include "netdisk-cpp/service/http/TransferSession.hpp"
 
@@ -18,7 +21,11 @@
 #include <stdexcept>
 #include <utility>
 
+#include <boost/asio/detached.hpp>
 #include <boost/asio/signal_set.hpp>
+#include <boost/asio/steady_timer.hpp>
+#include <boost/asio/strand.hpp>
+#include <boost/cobalt.hpp>
 #include <boost/scope/scope_exit.hpp>
 
 #include <spdlog/spdlog.h>
@@ -27,6 +34,34 @@ namespace netdisk::server
 {
     namespace
     {
+        auto expireUploads(core::work::WorkManager& workers,
+                           service::transfer::UploadService& uploads,
+                           std::shared_ptr<spdlog::logger> logger) -> boost::cobalt::task<void>
+        {
+            namespace asio = boost::asio;
+            const auto ex = co_await boost::cobalt::this_coro::executor;
+            auto timer = std::make_shared<asio::steady_timer>(ex);
+            auto stop = workers.drainToken();
+            std::stop_callback cancel(stop, [ex, timer]
+                                      { asio::post(ex, [timer] { timer->cancel(); }); });
+            while (!stop.stop_requested())
+            {
+                timer->expires_after(std::chrono::minutes(5));
+                try
+                {
+                    co_await timer->async_wait(boost::cobalt::use_op);
+                    if (stop.stop_requested())
+                        break;
+                    auto clean = [&] { uploads.cleanup(); };
+                    co_await core::work::run(workers, core::work::WorkKind::file, clean, stop);
+                }
+                catch (...)
+                {
+                    if (!stop.stop_requested())
+                        SPDLOG_LOGGER_WARN(logger, "Upload cleanup deferred");
+                }
+            }
+        }
         auto readPem(const std::filesystem::path& path) -> std::string
         {
             std::ifstream input(path, std::ios::binary);
@@ -63,8 +98,13 @@ namespace netdisk::server
         {
             throw std::invalid_argument("--tls-cert-chain and --tls-private-key must be paired");
         }
-        if (grpc_allow_upload_ && !grpc_port_)
-            throw std::invalid_argument("--grpc-allow-upload requires --grpc-port");
+        if (resumable_upload_ != "off" && resumable_upload_ != "http" &&
+            resumable_upload_ != "grpc" && resumable_upload_ != "both")
+            throw std::invalid_argument("Invalid --resumable-upload");
+        if ((resumable_upload_ == "grpc" || resumable_upload_ == "both") && !grpc_port_)
+            throw std::invalid_argument("Resumable gRPC uploads require --grpc-port");
+        if (upload_verification_ != "stream" && upload_verification_ != "readback")
+            throw std::invalid_argument("Invalid --upload-verification");
         if (!grpc_port_)
         {
             return;
@@ -166,6 +206,14 @@ namespace netdisk::server
         controller::http::security::AuthorizationManager authorization;
         core::http::Config config(options_.http_port_, options_.threads_, &dependencies_.database_,
                                   &users, &authorization, workers, options_.tls_verify_peer_);
+        std::unique_ptr<service::transfer::UploadService> uploads;
+        const bool both = options_.resumable_upload_ == "both";
+        if (options_.resumable_upload_ != "off")
+            uploads = std::make_unique<service::transfer::UploadService>(
+                dependencies_.database_.filename(), options_.upload_verification_ == "readback",
+                both);
+        if (both || options_.resumable_upload_ == "http")
+            config.uploads_ = uploads.get();
         core::http::Server http(io.get_executor(), config);
         http.setLogger(dependencies_.logger_);
         const auto receipts =
@@ -206,8 +254,9 @@ namespace netdisk::server
 #ifdef NETDISK_ENABLE_GRPC
             if (options_.grpc_port_ && !stop_)
             {
-                rpc = std::make_unique<core::grpc::Server>(io.get_executor(), users, workers,
-                                                           options_.grpc_allow_upload_);
+                rpc = std::make_unique<core::grpc::Server>(
+                    io.get_executor(), users, workers,
+                    (both || options_.resumable_upload_ == "grpc") ? uploads.get() : nullptr);
                 rpc->start(options_.grpc_listen_address_, *options_.grpc_port_, chain, key);
             }
 #endif
@@ -230,6 +279,10 @@ namespace netdisk::server
                     std::lock_guard lock(mutex_);
                     workers_ = &workers;
                 }
+                if (uploads)
+                    boost::cobalt::spawn(boost::asio::make_strand(io),
+                                         expireUploads(workers, *uploads, dependencies_.logger_),
+                                         boost::asio::detached);
                 http.start(report);
 #ifdef NETDISK_ENABLE_GRPC
                 if (rpc)

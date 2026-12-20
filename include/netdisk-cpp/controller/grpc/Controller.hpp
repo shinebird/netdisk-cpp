@@ -11,6 +11,10 @@
 
 #include <grpcpp/server_builder.h>
 
+namespace netdisk::service::transfer
+{
+    class UploadService;
+}
 namespace netdisk::controller::grpc
 {
     class TransferController final : public transfer::v1::Transfer::CallbackService
@@ -19,7 +23,7 @@ namespace netdisk::controller::grpc
             TransferController(boost::asio::any_io_executor executor,
                                security::Authentication& authentication,
                                netdisk::core::work::WorkManager& workers,
-                               bool allow_upload = false);
+                               service::transfer::UploadService* resumable = nullptr);
             void setReady(bool ready) noexcept { ready_ = ready; }
 
             auto GetCapabilities(::grpc::CallbackServerContext* context,
@@ -42,6 +46,30 @@ namespace netdisk::controller::grpc
                             transfer::v1::UploadFileResponse* response)
                 -> ::grpc::ServerReadReactor<transfer::v1::UploadFileRequest>* override;
 
+            auto BeginUpload(::grpc::CallbackServerContext* context,
+                             const transfer::v1::BeginUploadRequest* request,
+                             transfer::v1::UploadStatus* response)
+                -> ::grpc::ServerUnaryReactor* override;
+            auto GetUploadStatus(::grpc::CallbackServerContext* context,
+                                 const transfer::v1::UploadReference* request,
+                                 transfer::v1::UploadStatus* response)
+                -> ::grpc::ServerUnaryReactor* override;
+            auto ListUploads(::grpc::CallbackServerContext* context,
+                             const transfer::v1::ListUploadsRequest* request,
+                             transfer::v1::ListUploadsResponse* response)
+                -> ::grpc::ServerUnaryReactor* override;
+            auto AbortUpload(::grpc::CallbackServerContext* context,
+                             const transfer::v1::UploadReference* request,
+                             transfer::v1::UploadStatus* response)
+                -> ::grpc::ServerUnaryReactor* override;
+            auto CommitUpload(::grpc::CallbackServerContext* context,
+                              const transfer::v1::CommitUploadRequest* request,
+                              transfer::v1::UploadReceipt* response)
+                -> ::grpc::ServerUnaryReactor* override;
+            auto WriteUpload(::grpc::CallbackServerContext* context,
+                             transfer::v1::UploadStatus* response)
+                -> ::grpc::ServerReadReactor<transfer::v1::WriteUploadRequest>* override;
+
         private:
             boost::asio::any_io_executor executor_;
             security::Authentication& authentication_;
@@ -49,7 +77,7 @@ namespace netdisk::controller::grpc
             std::counting_semaphore<32> listings_{32};
             std::counting_semaphore<32> downloads_{32};
             std::counting_semaphore<32> uploads_{32};
-            const bool allow_upload_;
+            service::transfer::UploadService* resumable_;
             std::atomic_bool ready_{};
     };
 

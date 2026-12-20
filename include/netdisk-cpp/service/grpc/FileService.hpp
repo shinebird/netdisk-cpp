@@ -17,7 +17,7 @@ namespace netdisk::service::grpc
         auto checkedStatus(const std::filesystem::path& path) -> std::filesystem::file_status;
     } // namespace detail
 
-    auto getFileInfo(std::string_view path) -> transfer::v1::GetFileInfoResponse;
+    auto getFileInfo(std::string_view path) -> ::netdisk::transfer::v1::GetFileInfoResponse;
 
     // Construct and advance on a file worker. A single RPC owns the cursor.
     class FileListing
@@ -28,12 +28,12 @@ namespace netdisk::service::grpc
             auto operator=(const FileListing&) -> FileListing& = delete;
 
             [[nodiscard]] auto done() const noexcept -> bool;
-            auto next(std::stop_token stop) -> transfer::v1::ListFilesResponse;
+            auto next(std::stop_token stop) -> ::netdisk::transfer::v1::ListFilesResponse;
 
         private:
             std::vector<std::filesystem::path> paths_;
             std::size_t index_{};
             std::filesystem::directory_iterator directory_;
-            std::optional<transfer::v1::FileInfo> pending_;
+            std::optional<::netdisk::transfer::v1::FileInfo> pending_;
     };
 } // namespace netdisk::service::grpc

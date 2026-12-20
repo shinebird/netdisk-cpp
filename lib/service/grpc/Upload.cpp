@@ -31,6 +31,8 @@ namespace netdisk::service::grpc
             return {INVALID_ARGUMENT, "Invalid upload name"};
         const auto directory = detail::absolutePath(header.directory());
         target_ = directory / name;
+        if (utils::filesystem::reservedUploadPath(target_))
+            return {PERMISSION_DENIED, "Reserved file"};
         expected_ = header.file_size();
         confirmed_ = header.confirmed();
         const auto status = fs::symlink_status(target_);

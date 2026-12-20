@@ -19,12 +19,12 @@ namespace netdisk::service::grpc
     class Upload
     {
         public:
-            auto open(const transfer::v1::UploadHeader& header,
+            auto open(const ::netdisk::transfer::v1::UploadHeader& header,
                       const boost::asio::any_io_executor& executor) -> ::grpc::Status;
-            auto accept(const transfer::v1::UploadFileRequest& message)
+            auto accept(const ::netdisk::transfer::v1::UploadFileRequest& message)
                 -> boost::cobalt::task<::grpc::Status>;
             auto close() -> ::grpc::Status;
-            auto publish(transfer::v1::UploadFileResponse& response) -> ::grpc::Status;
+            auto publish(::netdisk::transfer::v1::UploadFileResponse& response) -> ::grpc::Status;
 
         private:
             std::optional<utils::filesystem::TemporaryUpload> temporary_;

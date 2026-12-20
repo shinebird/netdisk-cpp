@@ -30,6 +30,8 @@
 
 1. HTTP、WebSocket 等协议的 handler 分别放在对应协议的目录和命名空间中。每种协议的生产路由统一在 `lib/controller/<协议>/Controller.cpp` 注册。后续新增 gRPC 等协议时沿用此规则。
 2. 多种协议参与同一功能时，按发起并管理该业务的主导协议归类服务实现。辅助协议的连接、消息编解码和收发仍放在各自的 handler 中。例如，批量上传由 HTTP 请求发起，上传回执服务归入 `lib/service/http/`，WebSocket 回执推送归入 `lib/controller/websocket/`。
+3. 新增业务功能同步提供 HTTP 和 gRPC 接口，保持权限、业务语义、状态与错误处理一致。协议特有的功能除外。验收覆盖两种协议、跨协议状态恢复（如适用）以及 gRPC 开启和关闭的构建。
+4. 多种协议均可独立发起和管理的业务，共享逻辑归入 `lib/service/generic/` 的 `Netdisk::Service::Generic`，使用对应业务命名空间。公共实现不依赖具体协议和消息类型。各协议适配层负责消息转换和网络收发。
 
 ## HTTP 流式传输与性能调优
 
