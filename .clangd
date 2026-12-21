@@ -9,7 +9,7 @@ CompileFlags:                     # Tweak the parse settings
     '-ID:/Library/llvm-project/llvm/build1/release/include/c++/v1',
     '-ID:/Library/llvm-project/llvm/build1/release/include/x86_64-pc-windows-msvc/c++/v1',
     '-ID:/Software/IDE/Library/Intel/oneAPI/compiler/latest/windows/compiler/include',
-    '-ID:/Library/boost/build/install_zen5/include/boost-1_91', 
+    '-ID:/Library/boost/build/install_zen5/include/boost-1_92', 
     '-ID:/Library/opencv/build1/install_zen5/include', 
     '-ID:/Software/IDE/Library/NVIDIA GPU Computing Toolkit/CUDA/v13.0/include',
     '-Zc:__cplusplus',
