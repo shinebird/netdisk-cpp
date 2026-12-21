@@ -1,8 +1,9 @@
 find_package(Boost CONFIG REQUIRED COMPONENTS cobalt json)
-add_library(NetdiskServiceGeneric STATIC transfer/ArchiveUploadTask.cpp transfer/ArchiveUpload.cpp transfer/ArchiveExtraction.cpp transfer/ArchiveCommon.cpp transfer/ArchiveDownload.cpp transfer/ArchiveTask.cpp transfer/DownloadSource.cpp transfer/DownloadJournal.cpp
+add_library(NetdiskServiceGeneric STATIC files/FileQuery.cpp
+    transfer/ArchiveUploadTask.cpp transfer/ArchiveUpload.cpp transfer/ArchiveExtraction.cpp transfer/ArchiveCommon.cpp transfer/ArchiveDownload.cpp transfer/ArchiveTask.cpp transfer/DownloadSource.cpp transfer/DownloadJournal.cpp
     transfer/DownloadSink.cpp transfer/DownloadTask.cpp transfer/UploadService.cpp transfer/UploadEncoding.cpp
     transfer/UploadSource.cpp transfer/UploadJournal.cpp transfer/UploadTask.cpp)
 add_library(Netdisk::Service::Generic ALIAS NetdiskServiceGeneric)
 target_include_directories(NetdiskServiceGeneric PUBLIC "${CMAKE_SOURCE_DIR}/include")
 target_link_libraries(NetdiskServiceGeneric PUBLIC Netdisk::Core::Work Boost::cobalt
-    PRIVATE Netdisk::Repoistory::SQLite Netdisk::Utils Boost::json)
+    PRIVATE Netdisk::Data Netdisk::Repoistory::SQLite Netdisk::Utils Boost::json)

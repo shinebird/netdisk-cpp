@@ -1,5 +1,5 @@
 #include "netdisk-cpp/service/grpc/Upload.hpp"
-#include "netdisk-cpp/service/grpc/FileService.hpp"
+#include "netdisk-cpp/service/generic/files/FileQuery.hpp"
 
 #include <limits>
 #include <string>
@@ -29,7 +29,7 @@ namespace netdisk::service::grpc
         const fs::path name(std::u8string(text.begin(), text.end()));
         if (!utils::filesystem::validUploadFileName(name))
             return {INVALID_ARGUMENT, "Invalid upload name"};
-        const auto directory = detail::absolutePath(header.directory());
+        const auto directory = files::absolutePath(header.directory());
         target_ = directory / name;
         if (utils::filesystem::reservedUploadPath(target_))
             return {PERMISSION_DENIED, "Reserved file"};

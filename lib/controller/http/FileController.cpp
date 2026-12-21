@@ -495,6 +495,8 @@ namespace netdisk::controller::http
                     {            "download", std::move(profiles)},
                     {         "socks5Proxy",                true},
                     {       "websocketAuth",                true},
+                    {           "listFiles",                true},
+                    {         "getFileInfo",                true},
                     {"batchDownloadArchive",                true},
                     {        "downloadFile",                true},
                     {   "versionedDownload",                true},

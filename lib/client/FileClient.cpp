@@ -1,0 +1,65 @@
+#include "netdisk-cpp/client/FileClient.hpp"
+#include "ClientValidation.hpp"
+#include "netdisk-cpp/service/http/FileClient.hpp"
+#include "netdisk-cpp/service/http/UploadClient.hpp"
+#ifdef NETDISK_ENABLE_GRPC
+    #include "netdisk-cpp/service/grpc/FileClient.hpp"
+#endif
+
+#include <stdexcept>
+#include <utility>
+
+#include <boost/scope/scope_exit.hpp>
+
+namespace netdisk::client
+{
+    FileClient::FileClient(ClientOptions options) : options_(std::move(options))
+    {
+        validateOptions(options_);
+    }
+
+    auto FileClient::login(std::string password) -> boost::cobalt::task<void>
+    {
+        if (std::exchange(busy_, true))
+            throw std::logic_error("File client busy");
+        boost::scope::scope_exit release([&] { busy_ = false; });
+        token_.clear();
+        token_ = co_await service::http::login(options_, password);
+    }
+
+    void FileClient::beginQuery(const std::string& path)
+    {
+        if (token_.empty())
+            throw std::logic_error("Login required");
+        if (path.empty() || path.contains('\0'))
+            throw std::invalid_argument("Invalid remote path");
+        if (options_.stop_.stop_requested())
+            throw std::runtime_error("Query cancelled");
+        if (std::exchange(busy_, true))
+            throw std::logic_error("File client busy");
+    }
+
+    auto FileClient::list(std::string path, FileConsumer consume) -> boost::cobalt::task<void>
+    {
+        if (!consume)
+            throw std::invalid_argument("Missing file consumer");
+        beginQuery(path);
+        boost::scope::scope_exit release([&] { busy_ = false; });
+#ifdef NETDISK_ENABLE_GRPC
+        if (options_.protocol_ == Protocol::grpc)
+            co_return co_await service::grpc::listFiles(options_, token_, path, consume);
+#endif
+        co_await service::http::listFiles(options_, token_, path, consume);
+    }
+
+    auto FileClient::stat(std::string path) -> boost::cobalt::task<FileDetails>
+    {
+        beginQuery(path);
+        boost::scope::scope_exit release([&] { busy_ = false; });
+#ifdef NETDISK_ENABLE_GRPC
+        if (options_.protocol_ == Protocol::grpc)
+            co_return co_await service::grpc::fileInfo(options_, token_, path);
+#endif
+        co_return co_await service::http::fileInfo(options_, token_, path);
+    }
+} // namespace netdisk::client

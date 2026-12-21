@@ -1,6 +1,6 @@
 #include "netdisk-cpp/service/grpc/Download.hpp"
+#include "netdisk-cpp/service/generic/files/FileQuery.hpp"
 #include "netdisk-cpp/service/generic/transfer/DownloadSource.hpp"
-#include "netdisk-cpp/service/grpc/FileService.hpp"
 
 #include <algorithm>
 #include <filesystem>
@@ -26,13 +26,13 @@ namespace netdisk::service::grpc
     auto Download::open(const v1::DownloadFileRequest& request, v1::DownloadHeader& header)
         -> ::grpc::Status
     {
-        const auto path = detail::absolutePath(request.path());
+        const auto path = files::absolutePath(request.path());
         const auto& range = request.range();
         if (request.has_range() && range.has_last() && range.last() < range.first())
             return {INVALID_ARGUMENT, "Reversed byte range"};
         if (request.has_suffix_length() && !request.suffix_length())
             return {INVALID_ARGUMENT, "Empty suffix"};
-        if (!std::filesystem::is_regular_file(detail::checkedStatus(path)))
+        if (!std::filesystem::is_regular_file(files::checkedStatus(path)))
             return {FAILED_PRECONDITION, "Expected a regular file"};
 
         const auto name = path.u8string();

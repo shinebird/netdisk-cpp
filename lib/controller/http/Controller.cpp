@@ -1,5 +1,6 @@
 #include "netdisk-cpp/controller/http/Controller.hpp"
 #include "netdisk-cpp/controller/http/FileController.hpp"
+#include "netdisk-cpp/controller/http/FileQuery.hpp"
 #include "netdisk-cpp/controller/http/SockJSController.hpp"
 #include "netdisk-cpp/controller/http/StaticFileController.hpp"
 #include "netdisk-cpp/controller/http/UserServiceController.hpp"
@@ -36,6 +37,10 @@ namespace netdisk::controller::http
         server.addRequestHandler(get, "/user/batchUploadFiles", request::batchUploadFilesPage);
         server.addResponseHandler(get, "/user/batchUploadFiles", response::batchUploadFilesPage);
 
+        server.addRequestHandler(post, "/service/file/list", request::transferJson, 256U * 1024U);
+        server.addResponseHandler(post, "/service/file/list", response::fileListing());
+        server.addRequestHandler(post, "/service/file/info", request::transferJson, 256U * 1024U);
+        server.addResponseHandler(post, "/service/file/info", response::fileInfo);
         server.addRequestHandler(post, "/service/file/listFiles", request::getShareableFiles);
         server.addResponseHandler(post, "/service/file/listFiles", response::getShareableFiles);
         server.addRequestHandler(post, "/service/file/checkFileExists", request::checkFileExists);

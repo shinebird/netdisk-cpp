@@ -65,6 +65,16 @@ netdisk --database-path users.db --listen-address 127.0.0.1 --http-port 8443 --g
 
 ### 文件列表与属性
 
+使用 `netdisk ls` 浏览远端目录，使用 `netdisk stat` 查询指定路径的属性。省略 `ls` 的 `--path` 时枚举远端根目录。命令默认使用 HTTPS，均可选择 gRPC。
+
+```powershell
+netdisk ls --server https://localhost:8443 --username user
+netdisk ls --server https://localhost:8443 --username user --path "D:\资料"
+netdisk stat --server https://localhost:8443 --username user --protocol grpc --grpc-port 8444 --path "D:\资料\报告.pdf"
+```
+
+标准输出每项一行 JSON。目录按服务端枚举顺序逐批返回，仅退出码为 0 才表示完整成功。HTTPS 新接口为 `POST /service/file/list` 和 `POST /service/file/info`。原网页接口以及 `netdisk upload list`、`netdisk download list` 的本机任务查询保持原有行为。详见[远端文件查询与双协议接口](docs/native-files.md)。
+
 两个 RPC 均使用上述凭据，接受服务端的 UTF-8 绝对路径。Windows 也接受盘符形式（如 `D:`）。无需 URL 或 Base64 编码。普通用户和管理员均可查询服务进程有权读取的路径。请按部署需要限制服务账号的文件系统权限和监听地址。
 
 | RPC | 请求与结果 |
@@ -180,6 +190,12 @@ netdisk download --archive --extract --source "https://example.org/download?id=4
 原生客户端默认拒绝同名文件。多个链接按顺序处理，遇到错误就停止，已成功的结果保留。详见[归档格式、校验和覆盖规则](docs/native-archive-download.md#下载并解包)。
 
 ### 本机功能测试
+
+[远端文件查询测试](tests/native_files.py) 覆盖一万条中文记录、长路径、错误和取消。启用 `--grpc` 需要 `protoc`、Python 的 `grpcio` 和 `protobuf`。`--lifecycle` 额外验证 HTTPS 游标上限和活动停机。关闭 gRPC 构建时去掉 `--grpc` 和 `--lifecycle` 及其路径，无控制台时去掉 `--signals`。
+
+```sh
+python -B tests/native_files.py build/grpc-functional/tools/netdisk/netdisk --grpc --signals --lifecycle build/grpc-functional/netdisk-server-test
+```
 
 在项目构建依赖外准备支持回调 Reactor 的 asio-grpc、gRPC、Protobuf 及代码生成工具、Boost.Cobalt、Python 3 和 OpenSSL 命令行。示例使用独立的单配置构建目录。
 

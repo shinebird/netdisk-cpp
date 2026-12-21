@@ -145,6 +145,13 @@ def contract(f):
 
 def grpc_contract(f):
     import grpc
+
+    def staged_archive(value):
+        # Some libarchive builds read ahead before exposing the first entry.
+        # Supply sufficient tar padding for these two pre-EOF observations.
+        payload = archive(("hello", value))
+        return payload[:-377].ljust(160 * 1024, b"\0") + payload[-377:]
+
     root = f.root / "grpc"
     body = archive(("hello", b"test"))
     digest = hashlib.sha256(body).digest()
@@ -165,7 +172,7 @@ def grpc_contract(f):
         assert not list(root.iterdir())
 
         # Both transports target an absent name. Only the first complete upload can publish.
-        competing = archive(("hello", b"lost race"))
+        competing = staged_archive(b"lost race")
         with closing(f.connect()) as conn:
             begin(conn, f.login(), root, Expect="100-continue")
             send(conn, competing)
@@ -176,15 +183,19 @@ def grpc_contract(f):
             assert (root / "hello").read_bytes() == b"test" and not list(root.glob("*.part"))
             (root / "hello").unlink()
 
+        padded = staged_archive(b"test")
+        padded_digest = hashlib.sha256(padded).digest()
+
         def pending():
             yield h
-            yield chunk
-            yield commit
+            yield dict(chunk=dict(data=padded))
+            yield dict(commit=dict(archive_size=len(padded), sha256=padded_digest))
             wait_for(lambda: list(root.glob("*.part")))
             assert not (root / "hello").exists()
 
         result = call("UploadArchive", pending())
-        assert result.sha256 == digest and result.file_count == 1 and result.extracted_size == 4
+        assert result.archive_size == len(padded) and result.sha256 == padded_digest
+        assert result.file_count == 1 and result.extracted_size == 4
         assert (root / "hello").read_bytes() == b"test"
         call("UploadArchive", [h, chunk, commit], grpc.StatusCode.ALREADY_EXISTS)
     print("PASS gRPC sequence, sizes, offset, digest, commit, half-close and publication")

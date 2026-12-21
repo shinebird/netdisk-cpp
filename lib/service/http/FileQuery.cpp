@@ -1,0 +1,175 @@
+#include "netdisk-cpp/service/http/FileQuery.hpp"
+#include "netdisk-cpp/core/http/Config.hpp"
+#include "netdisk-cpp/core/http/Connection.hpp"
+#include "netdisk-cpp/core/http/StreamSource.hpp"
+#include "netdisk-cpp/core/work/Worker.hpp"
+
+#include <optional>
+#include <stdexcept>
+#include <system_error>
+#include <utility>
+
+#include <boost/beast/http/status.hpp>
+#include <boost/json.hpp>
+#include <boost/scope/scope_exit.hpp>
+
+namespace netdisk::service::http
+{
+    namespace work = core::work;
+    namespace json = boost::json;
+    namespace cobalt = boost::cobalt;
+
+    namespace
+    {
+        using Status = boost::beast::http::status;
+
+        auto fields(const files::FileInfo& file) -> json::object
+        {
+            json::object result{
+                {      "fileName",                        file.file_name_},
+                {  "absolutePath",                    file.absolute_path_},
+                {   "isDirectory",                     file.is_directory_},
+                {      "fileSize",                                nullptr},
+                {"lastModifiedMs", std::to_string(file.last_modified_ms_)}
+            };
+            if (file.file_size_)
+                result["fileSize"] = std::to_string(*file.file_size_);
+            return result;
+        }
+
+        auto failure(std::error_code code) -> Status
+        {
+            if (code == std::errc::no_such_file_or_directory || code == std::errc::not_a_directory)
+                return Status::not_found;
+            if (code == std::errc::permission_denied || code == std::errc::operation_not_permitted)
+                return Status::forbidden;
+            if (code == std::errc::invalid_argument || code == std::errc::filename_too_long ||
+                code == std::errc::illegal_byte_sequence)
+                return Status::bad_request;
+            if (code == std::errc::operation_not_supported)
+                return Status::precondition_failed;
+            return Status::internal_server_error;
+        }
+
+        struct Listing
+        {
+                std::optional<files::FileListing> cursor_;
+                std::string pending_;
+                std::uint64_t count_{};
+
+                auto next(std::stop_token stop) -> std::string
+                {
+                    std::string block;
+                    for (std::size_t i = 0; i != files::max_files; ++i)
+                    {
+                        if (pending_.empty())
+                        {
+                            auto file = cursor_->next(stop);
+                            if (!file)
+                                break;
+                            pending_ = fileJson(*file);
+                            pending_ += '\n';
+                            if (pending_.size() > files::max_bytes)
+                                throw std::length_error("File entry exceeds the response limit");
+                        }
+                        if (pending_.size() > files::max_bytes - block.size())
+                            break;
+                        block += pending_;
+                        pending_.clear();
+                        ++count_;
+                    }
+                    if (stop.stop_requested())
+                        throw work::WorkException(work::WorkError::cancelled);
+                    return block;
+                }
+
+                auto done() const -> bool { return pending_.empty() && cursor_->done(); }
+        };
+    } // namespace
+
+    auto fileJson(const files::FileInfo& file) -> std::string
+    {
+        return json::serialize(fields(file));
+    }
+
+    auto fileJson(const files::FileDetails& details) -> std::string
+    {
+        auto object = fields(details.file_);
+        object["isRegularFile"] = details.is_regular_file_;
+        return json::serialize(object);
+    }
+
+    auto queryFiles(std::string_view path, core::http::Connection& connection,
+                    core::http::Config& config, std::counting_semaphore<32>* listings)
+        -> cobalt::task<void>
+    {
+        if (listings && !listings->try_acquire())
+            throw work::WorkException(work::WorkError::busy);
+        boost::scope::scope_exit release(
+            [&]
+            {
+                if (listings)
+                    listings->release();
+            });
+        auto& workers = config.workers();
+        const auto stop = workers.stopToken();
+        Listing listing;
+        // Open and read before sending 200. Errors after this point abort the response.
+        auto prepare = [&]
+        {
+            if (!listings)
+                return fileJson(files::getFileInfo(path));
+            listing.cursor_.emplace(path);
+            return listing.next(stop);
+        };
+        std::string first;
+        auto status = Status::ok;
+        try
+        {
+            first = co_await work::run(workers, work::WorkKind::file, prepare, stop);
+        }
+        catch (const std::invalid_argument&)
+        {
+            status = Status::bad_request;
+        }
+        catch (const std::length_error&)
+        {
+            status = Status::payload_too_large;
+        }
+        catch (const std::system_error& error)
+        {
+            status = failure(error.code());
+        }
+        if (status != Status::ok)
+            co_return co_await connection.errorReply(status, "File query failed", config);
+        if (!listings)
+            co_return co_await connection.staticBodyReply(status, first, first.size(),
+                                                          "application/json", config);
+
+        bool ended = false;
+        auto next = [&]() -> cobalt::task<std::optional<std::string>>
+        {
+            if (ended)
+                co_return std::nullopt;
+            if (stop.stop_requested())
+                throw work::WorkException(work::WorkError::cancelled);
+            if (!first.empty())
+                co_return std::exchange(first, std::string{});
+            if (!listing.done())
+            {
+                auto read = [&] { return listing.next(stop); };
+                auto batch = co_await work::run(workers, work::WorkKind::file, read, stop);
+                if (!batch.empty())
+                    co_return batch;
+            }
+            ended = true;
+            co_return json::serialize(json::object{
+                {  "end",                           true},
+                {"count", std::to_string(listing.count_)}
+            }) +
+                "\n";
+        };
+        co_await connection.streamReply(status, core::http::fromChunks<std::string>(next),
+                                        std::nullopt, "application/x-ndjson", config);
+    }
+} // namespace netdisk::service::http
