@@ -456,6 +456,8 @@ namespace netdisk::controller::http
                     {     "versionedDownload",                true},
                     {       "downloadArchive",                true},
                     {"browserArchiveDownload",                true},
+                    {   "browserFileDownload",                true},
+                    {    "browserFilePreview",                true},
                     {         "uploadArchive",                true},
                     {    "batchUploadArchive",                true},
                 };

@@ -5,6 +5,7 @@
 #include "netdisk-cpp/mime_types/MimeTypes.hpp"
 #include "netdisk-cpp/service/generic/transfer/ArchiveDownload.hpp"
 #include "netdisk-cpp/service/generic/transfer/ArchiveReader.hpp"
+#include "netdisk-cpp/service/http/BrowserDownload.hpp"
 #include "netdisk-cpp/service/http/FileService.hpp"
 #include "netdisk-cpp/utils/Config.h"
 #include "netdisk-cpp/utils/compression/CompressConfig.hpp"
@@ -116,7 +117,7 @@ namespace netdisk::service::http
     }
 
     auto downloadFile(const DownloadOptions& options, core::http::Connection& connection,
-                      core::http::Config& config) -> cobalt::task<void>
+                      core::http::Config& config, const FileClaim* claim) -> cobalt::task<void>
     {
         const auto active = config.workers().trackTransfer();
         const auto stop = config.workers().stopToken();
@@ -162,7 +163,11 @@ namespace netdisk::service::http
             co_return co_await connection.errorReply(status, "Unable to access download path",
                                                      config);
         }
-        if ((!directory || options.versioned_) && !regular)
+        if (claim &&
+            (directory != claim->ticket_->directory_ || path != claim->ticket_->canonical_))
+            co_return co_await connection.errorReply(http::status::precondition_failed,
+                                                     "File version mismatch", config);
+        if ((!directory || (options.versioned_ && !claim)) && !regular)
         {
             co_return co_await connection.errorReply(http::status::bad_request,
                                                      "Unsupported file type", config);
@@ -185,9 +190,15 @@ namespace netdisk::service::http
         std::optional<compression::CachedArchive> archive;
         if (directory)
         {
+            if (claim && !claim->first_ && claim->ticket_->storage_.expired())
+                co_return co_await connection.errorReply(http::status::precondition_failed,
+                                                         "Directory cache expired", config);
             auto cache = [&] { return config.getCompressConfig()->prepareDirectory(path); };
             archive = co_await core::work::run(config.workers(),
                                                core::work::WorkKind::cached_directory, cache);
+            if (claim && !claim->first_ && claim->ticket_->storage_.lock() != archive->storage_)
+                co_return co_await connection.errorReply(http::status::precondition_failed,
+                                                         "Directory cache changed", config);
             path = archive->path();
             name += ".7z";
         }
@@ -219,6 +230,18 @@ namespace netdisk::service::http
             co_return co_await connection.errorReply(http::status::precondition_failed,
                                                      "File version mismatch", config);
         auto fields = attachment(name);
+        if (claim)
+        {
+            const auto tag = "\"" + initial.version_ + "\"";
+            const auto condition = connection.getRequestProxy()->operator[](http::field::if_range);
+            if (!condition.empty() && condition != tag)
+                co_return co_await connection.errorReply(http::status::precondition_failed,
+                                                         "File version mismatch", config);
+            fields.set(http::field::etag, tag);
+            fields.set(http::field::cache_control, "private, no-store");
+            if (claim->first_)
+                fields.set(http::field::set_cookie, claim->cookie_);
+        }
         if (options.versioned_)
             fields.set("Netdisk-File-Version", initial.version_);
         fields.set(http::field::accept_ranges, "bytes");
@@ -240,6 +263,26 @@ namespace netdisk::service::http
                                               range->offset_ + range->count_ - 1, size);
                        }());
         }
+        if (claim && claim->first_)
+        {
+            if (archive)
+            {
+                claim->ticket_->storage_ = archive->storage_;
+                claim->ticket_->version_ = initial.version_;
+            }
+            claim->ticket_->ready_.store(true);
+        }
+        auto retain = [&]
+        {
+            auto timer = std::make_shared<asio::steady_timer>(executor, std::chrono::seconds(5));
+            // Cache retention is optional during shutdown. Do not keep the runtime alive for it.
+            auto cancel = [timer]
+            { asio::post(timer->get_executor(), [timer] { timer->cancel(); }); };
+            auto drain = std::make_shared<std::stop_callback<decltype(cancel)>>(
+                config.workers().drainToken(), cancel);
+            timer->async_wait(
+                [timer, drain, keep = std::move(*archive)](boost::system::error_code) {});
+        };
         auto source = core::http::fromFile(file, range->offset_);
         if (options.versioned_)
         {
@@ -262,23 +305,25 @@ namespace netdisk::service::http
                                   config.workers(), core::work::WorkKind::file, unchanged, stop))
                 co_return co_await connection.errorReply(http::status::precondition_failed,
                                                          "File version mismatch", config);
-            co_return co_await connection.streamReply(
-                header.empty() ? http::status::ok : http::status::partial_content, read,
-                range->count_, contentType(path), config, fields);
+            try
+            {
+                co_await connection.streamReply(
+                    header.empty() ? http::status::ok : http::status::partial_content, read,
+                    range->count_, contentType(path), config, fields);
+            }
+            catch (...)
+            {
+                // Keep the original .7z briefly available for a retry after a disconnect.
+                if (archive)
+                    retain();
+                throw;
+            }
         }
-        co_await connection.streamReply(
-            header.empty() ? http::status::ok : http::status::partial_content, std::move(source),
-            range->count_, contentType(path), config, fields);
+        else
+            co_await connection.streamReply(
+                header.empty() ? http::status::ok : http::status::partial_content,
+                std::move(source), range->count_, contentType(path), config, fields);
         if (archive)
-        {
-            auto timer = std::make_shared<asio::steady_timer>(executor, std::chrono::seconds(5));
-            // Cache retention is optional during shutdown. Do not keep the runtime alive for it.
-            auto cancel = [timer]
-            { asio::post(timer->get_executor(), [timer] { timer->cancel(); }); };
-            auto drain = std::make_shared<std::stop_callback<decltype(cancel)>>(
-                config.workers().drainToken(), cancel);
-            timer->async_wait(
-                [timer, drain, keep = std::move(*archive)](boost::system::error_code) {});
-        }
+            retain();
     }
 } // namespace netdisk::service::http

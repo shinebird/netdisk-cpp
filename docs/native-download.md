@@ -66,3 +66,50 @@ HTTPS 复用 `GET /service/file/download?path=...` 和原登录头，路径按�
 恢复时发送 `Netdisk-If-Version`。正偏移还会发送 `Range: bytes=<offset>-` 并严格检查 206、`Content-Range` 和 `Content-Length`。版本不匹配返回 412。偏移为零时请求完整正文并核对版本。gRPC 复用 `Transfer.DownloadFile` 的 `if_version` 和 `range.first`，检查唯一的头消息、每块绝对偏移、长度、流结束和最终状态。
 
 两个协议使用同一打开文件的身份、大小和修改时间生成版本标识。版本只能反映这些属性的变化。需要独立内容保证时，请提供可信的 `--sha256`。
+
+## 浏览器下载与预览
+
+在「文件管理」选择一项，点击「下载」可直接保存文件，选择目录则保存该目录的 `.7z`。准备期间可取消，交给浏览器后请在下载管理器查看进度或取消。网页不把文件正文读入内存。需要自选压缩格式或合并多项时，使用[下载压缩包](native-archive-download.md#浏览器归档下载)。
+
+网页分别检查 `GET /service/capabilities` 的 `browserFileDownload` 和 `browserFilePreview`。这两项只用于浏览器。原生 HTTPS 与 gRPC 的下载接口、文件版本和本地任务不变。旧服务端和批量链接的行为见[文件页兼容说明](native-files.md)。
+
+### 准备与领取
+
+1. 同源发送 `POST /service/file/download/prepare`，携带 `username`、`Token` 和 `Content-Type: application/json`。正文为 `{"path":"D:\\资料\\报告.pdf"}`，路径必须为绝对路径，UTF-8 正文上限为 256 KiB。服务端检查路径，记录普通文件的版本。目录在领取时才准备缓存归档。
+2. 成功返回 `{"downloadId":"<32 位小写十六进制编号>","expiresIn":60,"directory":false,"rangeSupported":true}` 和签名 Cookie `__Secure-netdisk_file`。该 Cookie 使用 `Secure`、`HttpOnly`、`SameSite=Strict`，路径限定为本次领取地址。请保留外部 HTTPS 的主机名和端口，使准备请求的 `Origin` 与 `Host` 匹配，并让同一次下载的所有请求到达同一服务实例。
+3. 浏览器在 60 秒内携带 Cookie 请求 `GET /service/file/download/save/<downloadId>`。地址只含随机编号，单独复制地址不能下载。服务端核对签名、原登录会话、权限和源文件。首次可请求整个文件或一个字节范围，成功返回 200 或 206，响应包含 `ETag` 并更新 Cookie。后续请求必须带单个 `Range`，例如 `Range: bytes=524288-`。
+
+服务端在内存中保存下载记录。首次领取后最多保留两小时，后续 Range 请求不会延长有效期。每次新请求均要求原登录仍然有效。登录过期、被淘汰或服务重启后需重新登录并准备下载。凭据到期不会打断已经开始的正文。
+
+等待领取的记录每位用户最多 4 条、每个服务实例最多 64 条。已领取的记录分别最多 16 和 256 条。达到上限时，服务端优先淘汰最久未使用的空闲记录，保留正在传输的记录。取消准备后，已签发但未领取的记录会在 60 秒有效期结束时释放。
+
+### 中断与恢复
+
+浏览器决定何时发起 Range 请求。中断后可先在下载管理器尝试继续。若浏览器未提供继续操作或凭据失效，回到页面重新点击「下载」会从头开始。需要跨登录或重启恢复时可使用上面的原生客户端。
+
+普通文件的 `ETag` 使用文件版本，不能代替完整内容的 SHA-256。目录只允许读取同一份缓存归档。传输结束或断开后服务端额外保留该归档约 5 秒，下载编号不会延长缓存寿命。原缓存释放或替换后需重新准备。
+
+| HTTP 状态 | 处理 |
+| --- | --- |
+| 401 | 凭据缺失或失效，检查登录并重新准备。 |
+| 409 | 首次领取仍在准备正文，稍后再请求范围。 |
+| 410 | 编号不可用或重复请求完整文件，重新准备。 |
+| 412 | 文件版本、目录缓存或 `If-Range` 不匹配，放弃旧进度后重新下载。 |
+| 413 | 准备下载或预览的 JSON 正文超过 256 KiB。 |
+| 416 | 请求范围无效，按 `Content-Range` 中的总长度检查偏移。若首次领取就失败，请重新准备。 |
+| 429 | 等待领取的记录已满，或没有可回收的空闲记录，稍后重试。 |
+
+### 图标预览
+
+网页用相同的登录头和 JSON 类型向 `POST /service/preview/fileIcon` 提交绝对路径，可附加布尔值 `largeIcon` 请求大图。正文上限为 256 KiB。成功返回 PNG。网页为预览创建临时图片地址，切换文件或关闭大图后释放对应资源。预览不占用下载名额。
+
+### 浏览器回归
+
+先按[文件页回归测试](native-files.md#回归测试)构建嵌入页面，按本机路径替换程序和 `bsdtar.exe`。关闭 gRPC 时省略 `--grpc`。可选的 `--expiry` 等待 62 秒验证过期和慢读，`--lifecycle` 验证停机。页面测试通过本机 TLS 在 512 KiB 处断流，分别记录浏览器自身的行为和显式 Range 请求的结果。
+
+```powershell
+python -B tests/browser_download.py build/p13/ON/tools/netdisk/netdisk.exe bsdtar.exe --grpc --expiry --lifecycle build/p13/ON/netdisk-server-test.exe
+python -B tests/browser_file_ui.py build/p13/ON/tools/netdisk/netdisk.exe --grpc
+python -B tests/browser_download.py build/p13/OFF/tools/netdisk/netdisk.exe bsdtar.exe
+python -B tests/browser_file_ui.py build/p13/OFF/tools/netdisk/netdisk.exe
+```

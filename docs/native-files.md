@@ -96,7 +96,9 @@ HTTPS 属性查询返回单个 JSON 对象。HTTP/1.1 列表使用 `application/
 
 ### 兼容性
 
-压缩下载能力与列表能力分别判断。原 Java 版和未声明新下载能力的旧 C++ 版仍走原 GET。单目录使用 `download?useZip=true`，其他选择使用 `batchDownload/zip`。旧接口在地址中携带登录信息和编码路径，请勿分享链接。页面对超过 7,000 个字符的旧版请求地址提示分批下载。新接口出错不会重发旧版请求。普通文件下载、预览及「获取批量下载链接」入口保持原有行为。
+普通下载、图标预览、压缩下载和列表分别判断能力。`browserFileDownload` 和 `browserFilePreview` 启用[浏览器下载与预览](native-download.md#浏览器下载与预览)。普通下载与压缩下载共用准备提示和取消操作。切换选择、关闭大图或离开页面时，网页取消相应的预览请求并释放图片。
+
+原 Java 版和未声明相应能力的旧 C++ 版沿用原 GET。普通下载使用 `download`，预览使用 `fileIcon`。压缩下载单目录使用 `download?useZip=true`，其他选择使用 `batchDownload/zip`。「获取批量下载链接」仍走旧接口。旧地址中包含登录信息和编码路径，请勿分享。页面对超过 7,000 个字符的旧版下载地址提示分批下载。新接口出错不会重发旧版请求。
 
 能力接口返回 404 或有效能力中没有启用 `listFiles` 时，网页沿用原 Java 版的 `POST /service/file/listFiles`，接收完整 JSON 数组后再分页。该接口无法完整表达枚举错误。旧版数字超出 JavaScript 安全整数范围时显示「无法获取」。普通上传仍使用 `POST /service/file/checkFileExists`。鉴权失败、服务不可用、能力格式错误和新列表接口的查询失败均不会自动降级。原生 HTTPS 查询仍要求服务端提供严格查询接口。原 gRPC 消息和字段编号不变。
 

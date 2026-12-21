@@ -10,6 +10,7 @@
 #include "netdisk-cpp/controller/http/security/VerifyUserToken.hpp"
 #include "netdisk-cpp/core/http/Server.hpp"
 #include "netdisk-cpp/service/http/ArchiveTickets.hpp"
+#include "netdisk-cpp/service/http/BrowserDownload.hpp"
 
 #include <boost/beast/http/verb.hpp>
 
@@ -52,6 +53,9 @@ namespace netdisk::controller::http
         server.addResponseHandler(get, "/service/file/batchDownload/zip", response::download);
         server.addRequestHandler(get, "/service/preview/fileIcon", request::fileIcon);
         server.addResponseHandler(get, "/service/preview/fileIcon", response::fileIcon);
+        server.addRequestHandler(post, "/service/preview/fileIcon", request::transferJson,
+                                 256U * 1024U);
+        server.addResponseHandler(post, "/service/preview/fileIcon", response::fileIcon);
         server.addRequestHandler(get, "/service/capabilities", request::capabilities);
         server.addResponseHandler(get, "/service/capabilities", response::capabilities);
         server.addRequestHandler(get, "/service/file/download", request::download);
@@ -60,13 +64,21 @@ namespace netdisk::controller::http
                                  service::http::ArchiveTickets::request_limit);
         server.addResponseHandler(post, "/service/file/download/archive",
                                   response::downloadArchive);
+        const auto files = std::make_shared<service::http::FileDownloads>(
+            server.getExecutor(), server.getConfig().workers().drainToken());
+        server.addRequestHandler(post, security::file_prepare, request::browserDownload,
+                                 256U * 1024U);
+        server.addResponseHandler(post, security::file_prepare, response::browserFile(files, true));
+        constexpr auto save = "/service/file/download/save/{id}";
+        server.addRequestHandler(get, save, request::saveFile, 0);
+        server.addResponseHandler(get, save, response::browserFile(files, false));
         const auto tickets = std::make_shared<service::http::ArchiveTickets>(
             server.getExecutor(), server.getConfig().workers().drainToken());
-        server.addRequestHandler(post, security::archive_prepare, request::browserArchive,
+        server.addRequestHandler(post, security::archive_prepare, request::browserDownload,
                                  service::http::ArchiveTickets::request_limit);
         server.addResponseHandler(post, security::archive_prepare,
                                   response::browserArchive(tickets, true));
-        server.addRequestHandler(post, security::archive_save, request::browserArchive, 0);
+        server.addRequestHandler(post, security::archive_save, request::browserDownload, 0);
         server.addResponseHandler(post, security::archive_save,
                                   response::browserArchive(tickets, false));
         for (const auto route : {"/service/file/uploads/begin", "/service/file/uploads/status",

@@ -1,11 +1,14 @@
 <script setup lang="ts">
 import {computed,nextTick,ref,shallowReactive,triggerRef,watch} from 'vue'
 import ArchiveOptions from './ArchiveOptions.vue'
-import {auth,encode,legacy,type Profile} from './toolApi'
+import {legacy,type Profile} from './toolApi'
 import {useUploads} from './upload/uploadManager'
 import UploadTasks from './upload/UploadTasks.vue'
 import {useDirectory} from './files/directory'
-import {useArchiveDownload} from './files/archiveDownload'
+import {archiveDownload} from './files/archiveDownload'
+import {batchLinks,fileDownload} from './files/fileDownload'
+import {useBrowserDownload} from './files/browserDownload'
+import {useFilePreview} from './files/filePreview'
 import {explain,FileError} from './files/fileApi'
 import {getFileInfo} from './files/fileList'
 import {date,drive,size,title,useFileTable} from './files/fileTable'
@@ -14,12 +17,14 @@ const profiles=ref<Profile[]>(legacy),batch=ref(true)
 const archive=ref<{method:string;level:number;codec?:string}>({method:'zip',level:9})
 const large=ref<HTMLDialogElement>(),input=ref<HTMLInputElement>(),grid=ref<HTMLElement>()
 const showLarge=ref(false),copyStatus=ref('')
-const locationHost=location.hostname
+const archives=ref(false),files=ref(false),previews=ref(false)
 const uploads=useUploads(dir=>directory.refresh(dir))
 const {error:uploadError,ready,step}=uploads
-const {supported,preparing,status,failure,download,cancelPreparation,reset}=useArchiveDownload(uploads.signal)
+const {preparing,status,failure,download,cancelPreparation,reset}=useBrowserDownload(uploads.signal)
 const directory=useDirectory(uploads.signal,caps=>{
-  supported.value=caps?.browserArchiveDownload===true
+  archives.value=caps?.browserArchiveDownload===true
+  files.value=caps?.browserFileDownload===true
+  previews.value=caps?.browserFilePreview===true
   if(caps){profiles.value=caps.download;batch.value=caps.batchDownloadArchive}
   void uploads.initialize(caps)
 })
@@ -30,6 +35,9 @@ const rows=computed(()=>loading.value?preview.value:visible.value)
 const inspecting=ref(false),infoError=ref(''),updated=ref(false)
 const unavailable=shallowReactive(new Set<string>())
 const stale=computed(()=>[...selected.keys()].some(path=>unavailable.has(path)))
+const iconPath=computed(()=>!loading.value&&!stale.value?first.value?.absolutePath||'':'')
+const icon=useFilePreview(uploads.signal,iconPath,previews)
+const enlarged=useFilePreview(uploads.signal,computed(()=>showLarge.value?iconPath.value:''),previews,true)
 let inspectRequest:AbortController|undefined
 watch(()=>entries.value,()=>unavailable.clear())
 watch([()=>first.value?.absolutePath,loading],()=>{
@@ -82,12 +90,9 @@ function jump(event:Event){
   void go(field.valueAsNumber)
   field.value=String(page.value)
 }
-function url(route:string,extra:Record<string,string>={}){
-  const path=first.value?.absolutePath.replaceAll('\\','/')||''
-  return route+'?'+new URLSearchParams({username:auth().username,token:auth().Token,path:encode(path),...extra})
-}
 function downloadSelection(){
-  if(!loading.value&&!stale.value)void download([...selected.keys()],!!first.value?.isDirectory,archive.value)
+  if(!loading.value&&!stale.value&&selected.size)
+    void download(archiveDownload([...selected.keys()],!!first.value?.isDirectory,archive.value,archives.value))
 }
 watch([()=>[...selected.keys()],archive,loading,stale],()=>{
   copyStatus.value=''
@@ -199,7 +204,8 @@ function upload(event:Event){
     </div>
     <p v-if="infoError" role="alert">{{ infoError }}</p>
     <button v-if="!stale" class="preview" aria-label="放大预览" @click="showLarge=true;large?.showModal()">
-      <img :src="url('/service/preview/fileIcon')" alt="文件预览">
+      <img v-if="icon.src.value" :src="icon.src.value" alt="文件预览">
+      <span v-else>{{ icon.loading.value?'正在加载预览…':icon.error.value }}</span>
     </button>
   </template>
   <div v-if="stale" class="notice">
@@ -208,10 +214,12 @@ function upload(event:Event){
   </div>
   <div v-else class="actions">
     <button @click="copyPaths">复制路径</button>
-    <a v-if="first" :href="url('/service/file/download')" download>下载</a>
-    <a v-if="first?.isDirectory" :href="url('/service/file/batchDownload',{domain:encode(locationHost)})" download>获取批量下载链接</a>
-    <button v-if="supported||batch||first?.isDirectory" :disabled="preparing" @click="downloadSelection">
-      {{ preparing?'正在准备压缩包…':'下载压缩包' }}
+    <button v-if="first" :disabled="!!preparing" @click="download(fileDownload(first.absolutePath,files))">
+      {{ preparing==='file'?'正在准备下载…':'下载' }}
+    </button>
+    <button v-if="first?.isDirectory" :disabled="!!preparing" @click="download(batchLinks(first.absolutePath))">获取批量下载链接</button>
+    <button v-if="archives||batch||first?.isDirectory" :disabled="!!preparing" @click="downloadSelection">
+      {{ preparing==='archive'?'正在准备压缩包…':'下载压缩包' }}
     </button>
     <button v-if="preparing" @click="cancelPreparation">取消准备</button>
   </div>
@@ -219,7 +227,8 @@ function upload(event:Event){
   <p v-if="failure" role="alert">{{ failure }}</p>
   <span role="status">{{ copyStatus }}</span>
   <dialog ref="large" @close="showLarge=false">
-    <img :src="first && showLarge?url('/service/preview/fileIcon',{largeIcon:'true'}):undefined" alt="大图预览">
+    <img v-if="enlarged.src.value" :src="enlarged.src.value" alt="大图预览">
+    <p v-else role="status">{{ enlarged.loading.value?'正在加载大图…':enlarged.error.value }}</p>
     <button @click="large?.close()">关闭</button>
   </dialog>
 </section>

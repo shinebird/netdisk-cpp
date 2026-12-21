@@ -1,45 +1,14 @@
-#include "netdisk-cpp/controller/generic/security/UserAuthenticator.hpp"
 #include "netdisk-cpp/controller/http/FileController.hpp"
-#include "netdisk-cpp/controller/http/security/AuthorizationManager.hpp"
 #include "netdisk-cpp/controller/http/security/VerifyUserToken.hpp"
 #include "netdisk-cpp/core/work/Worker.hpp"
 #include "netdisk-cpp/service/generic/transfer/ArchiveDownload.hpp"
 #include "netdisk-cpp/service/http/ArchiveTickets.hpp"
 #include "netdisk-cpp/service/http/FileService.hpp"
-#include "netdisk-cpp/utils/Sha256.hpp"
 
 #include <optional>
 #include <utility>
 
 #include <boost/json.hpp>
-
-namespace netdisk::controller::http::request
-{
-    NETDISK_CONTROLLER_REQUEST(browserArchive)
-    {
-        namespace wire = boost::beast::http;
-        wire::request_parser<wire::string_body> body(std::move(parser));
-        co_await wire::async_read(stream, buffer, body);
-        auto& request = body.get();
-        const auto host = request[wire::field::host];
-        const bool prepare = request.target() == security::archive_prepare;
-        const bool valid =
-            request.count(wire::field::host) == 1 && !host.empty() &&
-            request.count(wire::field::origin) == 1 &&
-            boost::beast::iequals(request[wire::field::origin], "https://" + std::string(host)) &&
-            !request.count(wire::field::range);
-        if (valid && prepare && request.count("username") == 1 && request.count("Token") == 1 &&
-            !request["username"].empty() && !request["Token"].empty() &&
-            request.count(wire::field::content_type) == 1 &&
-            boost::beast::iequals(request[wire::field::content_type], "application/json"))
-            extra_data = std::move(request.body());
-        else if (valid && !prepare && !security::archiveId(request.target()).empty() &&
-                 request.count(wire::field::cookie) == 1 && !request.count("username") &&
-                 !request.count("Token") && request.body().empty())
-            extra_data = true;
-        co_return pro::make_proxy<core::http::proxy::Request>(std::move(request));
-    }
-} // namespace netdisk::controller::http::request
 
 namespace netdisk::controller::http::response
 {
@@ -87,32 +56,6 @@ namespace netdisk::controller::http::response
             return ec ? std::nullopt : parseArchive(json);
         }
 
-        auto digest(std::string_view token) -> std::string
-        {
-            utils::Sha256 hash;
-            hash.add(token);
-            return hash.digest();
-        }
-
-        auto activeSession(const service::http::ArchiveTicket& ticket, core::http::Config& config)
-            -> bool
-        {
-            auto& users = *config.getUserAuthenticator();
-            if (const auto tokens = users.getTokens(ticket.username_))
-            {
-                for (const auto& token : *tokens)
-                {
-                    if (digest(token) != ticket.session_digest_)
-                        continue;
-                    const auto principal = users.authenticate(token, ticket.username_);
-                    return principal && principal->id_ == ticket.owner_ &&
-                           config.getAuthorizationManager()->authorize(
-                               wire::verb::post, security::archive_save, *principal);
-                }
-            }
-            return false;
-        }
-
         auto prepareArchive(Tickets& tickets, core::http::Connection& connection,
                             core::http::Config& config, std::any& extra)
             -> boost::cobalt::task<void>
@@ -137,8 +80,7 @@ namespace netdisk::controller::http::response
             auto& request = connection.getRequestProxy();
             const std::string authority(request->operator[]("Host"));
             const auto id =
-                tickets.issue({connection.user_id_, std::string(request->operator[]("username")),
-                               digest(request->operator[]("Token")), authority, std::move(*body)});
+                tickets.issue({security::downloadIdentity(connection), std::move(*body)});
             if (!id)
                 co_return co_await connection.errorReply(wire::status::too_many_requests,
                                                          "Too many pending archives", config);
@@ -167,7 +109,8 @@ namespace netdisk::controller::http::response
             if (!ticket)
                 co_return co_await connection.errorReply(wire::status::gone,
                                                          "Download ticket expired", config);
-            if (!activeSession(*ticket, config))
+            if (!security::activeSession(ticket->identity_, config, wire::verb::post,
+                                         security::archive_save))
                 co_return co_await connection.errorReply(wire::status::unauthorized,
                                                          "Login expired", config);
             auto parse = [&] { return decode(ticket->request_); };

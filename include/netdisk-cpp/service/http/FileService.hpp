@@ -54,10 +54,12 @@ namespace netdisk::service::http
             const utils::compression::ArchiveProfile* profile_{};
             int level_{};
     };
+    struct FileClaim;
     auto archiveStatus(transfer::ArchiveError error) -> boost::beast::http::status;
     auto downloadArchive(const transfer::ArchiveRequest& request,
                          core::http::Connection& connection, core::http::Config& config,
                          std::string clear_cookie = {}) -> boost::cobalt::task<void>;
     auto downloadFile(const DownloadOptions& options, core::http::Connection& connection,
-                      core::http::Config& config) -> boost::cobalt::task<void>;
+                      core::http::Config& config, const FileClaim* claim = nullptr)
+        -> boost::cobalt::task<void>;
 } // namespace netdisk::service::http

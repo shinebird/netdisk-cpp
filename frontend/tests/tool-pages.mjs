@@ -58,8 +58,10 @@ try{
   await directory(root)
   await page.getByText('0 B',{exact:true}).waitFor()
   await page.getByRole('button',{name:'项目说明.txt'}).click()
-  const download=await page.getByRole('link',{name:'下载',exact:true}).getAttribute('href')
-  assert.equal((await (await ctx.request.get(origin+download)).body()).toString(),text)
+  const [download]=await Promise.all([page.waitForEvent('download'),
+    page.getByRole('button',{name:'下载',exact:true}).click()])
+  assert.match(download.url(),/\/download\/save\/[0-9a-f]{32}$/)
+  assert.equal(await readFile(await download.path(),'utf8'),text)
   await page.getByLabel('选择 空文件.txt').check()
   const [archiveFile]=await Promise.all([page.waitForEvent('download'),page.getByText('下载压缩包').click()])
   assert.match(archiveFile.url(),/\/archive\/save\?id=[0-9a-f]{32}$/)
@@ -89,7 +91,11 @@ try{
       await page.getByRole('button',{name:'检测双方支持的压缩格式'}).click()
       await page.getByText('已加载双方支持的压缩格式').waitFor()
     }else{
-      const archive=new URL(download,origin)
+      // The server-side extractor still accepts legacy direct links, independently of the browser grant.
+      const archive=new URL('/service/file/download',origin)
+      archive.searchParams.set('username',username)
+      archive.searchParams.set('token',Token)
+      archive.searchParams.set('path',btoa(encodeURIComponent(sample.replaceAll('\\','/'))))
       archive.searchParams.set('useZip','true');archive.searchParams.set('compressMethod','zip')
       await page.getByLabel('下载链接').fill(archive.href)
     }

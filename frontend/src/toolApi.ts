@@ -26,6 +26,8 @@ export interface Capabilities {
   listFiles?:boolean
   getFileInfo?:boolean
   browserArchiveDownload?:boolean
+  browserFileDownload?:boolean
+  browserFilePreview?:boolean
   resumableUpload?:ResumableUpload
   socks5Proxy?:boolean
   websocketAuth?:boolean

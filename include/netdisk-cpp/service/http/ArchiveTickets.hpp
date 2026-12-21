@@ -1,6 +1,7 @@
 #pragma once
 
-#include <chrono>
+#include "netdisk-cpp/service/http/BrowserDownload.hpp"
+
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -17,15 +18,15 @@ namespace netdisk::service::http
 {
     struct ArchiveTicket
     {
-            std::int64_t owner_;
-            std::string username_, session_digest_, authority_, request_;
+            BrowserDownloadIdentity identity_;
+            std::string request_;
     };
 
     // Each HTTP server owns its pending browser downloads. No archive data is cached.
     class ArchiveTickets : public std::enable_shared_from_this<ArchiveTickets>
     {
         public:
-            static constexpr auto lifetime = std::chrono::seconds(60);
+            static constexpr auto lifetime = pending_download_lifetime;
             static constexpr std::size_t request_limit = 1024U * 1024U;
 
             ArchiveTickets(boost::asio::any_io_executor executor, std::stop_token drain);
