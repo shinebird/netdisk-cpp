@@ -3,7 +3,9 @@ import argparse
 import json
 from pathlib import Path
 import subprocess
+import tarfile
 import tempfile
+import zipfile
 
 from native_files import Files
 from server import process
@@ -38,6 +40,19 @@ def run(root, exe, grpc):
         for script, args in [("file-list.mjs", [folder, small, expected]), ("entry-pages.mjs", [])]:
             subprocess.run(["node", scripts / script, f.origin, "user", *args],
                            env={**f.env, "NETDISK_TEST_PASSWORD": f.secret}, check=True, timeout=240)
+        for count in (1, 2, 100, 1000, 10000):
+            names = (["空目录/"] if count == 1 else ["文档0.txt", "文档9999.txt"] if count == 2
+                     else [f"文档{i}.txt" for i in range(count)])
+            with zipfile.ZipFile(f"{expected}.{count}.zip") as archive:
+                assert sorted(archive.namelist()) == sorted(names), count
+                assert archive.testzip() is None
+        print("PASS browser ZIP contents at 1, 2, 100, 1000 and 10000 entries")
+        with tarfile.open(f"{expected}.2.tar") as archive:
+            assert sorted(archive.getnames()) == sorted(["空目录", "普通文件.txt"])
+            assert archive.getmember("空目录").isdir()
+            with archive.extractfile("普通文件.txt") as file:
+                assert file.read() == b"test"
+        print("PASS browser TAR with mixed directory and file selection")
 
 
 if __name__ == "__main__":
@@ -45,5 +60,5 @@ if __name__ == "__main__":
     parser.add_argument("exe", type=Path)
     parser.add_argument("--grpc", action="store_true")
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="netdisk-file-page-") as directory:
+    with tempfile.TemporaryDirectory(prefix="page-") as directory:
         run(Path(directory), args.exe.resolve(), args.grpc)

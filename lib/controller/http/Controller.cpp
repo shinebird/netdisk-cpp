@@ -9,6 +9,7 @@
 #include "netdisk-cpp/controller/http/security/LoginController.hpp"
 #include "netdisk-cpp/controller/http/security/VerifyUserToken.hpp"
 #include "netdisk-cpp/core/http/Server.hpp"
+#include "netdisk-cpp/service/http/ArchiveTickets.hpp"
 
 #include <boost/beast/http/verb.hpp>
 
@@ -56,9 +57,18 @@ namespace netdisk::controller::http
         server.addRequestHandler(get, "/service/file/download", request::download);
         server.addResponseHandler(get, "/service/file/download", response::download);
         server.addRequestHandler(post, "/service/file/download/archive", request::transferJson,
-                                 1024U * 1024U);
+                                 service::http::ArchiveTickets::request_limit);
         server.addResponseHandler(post, "/service/file/download/archive",
                                   response::downloadArchive);
+        const auto tickets = std::make_shared<service::http::ArchiveTickets>(
+            server.getExecutor(), server.getConfig().workers().drainToken());
+        server.addRequestHandler(post, security::archive_prepare, request::browserArchive,
+                                 service::http::ArchiveTickets::request_limit);
+        server.addResponseHandler(post, security::archive_prepare,
+                                  response::browserArchive(tickets, true));
+        server.addRequestHandler(post, security::archive_save, request::browserArchive, 0);
+        server.addResponseHandler(post, security::archive_save,
+                                  response::browserArchive(tickets, false));
         for (const auto route : {"/service/file/uploads/begin", "/service/file/uploads/status",
                                  "/service/file/uploads/list", "/service/file/uploads/commit",
                                  "/service/file/uploads/abort"})

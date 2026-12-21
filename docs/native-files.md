@@ -89,11 +89,14 @@ HTTPS 属性查询返回单个 JSON 对象。HTTP/1.1 列表使用 `application/
 「文件管理」与上传模块共用一次能力查询。服务端声明 `listFiles: true` 时，网页从列表流接收记录，在等待期间显示已读数量和最多 100 项只读预览。选择、下载和向当前目录上传文件要等结束记录及 HTTP 正文校验成功。读取期间可取消或直接转到其他路径。中断、计数不符或其他错误会丢弃本次预览，保留上次成功加载的目录和选择，可从头重试。
 
 - 全部项目按名称、修改时间、大小或扩展名排序后，每页显示 100 项。页码输入框支持直接跳转。「全选本页」和「取消本页选择」只作用于当前页。排序和翻页保留其他页的选择，打开新目录或重新加载成功后清除选择。
-- 点击已选数量可以跳到操作区。「复制路径」按选择顺序复制绝对路径，每行一项。多选压缩下载沿用原有 URL，选中大量长路径时仍可能受请求地址长度限制。
+- 点击已选数量可以跳到操作区。「复制路径」按选择顺序复制绝对路径，每行一项。「列表设置」可选择压缩格式和级别。「下载压缩包」按点击时的选择生成清单，允许混选文件和目录。单个目录也可通过这一入口打包。
+- 服务端声明 `browserArchiveDownload: true` 时，[浏览器归档下载](native-archive-download.md#浏览器归档下载) 通过 HTTPS 正文提交清单，含选项的 UTF-8 JSON 上限为 1 MiB。超过上限请分批下载。准备期间可点「取消准备」，更改选择、压缩设置或切换目录也会取消准备。已经交给浏览器的下载由下载管理器控制。
 - 服务端声明 `getFileInfo: true` 时，单选后可用「刷新属性」重新查询并更新列表。没有权限或项目已消失时，先刷新目录或取消选择。属性查询不会自动按行发送。
 - 新协议的大小和时间按十进制整数读取。列表按页渲染，完整元数据仍保留在浏览器内存中用于全局排序。分页没有减少服务端枚举量。
 
 ### 兼容性
+
+压缩下载能力与列表能力分别判断。原 Java 版和未声明新下载能力的旧 C++ 版仍走原 GET。单目录使用 `download?useZip=true`，其他选择使用 `batchDownload/zip`。旧接口在地址中携带登录信息和编码路径，请勿分享链接。页面对超过 7,000 个字符的旧版请求地址提示分批下载。新接口出错不会重发旧版请求。普通文件下载、预览及「获取批量下载链接」入口保持原有行为。
 
 能力接口返回 404 或有效能力中没有启用 `listFiles` 时，网页沿用原 Java 版的 `POST /service/file/listFiles`，接收完整 JSON 数组后再分页。该接口无法完整表达枚举错误。旧版数字超出 JavaScript 安全整数范围时显示「无法获取」。普通上传仍使用 `POST /service/file/checkFileExists`。鉴权失败、服务不可用、能力格式错误和新列表接口的查询失败均不会自动降级。原生 HTTPS 查询仍要求服务端提供严格查询接口。原 gRPC 消息和字段编号不变。
 
@@ -111,8 +114,8 @@ python -B tests/native_files.py build/p10/OFF/tools/netdisk/netdisk.exe --signal
 网页测试使用 Node.js 24 和 Edge。先在 `frontend` 目录执行 `npm ci` 和 `npm run publish`，然后重新构建程序。在仓库根目录运行以下命令。脚本在回环 TLS 上逐页比对万项目录与原生客户端结果，用受控响应模拟跨字符分片、迟到回调、异常结束和旧版 Java、C++ 字段。
 
 ```powershell
-python -B tests/browser_files.py build/p11/ON/tools/netdisk/netdisk.exe --grpc
-python -B tests/browser_files.py build/p11/OFF/tools/netdisk/netdisk.exe
-python -B tests/browser_upload.py build/p11/ON/tools/netdisk/netdisk.exe
-python -B tests/browser_upload.py build/p11/OFF/tools/netdisk/netdisk.exe --legacy
+python -B tests/browser_files.py build/p12/ON/tools/netdisk/netdisk.exe --grpc
+python -B tests/browser_files.py build/p12/OFF/tools/netdisk/netdisk.exe
+python -B tests/browser_upload.py build/p12/ON/tools/netdisk/netdisk.exe
+python -B tests/browser_upload.py build/p12/OFF/tools/netdisk/netdisk.exe --legacy
 ```

@@ -9,6 +9,7 @@ set(Boost_LIBRARY_DIR "${Boost_ROOT}/lib" CACHE PATH "${Boost_ROOT}/lib")
 
 add_library(NetdiskControllerHTTP STATIC ${generated_sources} Controller.cpp UserServiceController.cpp
     StaticFileController.cpp
+    ArchiveDownloadController.cpp
     security/AuthorizationManager.cpp
     security/LoginController.cpp
     security/AuthorizationRules.cpp

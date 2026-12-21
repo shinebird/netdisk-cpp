@@ -117,3 +117,26 @@ gRPC 通过 `GetCapabilitiesResponse.download_archive` 判断支持情况，使�
 | 工作池已满 | 503 | RESOURCE_EXHAUSTED |
 
 上述 HTTP 状态适用于响应开始之前。已发送响应头后发生归档错误时，服务器中断正文，客户端必须丢弃本次数据。
+
+## 浏览器归档下载
+
+在「文件管理」选择项目后点击「下载压缩包」。页面通过 `GET /service/capabilities` 的 `browserArchiveDownload` 判断能否使用以下流程。它只负责将现有归档流交给浏览器。原生 HTTPS 的 `POST /service/file/download/archive` 和 gRPC 的 `DownloadArchive` 仍一次调用完成，不需要领取票据。
+
+1. 页面同源提交 `POST /service/file/download/archive/prepare`。请求头为 `username`、`Token` 和 `Content-Type: application/json`。正文与上面的原生 HTTPS 一致，包含 `paths` 及可选的 `method`、`codec`、`level`。整个 UTF-8 正文最多 1 MiB。服务端在文件工作池检查配置、选中的顶层路径和同名冲突，此时还未开始打包。
+2. 成功返回 `{"downloadId":"<32 位小写十六进制编号>","expiresIn":60}`。每个编号对应独立的签名 Cookie，使用 `Secure`、`HttpOnly`、`SameSite=Strict`，路径限于 `/service/file/download/archive/save`。两次请求的 `Origin` 都必须与 HTTPS 的 `Host` 一致。反向代理应保留外部主机名和端口，并将两次请求交给同一服务实例。
+3. 页面用空表单提交 `POST /service/file/download/archive/save?id=<downloadId>`，由浏览器携带对应 Cookie。编号本身不能领取文件。服务端一次性取走清单，复查原登录会话、权限和路径，随后实时生成 `files` 加对应扩展名的附件。两步都不支持 Range。成功响应禁止缓存，发送附件时清除该 Cookie。
+
+票据从签发开始有效 60 秒，每位用户最多 4 张，每个服务实例最多 64 张，未领取清单的 JSON 合计最多 32 MiB。清单仅存于内存。准备后取消或关闭页面可能留下尚未领取的票据，到期自动释放。服务停机时清空。准备不占用归档输出许可，也不在磁盘生成临时归档。
+
+超过正文上限返回 413，等待领取的清单超限返回 429。凭据缺失、无效或登录失效返回 401。签名仍有效但编号已消费或已清理时返回 410。领取时源文件已消失等错误沿用上表的状态。领取失败或下载中断后需重新准备。开始传输后，票据和登录令牌到期均不限制本次传输时长。页面只提示已经发起，完成情况以浏览器下载管理器为准。
+
+### 浏览器归档回归
+
+使用本机 TLS 和临时目录，按实际构建目录和 `bsdtar` 路径调整命令。`--expiry` 会等待 62 秒，验证过期回收和已经开始的慢速下载。`--lifecycle` 使用测试服务器检查待领取票据和活动下载的停机行为。
+
+```powershell
+python -B tests/browser_archive.py build/p12/ON/tools/netdisk/netdisk.exe bsdtar.exe --grpc --expiry --lifecycle build/p12/ON/netdisk-server-test.exe
+python -B tests/browser_archive.py build/p12/OFF/tools/netdisk/netdisk.exe bsdtar.exe
+```
+
+[文件页测试](native-files.md#回归测试) 还会让浏览器实际保存 1、2、100、1,000 和 10,000 项的 ZIP，检查文件清单、取消、超长请求、失效选择以及旧版能力响应。

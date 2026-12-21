@@ -22,6 +22,24 @@ namespace netdisk::service::http
     namespace http = boost::beast::http;
     namespace fs = std::filesystem;
     namespace compression = utils::compression;
+    auto archiveStatus(transfer::ArchiveError error) -> http::status
+    {
+        using enum transfer::ArchiveError;
+        switch (error)
+        {
+        case invalid:
+            return http::status::bad_request;
+        case denied:
+            return http::status::forbidden;
+        case missing:
+            return http::status::not_found;
+        case conflict:
+            return http::status::conflict;
+        default:
+            return http::status::internal_server_error;
+        }
+    }
+
     namespace
     {
         auto contentType(const fs::path& path) -> std::string_view
@@ -47,30 +65,19 @@ namespace netdisk::service::http
             return fields;
         }
 
-        auto archiveStatus(transfer::ArchiveError error) -> http::status
-        {
-            using enum transfer::ArchiveError;
-            switch (error)
-            {
-            case invalid:
-                return http::status::bad_request;
-            case denied:
-                return http::status::forbidden;
-            case missing:
-                return http::status::not_found;
-            case conflict:
-                return http::status::conflict;
-            default:
-                return http::status::internal_server_error;
-            }
-        }
         auto sendArchive(transfer::ArchivePlan plan, std::string name,
                          core::http::Connection& connection, core::http::Config& config,
-                         bool native = false) -> cobalt::task<void>
+                         bool native = false, std::string_view clear_cookie = {})
+            -> cobalt::task<void>
         {
             const auto* profile = plan.profile_;
             name += profile->extension_;
             auto fields = attachment(name);
+            if (!clear_cookie.empty())
+            {
+                fields.set(http::field::set_cookie, clear_cookie);
+                fields.set(http::field::cache_control, "no-store");
+            }
             if (native)
             {
                 fields.set("Netdisk-Archive-Method", profile->method_);
@@ -94,8 +101,8 @@ namespace netdisk::service::http
     } // namespace
 
     auto downloadArchive(const transfer::ArchiveRequest& request,
-                         core::http::Connection& connection, core::http::Config& config)
-        -> cobalt::task<void>
+                         core::http::Connection& connection, core::http::Config& config,
+                         std::string clear_cookie) -> cobalt::task<void>
     {
         const auto active = config.workers().trackTransfer();
         const auto stop = config.workers().stopToken();
@@ -105,7 +112,7 @@ namespace netdisk::service::http
         if (!plan)
             co_return co_await connection.errorReply(archiveStatus(plan.error()),
                                                      "Cannot prepare archive", config);
-        co_await sendArchive(std::move(*plan), "files", connection, config, true);
+        co_await sendArchive(std::move(*plan), "files", connection, config, true, clear_cookie);
     }
 
     auto downloadFile(const DownloadOptions& options, core::http::Connection& connection,

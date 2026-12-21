@@ -5,6 +5,7 @@ import {auth,encode,legacy,type Profile} from './toolApi'
 import {useUploads} from './upload/uploadManager'
 import UploadTasks from './upload/UploadTasks.vue'
 import {useDirectory} from './files/directory'
+import {useArchiveDownload} from './files/archiveDownload'
 import {explain,FileError} from './files/fileApi'
 import {getFileInfo} from './files/fileList'
 import {date,drive,size,title,useFileTable} from './files/fileTable'
@@ -16,7 +17,9 @@ const showLarge=ref(false),copyStatus=ref('')
 const locationHost=location.hostname
 const uploads=useUploads(dir=>directory.refresh(dir))
 const {error:uploadError,ready,step}=uploads
+const {supported,preparing,status,failure,download,cancelPreparation,reset}=useArchiveDownload(uploads.signal)
 const directory=useDirectory(uploads.signal,caps=>{
+  supported.value=caps?.browserArchiveDownload===true
   if(caps){profiles.value=caps.download;batch.value=caps.batchDownloadArchive}
   void uploads.initialize(caps)
 })
@@ -79,18 +82,17 @@ function jump(event:Event){
   void go(field.valueAsNumber)
   field.value=String(page.value)
 }
-function url(route:string,extra:Record<string,string>={},multi=false){
-  const targetPath=multi?JSON.stringify([...selected.keys()].map(p=>p.replaceAll('\\','/'))):
-    first.value?.absolutePath.replaceAll('\\','/')||''
-  return route+'?'+new URLSearchParams({username:auth().username,token:auth().Token,path:encode(targetPath),...extra})
+function url(route:string,extra:Record<string,string>={}){
+  const path=first.value?.absolutePath.replaceAll('\\','/')||''
+  return route+'?'+new URLSearchParams({username:auth().username,token:auth().Token,path:encode(path),...extra})
 }
-const zip=computed(()=>{
-  const {method,level,codec}=archive.value
-  const options={compressMethod:method,level:String(level),...(codec?{codec}:{})}
-  return first.value?.isDirectory?url('/service/file/download',{...options,useZip:'true'}):
-    url('/service/file/batchDownload/zip',options,true)
+function downloadSelection(){
+  if(!loading.value&&!stale.value)void download([...selected.keys()],!!first.value?.isDirectory,archive.value)
+}
+watch([()=>[...selected.keys()],archive,loading,stale],()=>{
+  copyStatus.value=''
+  reset()
 })
-watch(()=>[...selected.keys()],()=>{copyStatus.value=''})
 async function copyPaths(){
   const paths=[...selected.keys()].join('\n')
   try{
@@ -208,8 +210,13 @@ function upload(event:Event){
     <button @click="copyPaths">复制路径</button>
     <a v-if="first" :href="url('/service/file/download')" download>下载</a>
     <a v-if="first?.isDirectory" :href="url('/service/file/batchDownload',{domain:encode(locationHost)})" download>获取批量下载链接</a>
-    <a v-if="batch||first?.isDirectory" :href="zip" download>下载压缩包</a>
+    <button v-if="supported||batch||first?.isDirectory" :disabled="preparing" @click="downloadSelection">
+      {{ preparing?'正在准备压缩包…':'下载压缩包' }}
+    </button>
+    <button v-if="preparing" @click="cancelPreparation">取消准备</button>
   </div>
+  <p v-if="status" role="status">{{ status }}</p>
+  <p v-if="failure" role="alert">{{ failure }}</p>
   <span role="status">{{ copyStatus }}</span>
   <dialog ref="large" @close="showLarge=false">
     <img :src="first && showLarge?url('/service/preview/fileIcon',{largeIcon:'true'}):undefined" alt="大图预览">

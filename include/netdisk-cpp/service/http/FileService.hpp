@@ -7,16 +7,20 @@
 #include <expected>
 #include <filesystem>
 #include <flat_set>
+#include <string>
 #include <string_view>
 #include <variant>
 #include <vector>
 
 #include <boost/cobalt/task.hpp>
 
+#include <boost/beast/http/status.hpp>
+
 namespace netdisk::service::transfer
 {
     struct ArchiveRequest;
-}
+    enum class ArchiveError;
+} // namespace netdisk::service::transfer
 
 namespace netdisk::core::http
 {
@@ -50,9 +54,10 @@ namespace netdisk::service::http
             const utils::compression::ArchiveProfile* profile_{};
             int level_{};
     };
+    auto archiveStatus(transfer::ArchiveError error) -> boost::beast::http::status;
     auto downloadArchive(const transfer::ArchiveRequest& request,
-                         core::http::Connection& connection, core::http::Config& config)
-        -> boost::cobalt::task<void>;
+                         core::http::Connection& connection, core::http::Config& config,
+                         std::string clear_cookie = {}) -> boost::cobalt::task<void>;
     auto downloadFile(const DownloadOptions& options, core::http::Connection& connection,
                       core::http::Config& config) -> boost::cobalt::task<void>;
 } // namespace netdisk::service::http

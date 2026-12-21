@@ -2,7 +2,6 @@
 #include "netdisk-cpp/controller/http/Common.hpp"
 #include "netdisk-cpp/core/work/Worker.hpp"
 #include "netdisk-cpp/mime_types/MimeTypes.hpp"
-#include "netdisk-cpp/service/generic/transfer/ArchiveDownload.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/http/FileService.hpp"
 #include "netdisk-cpp/utils/Config.h"
@@ -430,51 +429,6 @@ namespace netdisk::controller::http
             co_await service::http::downloadFile(*options, connection, config);
         }
 
-        namespace
-        {
-            auto parseArchive(const boost::json::value& body)
-                -> std::optional<service::transfer::ArchiveRequest>
-            {
-                const auto* object = body.if_object();
-                if (!object)
-                    return {};
-                const auto* paths = object->if_contains("paths");
-                if (!paths || !paths->is_array())
-                    return {};
-                service::transfer::ArchiveRequest request;
-                for (const auto& path : paths->as_array())
-                {
-                    if (!path.is_string())
-                        return {};
-                    request.paths_.emplace_back(path.as_string());
-                }
-                for (const auto& [key, value] : *object)
-                {
-                    if (key == "paths")
-                        continue;
-                    if (key == "method" && value.is_string())
-                        request.method_ = value.as_string();
-                    else if (key == "codec" && value.is_string())
-                        request.codec_ = value.as_string();
-                    else if (key == "level" && value.is_int64() &&
-                             std::in_range<int>(value.as_int64()))
-                        request.level_ = static_cast<int>(value.as_int64());
-                    else
-                        return {};
-                }
-                return request;
-            }
-        } // namespace
-        NETDISK_CONTROLLER_RESPONSE(downloadArchive)
-        {
-            auto request = parseArchive(std::any_cast<const boost::json::value&>(extra_data));
-            if (!request ||
-                !connection.getRequestProxy()->operator[](boost::beast::http::field::range).empty())
-                co_return co_await connection.errorReply(boost::beast::http::status::bad_request,
-                                                         "Invalid archive request", config);
-            co_await service::http::downloadArchive(*request, connection, config);
-        }
-
         NETDISK_CONTROLLER_RESPONSE(capabilities)
         {
             const std::string body = [&] -> std::string
@@ -491,18 +445,19 @@ namespace netdisk::controller::http
                     });
                 }
                 boost::json::object result{
-                    {             "version",                   1},
-                    {            "download", std::move(profiles)},
-                    {         "socks5Proxy",                true},
-                    {       "websocketAuth",                true},
-                    {           "listFiles",                true},
-                    {         "getFileInfo",                true},
-                    {"batchDownloadArchive",                true},
-                    {        "downloadFile",                true},
-                    {   "versionedDownload",                true},
-                    {     "downloadArchive",                true},
-                    {       "uploadArchive",                true},
-                    {  "batchUploadArchive",                true},
+                    {               "version",                   1},
+                    {              "download", std::move(profiles)},
+                    {           "socks5Proxy",                true},
+                    {         "websocketAuth",                true},
+                    {             "listFiles",                true},
+                    {           "getFileInfo",                true},
+                    {  "batchDownloadArchive",                true},
+                    {          "downloadFile",                true},
+                    {     "versionedDownload",                true},
+                    {       "downloadArchive",                true},
+                    {"browserArchiveDownload",                true},
+                    {         "uploadArchive",                true},
+                    {    "batchUploadArchive",                true},
                 };
                 if (config.uploads_)
                 {

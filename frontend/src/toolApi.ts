@@ -25,6 +25,7 @@ export interface ResumableUpload {
 export interface Capabilities {
   listFiles?:boolean
   getFileInfo?:boolean
+  browserArchiveDownload?:boolean
   resumableUpload?:ResumableUpload
   socks5Proxy?:boolean
   websocketAuth?:boolean

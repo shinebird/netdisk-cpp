@@ -44,7 +44,29 @@ try{
   assert.equal(reference.length,10000)
   const names=new Intl.Collator('zh-CN',{numeric:true})
   reference.sort((a,b)=>names.compare(a.fileName,b.fileName))
-  await page.getByLabel('选择 文档0.txt').check()
+  const archive=origin+'/service/file/download/archive/'
+  const download=async(paths,method='zip')=>{
+    const [request,save,file]=await Promise.all([
+      page.waitForRequest(archive+'prepare'),
+      page.waitForRequest(r=>r.url().startsWith(archive+'save?'),{timeout:60000}),
+      page.waitForEvent('download',{timeout:60000}),
+      button('下载压缩包').click()
+    ])
+    assert.equal(request.method(),'POST')
+    assert.equal(request.headers().token,Token)
+    const profile=method==='zip'?{method,codec:'deflate',level:9}:{method,codec:'',level:0}
+    assert.deepEqual(request.postDataJSON(),{paths,...profile})
+    assert.equal(save.method(),'POST')
+    assert.ok(!save.postData())
+    assert.match(save.url().slice(archive.length),/^save\?id=[0-9a-f]{32}$/)
+    assert.equal(save.headers().token,undefined)
+    assert.equal(file.url(),save.url())
+    assert.equal(file.suggestedFilename(),'files.'+method)
+    await file.saveAs(expected+'.'+paths.length+'.'+method)
+    assert.equal(await file.failure(),null)
+    assert.equal(page.url(),files)
+    assert.equal(await page.evaluate(()=>document.cookie.includes('netdisk_archive_')),false)
+  }
   const actual=[]
   for(let n=1;n<=100;n++){
     if(n>1){
@@ -56,14 +78,20 @@ try{
       el.querySelector('.name button').title,el.children[1].textContent]))
     assert.equal(batch.length,100)
     actual.push(...batch)
+    await button('全选本页').click()
+    if([1,10,100].includes(n))await download(reference.slice(0,n*100).map(e=>e.absolutePath))
   }
   assert.deepEqual(actual,reference.map(e=>[e.fileName,e.fileSize+' B']))
   assert.equal(infos,0)
   assert.equal(probes,1)
+  await button('清除全部').click()
+  await page.getByLabel('页码').fill('1')
+  await page.getByLabel('页码').press('Enter')
+  await page.getByLabel('选择 文档0.txt').check()
+  await page.getByLabel('页码').fill('100')
+  await page.getByLabel('页码').press('Enter')
   await page.getByLabel('选择 文档9999.txt').check()
-  const zip=await page.getByText('下载压缩包').getAttribute('href')
-  const paths=JSON.parse(decodeURIComponent(atob(new URL(zip,origin).searchParams.get('path'))))
-  assert.deepEqual(paths,[reference[0].absolutePath,reference.at(-1).absolutePath])
+  await download([reference[0].absolutePath,reference.at(-1).absolutePath])
   await button('全选本页').click()
   await page.getByRole('link',{name:'已选 101 项'}).waitFor()
   await button('取消本页选择').click()
@@ -83,6 +111,14 @@ try{
   console.log('PASS 10,000 native entries, 100 pages, global ordering, selection and touch')
 
   await enter(small)
+  await page.getByLabel('选择 空目录').check()
+  await download([join(small,'空目录').replaceAll('\\','/')])
+  await page.getByLabel('选择 普通文件.txt').check()
+  await page.getByText('列表设置').click()
+  await page.getByLabel('压缩格式').selectOption({label:'TAR'})
+  await page.getByText('列表设置').click()
+  await download(['空目录','普通文件.txt'].map(name=>join(small,name).replaceAll('\\','/')),'tar')
+  await button('清除全部').click()
   await button('普通文件.txt').tap()
   assert.equal(infos,0)
   const file=join(small,'普通文件.txt')
@@ -96,7 +132,17 @@ try{
   await page.evaluate(()=>{navigator.clipboard.writeText=async paths=>{window.copied=paths}})
   await button('复制路径').tap()
   assert.equal(await page.evaluate(()=>window.copied),file.replaceAll('\\','/'))
-  await unlink(file)
+  // Change the selection on disk between preflight and the browser's form POST.
+  const saveRoute=/\/service\/file\/download\/archive\/save\?id=/
+  await page.route(saveRoute,async route=>{
+    await unlink(file)
+    await route.continue()
+  },{times:1})
+  await button('下载压缩包').click()
+  await page.getByText('所选项目已不可用，请刷新目录后重试').waitFor()
+  assert.equal(page.url(),files)
+  await button('下载压缩包').click()
+  await page.getByRole('alert').filter({hasText:'所选项目已不存在'}).waitFor()
   await button('刷新属性').click()
   await page.getByRole('alert').filter({hasText:'已不存在'}).waitFor()
   assert.equal(await page.locator('.selection a').count(),0)
@@ -227,9 +273,40 @@ try{
   assert.equal(await page.locator('.selection h2').innerText(),almost.fileName)
   assert.equal(await page.getByText('属性已更新').count(),0)
 
+  // Ignore a late preparation even if the server has already issued a ticket.
+  await page.evaluate(()=>{
+    const fetch=window.fetch
+    window.fetch=(input,options)=>{
+      if(input!=='/service/file/download/archive/prepare')return fetch(input,options)
+      window.ticketSignal=options.signal
+      return new Promise(resolve=>{
+        window.finishTicket=()=>resolve(Response.json({downloadId:'a'.repeat(32),expiresIn:60}))
+      })
+    }
+  })
+  for(const action of ['取消准备',row.fileName]){
+    await button('下载压缩包').click()
+    await button('取消准备').waitFor()
+    await button(action).click()
+    assert.ok(await page.evaluate(()=>window.ticketSignal.aborted))
+    await page.evaluate(async()=>{
+      window.finishTicket()
+      await new Promise(resolve=>requestAnimationFrame(resolve))
+    })
+    assert.equal(await page.locator('iframe[name="archive-'+'a'.repeat(32)+'"]').count(),0)
+  }
+  await begin()
+  const huge=Array.from({length:10},(_,i)=>({...row,fileName:String(i),absolutePath:'/'+i+'文'.repeat(40000)}))
+  await push(huge.map(line).join('')+line({end:true,count:'10'}),true)
+  await page.getByText('10 个项目',{exact:true}).waitFor()
+  await button('全选本页').click()
+  await button('下载压缩包').click()
+  await page.getByText(/所选路径过长/).waitFor()
+  console.log('PASS native attachment, stale and cancelled preparation, UTF-8 manifest limit')
+
   const caps='**/service/capabilities'
   const old='**/service/file/listFiles'
-  const profile={method:'tar',codec:'tar',minLevel:0,maxLevel:0,defaultLevel:0}
+  const profile={method:'zip',codec:'deflate',minLevel:0,maxLevel:9,defaultLevel:6}
   const base={version:1,download:[profile],batchDownloadArchive:true}
   await page.route(caps,r=>r.fulfill({status:503}))
   await page.goto(files)
@@ -245,18 +322,38 @@ try{
   assert.equal(legacy,0)
   await page.unroute(caps)
   for(const java of [true,false]){
-    const item={fileName:'旧版文件.txt',absolutePath:'D:/旧版文件.txt',isDirectory:false,fileSize:42,
+    const item={fileName:'另一个.txt',absolutePath:join(small,'另一个.txt').replaceAll('\\','/'),isDirectory:false,fileSize:42,
       ...(java?{lastModified:'2025-01-02T03:04:05.000+00:00'}:{lastModified:0,fileSizeAvailable:false})}
     await page.route(caps,r=>r.fulfill(java?{status:404}:{json:base}))
-    await page.route(old,r=>r.fulfill({json:[item]}))
+    const dir={...item,fileName:'空目录',isDirectory:true,absolutePath:join(small,'空目录').replaceAll('\\','/')}
+    await page.route(old,r=>r.fulfill({json:[item,dir]}))
     await page.goto(files)
     await button(item.fileName).click()
     await rows.getByText(java?'42 B':'无法获取',{exact:true}).waitFor()
     assert.equal(await button('刷新属性').count(),0)
+    const [zip]=await Promise.all([page.waitForEvent('download'),button('下载压缩包').click()])
+    const {pathname,searchParams:params}=new URL(zip.url())
+    assert.equal(pathname,'/service/file/batchDownload/zip')
+    assert.deepEqual(JSON.parse(decodeURIComponent(atob(params.get('path')))),[item.absolutePath])
+    assert.equal(await zip.failure(),null)
+    await button('清除全部').click()
+    await page.getByLabel('选择 空目录').check()
+    const [folderZip]=await Promise.all([page.waitForEvent('download'),button('下载压缩包').click()])
+    const link=new URL(folderZip.url())
+    assert.equal(link.pathname,'/service/file/download')
+    assert.equal(link.searchParams.get('useZip'),'true')
+    assert.equal(decodeURIComponent(atob(link.searchParams.get('path'))),dir.absolutePath)
+    assert.equal(await folderZip.failure(),null)
+    await page.unroute(old)
+    await page.route(old,r=>r.fulfill({json:[{...item,absolutePath:'D:/'+'长'.repeat(1500)}]}))
+    await enter('legacy-too-long')
+    await button(item.fileName).click()
+    await button('下载压缩包').click()
+    await page.getByText('旧版服务器的下载地址过长，请分批下载').waitFor()
     await page.unroute(caps)
     await page.unroute(old)
   }
-  assert.equal(legacy,2)
+  assert.equal(legacy,4)
   assert.deepEqual(errors,[])
   console.log('PASS delayed stat, discovery retry, isolated upload error, Java and legacy C++ fixtures')
 }catch(e){

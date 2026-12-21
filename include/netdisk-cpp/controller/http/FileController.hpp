@@ -1,17 +1,15 @@
 #pragma once
 
 #include "netdisk-cpp/controller/http/Macros.hpp"
-#include "netdisk-cpp/core/http/Config.hpp"
-#include "netdisk-cpp/core/http/Connection.hpp"
-#include "netdisk-cpp/core/http/Request.hpp"
-#include "netdisk-cpp/utils/url/Matches.hpp"
+#include "netdisk-cpp/core/http/Connection.hpp" // IWYU pragma: export
 
 #include <memory>
 
 namespace netdisk::service::http
 {
     class BatchUploadReceipts;
-}
+    class ArchiveTickets;
+} // namespace netdisk::service::http
 
 namespace netdisk::controller::http
 {
@@ -28,6 +26,7 @@ namespace netdisk::controller::http
         NETDISK_CONTROLLER_REQUEST(batchUploadFiles,
                                    std::shared_ptr<service::http::BatchUploadReceipts> receipts);
         NETDISK_CONTROLLER_REQUEST(transferJson);
+        NETDISK_CONTROLLER_REQUEST(browserArchive);
         NETDISK_CONTROLLER_REQUEST(fileIcon);
         NETDISK_CONTROLLER_REQUEST(capabilities);
     } // namespace request
@@ -39,6 +38,8 @@ namespace netdisk::controller::http
         NETDISK_CONTROLLER_RESPONSE(batchDownloadFile);
         NETDISK_CONTROLLER_RESPONSE(download);
         NETDISK_CONTROLLER_RESPONSE(downloadArchive);
+        auto browserArchive(std::shared_ptr<service::http::ArchiveTickets> tickets, bool prepare)
+            -> core::http::ResponseHandler;
         NETDISK_CONTROLLER_RESPONSE(upload);
         NETDISK_CONTROLLER_RESPONSE(uploadArchive);
         NETDISK_CONTROLLER_RESPONSE(resumableUpload);
