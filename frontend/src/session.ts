@@ -77,6 +77,6 @@ export async function login(username: string, password: string) {
 
 export function loginDestination(query: string) {
   const target = new URLSearchParams(query).get('next')
-  return target && ['/user/files', '/user/downloadAndExtract', '/user/batchUploadFiles'].includes(target)
+  return target && ['/user/files', '/user/downloadAndExtract', '/user/batchUploadFiles','/user/transferTasks'].includes(target)
     ? target : '/user/files'
 }

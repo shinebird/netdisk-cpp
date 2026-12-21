@@ -1,5 +1,6 @@
 #include "netdisk-cpp/controller/websocket/BatchUploadController.hpp"
 #include "netdisk-cpp/core/websocket/Message.hpp"
+#include "netdisk-cpp/service/http/TaskMessage.hpp"
 #include "netdisk-cpp/service/http/TransferSession.hpp"
 #include "netdisk-cpp/utils/RandomId.hpp"
 
@@ -36,6 +37,8 @@ namespace netdisk::controller::websocket
 
         struct Mailbox final : Receipts::Subscriber
         {
+                service::transfer::TransferTaskService* tasks_{};
+                std::string task_id_;
                 Id observed_{};
                 Id owner_{};
                 struct Receipt
@@ -85,7 +88,14 @@ namespace netdisk::controller::websocket
                             co_return;
                         }
                         std::string text(core::websocket::heartbeat_frame);
-                        if (receipt.remote_ != 0)
+                        if (!task_id_.empty())
+                        {
+                            auto update = co_await service::http::taskUpdate(
+                                *tasks_, owner_, task_id_,
+                                service::transfer::TaskKind::batch_upload);
+                            text = core::websocket::frame(update, sockjs);
+                        }
+                        else if (receipt.remote_ != 0)
                         {
                             const json::object message{
                                 {  "remoteId",  receipt.remote_},
@@ -173,8 +183,18 @@ namespace netdisk::controller::websocket
                         co_await receipts.publish(owner, remote, ordinal);
                     }
                 }
+                else if (auto selected = message.try_at("taskId");
+                         mailbox->tasks_ && selected && selected->is_string())
+                {
+                    if (service::transfer::validTaskId(selected->as_string()))
+                    {
+                        mailbox->task_id_ = selected->as_string();
+                        mailbox->publish(0, 0);
+                    }
+                }
                 else if (const auto previous = fieldId(message, "id"); previous > 0)
                 {
+                    mailbox->task_id_.clear();
                     co_await receipts.resume(mailbox, previous);
                     if (co_await service::http::transferSession(service::http::TransferKind::upload,
                                                                 owner, previous, false))
@@ -204,7 +224,8 @@ namespace netdisk::controller::websocket
 
     } // namespace
 
-    auto batchUploadFiles(std::shared_ptr<Receipts> receipts, BatchUploadTransport transport,
+    auto batchUploadFiles(service::transfer::TransferTaskService* tasks,
+                          std::shared_ptr<Receipts> receipts, BatchUploadTransport transport,
                           core::http::WebsocketType& socket, std::int64_t owner)
         -> cobalt::task<void>
     {
@@ -231,6 +252,7 @@ namespace netdisk::controller::websocket
             mailbox ? co_await receipts->attach(owner, mailbox) : utils::randomId(java_id_mask);
         if (mailbox)
         {
+            mailbox->tasks_ = tasks;
             mailbox->owner_ = owner;
             mailbox->observed_ = session_id;
         }

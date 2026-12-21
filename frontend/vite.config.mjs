@@ -13,6 +13,6 @@ export default defineConfig({
   }],
   build: {
     assetsDir: 'desk-assets',
-    rollupOptions: { input: ['index.html', 'login.html', 'files.html', 'downloadAndExtract.html', 'batchUploadFiles.html'] }
+    rollupOptions: { input: ['index.html', 'login.html', 'files.html', 'downloadAndExtract.html', 'batchUploadFiles.html','transferTasks.html'] }
   }
 })

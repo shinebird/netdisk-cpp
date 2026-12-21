@@ -1,6 +1,7 @@
 #include "netdisk-cpp/service/http/DownloadAndExtract.hpp"
 #include "netdisk-cpp/controller/websocket/Controller.hpp"
 #include "netdisk-cpp/core/websocket/Message.hpp"
+#include "netdisk-cpp/service/http/TaskMessage.hpp"
 #include "netdisk-cpp/utils/RandomId.hpp"
 
 #include <boost/asio/steady_timer.hpp>
@@ -13,7 +14,8 @@ namespace netdisk::controller::websocket
     namespace asio = boost::asio;
     namespace cobalt = boost::cobalt;
     namespace json = boost::json;
-    auto downloadAndExtract(bool sockjs, core::http::WebsocketType& socket, std::int64_t owner)
+    auto downloadAndExtract(service::transfer::TransferTaskService* tasks, bool sockjs,
+                            core::http::WebsocketType& socket, std::int64_t owner)
         -> cobalt::task<void>
     {
         namespace svc = service::http;
@@ -23,6 +25,7 @@ namespace netdisk::controller::websocket
             co_await socket.async_write(asio::buffer(core::websocket::open_frame), cobalt::use_op);
         const auto id = utils::randomId(INT32_MAX);
         auto observed_id = id;
+        std::string task_id;
         auto send = [&](json::object message) -> cobalt::task<void>
         {
             auto text = core::websocket::frame(message, sockjs);
@@ -41,10 +44,20 @@ namespace netdisk::controller::websocket
                 buffer.consume(buffer.size());
                 auto resume = [&](const json::value& command) -> cobalt::task<void>
                 {
+                    if (auto selected = command.try_at("taskId");
+                        tasks && selected && selected->is_string())
+                    {
+                        if (service::transfer::validTaskId(selected->as_string()))
+                            task_id = selected->as_string();
+                        co_return;
+                    }
                     if (auto previous = command.try_at("id"); previous && previous->is_int64())
                         if (auto existing = co_await svc::transferSession(
                                 svc::TransferKind::download, owner, previous->as_int64(), false))
+                        {
+                            task_id.clear();
                             observed_id = previous->as_int64();
+                        }
                 };
                 boost::system::error_code error;
                 core::websocket::Commands commands(text, sockjs, error);
@@ -65,6 +78,13 @@ namespace netdisk::controller::websocket
             {
                 timer.expires_after(std::chrono::milliseconds(250));
                 co_await timer.async_wait(cobalt::use_op);
+                if (!task_id.empty())
+                {
+                    auto update = co_await service::http::taskUpdate(
+                        *tasks, owner, task_id, service::transfer::TaskKind::download_and_extract);
+                    co_await send(std::move(update));
+                    continue;
+                }
                 auto snapshot =
                     co_await svc::transferSnapshot(svc::TransferKind::download, owner, observed_id);
                 auto file = snapshot.file_;

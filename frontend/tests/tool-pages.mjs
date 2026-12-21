@@ -104,6 +104,15 @@ try{
     await page.getByText('已完成',{exact:true}).waitFor()
     assert.equal(await readFile(join(dest,'项目说明.txt'),'utf8'),text)
   }
+  // Exercise the legacy synchronous path with an older capability document.
+  await page.route('**/service/capabilities',async route=>{
+    const response=await route.fetch()
+    const data=await response.json()
+    delete data.transferTasks
+    delete data.backgroundBatchUpload
+    delete data.backgroundExtraction
+    await route.fulfill({response,json:data})
+  })
   // Keep the HTTP request open while the browser loses its progress connection.
   await page.route('**/user/sockjs.js',route=>route.fulfill({contentType:'application/javascript',body:
     'window.channels=[];window.resumes=[];window.SockJS=class {constructor(){channels.push(this);setTimeout(()=>{this.onopen?.();this.onmessage?.({data:JSON.stringify({currentId:channels.length})})},10)}send(data){resumes.push(JSON.parse(data).id)}close(){this.onclose?.()}}'}))
@@ -133,6 +142,7 @@ try{
     await page.unroute('**/service/util/'+id)
     await page.unroute('**/service/util/stopTransfer')
   }
+  await page.unroute('**/service/capabilities')
   await page.goto(origin+'/user/batchUploadFiles')
   await page.getByText('传输设置').click()
   await page.getByLabel('使用代理').check()

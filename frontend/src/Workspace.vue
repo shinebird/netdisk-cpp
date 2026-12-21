@@ -1,18 +1,23 @@
 <script setup lang="ts">
-import {ref} from 'vue'
+import {onMounted,ref} from 'vue'
+import {capabilities} from './toolApi'
 import AccountMenu from './AccountMenu.vue'
 import {login, loginDestination, storedLogin} from './session'
-defineProps<{loginPage: boolean}>()
+const props=defineProps<{loginPage: boolean}>()
 const signedIn=!!(storedLogin().Token&&storedLogin().username)
 const username = ref(localStorage.getItem('username') ?? '')
 const password = ref('')
 const busy = ref(false)
 const error = ref('')
-const sections = [
+const sections = ref([
   {label: '文件管理', description: '浏览目录、预览文件，上传或下载到当前设备。', path: 'files', icon: 'netdisk'},
   {label: '下载并解压', description: '将链接中的文件下载到服务器，并解压到指定目录。', path: 'downloadAndExtract', icon: 'download_and_extract'},
   {label: '批量上传', description: '将本机服务器中的文件发送至另一台服务器。', path: 'batchUploadFiles', icon: 'batch_upload_files'}
-]
+])
+onMounted(async()=>{
+  if(signedIn&&!props.loginPage&&(await capabilities())?.transferTasks===true)
+    sections.value.push({label:'后台任务',description:'查看服务器上的传输进度和近期结果。',path:'transferTasks',icon:'netdisk'})
+})
 async function submit() {
   if (busy.value) return
   busy.value = true

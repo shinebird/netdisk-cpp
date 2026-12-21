@@ -63,8 +63,9 @@ namespace netdisk::service::http
                     auto extract = [&]
                     {
                         file.close();
-                        if (!stop.stop_requested())
-                            archive::extractArchive(path, input.destination_, {}, {}, progress);
+                        if (stop.stop_requested())
+                            throw std::runtime_error("Stopped");
+                        archive::extractArchive(path, input.destination_, {}, {}, progress);
                         return true;
                     };
                     co_await core::work::run(permit, extract);
@@ -111,8 +112,16 @@ namespace netdisk::service::http
     {
         auto stop = session->stop_.get_token();
         auto permit = co_await config.workers().acquire(core::work::WorkKind::extraction, stop);
+        co_await downloadAndExtract(input, config, session, permit);
+    }
+
+    auto downloadAndExtract(const ExtractionRequest& input, core::http::Config& config,
+                            std::shared_ptr<TransferSession> session,
+                            core::work::WorkPermit& permit) -> cobalt::task<void>
+    {
+        auto stop = session->stop_.get_token();
         if (stop.stop_requested())
-            co_return;
+            throw std::runtime_error("Stopped");
         archive::ExtractionProgress progress{
             .stop_ = stop,
             .update_ = [session, file = std::shared_ptr<TransferFile>{},
@@ -130,7 +139,8 @@ namespace netdisk::service::http
                 }
                 else
                     session->total_.fetch_add(written - file->written_.exchange(written));
-            }};
+            },
+            .completed_ = [session] { ++session->completed_; }};
         if (!boost::istarts_with(input.source_, "https://") &&
             !boost::istarts_with(input.source_, "http://"))
         {
@@ -144,15 +154,25 @@ namespace netdisk::service::http
                 throw std::invalid_argument("Expected absolute path");
             auto extract = [&]
             {
-                if (!stop.stop_requested())
-                    archive::extractArchive(path, input.destination_, {}, {}, progress);
+                if (stop.stop_requested())
+                    throw std::runtime_error("Stopped");
+                archive::extractArchive(path, input.destination_, {}, {}, progress);
                 return true;
             };
             co_await core::work::run(permit, extract);
             co_return;
         }
         auto receive = [&](core::http::StreamSource source)
-        { return consume(std::move(source), input, permit, progress, stop); };
+        {
+            auto counted = [session, source = std::move(source)](
+                               std::span<char> buffer) mutable -> cobalt::task<std::size_t>
+            {
+                auto size = co_await source(buffer);
+                session->extra_bytes_ += size;
+                co_return size;
+            };
+            return consume(std::move(counted), input, permit, progress, stop);
+        };
         co_await fetchArchive(input.source_, config.getClientTLS(), input.proxy_, stop, receive);
     }
 } // namespace netdisk::service::http

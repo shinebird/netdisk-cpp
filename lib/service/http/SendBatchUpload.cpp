@@ -268,11 +268,19 @@ namespace netdisk::service::http
     auto sendBatchUpload(const BatchUploadRequest& input, core::http::Config& config,
                          std::shared_ptr<TransferSession> session) -> boost::cobalt::task<void>
     {
-        auto executor = co_await cobalt::this_coro::executor;
         auto stop = session->stop_.get_token();
         auto permit = co_await config.workers().acquire(core::work::WorkKind::upload, stop);
+        co_await sendBatchUpload(input, config, session, permit);
+    }
+
+    auto sendBatchUpload(const BatchUploadRequest& input, core::http::Config& config,
+                         std::shared_ptr<TransferSession> session, core::work::WorkPermit& permit)
+        -> cobalt::task<void>
+    {
+        auto executor = co_await cobalt::this_coro::executor;
+        auto stop = session->stop_.get_token();
         if (stop.stop_requested())
-            co_return;
+            throw std::runtime_error("Stopped");
         auto work = [&] { return prepare(input, *session); };
         auto files = co_await core::work::run(permit, work);
         auto& tls = config.getClientTLS();
@@ -306,7 +314,7 @@ namespace netdisk::service::http
             }
         }
         if (stop.stop_requested())
-            co_return;
+            throw std::runtime_error("Stopped");
         const bool tar = method == "tar";
         const auto block = tar ? archive::TarBlockSize::large : archive::TarBlockSize::regular;
         const auto capacity = static_cast<std::size_t>(block);
@@ -344,14 +352,17 @@ namespace netdisk::service::http
                         session->file_.write(file);
                     }
                     else
-                        file->written_ = written;
-                }};
+                        session->extra_bytes_.fetch_add(written - file->written_.exchange(written));
+                },
+                .completed_ = [session] { ++session->completed_; }};
             archive::ArchiveStream source(std::move(files), *input.profile_, input.level_, permit,
                                           executor, std::move(progress), block);
             http_detail::ChunkBuffer buffer(capacity);
             for (;;)
             {
                 const auto size = co_await source.read(buffer.payload());
+                if (size == 0)
+                    session->sending_end_ = true;
                 co_await writeArchiveFrame(peer.stream(), buffer, size);
                 if (size == 0)
                 {
@@ -367,7 +378,11 @@ namespace netdisk::service::http
             parser.body_limit(65536);
             co_await http::async_read(peer.stream(), buffer, parser, cobalt::use_op);
             if (parser.get().result_int() != 200)
+            {
+                session->rejected_ = true;
                 throw std::runtime_error("HTTP " + std::to_string(parser.get().result_int()));
+            }
+            session->confirmed_ = true;
         };
         // Wait for both TLS operations before destroying the stream. On Windows a second
         // cancellation after closesocket could otherwise target a recycled native handle.

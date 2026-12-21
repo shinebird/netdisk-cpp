@@ -1,0 +1,45 @@
+import {auth} from '../toolApi'
+import {checkTask,type Kind,type Task} from './taskTypes'
+
+async function request(action:string,body:unknown,signal:AbortSignal){
+  const response=await fetch('/service/transfer/'+action,{
+    method:'POST',cache:'no-store',redirect:'error',
+    headers:{...auth(),'Content-Type':'application/json'},
+    signal:AbortSignal.any([signal,AbortSignal.timeout(15000)]),
+    body:JSON.stringify(body)
+  })
+  if(!response.ok)throw new RequestError(response.status)
+  return response.json()
+}
+class RequestError extends Error{
+  constructor(readonly status:number){
+    super(({400:'请检查路径、代理和压缩选项。',401:'登录已失效，请重新登录。',
+      403:'当前账号无权操作。',404:'未找到任务，记录可能已过期。',
+      409:'任务编号已存在。',429:'任务队列已满，请稍后重试。',
+      503:'服务器正在停止。'} as Record<number,string>)[status]||'服务器返回 HTTP '+status)
+  }
+}
+export async function list(signal:AbortSignal):Promise<Task[]>{
+  const {tasks}=await request('list',{},signal)
+  if(!Array.isArray(tasks))throw new Error('无法获取任务列表。')
+  return tasks.map(t=>checkTask(t))
+}
+export async function stop(taskId:string,signal:AbortSignal){
+  return checkTask(await request('stop',{taskId},signal),taskId)
+}
+export async function startTask(kind:Kind,input:Record<string,unknown>,signal:AbortSignal){
+  const taskId=crypto.randomUUID().replaceAll('-','')
+  try{
+    const result=await request(kind==='BATCH_UPLOAD'?'upload':'extract',{...input,taskId},signal)
+    return checkTask(result,taskId)
+  }catch(e){
+    if(signal.aborted)throw e
+    if(e instanceof RequestError&&e.status<500&&e.status!==409)throw e
+    // The original call may already be running. Never submit it a second time.
+    try{
+      const task=checkTask(await request('status',{taskId},signal),taskId)
+      if(task.kind===kind)return task
+    }catch{}
+    throw new Error('未能确认是否已受理，请检查后台任务及目标文件。任务编号 '+taskId)
+  }
+}

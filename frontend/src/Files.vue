@@ -15,6 +15,7 @@ import {explain,FileError} from './files/fileApi'
 import {getFileInfo} from './files/fileList'
 import {date,drive,size,title,useFileTable} from './files/fileTable'
 
+const emit=defineEmits<{tasks:[supported:boolean]}>()
 const profiles=ref<Profile[]>(legacy),batch=ref(true)
 const archive=ref<{method:string;level:number;codec?:string}>({method:'zip',level:9})
 const large=ref<HTMLDialogElement>(),input=ref<HTMLInputElement>(),grid=ref<HTMLElement>()
@@ -26,6 +27,7 @@ const {preparing,status,failure,download,cancelPreparation,reset}=useBrowserDown
 const linksEnabled=ref(false),links=useBatchDownloads(uploads.signal)
 defineExpose({busy:computed(()=>uploads.busy.value||!!preparing.value||!!links.busy.value)})
 const directory=useDirectory(uploads.signal,caps=>{
+  emit('tasks',caps?.transferTasks===true)
   linksEnabled.value=caps?.batchDownloadLinks===true
   archives.value=caps?.browserArchiveDownload===true
   files.value=caps?.browserFileDownload===true

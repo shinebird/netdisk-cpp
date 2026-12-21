@@ -12,6 +12,7 @@ add_library(NetdiskControllerHTTP STATIC ${generated_sources} Controller.cpp Use
     ArchiveDownloadController.cpp
     FileDownloadController.cpp
     BatchDownloadController.cpp
+    TransferTaskController.cpp
     security/AuthorizationManager.cpp
     security/LoginController.cpp
     security/AuthorizationRules.cpp

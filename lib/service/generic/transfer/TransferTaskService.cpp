@@ -1,0 +1,297 @@
+#include "netdisk-cpp/service/generic/transfer/TransferTaskService.hpp"
+
+#include <algorithm>
+#include <exception>
+
+#include <boost/asio/detached.hpp>
+#include <boost/asio/post.hpp>
+#include <boost/cobalt.hpp>
+
+namespace netdisk::service::transfer
+{
+    namespace asio = boost::asio;
+    namespace cobalt = boost::cobalt;
+    namespace work = core::work;
+    namespace
+    {
+        auto timestamp() -> std::int64_t
+        {
+            using namespace std::chrono;
+            return duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+        }
+    } // namespace
+
+    TransferTaskService::TransferTaskService(asio::any_io_executor executor,
+                                             work::WorkManager& workers,
+                                             const work::WorkOptions& options, Prepare prepare)
+        : executor_(std::move(executor)), registry_(asio::make_strand(executor_)),
+          workers_(workers), upload_limit_(options.upload_threads_ + 4),
+          extraction_limit_(options.extraction_threads_ + 4), expiry_(registry_),
+          prepare_(std::move(prepare))
+    {
+    }
+
+    // Expiry is checked on every access. Only terminal entries count against history limits.
+    void TransferTaskService::prune(std::int64_t owner)
+    {
+        constexpr auto retention = std::chrono::hours(24);
+        const auto cutoff = Clock::now() - retention;
+        auto first = entries_.end(), personal = entries_.end();
+        std::size_t all{}, user{};
+        for (auto it = entries_.begin(); it != entries_.end();)
+        {
+            auto& record = it->second;
+            if (record.session_)
+            {
+                ++it;
+                continue;
+            }
+            if (record.ended_ <= cutoff)
+            {
+                it = entries_.erase(it);
+                continue;
+            }
+            ++all;
+            if (first == entries_.end() || record.ended_ < first->second.ended_)
+                first = it;
+            if (it->first.first == owner)
+            {
+                ++user;
+                if (personal == entries_.end() || record.ended_ < personal->second.ended_)
+                    personal = it;
+            }
+            ++it;
+        }
+        // Keep one alarm per server, including when no clients are polling.
+        if (!scheduled_ && !draining_ && first != entries_.end())
+        {
+            expiry_.expires_at(first->second.ended_ + retention);
+            expiry_.async_wait(
+                [this](boost::system::error_code error)
+                {
+                    scheduled_ = false;
+                    if (!error)
+                        prune(0);
+                });
+            scheduled_ = true;
+        }
+        // Each completion adds at most one entry and both limits were satisfied before it.
+        if (user > 100)
+            entries_.erase(personal);
+        else if (all > 1000)
+            entries_.erase(first);
+    }
+
+    void TransferTaskService::sample(Record& record)
+    {
+        if (!record.session_)
+            return;
+        auto& in = *record.session_;
+        auto& out = record.info_;
+        std::shared_ptr<TransferFile> file;
+        in.file_.read(file);
+        if (file)
+        {
+            if (file->name_.size() <= 2048)
+                out.file_ = file->name_;
+            else
+                out.file_.clear();
+            out.written_ = file->written_.load();
+            if (file->size_ >= 0)
+                out.size_ = file->size_;
+            else
+                out.size_.reset();
+        }
+        const bool upload = out.kind_ == TaskKind::batch_upload;
+        out.files_ = in.completed_.load();
+        out.transferred_ = upload ? in.total_.load() : in.extra_bytes_.load();
+        out.processed_ = upload ? in.extra_bytes_.load() : in.total_.load();
+        if (auto total = in.count_.load(); total >= 0)
+            out.count_ = total;
+        if (auto received = in.received_.load(); received > 0)
+            out.received_ = received;
+    }
+
+    auto TransferTaskService::start(std::int64_t owner, TaskRequest request)
+        -> cobalt::task<TaskResult>
+    {
+        if (!validTaskId(request.id_))
+            co_return std::unexpected(TaskError::invalid);
+        const Key key{owner, request.id_};
+        const auto kind = request.kind_;
+        Operation op;
+        try
+        {
+            op = prepare_(std::move(request));
+        }
+        catch (const std::exception&)
+        {
+            co_return std::unexpected(TaskError::invalid);
+        }
+        if (!op)
+            co_return std::unexpected(TaskError::invalid);
+        auto accept = [&]() -> TaskResult
+        {
+            if (draining_)
+                return std::unexpected(TaskError::draining);
+            prune(owner);
+            if (entries_.contains(key))
+                return std::unexpected(TaskError::duplicate);
+            // Bound command storage before the worker lane admits the job.
+            const auto limit = kind == TaskKind::batch_upload ? upload_limit_ : extraction_limit_;
+            if (std::ranges::count_if(
+                    entries_, [&](const auto& p)
+                    { return p.second.session_ && p.second.info_.kind_ == kind; }) >= limit)
+                return std::unexpected(TaskError::busy);
+            auto session = std::make_shared<TaskSession>();
+            auto& record = entries_[key];
+            record.session_ = session;
+            record.sequence_ = ++sequence_;
+            record.info_.id_ = key.second;
+            record.info_.kind_ = kind;
+            record.info_.created_ = timestamp();
+            auto strand = asio::make_strand(executor_);
+            asio::post(strand,
+                       [this, strand, key, session, kind, op = std::move(op)]() mutable
+                       {
+                           cobalt::spawn(strand, execute(key, session, kind, std::move(op)),
+                                         asio::detached);
+                       });
+            return record.info_;
+        };
+        co_return co_await asio::post(std::move(accept), registry_, cobalt::use_op);
+    }
+
+    auto TransferTaskService::execute(Key key, std::shared_ptr<TaskSession> session, TaskKind kind,
+                                      Operation op) -> cobalt::task<void>
+    {
+        using enum TaskState;
+        auto result = failed;
+        std::string error;
+        try
+        {
+            auto admitted = workers_.admit(co_await cobalt::this_coro::executor);
+            auto active = workers_.trackTransfer();
+            auto permit = co_await workers_.acquire(kind == TaskKind::batch_upload
+                                                        ? work::WorkKind::upload
+                                                        : work::WorkKind::extraction,
+                                                    session->stop_.get_token());
+            auto begin = [&]
+            {
+                if (session->stop_.stop_requested() || draining_)
+                    return false;
+                auto& info = entries_.at(key).info_;
+                info.started_ = timestamp();
+                info.state_ = running;
+                return true;
+            };
+            if (co_await asio::post(std::move(begin), registry_, cobalt::use_op))
+            {
+                co_await op(session, permit);
+                result = succeeded;
+            }
+            else
+                result = stopped;
+        }
+        catch (const work::WorkException& e)
+        {
+            if (e.code() == work::WorkError::busy)
+                error = "BUSY";
+            else
+                result = stopped;
+        }
+        catch (const std::exception&)
+        {
+            if (session->rejected_)
+                error = "PEER_REJECTED";
+            else if (session->sending_end_ && !session->confirmed_)
+            {
+                result = uncertain;
+                error = "RECEIPT_UNKNOWN";
+            }
+            else if (session->stop_.stop_requested())
+                result = stopped;
+            else
+                error = kind == TaskKind::batch_upload ? "UPLOAD_FAILED" : "EXTRACTION_FAILED";
+        }
+        catch (...)
+        {
+            error = "INTERNAL";
+        }
+        // Never retain the command (URL, peer credentials or proxy) in history.
+        op = {};
+        auto finish = [&]
+        {
+            auto& record = entries_.at(key);
+            sample(record);
+            record.info_.finished_ = timestamp();
+            record.info_.state_ = result;
+            record.info_.error_ = std::move(error);
+            record.ended_ = Clock::now();
+            record.session_.reset();
+            prune(key.first);
+            return true;
+        };
+        co_await asio::post(std::move(finish), registry_, cobalt::use_op);
+    }
+
+    void TransferTaskService::cancel(Record& record)
+    {
+        if (!record.session_ || record.info_.state_ == TaskState::stopping)
+            return;
+        record.info_.state_ = TaskState::stopping;
+        record.session_->stop_.request_stop();
+    }
+
+    auto TransferTaskService::status(std::int64_t owner, std::string id, bool stop)
+        -> cobalt::task<TaskResult>
+    {
+        if (!validTaskId(id))
+            co_return std::unexpected(TaskError::invalid);
+        auto lookup = [&]() -> TaskResult
+        {
+            prune(owner);
+            auto it = entries_.find({owner, id});
+            if (it == entries_.end())
+                return std::unexpected(TaskError::missing);
+            if (stop)
+                cancel(it->second);
+            sample(it->second);
+            return it->second.info_;
+        };
+        co_return co_await asio::post(std::move(lookup), registry_, cobalt::use_op);
+    }
+
+    auto TransferTaskService::list(std::int64_t owner) -> cobalt::task<std::vector<TaskSnapshot>>
+    {
+        auto read = [&]
+        {
+            prune(owner);
+            std::vector<Record*> found;
+            for (auto& [key, record] : entries_)
+                if (key.first == owner)
+                    found.push_back(&record);
+            std::ranges::sort(found, std::greater{}, &Record::sequence_);
+            std::vector<TaskSnapshot> out;
+            for (auto* record : found)
+            {
+                sample(*record);
+                out.push_back(record->info_);
+            }
+            return out;
+        };
+        co_return co_await asio::post(std::move(read), registry_, cobalt::use_op);
+    }
+
+    void TransferTaskService::beginDrain()
+    {
+        draining_ = true;
+        asio::post(registry_,
+                   [this]
+                   {
+                       expiry_.cancel();
+                       for (auto& entry : entries_)
+                           cancel(entry.second);
+                   });
+    }
+} // namespace netdisk::service::transfer

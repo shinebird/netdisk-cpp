@@ -44,6 +44,7 @@ namespace netdisk::utils::compression
             StagedExtraction* stage_{};
             // The reader reports the detected container and outer compression after probing.
             std::function<void(std::string_view, std::string_view)> detected_;
+            std::function<void()> completed_;
     };
 
     struct ArchiveInput

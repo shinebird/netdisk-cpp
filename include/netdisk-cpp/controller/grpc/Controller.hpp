@@ -19,6 +19,7 @@ namespace netdisk::service::transfer
 {
     class UploadService;
     class BatchDownloadService;
+    class TransferTaskService;
 } // namespace netdisk::service::transfer
 namespace netdisk::controller::grpc
 {
@@ -30,12 +31,34 @@ namespace netdisk::controller::grpc
                                netdisk::core::work::WorkManager& workers,
                                service::transfer::UploadService* resumable = nullptr,
                                service::transfer::BatchDownloadService* batches = nullptr,
-                               service::session::SessionService* sessions = nullptr);
+                               service::session::SessionService* sessions = nullptr,
+                               service::transfer::TransferTaskService* tasks = nullptr);
             void setReady(bool ready) noexcept { ready_ = ready; }
 
             auto GetCapabilities(::grpc::CallbackServerContext* context,
                                  const transfer::v1::GetCapabilitiesRequest* request,
                                  transfer::v1::GetCapabilitiesResponse* response)
+                -> ::grpc::ServerUnaryReactor* override;
+            auto
+            StartDownloadAndExtract(::grpc::CallbackServerContext* context,
+                                    const transfer::v1::StartDownloadAndExtractRequest* request,
+                                    transfer::v1::TransferTask* response)
+                -> ::grpc::ServerUnaryReactor* override;
+            auto StartBatchUpload(::grpc::CallbackServerContext* context,
+                                  const transfer::v1::StartBatchUploadRequest* request,
+                                  transfer::v1::TransferTask* response)
+                -> ::grpc::ServerUnaryReactor* override;
+            auto ListTransferTasks(::grpc::CallbackServerContext* context,
+                                   const transfer::v1::ListTransferTasksRequest* request,
+                                   transfer::v1::ListTransferTasksResponse* response)
+                -> ::grpc::ServerUnaryReactor* override;
+            auto GetTransferTask(::grpc::CallbackServerContext* context,
+                                 const transfer::v1::TransferTaskReference* request,
+                                 transfer::v1::TransferTask* response)
+                -> ::grpc::ServerUnaryReactor* override;
+            auto StopTransferTask(::grpc::CallbackServerContext* context,
+                                  const transfer::v1::TransferTaskReference* request,
+                                  transfer::v1::TransferTask* response)
                 -> ::grpc::ServerUnaryReactor* override;
             auto Logout(::grpc::CallbackServerContext* context,
                         const transfer::v1::LogoutRequest* request,
@@ -114,6 +137,7 @@ namespace netdisk::controller::grpc
             service::transfer::UploadService* resumable_;
             service::transfer::BatchDownloadService* batches_;
             service::session::SessionService* sessions_;
+            service::transfer::TransferTaskService* tasks_;
             std::atomic_bool ready_{};
     };
 

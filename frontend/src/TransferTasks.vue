@@ -1,0 +1,90 @@
+<script setup lang="ts">
+import {computed,ref} from 'vue'
+import {bytes} from './toolApi'
+import {useTasks} from './transfer/taskManager'
+import {states,kinds,active,explanation,type Kind,type State} from './transfer/taskTypes'
+
+const props=defineProps<{kind?:Kind}>()
+const {rows,selected,focused,loading,live,error,refresh,requestStop,follow}=useTasks(props.kind)
+const filter=ref<State|''>(''),direction=ref<Kind|''>('')
+const visible=computed(()=>rows.value.filter(t=>(!filter.value||filter.value===t.state)&&
+  (!direction.value||direction.value===t.kind)))
+const display=computed(()=>props.kind?visible.value.slice(0,5):visible.value)
+const date=(ms:number)=>new Date(ms).toLocaleString('zh-CN',{hour12:false})
+defineExpose({follow})
+</script>
+
+<template>
+<section class="tasks" :class="{compact:kind}" aria-label="后台传输任务">
+  <div class="heading">
+    <h2 v-if="kind">近期任务</h2><h1 v-else>后台任务</h1>
+    <button type="button" @click="refresh" :disabled="loading">刷新任务</button>
+  </div>
+  <div class="filters" v-if="!kind">
+    <select aria-label="任务类型" v-model="direction"><option value="">全部类型</option>
+      <option v-for="(label,key) in kinds" :key="key" :value="key">{{ label }}</option></select>
+    <select aria-label="任务状态" v-model="filter"><option value="">全部状态</option>
+      <option v-for="(label,key) in states" :key="key" :value="key">{{ label }}</option></select>
+    <span>共 {{ visible.length }} 项</span>
+  </div>
+  <p class="hint" v-if="!kind">离开网页后，服务器会继续传输。结束记录最多保留 24 小时，服务器重启后清空。</p>
+  <p v-if="error" role="alert">{{ error }}</p>
+  <p v-else-if="!display.length" class="empty">{{ loading?'正在查询…':'暂无匹配的任务' }}</p>
+  <article v-for="t in display" :key="t.taskId" class="card" :class="{watching:t.taskId===focused?.taskId}" :aria-label="kinds[t.kind]+' '+t.taskId">
+    <div class="line"><strong>{{ kinds[t.kind] }}</strong><span class="badge" :class="t.state">{{ states[t.state] }}</span></div>
+    <small>{{ date(t.createdAtMs) }} · {{ t.taskId.slice(0,8) }}</small>
+    <p v-if="t.progress.currentFile" class="filename">{{ t.progress.currentFile }}</p>
+    <progress v-if="active(t)" aria-label="当前文件进度" :max="Number(t.progress.currentFileSize)||1"
+       :value="Number(t.progress.currentFileSize)>0?Number(t.progress.currentFileBytes):undefined"></progress>
+    <div class="metrics">
+      <span>已处理 {{ t.progress.processedFiles }}<template v-if="t.progress.totalFiles!==undefined"> / {{ t.progress.totalFiles }}</template> 个文件</span>
+      <span>传输 {{ bytes(Number(t.progress.transferredBytes)) }}</span>
+      <span v-if="t.rate!==undefined&&t.state==='RUNNING'">{{ bytes(t.rate) }}/s</span>
+    </div>
+    <p v-if="explanation(t)" class="reason">{{ explanation(t) }}</p>
+    <details><summary>任务详情</summary>
+      <dl>
+        <dt>任务编号</dt><dd>{{ t.taskId }}</dd>
+        <template v-if="t.startedAtMs"><dt>开始时间</dt><dd>{{ date(t.startedAtMs) }}</dd></template>
+        <template v-if="t.finishedAtMs"><dt>结束时间</dt><dd>{{ date(t.finishedAtMs) }}</dd></template>
+        <dt>{{ t.kind==='BATCH_UPLOAD'?'已读取':'已解包' }}</dt><dd>{{ bytes(Number(t.progress.processedBytes)) }}</dd>
+        <template v-if="t.progress.receivedFiles!==undefined"><dt>对端接收进度</dt><dd>{{ t.progress.receivedFiles }} 个文件</dd></template>
+        <template v-if="t.errorCode"><dt>错误代码</dt><dd>{{ t.errorCode }}</dd></template>
+      </dl>
+    </details>
+    <div class="line actions" v-if="active(t)">
+      <small v-if="t.taskId===focused?.taskId">{{ live?'实时更新':'定时刷新' }}</small>
+      <button v-else @click="selected=t.taskId">查看实时进度</button>
+      <button @click="requestStop(t)" :disabled="t.state==='STOPPING'">停止传输</button>
+    </div>
+  </article>
+  <a v-if="kind" href="/user/transferTasks">查看全部后台任务 ›</a>
+</section>
+</template>
+
+<style scoped>
+.tasks{min-width:0;overflow-wrap:anywhere}
+.heading,.line,.filters,.metrics{display:flex;align-items:center;flex-wrap:wrap;gap:10px}
+.heading,.line{justify-content:space-between}
+.hint,.metrics,small,.filters span,.empty{color:#536d84;font-size:14px}
+.hint,.filters{margin-bottom:16px}
+.empty{padding:28px 12px;text-align:center;border:1px dashed #b8cee3;border-radius:12px}
+.card{margin:0 0 14px;border:1px solid #d6e4f0;padding:20px}
+.watching{border-color:#83b8ef}
+.badge{background:#edf3f9;border-radius:6px;font-size:14px;padding:3px 10px;color:#475f78}
+.RUNNING{color:#0756a1;background:#e2f1ff}
+.SUCCEEDED{color:#106044;background:#e2f6ee}
+.FAILED,.UNCERTAIN,.reason{color:#9a3b12;background:#fff1e6}
+.reason{padding:9px;border-radius:6px;font-size:14px;margin-top:10px}
+.filename{margin-top:12px}
+progress{width:100%;height:10px;accent-color:#1269bd}
+.metrics{margin-top:8px;gap:4px 20px}
+.tasks details{margin-top:12px}
+.tasks summary{color:#1260a6;cursor:pointer}
+.tasks dl{display:grid;grid-template-columns:auto minmax(0,1fr);gap:8px 15px;margin:12px 0 0;font-size:14px}
+.tasks dd{margin:0}
+.actions{margin-top:12px}
+.compact .card{padding:14px}
+.compact>a{display:inline-block;padding:10px 0}
+@media(min-width:951px){.compact{min-width:0}}
+</style>

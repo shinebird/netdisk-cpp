@@ -351,6 +351,8 @@ namespace netdisk::utils::compression
                  fs::file_time_type::clock::to_sys(fs::last_write_time(path)) != modified))
                 throw std::runtime_error("File changed during compression");
             check(archive_write_finish_entry(writer), writer);
+            if (!directory && progress.completed_)
+                progress.completed_();
         }
 
         auto checkedRelativePath(const wchar_t* name) -> fs::path
@@ -547,6 +549,8 @@ namespace netdisk::utils::compression
                 {
                     throw std::system_error(errno, std::generic_category(), "Close extracted file");
                 }
+                if (progress.completed_)
+                    progress.completed_();
             }
             checkRead(archive_read_close(reader), reader);
         }

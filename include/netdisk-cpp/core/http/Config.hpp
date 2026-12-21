@@ -14,6 +14,7 @@ namespace netdisk
     }
     namespace service::transfer
     {
+        class TransferTaskService;
         class UploadService;
         class BatchDownloadService;
     } // namespace service::transfer
@@ -59,6 +60,7 @@ namespace netdisk
                        controller::http::security::AuthorizationManager* authorization_manager,
                        work::WorkManager& workers, bool tls_verify_peer = true);
                 ~Config();
+                service::transfer::TransferTaskService* tasks_{};
                 service::transfer::UploadService* uploads_{};
                 service::transfer::BatchDownloadService* batches_{};
                 service::session::SessionService* sessions_{};

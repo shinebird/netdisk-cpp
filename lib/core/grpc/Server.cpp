@@ -14,8 +14,10 @@ namespace netdisk::core::grpc
                    netdisk::core::work::WorkManager& workers,
                    service::transfer::UploadService* resumable,
                    service::transfer::BatchDownloadService* batches,
-                   service::session::SessionService* sessions)
-        : controller_(std::move(executor), authentication, workers, resumable, batches, sessions)
+                   service::session::SessionService* sessions,
+                   service::transfer::TransferTaskService* tasks)
+        : controller_(std::move(executor), authentication, workers, resumable, batches, sessions,
+                      tasks)
     {
     }
 

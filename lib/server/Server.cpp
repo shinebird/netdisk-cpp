@@ -11,6 +11,7 @@
 #include "netdisk-cpp/service/generic/transfer/BatchDownloadService.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/http/BatchUploadReceipts.hpp"
+#include "netdisk-cpp/service/http/TaskExecutor.hpp"
 #include "netdisk-cpp/service/http/TransferSession.hpp"
 #include "netdisk-cpp/utils/Sha256.hpp"
 
@@ -233,6 +234,9 @@ namespace netdisk::server
             },
             workers.drainToken());
         config.batches_ = &batches;
+        service::transfer::TransferTaskService tasks(io.get_executor(), workers, options_.work_,
+                                                     service::http::taskExecutor(config));
+        config.tasks_ = &tasks;
         service::session::SessionService sessions(
             workers, dependencies_.database_,
             [&users](std::int64_t owner, const std::string& token,
@@ -284,7 +288,7 @@ namespace netdisk::server
                 rpc = std::make_unique<core::grpc::Server>(
                     io.get_executor(), users, workers,
                     (both || options_.resumable_upload_ == "grpc") ? uploads.get() : nullptr,
-                    &batches, &sessions);
+                    &batches, &sessions, &tasks);
                 rpc->start(options_.grpc_listen_address_, *options_.grpc_port_, chain, key);
             }
 #endif
@@ -339,6 +343,7 @@ namespace netdisk::server
 #endif
         const auto before = workers.statistics();
         const auto draining = std::chrono::steady_clock::now();
+        tasks.beginDrain();
         workers.beginDrain(deadline);
         http.requestStop(deadline);
         service::http::stopTransfers(io);

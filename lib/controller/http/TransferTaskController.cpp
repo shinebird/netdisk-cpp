@@ -1,0 +1,140 @@
+#include "netdisk-cpp/controller/http/FileController.hpp"
+#include "netdisk-cpp/service/http/TaskMessage.hpp"
+
+#include <stdexcept>
+#include <utility>
+
+#include <boost/json.hpp>
+
+namespace netdisk::controller::http::response
+{
+    namespace
+    {
+        namespace json = boost::json;
+        namespace tx = service::transfer;
+        namespace wire = boost::beast::http;
+        auto parseTask(const json::object& obj, bool upload) -> tx::TaskRequest
+        {
+            tx::TaskRequest in;
+            in.id_ = obj.at("taskId").as_string();
+            in.destination_ = obj.at("destination").as_string();
+            std::size_t fields = 3;
+            if (upload)
+            {
+                in.kind_ = tx::TaskKind::batch_upload;
+                in.host_ = obj.at("host").as_string();
+                in.username_ = obj.at("username").as_string();
+                in.token_ = obj.at("token").as_string();
+                for (const auto& item : obj.at("paths").as_array())
+                    in.paths_.emplace_back(item.as_string());
+                in.method_ = obj.at("method").as_string();
+                in.level_ = obj.at("level").to_number<int>();
+                fields = 8;
+                if (auto* codec = obj.if_contains("codec"))
+                {
+                    in.codec_ = codec->as_string();
+                    ++fields;
+                }
+            }
+            else
+                in.source_ = obj.at("source").as_string();
+            if (auto* value = obj.if_contains("proxy"))
+            {
+                ++fields;
+                const auto& proxy = value->as_object();
+                in.proxy_type_ = proxy.at("type").as_string();
+                in.proxy_host_ = proxy.at("host").as_string();
+                in.proxy_port_ = proxy.at("port").to_number<std::uint32_t>();
+                if (proxy.size() != 3)
+                {
+                    if (proxy.size() != 5)
+                        throw std::invalid_argument("Invalid proxy");
+                    in.proxy_username_ = proxy.at("username").as_string();
+                    in.proxy_password_ = proxy.at("password").as_string();
+                }
+            }
+            if (obj.size() != fields)
+                throw std::invalid_argument("Unexpected field");
+            return in;
+        }
+
+        auto failure(tx::TaskError error) -> wire::status
+        {
+            using enum wire::status;
+            switch (error)
+            {
+            case tx::TaskError::invalid:
+                return bad_request;
+            case tx::TaskError::missing:
+                return not_found;
+            case tx::TaskError::duplicate:
+                return conflict;
+            case tx::TaskError::busy:
+                return too_many_requests;
+            case tx::TaskError::draining:
+                return service_unavailable;
+            }
+            return internal_server_error;
+        }
+    } // namespace
+    NETDISK_CONTROLLER_RESPONSE(transferTask)
+    {
+        using enum wire::status;
+        auto status = bad_request;
+        json::object result;
+        auto* tasks = config.tasks_;
+        const auto target = connection.getRequestProxy()->target();
+        const auto owner = connection.user_id_;
+        const auto& value = std::any_cast<const json::value&>(extra_data);
+        if (!tasks)
+            status = service_unavailable;
+        else if (auto* obj = value.if_object(); obj && !target.contains('?'))
+        {
+            if (target == "/service/transfer/list" && obj->empty())
+            {
+                json::array items;
+                for (const auto& item : co_await tasks->list(owner))
+                    items.emplace_back(service::http::taskMessage(item));
+                result["tasks"] = std::move(items);
+                status = ok;
+            }
+            else
+            {
+                const bool upload = target == "/service/transfer/upload";
+                const bool start = upload || target == "/service/transfer/extract";
+                tx::TaskResult task = std::unexpected(tx::TaskError::invalid);
+                if (start)
+                {
+                    std::optional<tx::TaskRequest> input;
+                    try
+                    {
+                        input = parseTask(*obj, upload);
+                    }
+                    catch (const std::exception&)
+                    {
+                    }
+                    if (input)
+                        task = co_await tasks->start(owner, std::move(*input));
+                }
+                else if (auto* id = obj->if_contains("taskId");
+                         obj->size() == 1 && id && id->is_string() &&
+                         (target == "/service/transfer/status" ||
+                          target == "/service/transfer/stop"))
+                    task = co_await tasks->status(owner, std::string(id->as_string()),
+                                                  target == "/service/transfer/stop");
+                if (task)
+                {
+                    result = service::http::taskMessage(*task);
+                    status = start ? accepted : ok;
+                }
+                else
+                    status = failure(task.error());
+            }
+        }
+        const auto body = json::serialize(result);
+        wire::fields fields;
+        fields.set(wire::field::cache_control, "private, no-store");
+        co_await connection.staticBodyReply(status, body, body.size(), "application/json", config,
+                                            fields);
+    }
+} // namespace netdisk::controller::http::response

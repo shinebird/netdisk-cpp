@@ -35,6 +35,8 @@ namespace netdisk::controller::http
         server.addResponseHandler(get, "/user/index", response::indexPage);
         server.addRequestHandler(get, "/user/login", request::login);
         server.addResponseHandler(get, "/user/login", response::login);
+        server.addRequestHandler(get, "/user/transferTasks", request::indexPage);
+        server.addResponseHandler(get, "/user/transferTasks", response::transferTasksPage);
         server.addRequestHandler(get, "/user/files", request::filePanel);
         server.addResponseHandler(get, "/user/files", response::filePanel);
         server.addRequestHandler(get, "/user/downloadAndExtract", request::downloadAndExtractPage);
@@ -126,6 +128,13 @@ namespace netdisk::controller::http
                                  std::nullopt);
         server.addResponseHandler(post, "/service/file/batchUploadFiles",
                                   response::batchUploadFiles);
+        for (const auto route :
+             {"/service/transfer/extract", "/service/transfer/upload", "/service/transfer/list",
+              "/service/transfer/status", "/service/transfer/stop"})
+        {
+            server.addRequestHandler(post, route, request::transferJson, 1024U * 1024U);
+            server.addResponseHandler(post, route, response::transferTask);
+        }
         server.addRequestHandler(post, "/service/util/loginUploadPeer", request::transferJson);
         server.addResponseHandler(post, "/service/util/loginUploadPeer", response::loginUploadPeer);
         server.addRequestHandler(post, "/service/util/batchUploadFiles", request::transferJson);

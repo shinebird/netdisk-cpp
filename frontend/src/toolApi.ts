@@ -29,6 +29,9 @@ export interface ResumableUpload {
   crossProtocol:boolean
 }
 export interface Capabilities {
+  transferTasks?:boolean
+  backgroundBatchUpload?:boolean
+  backgroundExtraction?:boolean
   sessionLogout?:boolean
   logoutAllSessions?:boolean
   listFiles?:boolean

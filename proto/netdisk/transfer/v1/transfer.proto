@@ -22,6 +22,12 @@ service Transfer {
   rpc ListBatchDownloadLinks(ListBatchDownloadLinksRequest) returns (ListBatchDownloadLinksResponse);
   rpc RevokeBatchDownloadLinks(RevokeBatchDownloadLinksRequest) returns (RevokeBatchDownloadLinksResponse);
 
+  rpc StartDownloadAndExtract(StartDownloadAndExtractRequest) returns (TransferTask);
+  rpc StartBatchUpload(StartBatchUploadRequest) returns (TransferTask);
+  rpc ListTransferTasks(ListTransferTasksRequest) returns (ListTransferTasksResponse);
+  rpc GetTransferTask(TransferTaskReference) returns (TransferTask);
+  rpc StopTransferTask(TransferTaskReference) returns (TransferTask);
+
   rpc BeginUpload(BeginUploadRequest) returns (UploadStatus);
   rpc GetUploadStatus(UploadReference) returns (UploadStatus);
   rpc ListUploads(ListUploadsRequest) returns (ListUploadsResponse);
@@ -45,6 +51,81 @@ message GetCapabilitiesResponse {
   bool batch_download_links = 10;
   bool session_logout = 11;
   bool logout_all_sessions = 12;
+  bool transfer_tasks = 13;
+  bool background_batch_upload = 14;
+  bool background_extraction = 15;
+}
+
+// The caller supplies a random 16-byte task_id. IDs are scoped to this user and server.
+message TransferProxy {
+  string type = 1;
+  string host = 2;
+  uint32 port = 3;
+  string username = 4;
+  string password = 5;
+}
+
+message StartDownloadAndExtractRequest {
+  bytes task_id = 1;
+  string source = 2;
+  string destination = 3;
+  TransferProxy proxy = 4;
+}
+
+message StartBatchUploadRequest {
+  bytes task_id = 1;
+  string host = 2;
+  string username = 3;
+  string token = 4;
+  repeated string paths = 5;
+  string destination = 6;
+  string method = 7;
+  string codec = 8;
+  optional int32 level = 9;
+  TransferProxy proxy = 10;
+}
+
+message TransferTaskReference { bytes task_id = 1; }
+message ListTransferTasksRequest {}
+message ListTransferTasksResponse { repeated TransferTask tasks = 1; }
+
+enum TransferTaskKind {
+  TRANSFER_TASK_KIND_UNSPECIFIED = 0;
+  DOWNLOAD_AND_EXTRACT = 1;
+  BATCH_UPLOAD = 2;
+}
+
+enum TransferTaskState {
+  TRANSFER_TASK_STATE_UNSPECIFIED = 0;
+  QUEUED = 1;
+  RUNNING = 2;
+  STOPPING = 3;
+  SUCCEEDED = 4;
+  FAILED = 5;
+  STOPPED = 6;
+  UNCERTAIN = 7;
+}
+
+message TransferProgress {
+  string current_file = 1;
+  uint64 current_file_bytes = 2;
+  optional uint64 current_file_size = 3;
+  uint64 processed_files = 4;
+  optional uint64 total_files = 5;
+  uint64 transferred_bytes = 6;
+  uint64 processed_bytes = 7;
+  optional uint64 received_files = 8;
+}
+
+message TransferTask {
+  bytes task_id = 1;
+  TransferTaskKind kind = 2;
+  TransferTaskState state = 3;
+  uint64 created_at_ms = 4;
+  optional uint64 started_at_ms = 5;
+  optional uint64 finished_at_ms = 6;
+  TransferProgress progress = 7;
+  optional string error_code = 8;
 }
 
 enum LogoutScope {

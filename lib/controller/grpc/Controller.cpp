@@ -4,6 +4,7 @@
 #include "netdisk-cpp/service/generic/transfer/ArchiveReader.hpp"
 #include "netdisk-cpp/service/generic/transfer/ArchiveUpload.hpp"
 #include "netdisk-cpp/service/generic/transfer/BatchDownloadService.hpp"
+#include "netdisk-cpp/service/generic/transfer/TransferTaskService.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/grpc/Capabilities.hpp"
 #include "netdisk-cpp/service/grpc/Download.hpp"
@@ -572,6 +573,89 @@ namespace netdisk::controller::grpc
             return result;
         }
 
+        void writeTask(const tx::TaskSnapshot& in, v1::TransferTask& out)
+        {
+            out.set_task_id(tx::binary(in.id_, 16));
+            out.set_kind(in.kind_ == tx::TaskKind::batch_upload ? v1::BATCH_UPLOAD
+                                                                : v1::DOWNLOAD_AND_EXTRACT);
+            switch (in.state_)
+            {
+            case tx::TaskState::queued:
+                out.set_state(v1::QUEUED);
+                break;
+            case tx::TaskState::running:
+                out.set_state(v1::RUNNING);
+                break;
+            case tx::TaskState::stopping:
+                out.set_state(v1::STOPPING);
+                break;
+            case tx::TaskState::succeeded:
+                out.set_state(v1::SUCCEEDED);
+                break;
+            case tx::TaskState::failed:
+                out.set_state(v1::FAILED);
+                break;
+            case tx::TaskState::stopped:
+                out.set_state(v1::STOPPED);
+                break;
+            case tx::TaskState::uncertain:
+                out.set_state(v1::UNCERTAIN);
+                break;
+            }
+            out.set_created_at_ms(in.created_);
+            if (in.started_)
+                out.set_started_at_ms(in.started_);
+            if (in.finished_)
+                out.set_finished_at_ms(in.finished_);
+            if (!in.error_.empty())
+                out.set_error_code(in.error_);
+            auto& p = *out.mutable_progress();
+            p.set_current_file(in.file_);
+            p.set_current_file_bytes(in.written_);
+            if (in.size_)
+                p.set_current_file_size(*in.size_);
+            p.set_processed_files(in.files_);
+            if (in.count_)
+                p.set_total_files(*in.count_);
+            p.set_transferred_bytes(in.transferred_);
+            p.set_processed_bytes(in.processed_);
+            if (in.received_)
+                p.set_received_files(*in.received_);
+        }
+
+        auto taskReply(tx::TaskResult result, v1::TransferTask& out) -> ::grpc::Status
+        {
+            if (result)
+            {
+                writeTask(*result, out);
+                return ::grpc::Status::OK;
+            }
+            using enum ::grpc::StatusCode;
+            switch (result.error())
+            {
+            case tx::TaskError::missing:
+                return {NOT_FOUND, "Task unavailable"};
+            case tx::TaskError::invalid:
+                return {INVALID_ARGUMENT, "Invalid task request"};
+            case tx::TaskError::duplicate:
+                return {ALREADY_EXISTS, "Task ID already registered"};
+            case tx::TaskError::busy:
+                return {RESOURCE_EXHAUSTED, "Transfer queue full"};
+            case tx::TaskError::draining:
+                return {UNAVAILABLE, "Server stopping"};
+            }
+            return {INTERNAL, "Task error"};
+        }
+
+        void setProxy(tx::TaskRequest& in, const v1::TransferProxy& proxy)
+        {
+            in.proxy_type_ = proxy.type();
+            in.proxy_host_ = proxy.host();
+            in.proxy_port_ = proxy.port();
+            in.proxy_username_ = proxy.username();
+            in.proxy_password_ = proxy.password();
+        }
+
         void describeBatch(const tx::BatchInfo& in, v1::BatchDownloadInfo& out)
         {
             out.set_batch_id(in.id_);
@@ -729,7 +813,8 @@ namespace netdisk::controller::grpc
         auto respond(agrpc::ReactorPtr<agrpc::ServerUnaryReactor> reactor,
                      transfer::v1::GetCapabilitiesResponse* response,
                      security::Authentication& authentication, std::string token, bool ready,
-                     tx::UploadService* uploads, bool batches, bool sessions) -> cobalt::task<void>
+                     tx::UploadService* uploads, bool batches, bool sessions, bool tasks)
+            -> cobalt::task<void>
         {
             ::grpc::Status status;
             try
@@ -739,6 +824,9 @@ namespace netdisk::controller::grpc
                 {
                     service::grpc::getCapabilities(*response);
                     response->set_batch_download_links(batches);
+                    response->set_transfer_tasks(tasks);
+                    response->set_background_extraction(tasks);
+                    response->set_background_batch_upload(tasks);
                     response->set_session_logout(sessions);
                     response->set_logout_all_sessions(sessions);
                     if (uploads)
@@ -767,9 +855,10 @@ namespace netdisk::controller::grpc
                                            netdisk::core::work::WorkManager& workers,
                                            tx::UploadService* resumable,
                                            tx::BatchDownloadService* batches,
-                                           service::session::SessionService* sessions)
+                                           service::session::SessionService* sessions,
+                                           tx::TransferTaskService* tasks)
         : executor_(std::move(executor)), authentication_(authentication), workers_(workers),
-          resumable_(resumable), batches_(batches), sessions_(sessions)
+          resumable_(resumable), batches_(batches), sessions_(sessions), tasks_(tasks)
     {
     }
 
@@ -786,15 +875,152 @@ namespace netdisk::controller::grpc
         asio::post(strand,
                    [strand, operation = std::move(reactor), response, auth = &authentication_,
                     token = bearer(*context), ready = ready_.load(), uploads = resumable_,
-                    batches = batches_ != nullptr,
-                    sessions = sessions_ != nullptr]() mutable -> void
+                    batches = batches_ != nullptr, sessions = sessions_ != nullptr,
+                    tasks = tasks_ != nullptr]() mutable -> void
                    {
                        cobalt::spawn(strand,
                                      respond(std::move(operation), response, *auth,
-                                             std::move(token), ready, uploads, batches, sessions),
+                                             std::move(token), ready, uploads, batches, sessions,
+                                             tasks),
                                      asio::detached);
                    });
         return result;
+    }
+
+    auto TransferController::StartDownloadAndExtract(
+        ::grpc::CallbackServerContext* context,
+        const transfer::v1::StartDownloadAndExtractRequest* request,
+        transfer::v1::TransferTask* response) -> ::grpc::ServerUnaryReactor*
+    {
+        return startCall<agrpc::ServerUnaryReactor>(
+            executor_,
+            {*context, authentication_, workers_, ready_.load(), bearer(*context),
+             Permission::download_file},
+            [tasks = tasks_, request,
+             response](agrpc::ServerUnaryReactor&, Request& call,
+                       std::stop_token stop) -> cobalt::task<::grpc::Status>
+            {
+                if (!tasks)
+                    co_return ::grpc::Status(::grpc::UNAVAILABLE, "Task service unavailable");
+                call.check(stop);
+                if (request->task_id().size() != 16 || request->ByteSizeLong() > 1024U * 1024U ||
+                    (request->has_proxy() && request->proxy().type().empty()))
+                    co_return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Invalid task request");
+                tx::TaskRequest in;
+                in.id_ = tx::hex(request->task_id());
+                in.destination_ = request->destination();
+                setProxy(in, request->proxy());
+                in.source_ = request->source();
+                auto result = co_await tasks->start(call.owner_, std::move(in));
+                co_return taskReply(std::move(result), *response);
+            });
+    }
+
+    auto TransferController::StartBatchUpload(::grpc::CallbackServerContext* context,
+                                              const transfer::v1::StartBatchUploadRequest* request,
+                                              transfer::v1::TransferTask* response)
+        -> ::grpc::ServerUnaryReactor*
+    {
+        return startCall<agrpc::ServerUnaryReactor>(
+            executor_,
+            {*context, authentication_, workers_, ready_.load(), bearer(*context),
+             Permission::upload_file},
+            [tasks = tasks_, request,
+             response](agrpc::ServerUnaryReactor&, Request& call,
+                       std::stop_token stop) -> cobalt::task<::grpc::Status>
+            {
+                if (!tasks)
+                    co_return ::grpc::Status(::grpc::UNAVAILABLE, "Task service unavailable");
+                call.check(stop);
+                if (request->task_id().size() != 16 || request->ByteSizeLong() > 1024U * 1024U ||
+                    (request->has_proxy() && request->proxy().type().empty()) ||
+                    !request->has_level())
+                    co_return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Invalid task request");
+                tx::TaskRequest in;
+                in.id_ = tx::hex(request->task_id());
+                in.destination_ = request->destination();
+                setProxy(in, request->proxy());
+                in.kind_ = tx::TaskKind::batch_upload;
+                in.host_ = request->host();
+                in.username_ = request->username();
+                in.token_ = request->token();
+                in.paths_.assign(request->paths().begin(), request->paths().end());
+                in.method_ = request->method();
+                in.codec_ = request->codec();
+                in.level_ = request->level();
+                auto result = co_await tasks->start(call.owner_, std::move(in));
+                co_return taskReply(std::move(result), *response);
+            });
+    }
+
+    auto
+    TransferController::ListTransferTasks(::grpc::CallbackServerContext* context,
+                                          const transfer::v1::ListTransferTasksRequest* /*request*/,
+                                          transfer::v1::ListTransferTasksResponse* response)
+        -> ::grpc::ServerUnaryReactor*
+    {
+        return startCall<agrpc::ServerUnaryReactor>(
+            executor_,
+            {*context, authentication_, workers_, ready_.load(), bearer(*context),
+             Permission::query_files},
+            [tasks = tasks_, response](agrpc::ServerUnaryReactor&, Request& call,
+                                       std::stop_token stop) -> cobalt::task<::grpc::Status>
+            {
+                if (!tasks)
+                    co_return ::grpc::Status(::grpc::UNAVAILABLE, "Task service unavailable");
+                call.check(stop);
+                for (const auto& entry : co_await tasks->list(call.owner_))
+                    writeTask(entry, *response->add_tasks());
+                co_return ::grpc::Status::OK;
+            });
+    }
+
+    auto TransferController::GetTransferTask(::grpc::CallbackServerContext* context,
+                                             const transfer::v1::TransferTaskReference* request,
+                                             transfer::v1::TransferTask* response)
+        -> ::grpc::ServerUnaryReactor*
+    {
+        return startCall<agrpc::ServerUnaryReactor>(
+            executor_,
+            {*context, authentication_, workers_, ready_.load(), bearer(*context),
+             Permission::query_files},
+            [tasks = tasks_, request,
+             response](agrpc::ServerUnaryReactor&, Request& call,
+                       std::stop_token stop) -> cobalt::task<::grpc::Status>
+            {
+                if (!tasks)
+                    co_return ::grpc::Status(::grpc::UNAVAILABLE, "Task service unavailable");
+                call.check(stop);
+                if (request->task_id().size() != 16)
+                    co_return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Invalid task request");
+                auto result =
+                    co_await tasks->status(call.owner_, tx::hex(request->task_id()), false);
+                co_return taskReply(std::move(result), *response);
+            });
+    }
+
+    auto TransferController::StopTransferTask(::grpc::CallbackServerContext* context,
+                                              const transfer::v1::TransferTaskReference* request,
+                                              transfer::v1::TransferTask* response)
+        -> ::grpc::ServerUnaryReactor*
+    {
+        return startCall<agrpc::ServerUnaryReactor>(
+            executor_,
+            {*context, authentication_, workers_, ready_.load(), bearer(*context),
+             Permission::query_files},
+            [tasks = tasks_, request,
+             response](agrpc::ServerUnaryReactor&, Request& call,
+                       std::stop_token stop) -> cobalt::task<::grpc::Status>
+            {
+                if (!tasks)
+                    co_return ::grpc::Status(::grpc::UNAVAILABLE, "Task service unavailable");
+                call.check(stop);
+                if (request->task_id().size() != 16)
+                    co_return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Invalid task request");
+                auto result =
+                    co_await tasks->status(call.owner_, tx::hex(request->task_id()), true);
+                co_return taskReply(std::move(result), *response);
+            });
     }
 
     auto TransferController::Logout(::grpc::CallbackServerContext* context,

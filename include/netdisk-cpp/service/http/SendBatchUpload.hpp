@@ -24,4 +24,7 @@ namespace netdisk::service::http
         -> boost::cobalt::task<std::string>;
     auto sendBatchUpload(const BatchUploadRequest&, core::http::Config&,
                          std::shared_ptr<TransferSession>) -> boost::cobalt::task<void>;
+    auto sendBatchUpload(const BatchUploadRequest&, core::http::Config&,
+                         std::shared_ptr<TransferSession>, core::work::WorkPermit&)
+        -> boost::cobalt::task<void>;
 } // namespace netdisk::service::http

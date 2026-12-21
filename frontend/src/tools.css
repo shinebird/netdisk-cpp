@@ -80,3 +80,7 @@ dd {margin:0;text-align:right;font-variant-numeric:tabular-nums}
   .character {margin-top:16px}
   .character iframe {margin-inline:auto}
 }
+@media(max-width:520px){
+  .shell nav:has(a:nth-child(4)){display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px}
+  .shell nav:has(a:nth-child(4)) a{justify-content:flex-start;padding:11px}
+}

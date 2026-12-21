@@ -1,8 +1,15 @@
 <script setup lang="ts">
 import {onMounted,onBeforeUnmount,reactive,ref,watch} from 'vue'
+import TransferTasks from './TransferTasks.vue'
+import {startTask} from './transfer/taskApi'
 import ArchiveOptions from './ArchiveOptions.vue'
 import {auth,bytes,capabilities,parseCapabilities,encode,legacy,post,saved,type Profile} from './toolApi'
 const props=defineProps<{upload:boolean}>()
+const emit=defineEmits<{tasks:[supported:boolean]}>()
+const tasks=ref<InstanceType<typeof TransferTasks>>()
+const background=ref(false),checking=ref(true)
+const kind=props.upload?'BATCH_UPLOAD':'DOWNLOAD_AND_EXTRACT'
+const page=new AbortController()
 const tool=props.upload?'batchUploadFiles':'downloadAndExtract'
 const fields=reactive({host:'',username:'',password:'',source:'',dest:''})
 const proxy=reactive(saved('proxyOptions',{useProxy:false,proxy:{hostname:'',port:-1}}))
@@ -65,13 +72,35 @@ function message(e:unknown){return e instanceof Error?e.message:'无法完成请
 defineExpose({busy})
 function disconnect(){clearTimeout(timer);if(socket){socket.onclose=null;socket.onmessage=null;socket.onopen=null;socket.close();socket=undefined}}
 function finish(){busy.value=false;stopping.value=false;disconnect()}
+function sources(){
+  return fields.source.replace(/"\s*"/g,'";"').split(/[;\r\n]+/).map(v=>v.trim().replace(/^"(.*)"$/,'$1')).filter(Boolean)
+}
+async function submitBackground(){
+  try{
+    const input:Record<string,unknown>={destination:fields.dest}
+    if(proxy.useProxy)input.proxy={type:proxyType.value,host:proxy.proxy.hostname,port:Number(proxy.proxy.port),
+      ...(proxyType.value==='socks5'&&proxyUsername.value?{username:proxyUsername.value,password:proxyPassword.value}:{})}
+    if(props.upload){
+      const {headers}=await credentials()
+      if(page.signal.aborted)return
+      Object.assign(input,{host:fields.host.trim(),username:headers.username,token:headers.Token,
+        paths:sources(),...archive.value})
+    }else input.source=fields.source.trim()
+    const task=await startTask(kind,input,page.signal)
+    if(page.signal.aborted)return
+    tasks.value?.follow(task)
+    notice.value='服务器已受理，可离开页面并在后台任务中查看进度。'
+    fields.password=proxyPassword.value=''
+  }catch(e){if(!page.signal.aborted)error.value=message(e)}
+  finally{busy.value=false}
+}
 async function submit(id:number, run:number){
   try{
     const body:Record<string,unknown>={sessionID:id,...proxyOptions()}
     if(props.upload){
       const {headers}=await credentials()
       if(generation!==run)return
-      const paths=fields.source.replace(/"\s*"/g,'";"').split(/[;\r\n]+/).map(v=>v.trim().replace(/^"(.*)"$/,'$1')).filter(Boolean)
+      const paths=sources()
       Object.assign(body,{host:encode(fields.host.trim()),username:encode(headers.username),token:encode(headers.Token),
         sourcePath:encode(JSON.stringify(paths)),targetPath:encode(fields.dest),...archive.value})
     }else Object.assign(body,{URL:encode(fields.source),outPath:encode(fields.dest)})
@@ -115,7 +144,8 @@ function start(){
   }
   try{proxyOptions()}catch(e){error.value=message(e);return}
   busy.value=true;started.value=false;session.value=undefined;stats.value={};phase.value='正在建立连接'
-  connect(++generation)
+  if(background.value)void submitBackground()
+  else connect(++generation)
 }
 async function stop(){
   if(!started.value||stopping.value)return
@@ -126,12 +156,21 @@ async function stop(){
     if(data.status!=='succeed')throw new Error(data.reason||'停止传输失败')
   }catch(e){if(run===generation&&busy.value){error.value=message(e);stopping.value=false}}
 }
-onMounted(async()=>{const info=await capabilities();socksSupported.value=info?.socks5Proxy===true;if(props.upload&&info?.batchUploadArchive)local.value=info.download})
-onBeforeUnmount(()=>{generation++;probeVersion++;busy.value=false;disconnect()})
+onMounted(async()=>{
+  const info=await capabilities()
+  if(page.signal.aborted)return
+  socksSupported.value=info?.socks5Proxy===true
+  if(props.upload&&info?.batchUploadArchive)local.value=info.download
+  background.value=info?.transferTasks===true&&
+    (props.upload?info.backgroundBatchUpload:info.backgroundExtraction)===true
+  emit('tasks',info?.transferTasks===true)
+  checking.value=false
+})
+onBeforeUnmount(()=>{page.abort();generation++;probeVersion++;busy.value=false;disconnect()})
 </script>
 <template>
 <div class="heading"><h1>{{ upload?'批量上传':'下载并解压' }}</h1></div>
-<div class="transfer-layout"><form class="card transfer-form" @submit.prevent="start"><fieldset :disabled="busy">
+<div class="transfer-layout"><div style="min-width:0"><form class="card transfer-form" @submit.prevent="start"><fieldset :disabled="busy">
 <template v-if="upload"><h2>目标服务器</h2>
 <label class="float"><input v-model="fields.host" placeholder="请输入主机地址和端口" required><span>主机地址</span></label>
 <div class="pair"><label class="float"><input v-model="fields.username" autocomplete="username" placeholder="请输入用户名" required><span>用户名</span></label>
@@ -142,8 +181,11 @@ onBeforeUnmount(()=>{generation++;probeVersion++;busy.value=false;disconnect()})
 <details><summary>传输设置</summary><div class="options">
 <template v-if="upload"><button v-if="local.length" type="button" :disabled="probing" @click="probe">{{ probing?'正在检测…':'检测双方支持的压缩格式' }}</button><ArchiveOptions :profiles="profiles" storage-key="uploadProfile" @change="archive=$event"/></template>
 <label><input v-model="proxy.useProxy" type="checkbox"> 使用代理</label><template v-if="proxy.useProxy"><label>代理协议<select v-model="proxyType"><option value="http">HTTP</option><option value="socks5" :disabled="!socksSupported">SOCKS5</option></select></label><div class="pair"><label>代理主机<input v-model.trim="proxy.proxy.hostname" required></label><label>端口<input type="number" v-model.number="proxy.proxy.port" min="1" max="65535" required></label></div><div v-if="proxyType==='socks5'" class="pair"><label>代理用户名（可选）<input v-model="proxyUsername" autocomplete="off" :required="!!proxyPassword"></label><label>代理密码<input type="password" v-model="proxyPassword" autocomplete="off" :required="!!proxyUsername"></label></div></template></div></details>
-<p v-if="notice" role="status">{{ notice }}</p><button class="primary start" :disabled="probing">{{ upload?'开始上传':'开始下载' }}</button></fieldset></form>
-<section class="card statuscard" aria-live="polite"><h2>任务状态</h2><strong class="phase">{{ phase }}</strong><progress v-if="busy||started" :value="stats.percent" max="1"></progress><dl>
+<p v-if="notice" role="status">{{ notice }}</p><button class="primary start" :disabled="probing||checking">{{ upload?'开始上传':'开始下载' }}</button></fieldset></form>
+<p v-if="background&&error" role="alert">{{ error }}</p>
+</div>
+<TransferTasks v-if="background" ref="tasks" :kind="kind"/>
+<section v-else class="card statuscard" aria-live="polite"><h2>任务状态</h2><strong class="phase">{{ phase }}</strong><progress v-if="busy||started" :value="stats.percent" max="1"></progress><dl>
 <dt>当前文件</dt><dd>{{ stats.currentFile || '—' }}</dd><dt>文件大小</dt><dd>{{ stats.size===undefined?'—':bytes(stats.size) }}</dd><dt>传输速度</dt><dd>{{ stats.speed===undefined?'—':bytes(stats.speed)+'/s' }}</dd>
 <dt>已处理文件</dt><dd>{{ stats.id??0 }}<template v-if="stats.fileTotalNum!==undefined"> / {{ stats.fileTotalNum }}</template></dd>
 <template v-if="upload && (stats.receivedId??stats.remoteId)!==undefined"><dt>已接收</dt><dd>{{ stats.receivedId??stats.remoteId }}</dd></template></dl>

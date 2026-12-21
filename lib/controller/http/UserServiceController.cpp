@@ -1,14 +1,15 @@
 #include "netdisk-cpp/controller/http/UserServiceController.hpp"
 #include "netdisk-cpp/controller/http/Common.hpp"
 #include "netdisk-cpp/controller/http/Macros.hpp"
+#include "netdisk-cpp/core/http/Connection.hpp"
 #include "netdisk-cpp/embed_data/EmbedData.hpp"
 #include "netdisk-cpp/mime_types/MimeTypes.hpp"
+
+#include <filesystem>
 
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/use_awaitable.hpp>
 #include <boost/beast/http/read.hpp>
-
-#include <filesystem>
 
 namespace netdisk::controller::http
 {
@@ -83,6 +84,11 @@ namespace netdisk::controller::http
         NETDISK_CONTROLLER_RESPONSE(login)
         {
             co_await internal::staticPage(connection, "/user/login.html", config);
+        }
+
+        NETDISK_CONTROLLER_RESPONSE(transferTasksPage)
+        {
+            co_await internal::staticPage(connection, "/user/transferTasks.html", config);
         }
 
         NETDISK_CONTROLLER_RESPONSE(filePanel)

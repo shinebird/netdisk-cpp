@@ -17,4 +17,7 @@ namespace netdisk::service::http
     };
     auto downloadAndExtract(const ExtractionRequest&, core::http::Config&,
                             std::shared_ptr<TransferSession>) -> boost::cobalt::task<void>;
+    auto downloadAndExtract(const ExtractionRequest&, core::http::Config&,
+                            std::shared_ptr<TransferSession>, core::work::WorkPermit&)
+        -> boost::cobalt::task<void>;
 } // namespace netdisk::service::http

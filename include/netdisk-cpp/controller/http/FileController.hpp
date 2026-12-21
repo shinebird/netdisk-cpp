@@ -56,6 +56,7 @@ namespace netdisk::controller::http
         NETDISK_CONTROLLER_RESPONSE(loginUploadPeer);
         NETDISK_CONTROLLER_RESPONSE(sendBatchUpload);
         NETDISK_CONTROLLER_RESPONSE(stopTransfer);
+        NETDISK_CONTROLLER_RESPONSE(transferTask);
         NETDISK_CONTROLLER_RESPONSE(fileIcon);
         NETDISK_CONTROLLER_RESPONSE(capabilities);
     } // namespace response

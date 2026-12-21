@@ -1,10 +1,6 @@
 #pragma once
 
 #include "netdisk-cpp/controller/http/Macros.hpp"
-#include "netdisk-cpp/core/http/Config.hpp"
-#include "netdisk-cpp/core/http/Connection.hpp"
-#include "netdisk-cpp/core/http/Request.hpp"
-#include "netdisk-cpp/utils/url/Matches.hpp"
 
 namespace netdisk::controller::http
 {
@@ -23,6 +19,7 @@ namespace netdisk::controller::http
         NETDISK_CONTROLLER_RESPONSE(indexPage);
         NETDISK_CONTROLLER_RESPONSE(login);
         NETDISK_CONTROLLER_RESPONSE(filePanel);
+        NETDISK_CONTROLLER_RESPONSE(transferTasksPage);
         NETDISK_CONTROLLER_RESPONSE(downloadAndExtractPage);
         NETDISK_CONTROLLER_RESPONSE(batchUploadFilesPage);
     } // namespace response
