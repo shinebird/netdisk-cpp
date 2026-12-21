@@ -242,7 +242,7 @@ namespace netdisk::service::transfer
                         t.task_ = newTaskId();
                         co_await work::run(x.workers_, work::WorkKind::file, persist, stop);
                     }
-                    if (!t.digest_.empty())
+                    else if (!t.digest_.empty())
                         co_await work::run(x.workers_, work::WorkKind::file, persist, stop);
                 }
                 x.check();

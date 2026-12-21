@@ -485,7 +485,9 @@ namespace netdisk::service::transfer
             w.attach(check);
         if (std::fwrite(bytes.data(), 1, bytes.size(), w.file_.get()) != bytes.size())
             ioError();
-        w.part_.add(bytes);
+        // The first part and the verified prefix cover exactly the same bytes.
+        if (r.offset_ != 0)
+            w.part_.add(bytes);
         w.prefix_.add(bytes);
         w.pending_ += bytes.size();
     }
@@ -495,12 +497,14 @@ namespace netdisk::service::transfer
         auto& w = *state_;
         auto& r = w.record_;
         require(length && offset == r.offset_ && length == w.pending_ && digest.size() == 32);
-        require(w.part_.digest() == digest, Issue::digest, "Part digest mismatch");
+        const auto prefix = w.prefix_.digest();
+        require((offset == 0 ? prefix : w.part_.digest()) == digest, Issue::digest,
+                "Part digest mismatch");
         sync(w.file_);
         const auto info = snapshot(stage(r));
         require(info.identity_ == r.identity_ && info.size_ == offset + length, Issue::conflict,
                 "Staging file changed");
-        r.prefix_ = w.prefix_.digest();
+        r.prefix_ = prefix;
         r.offset_ += length;
         r.stamp_ = info.stamp_;
         r.expires_ = now() + session_seconds * 1000LL;

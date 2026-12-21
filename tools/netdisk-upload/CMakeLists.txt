@@ -1,8 +1,0 @@
-find_package(Boost CONFIG REQUIRED COMPONENTS program_options json)
-add_executable(netdisk-upload Main.cpp)
-target_link_libraries(netdisk-upload PRIVATE Netdisk::Client Netdisk::Utils Boost::json Boost::program_options)
-if(MSVC)
-    target_sources(netdisk-upload PRIVATE "${CMAKE_SOURCE_DIR}/misc/CommonWindows.manifest")
-    install(FILES $<TARGET_PDB_FILE:netdisk-upload> DESTINATION bin OPTIONAL)
-endif()
-install(TARGETS netdisk-upload DESTINATION bin)

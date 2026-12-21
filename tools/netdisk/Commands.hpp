@@ -1,0 +1,10 @@
+#pragma once
+
+#include <string>
+#include <vector>
+
+namespace netdisk::tools
+{
+    auto runServer(const std::string& program, const std::vector<std::string>& args) -> int;
+    auto runUpload(std::vector<std::string> args, bool legacy) -> int;
+} // namespace netdisk::tools

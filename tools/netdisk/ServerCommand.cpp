@@ -1,0 +1,186 @@
+#include "CommandLine.hpp"
+#include "Commands.hpp"
+#include "netdisk-cpp/server/Server.hpp"
+#include "netdisk-cpp/utils/log/Logger.hpp"
+
+#ifdef NETDISK_REPOSITORY_DATABASE_SQLITE
+    #include "netdisk-cpp/repository/sqlite/DataBaseConnection.hpp"
+#endif
+
+#include <chrono>
+#include <cstdint>
+#include <format>
+#include <iostream>
+#include <print>
+#include <string>
+#include <string_view>
+#include <utility>
+
+#include <boost/asio/ip/address.hpp>
+#include <boost/program_options.hpp>
+#include <boost/scope/scope_exit.hpp>
+
+static void printHelpMessage(std::string_view program_name)
+{
+    std::println(std::cout,
+                 "Personal Netdisk Main Application\nUsage: {} --http-port PORT --database-path "
+                 "PATH [options]\n",
+                 program_name);
+}
+
+auto netdisk::tools::runServer(const std::string& program, const std::vector<std::string>& args)
+    -> int
+{
+    netdisk::server::ServerOptions options;
+    boost::program_options::options_description desc{"Options"};
+    boost::program_options::positional_options_description positional_desc;
+    desc.add_options()("help,h", "Help screen")("http-port", boost::program_options::value<int>(),
+                                                "Port to listen (HTTP)")(
+        "listen-address", boost::program_options::value<std::string>()->default_value("::"),
+        "IPv4 or IPv6 address to listen on (HTTP)")(
+        "tls-verify-peer", boost::program_options::value<bool>()->default_value(true, "true"),
+        "Verify the certificate chain and host name for outgoing TLS connections")(
+        "grpc-port", boost::program_options::value<int>(), "Enable gRPC over TLS on this port")(
+        "resumable-upload", boost::program_options::value<std::string>()->default_value("off"),
+        "Persistent ordinary file uploads (off, http, grpc, both)")(
+        "upload-verification",
+        boost::program_options::value<std::string>()->default_value("stream"),
+        "Verify uploads by streaming hash or additional readback (stream, readback)")(
+        "grpc-listen-address",
+        boost::program_options::value<std::string>()->default_value("127.0.0.1"),
+        "IPv4 or IPv6 address to listen on (gRPC)")("tls-cert-chain",
+                                                    boost::program_options::value<std::string>(),
+                                                    "PEM certificate chain for incoming TLS")(
+        "tls-private-key", boost::program_options::value<std::string>(),
+        "PEM private key for incoming TLS")("shutdown-timeout",
+                                            boost::program_options::value<int>()->default_value(30),
+                                            "Graceful network shutdown timeout in seconds")(
+        "work-mode", boost::program_options::value<std::string>()->default_value("auto"),
+        "General task scheduling (auto, dedicated, compact, shared)")(
+        "threads,j",
+        boost::program_options::value<int>()->default_value(static_cast<int>(options.threads_)),
+        "Shared network worker count")(
+        "file-logger-level",
+        boost::program_options::value<spdlog::level::level_enum>()
+            ->default_value(spdlog::level::level_enum::debug, "debug")
+            ->notifier([](spdlog::level::level_enum)
+                       { netdisk::tools::command_line::checkCustomType("file-logger-level"); }),
+        "Log level of file-logger [trace, debug, info, warn, err, critical, off]")(
+        "console-logger-level",
+        boost::program_options::value<spdlog::level::level_enum>()
+            ->default_value(spdlog::level::level_enum::warn, "warn")
+            ->notifier([](spdlog::level::level_enum)
+                       { netdisk::tools::command_line::checkCustomType("file-logger-level"); }),
+        "Log level of console-logger [trace, debug, info, warn, err, critical, off]")(
+        "log-file-path",
+        boost::program_options::value<std::string>()->default_value("log.txt", "log.txt"),
+        "Path to log file")
+#ifdef NETDISK_REPOSITORY_DATABASE_SQLITE
+        ("database-path", boost::program_options::value<std::string>(), "Path to sqlite database")
+#endif
+        ;
+    boost::program_options::command_line_parser command_line_parser{args};
+    command_line_parser.options(desc)
+        .style(boost::program_options::command_line_style::default_style |
+               boost::program_options::command_line_style::allow_slash_for_short |
+               boost::program_options::command_line_style::case_insensitive)
+        .positional(positional_desc);
+    boost::program_options::variables_map vm;
+    bool no_option = false;
+    try
+    {
+        boost::program_options::parsed_options parsed_options = command_line_parser.run();
+        no_option = parsed_options.options.empty();
+        boost::program_options::store(parsed_options, vm);
+        boost::program_options::notify(vm);
+    }
+    catch (const boost::program_options::error& e)
+    {
+        std::println(std::cerr, "Invalid command line: {}", e.what());
+        return 1;
+    }
+
+    if (vm.contains("help") || no_option)
+    {
+        printHelpMessage(program);
+        std::cout << "\n\n" << desc << '\n';
+        return no_option ? 1 : 0;
+    }
+
+    try
+    {
+        auto address = [&vm](const char* name)
+        {
+            boost::system::error_code ec;
+            auto result = boost::asio::ip::make_address(vm.at(name).as<std::string>(), ec);
+            if (ec)
+            {
+                throw std::invalid_argument(
+                    std::format("Invalid --{}: expected an IPv4 or IPv6 address", name));
+            }
+            return result;
+        };
+        options.listen_address_ = address("listen-address");
+        options.grpc_listen_address_ = address("grpc-listen-address");
+        if (!vm.contains("http-port"))
+        {
+            throw std::invalid_argument("Missing --http-port");
+        }
+        auto port = [&vm](const char* name) -> std::uint16_t
+        {
+            const auto value = vm.at(name).as<int>();
+            if (value < 1 || !std::in_range<std::uint16_t>(value))
+            {
+                throw std::invalid_argument("Invalid listening port");
+            }
+            return static_cast<std::uint16_t>(value);
+        };
+        options.http_port_ = port("http-port");
+        options.resumable_upload_ = vm["resumable-upload"].as<std::string>();
+        options.upload_verification_ = vm["upload-verification"].as<std::string>();
+        if (vm.contains("grpc-port"))
+        {
+            options.grpc_port_ = port("grpc-port");
+        }
+        if (vm.contains("tls-cert-chain"))
+        {
+            options.tls_cert_chain_ = vm.at("tls-cert-chain").as<std::string>();
+        }
+        if (vm.contains("tls-private-key"))
+        {
+            options.tls_private_key_ = vm.at("tls-private-key").as<std::string>();
+        }
+        options.tls_verify_peer_ = vm.at("tls-verify-peer").as<bool>();
+        options.shutdown_timeout_ = std::chrono::seconds(vm.at("shutdown-timeout").as<int>());
+        auto threads = vm.at("threads").as<int>();
+        if (threads <= 0)
+        {
+            throw std::invalid_argument("--threads must be positive");
+        }
+        options.threads_ = static_cast<unsigned>(threads);
+        options.work_.mode_ =
+            netdisk::core::work::parseWorkMode(vm.at("work-mode").as<std::string>());
+        options.validate();
+        if (!vm.contains("database-path"))
+        {
+            throw std::invalid_argument("Missing --database-path");
+        }
+        netdisk::repository::database::sqlite::Connection database(
+            vm.at("database-path").as<std::string>());
+        netdisk::utils::log::Logger logger;
+        logger.setConsoleLogLevel(vm.at("console-logger-level").as<spdlog::level::level_enum>());
+        logger.setFileLogLevel(vm.at("file-logger-level").as<spdlog::level::level_enum>());
+        logger.setLogPath(vm.at("log-file-path").as<std::string>());
+        logger.init();
+        const boost::scope::scope_exit shutdown([]() -> void { spdlog::shutdown(); });
+        netdisk::server::Server server(std::move(options),
+                                       {.database_ = database, .logger_ = logger.getLogger()});
+        server.run();
+    }
+    catch (const std::exception& error)
+    {
+        std::println(std::cerr, "Server stopped: {}", error.what());
+        return 1;
+    }
+    return 0;
+}

@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include <utility>
 
+#include <boost/scope/scope_exit.hpp>
 #include <boost/url.hpp>
 
 namespace netdisk::client
@@ -33,17 +34,24 @@ namespace netdisk::client
     }
     auto UploadClient::login(std::string password) -> boost::cobalt::task<void>
     {
+        if (std::exchange(busy_, true))
+            throw std::logic_error("Upload client busy");
+        boost::scope::scope_exit release([&] { busy_ = false; });
+        grpc_.reset();
         token_.clear();
         token_ = co_await service::http::login(options_, password);
     }
     auto UploadClient::execute(Request request) -> boost::cobalt::task<Result>
     {
+        if (std::exchange(busy_, true))
+            throw std::logic_error("Upload client busy");
+        boost::scope::scope_exit release([&] { busy_ = false; });
         if (token_.empty())
             throw std::logic_error("Login required");
         service::transfer::Transfer transfer{options_, workers_, {}, {}};
 #ifdef NETDISK_ENABLE_GRPC
         if (options_.protocol_ == Protocol::grpc)
-            co_return co_await service::grpc::upload(transfer, request, token_);
+            co_return co_await service::grpc::upload(transfer, request, token_, grpc_);
 #endif
         co_return co_await service::http::upload(transfer, request, token_);
     }

@@ -192,6 +192,14 @@ def run(executable, root, both, lifecycle):
         call("begin", dict(first, fileName="different"), 409)
         call("begin", begin(binary, "uploads.db", b""), 403)
         call("commit", dict(ref, sha256=checksum(full)), 409)
+        # A short final read or an extra chunk must not advance the checkpoint,
+        # even if a complete buffer was already passed to the file worker.
+        block = head[:256 * 1024]
+        fields = {"Upload-Id": ref["uploadId"], "Upload-Offset": "0",
+                  "Upload-Part-SHA256": checksum(block), "Upload-Part-Length": str(len(block))}
+        for chunks in ([block, tail], [block[:17], block[17:-1]]):
+            call("write", iter(chunks), 400, fields, chunked=True)
+            assert call("status", ref)["committedOffset"] == "0"
         part(call, ref, 0, tail, 422, "00" * 32)
         assert call("status", ref)["committedOffset"] == "0"
         progress = part(call, ref, 0, head)

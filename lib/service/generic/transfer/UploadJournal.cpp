@@ -2,8 +2,10 @@
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadSource.hpp"
 
+#include <array>
 #include <cstdio>
 #include <fstream>
+#include <set>
 #include <stdexcept>
 #include <utility>
 
@@ -29,6 +31,14 @@ namespace netdisk::service::transfer
         {
             return key.size() == 32 &&
                    key.find_first_not_of("0123456789abcdef") == std::string_view::npos;
+        }
+        // Never overwrite the preceding phase when publishing a new one.
+        auto snapshots(const fs::path& original) -> std::array<fs::path, 3>
+        {
+            auto active = original;
+            auto ready = original;
+            return {original, active.replace_extension(".active.json"),
+                    ready.replace_extension(".ready.json")};
         }
         void syncDirectory(const fs::path& root)
         {
@@ -59,7 +69,11 @@ namespace netdisk::service::transfer
     }
     auto UploadJournal::load(const std::string& key) const -> LocalUpload
     {
-        const auto file = path(key);
+        const auto paths = snapshots(path(key));
+        // A damaged newer record must not silently roll back to an earlier phase.
+        const auto& file = fs::exists(fs::symlink_status(paths[2]))   ? paths[2]
+                           : fs::exists(fs::symlink_status(paths[1])) ? paths[1]
+                                                                      : paths[0];
         if (!fs::is_regular_file(fs::symlink_status(file)) || fs::file_size(file) > 512 * 1024)
             throw std::runtime_error("Missing or invalid local task");
         std::ifstream in(file, std::ios::binary);
@@ -86,6 +100,10 @@ namespace netdisk::service::transfer
             t.id_ = binary(id, 16);
         if (auto digest = field("sha256"); !digest.empty())
             t.digest_ = binary(digest, 32);
+        if (field("digestMode") != "STREAMING" || (!t.digest_.empty() && t.id_.empty()) ||
+            (file == paths[2] && t.digest_.empty()) ||
+            (file == paths[1] && (t.id_.empty() || !t.digest_.empty())))
+            throw std::runtime_error("Inconsistent upload task phase");
         return t;
     }
     auto UploadJournal::list() const -> std::vector<LocalUpload>
@@ -93,17 +111,25 @@ namespace netdisk::service::transfer
         std::vector<LocalUpload> records;
         if (!fs::exists(root_))
             return records;
+        std::set<std::string> keys;
         for (const auto& entry : fs::directory_iterator(root_))
         {
-            const auto& p = entry.path();
-            if (p.extension() == ".json" && validKey(pathText(p.stem())))
-                records.push_back(load(pathText(p.stem())));
+            auto name = pathText(entry.path().filename());
+            const auto key = name.substr(0, 32);
+            if (!validKey(key))
+                continue;
+            const auto suffix = std::string_view(name).substr(32);
+            if (suffix == ".json" || suffix == ".active.json" || suffix == ".ready.json")
+                keys.insert(key);
         }
+        for (const auto& key : keys)
+            records.push_back(load(key));
         return records;
     }
     void UploadJournal::save(const LocalUpload& t) const
     {
-        const auto dest = path(t.task_);
+        const auto paths = snapshots(path(t.task_));
+        const auto& dest = !t.digest_.empty() ? paths[2] : !t.id_.empty() ? paths[1] : paths[0];
         auto text = json::serialize(json::object{
             {   "version",                                                       1},
             { "requestId",                                                 t.task_},
@@ -165,7 +191,9 @@ namespace netdisk::service::transfer
     }
     void UploadJournal::erase(const std::string& key) const
     {
-        if (fs::remove(path(key)))
-            syncDirectory(root_);
+        // Keep the most advanced snapshot until older copies are gone.
+        for (const auto& file : snapshots(path(key)))
+            if (fs::remove(file))
+                syncDirectory(root_);
     }
 } // namespace netdisk::service::transfer

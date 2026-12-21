@@ -45,7 +45,14 @@ class Fixture:
         self.enabled = [*self.base, "--resumable-upload", "both" if grpc else "http"]
 
     def args(self, op, *args, protocol=None):
-        cmd = [self.cli, op, "--state-dir", self.state]
+        cmd = [self.cli]
+        if self.cli.stem.lower() != "netdisk-upload":
+            cmd.append("upload")
+            if op != "upload":
+                cmd.append(op)
+        else:
+            cmd.append(op)
+        cmd.extend(["--state-dir", self.state])
         if op != "list":
             cmd.append("--password-stdin")
             if "--task" not in args:
@@ -71,6 +78,38 @@ class Fixture:
 
     def service(self):
         return http(self.connect, self.login())
+
+
+def check_dispatch(f):
+    def invoke(executable, *args, expected=0):
+        r = subprocess.run([executable, *args], cwd=f.root, env=f.env, capture_output=True, timeout=10)
+        assert r.returncode == expected, (args, r.returncode, r.stderr[-300:])
+        return r.stdout
+
+    assert b"netdisk upload" in invoke(f.cli, "--help")
+    assert b"--database-path" in invoke(f.cli, "serve", "--help")
+    assert b"--source" in invoke(f.cli, "upload", "--help")
+    assert b"--task" in invoke(f.cli, "upload", "resume", "--help")
+    invoke(f.cli, "unknown", expected=1)
+    assert not f.call("list")
+    assert not (f.root / "log.txt").exists() and not (f.root / "uploads.db").exists()
+    # The same image under its legacy basename dispatches directly to the client.
+    alias = f.root / "bin" / ("netdisk-upload" + f.cli.suffix)
+    shutil.copy2(f.cli, alias)
+    assert b"--source" in invoke(alias, "upload", "--help")
+    assert not invoke(alias, "list", "--state-dir", f.state)
+    with process([f.base[0], "serve", *f.base[1:]], f.root):
+        f.login()
+        source = f.root / "alias.dat"
+        source.write_bytes(secrets.token_bytes(377))
+        old = f.cli
+        f.cli = alias
+        try:
+            f.call("upload", "--source", source)
+        finally:
+            f.cli = old
+        assert (f.destination / source.name).read_bytes() == source.read_bytes()
+    print("PASS entry selection, legacy alias, explicit serve and client-only list")
 
 
 def run(f, grpc, signals):
@@ -158,13 +197,24 @@ def recover(f, source, data, p, other, signals):
     with process(f.enabled, f.root):
         f.login()
         key = interrupted(f, source, p)
-        record = f.state / (key + ".json")
+        record = f.state / (key + ".active.json")
+        initial = f.state / (key + ".json")
+        assert not json.loads(initial.read_text(encoding="utf-8"))["uploadId"]
         raw = record.read_text(encoding="utf-8")
         task = json.loads(raw)
         assert f.secret not in raw and "token" not in raw.lower() and "password" not in raw.lower()
         assert task["protocol"] == p and task["digestMode"] == "STREAMING"
         assert not target.exists()
-        assert any(row["task"] == key for row in f.call("list"))
+        listed, = f.call("list")
+        assert listed["task"] == key and listed["uploadId"] == task["uploadId"]
+        # Corruption of a later snapshot must never roll back to Begin.
+        ready = f.state / (key + ".ready.json")
+        ready.write_text(raw, encoding="utf-8")
+        f.call("resume", "--task", key, error=True)
+        ready.unlink()
+        # Exercise loading a P5.8 single-file task before switching protocols.
+        initial.write_text(raw, encoding="utf-8")
+        record.unlink()
     with process(f.enabled, f.root):
         f.login()
         status, = f.call("status", "--task", key)
@@ -173,21 +223,25 @@ def recover(f, source, data, p, other, signals):
         f.call("resume", "--task", key, "--username", "admin", error=True)
         result, = f.call("resume", "--task", key, protocol=other)
         assert result["sha256"] == checksum(data) and result["uploadId"] == task["uploadId"]
-        assert not record.exists() and target.read_bytes() == data
+        assert not list(f.state.glob(key + "*.json")) and target.read_bytes() == data
         print("PASS process loss, server restart and resume", p, "->", other)
         # Recreate durable client state after Commit reached the server but its reply was lost.
+        initial.write_text(raw, encoding="utf-8")
+        record.write_text(raw, encoding="utf-8")
         task["sha256"] = checksum(data)
-        record.write_text(json.dumps(task), encoding="utf-8")
+        ready.write_text(json.dumps(task), encoding="utf-8")
+        assert len(f.call("list")) == 1
         stamp = target.stat().st_mtime_ns
         receipt, = f.call("resume", "--task", key)
-        assert receipt == result and not record.exists() and target.stat().st_mtime_ns == stamp
+        assert receipt == result and not list(f.state.glob(key + "*.json"))
+        assert target.stat().st_mtime_ns == stamp
         target.unlink()
         key = interrupted(f, source, p, graceful=signals)
         source.write_bytes(bytes([data[0] ^ 1]) + data[1:])
         assert "changed" in f.call("resume", "--task", key, protocol=other, error=True)
         assert not target.exists()
         aborted, = f.call("abort", "--task", key, protocol=other)
-        assert aborted["state"] == "ABORTED" and not (f.state / (key + ".json")).exists()
+        assert aborted["state"] == "ABORTED" and not list(f.state.glob(key + "*.json"))
         source.write_bytes(data)
         print("PASS stored receipt replay, changed file refusal and abort", p)
         call = f.service()
@@ -223,11 +277,9 @@ def recover(f, source, data, p, other, signals):
         assert not f.call("list")
         # Reproduce a crash between Begin and recording its uploadId.
         key = interrupted(f, source, p)
-        record = f.state / (key + ".json")
-        task = json.loads(record.read_text(encoding="utf-8"))
-        prior = task["uploadId"]
-        task["uploadId"] = ""
-        record.write_text(json.dumps(task), encoding="utf-8")
+        record = f.state / (key + ".active.json")
+        prior = json.loads(record.read_text(encoding="utf-8"))["uploadId"]
+        record.unlink()
         pending, = f.call("status", "--task", key)
         assert pending["state"] == "BEGIN_PENDING"
         result, = f.call("resume", "--task", key, protocol=other)
@@ -240,11 +292,13 @@ def recover(f, source, data, p, other, signals):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("server", type=Path)
-    parser.add_argument("cli", type=Path)
+    parser.add_argument("cli", type=Path, nargs="?", help="optional legacy netdisk-upload executable")
     parser.add_argument("--grpc", action="store_true")
     parser.add_argument("--signals", action="store_true",
                         help="also test controlled pause (requires a console on Windows)")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as temp:
-        f = Fixture(Path(temp), args.server.resolve(), args.cli.resolve(), args.grpc)
+        f = Fixture(Path(temp), args.server.resolve(), (args.cli or args.server).resolve(), args.grpc)
+        if not args.cli:
+            check_dispatch(f)
         run(f, args.grpc, args.signals)

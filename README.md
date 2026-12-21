@@ -127,13 +127,13 @@ netdisk --database-path users.db --listen-address 127.0.0.1 --http-port 8443 --g
 
 ### 原生上传客户端
 
-构建目标 `netdisk-upload` 提供 HTTPS 和可选 gRPC 两种传输方式。两者都通过 `--server` 指定的 HTTPS 服务登录。交互时按提示输入密码。下面的第二条命令需要客户端开启 `NETDISK_ENABLE_GRPC`，服务端启用 `--grpc-port 8444 --resumable-upload both`。
+`netdisk` 同时提供服务端和原生上传入口。原有服务端命令继续可用，也可以显式使用 `netdisk serve`。使用 `netdisk upload` 启动上传客户端，可选择 HTTPS 或 gRPC。两者都通过 `--server` 指定的 HTTPS 服务登录。交互时按提示输入密码。下面的第二条命令需要客户端开启 `NETDISK_ENABLE_GRPC`，服务端启用 `--grpc-port 8444 --resumable-upload both`。
 
 ```powershell
-netdisk-upload upload --server https://localhost:8443 --username user --source "D:\资料\文档.pdf" --destination "D:\接收"
-netdisk-upload upload --server https://localhost:8443 --username user --protocol grpc --grpc-port 8444 --resume-mode required --source "D:\资料\图片.png" --destination "D:\接收"
-netdisk-upload list
-netdisk-upload resume --task "替换为本地任务的 task"
+netdisk upload --server https://localhost:8443 --username user --source "D:\资料\文档.pdf" --destination "D:\接收"
+netdisk upload --server https://localhost:8443 --username user --protocol grpc --grpc-port 8444 --resume-mode required --source "D:\资料\图片.png" --destination "D:\接收"
+netdisk upload list
+netdisk upload resume --task "替换为本地任务的 task"
 ```
 
 默认按服务能力选择续传或普通上传。`--resume-mode required` 要求续传可用。只有新建任务可以选择普通上传。`--source` 可重复指定文件，默认不覆盖。按 Ctrl+C 退出后，用 `list` 找到本机未完成的续传任务，再用 `resume` 继续。证书信任、跨协议恢复、回执和取消见[原生客户端说明](docs/resumable-upload.md#原生客户端)。

@@ -227,12 +227,17 @@ namespace netdisk::controller::http
                 auto storage = std::make_unique_for_overwrite<char[]>(tx::chunk_bytes);
                 std::span<char> block(storage.get(), tx::chunk_bytes);
                 std::uint64_t used{};
-                while (const auto n = co_await source(block))
+                std::size_t filled = 0;
+                // One request carries precisely one part. Drain the parser before checkpointing.
+                while (const auto n = co_await source(block.subspan(filled)))
                 {
-                    require(n <= *length - used);
+                    require(n <= *length - used - filled);
+                    filled += n;
+                    if (filled < block.size() && used + filled < *length)
+                        continue;
                     auto append = [&]
                     {
-                        writer->append(offset + used, {block.data(), n},
+                        writer->append(offset + used, {block.data(), filled},
                                        [&]
                                        {
                                            if (config.workers().stopToken().stop_requested())
@@ -240,7 +245,8 @@ namespace netdisk::controller::http
                                        });
                     };
                     co_await work::run(config.workers(), work::WorkKind::file, append);
-                    used += n;
+                    used += filled;
+                    filled = 0;
                 }
                 require(body.is_done() && used == *length);
                 auto finish = [&]

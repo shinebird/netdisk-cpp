@@ -2,17 +2,28 @@
 #include "netdisk-cpp/client/ClientOptions.hpp"
 #include "netdisk-cpp/core/work/WorkManager.hpp"
 
+#include <memory>
+
+namespace netdisk::service::grpc
+{
+    struct UploadSession;
+}
+
 namespace netdisk::client
 {
-    // Run on an Asio strand. Keep both client and workers alive until completion.
+    // Serialize login and execute on the same Asio strand. Keep the client and workers alive.
     class UploadClient
     {
             ClientOptions options_;
             core::work::WorkManager& workers_;
             std::string token_;
+            std::shared_ptr<service::grpc::UploadSession> grpc_;
+            bool busy_{};
 
         public:
             UploadClient(ClientOptions options, core::work::WorkManager& workers);
+            UploadClient(const UploadClient&) = delete;
+            auto operator=(const UploadClient&) -> UploadClient& = delete;
             auto login(std::string password) -> boost::cobalt::task<void>;
             auto execute(Request request) -> boost::cobalt::task<Result>;
     };

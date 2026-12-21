@@ -99,7 +99,7 @@ namespace netdisk::service::grpc
         class Client
         {
                 std::unique_ptr<Stub> stub_;
-                const std::string& token_;
+                std::string token_;
                 std::stop_token stop_;
                 void configure(::grpc::ClientContext& ctx, int seconds) const
                 {
@@ -287,10 +287,17 @@ namespace netdisk::service::grpc
                 }
         };
     } // namespace
-    auto upload(Transfer& transfer, const client::Request& request, const std::string& token)
-        -> cobalt::task<client::Result>
+    struct UploadSession : Client
     {
-        Client peer(transfer.options_, token);
+            using Client::Client;
+    };
+
+    auto upload(Transfer& transfer, const client::Request& request, const std::string& token,
+                std::shared_ptr<UploadSession>& session) -> cobalt::task<client::Result>
+    {
+        if (!session)
+            session = std::make_shared<UploadSession>(transfer.options_, token);
+        auto& peer = *session;
         co_return co_await tx::runUpload(pro::make_proxy_view<tx::UploadTransport>(peer), transfer,
                                          request);
     }
