@@ -146,7 +146,12 @@ namespace netdisk::controller::http
                 if (status != wire::status::ok)
                     co_return co_await connection.errorReply(status, "Cannot prepare download",
                                                              config);
-                const auto id = files.issue(ticket);
+                const auto logout = security::sessionSignal(
+                    ticket->identity_, config, wire::verb::post, security::file_prepare);
+                const auto id = files.issue(ticket, logout);
+                if (!id && (!logout.stop_possible() || logout.stop_requested()))
+                    co_return co_await connection.errorReply(wire::status::unauthorized,
+                                                             "Login expired", config);
                 if (!id)
                     co_return co_await connection.errorReply(wire::status::too_many_requests,
                                                              "Too many pending downloads", config);

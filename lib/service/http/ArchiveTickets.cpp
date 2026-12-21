@@ -16,14 +16,26 @@ namespace netdisk::service::http
     {
     }
 
-    auto ArchiveTickets::issue(ArchiveTicket ticket) -> std::optional<std::string>
+    void ArchiveTickets::revokeSession(std::int64_t owner, std::string_view digest)
+    {
+        const std::lock_guard lock(mutex_);
+        std::erase_if(pending_,
+                      [&](const auto& item)
+                      {
+                          const auto& identity = item.second.ticket_.identity_;
+                          return identity.owner_ == owner && identity.session_digest_ == digest;
+                      });
+    }
+
+    auto ArchiveTickets::issue(ArchiveTicket ticket, std::stop_token logout)
+        -> std::optional<std::string>
     {
         if (ticket.request_.size() > request_limit)
             return {};
         const auto id = newDownloadId();
 
         const std::lock_guard lock(mutex_);
-        if (drain_.stop_requested())
+        if (drain_.stop_requested() || !logout.stop_possible() || logout.stop_requested())
             return {};
         const auto now = std::chrono::steady_clock::now();
         std::erase_if(pending_,

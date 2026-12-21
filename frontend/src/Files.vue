@@ -24,6 +24,7 @@ const uploads=useUploads(dir=>directory.refresh(dir))
 const {error:uploadError,ready,step}=uploads
 const {preparing,status,failure,download,cancelPreparation,reset}=useBrowserDownload(uploads.signal)
 const linksEnabled=ref(false),links=useBatchDownloads(uploads.signal)
+defineExpose({busy:computed(()=>uploads.busy.value||!!preparing.value||!!links.busy.value)})
 const directory=useDirectory(uploads.signal,caps=>{
   linksEnabled.value=caps?.batchDownloadLinks===true
   archives.value=caps?.browserArchiveDownload===true

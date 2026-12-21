@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <exception>
+#include <stop_token>
 #include <string_view>
 #include <utility>
 
@@ -146,6 +147,7 @@ namespace netdisk::core::http
             };
             Phase phase_ = Phase::handshake;
             bool closed_ = false;
+            bool closing_websocket_ = false;
 
             void close()
             {
@@ -185,6 +187,8 @@ namespace netdisk::core::http
                 }
                 else if (phase_ == Phase::websocket)
                 {
+                    if (closed_ || std::exchange(closing_websocket_, true))
+                        return;
                     if (!websocket_->is_open())
                     {
                         return close();
@@ -432,7 +436,9 @@ namespace netdisk::core::http
                                        target.substr(0, target.find('?')));
                 }();
                 const bool upgrade = boost::beast::websocket::is_upgrade(header_parser.get());
-                if (!authorization_handler_(request_view, config_, connection.user_id_) ||
+                std::stop_token logout;
+                if (!authorization_handler_(request_view, config_, connection.user_id_,
+                                            upgrade ? &logout : nullptr) ||
                     (upgrade && connection.user_id_ == std::numeric_limits<std::int64_t>::max()))
                 {
                     header_parser.get().keep_alive(false);
@@ -458,6 +464,20 @@ namespace netdisk::core::http
                         upgrading = true;
                         session->websocket_.emplace(std::move(stream));
                         session->phase_ = Phase::websocket;
+                        std::stop_callback revoke(
+                            logout,
+                            [weak = session->weak_from_this(),
+                             executor = session->deadline_.get_executor()]
+                            {
+                                boost::asio::post(executor,
+                                                  [weak]
+                                                  {
+                                                      if (auto current = weak.lock())
+                                                          current->drain(
+                                                              std::chrono::steady_clock::now() +
+                                                              std::chrono::seconds(2));
+                                                  });
+                            });
                         co_await core::websocket::accept(*session->websocket_, header_parser.get(),
                                                          *handler, connection.user_id_);
                         co_return;

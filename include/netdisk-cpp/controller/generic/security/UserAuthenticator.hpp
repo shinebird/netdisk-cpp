@@ -5,6 +5,7 @@
 #include "netdisk-cpp/utils/jwt/JWT.hpp"
 #include "netdisk-cpp/utils/string/StringUtils.hpp"
 
+#include <stop_token>
 #include <unordered_map>
 #include <vector>
 
@@ -23,6 +24,7 @@ namespace netdisk::controller::security
     struct TokenNode : public bi::list_base_hook<bi::link_mode<bi::safe_link>>
     {
             std::string token_;
+            std::stop_source logout_;
             explicit TokenNode(std::string t) : token_(std::move(t)) {}
             TokenNode(const TokenNode&) = delete;
             auto operator=(const TokenNode&) -> TokenNode& = delete;
@@ -60,6 +62,9 @@ namespace netdisk::controller::security
             /// 验证 token 并刷新 LRU 顺序
             auto validateAndRefresh(const std::string& token) -> bool;
 
+            [[nodiscard]] auto signal(const std::string& token) const
+                -> std::optional<std::stop_source>;
+
             /// 获取所有 token（新→旧）
             [[nodiscard]] auto getAll() const -> std::vector<std::string>;
 
@@ -90,6 +95,11 @@ namespace netdisk::controller::security
                 -> std::optional<Principal> override;
             auto getTokens(const std::string& username) const
                 -> std::optional<std::vector<std::string>>;
+            auto logoutSignal(const std::string& username, const std::string& token) const
+                -> std::stop_token;
+            auto revoke(std::int64_t owner, const std::string& token,
+                        const std::optional<std::string>& verified_username)
+                -> std::vector<std::string>;
             auto removeToken(const std::string& username, const std::string& token) -> bool;
     };
 } // namespace netdisk::controller::security

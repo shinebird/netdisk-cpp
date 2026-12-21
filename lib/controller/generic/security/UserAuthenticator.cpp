@@ -1,4 +1,5 @@
 #include "netdisk-cpp/controller/generic/security/UserAuthenticator.hpp"
+#include "netdisk-cpp/utils/Sha256.hpp"
 
 namespace netdisk::controller::security
 {
@@ -53,6 +54,58 @@ namespace netdisk::controller::security
             return std::nullopt;
         }
         return cacc->second.tokens_.getAll();
+    }
+
+    auto TokenList::signal(const std::string& token) const -> std::optional<std::stop_source>
+    {
+        if (auto it = index_.find(token); it != index_.end())
+            return it->second->logout_;
+        return {};
+    }
+
+    auto UserAuthenticator::logoutSignal(const std::string& username,
+                                         const std::string& token) const -> std::stop_token
+    {
+        MapType::const_accessor acc;
+        if (map_.find(acc, username))
+            if (auto signal = acc->second.tokens_.signal(token))
+                return signal->get_token();
+        return {};
+    }
+
+    auto UserAuthenticator::revoke(std::int64_t owner, const std::string& token,
+                                   const std::optional<std::string>& verified_username)
+        -> std::vector<std::string>
+    {
+        // Password verification may have waited in the login pool. Recheck the original
+        // session while holding the same per-user lock that serializes new logins.
+        const auto subject = signer_.verify(token);
+        if (!subject || (verified_username && *verified_username != *subject))
+            return {};
+        MapType::accessor acc;
+        if (!map_.find(acc, *subject) || acc->second.principal_.id_ != owner)
+            return {};
+        auto& tokens = acc->second.tokens_;
+        if (!tokens.signal(token))
+            return {};
+        const auto selected = verified_username ? tokens.getAll() : std::vector{token};
+        std::vector<std::stop_source> notifications;
+        std::vector<std::string> digests;
+        for (const auto& value : selected)
+        {
+            notifications.push_back(tokens.signal(value).value());
+            utils::Sha256 hash;
+            hash.add(value);
+            digests.push_back(hash.digest());
+        }
+        if (verified_username)
+            tokens.clear();
+        else
+            tokens.remove(token);
+        acc.release();
+        for (auto& signal : notifications)
+            signal.request_stop();
+        return digests;
     }
 
     auto UserAuthenticator::removeToken(const std::string& username, const std::string& token)

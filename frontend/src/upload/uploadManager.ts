@@ -23,14 +23,7 @@ export function useUploads(refresh:(dir:string)=>void) {
   const release=()=>{cached?.hash.close();cached=undefined}
   const stop=()=>{current?.controller.abort();release()}
   onUnmounted(()=>{page.abort();stop()})
-  window.addEventListener('storage',()=>{
-    if(owner!==auth().username||!auth().Token){
-      page.abort()
-      stop()
-      tasks.splice(0)
-      location.reload()
-    }
-  },{signal:page.signal})
+  const busy=computed(()=>tasks.some(t=>t.state==='running'||t.state==='queued'))
 
   async function recover() {
     const local=await restore(owner)
@@ -201,5 +194,5 @@ export function useUploads(refresh:(dir:string)=>void) {
     return (left?'待处理 '+left+' · ':count('error')?'上传中断：':'上传完成：')+'成功 '+count('done')+'，跳过 '+count('skipped')+
       '，失败 '+(count('error')+count('expired'))+(count('canceled')?'，取消 '+count('canceled'):'')
   })
-  return {tasks,error,ready,step,initialize,enqueue,pause,resume,cancel,clear,summary,signal:page.signal}
+  return {tasks,busy,error,ready,step,initialize,enqueue,pause,resume,cancel,clear,summary,signal:page.signal}
 }

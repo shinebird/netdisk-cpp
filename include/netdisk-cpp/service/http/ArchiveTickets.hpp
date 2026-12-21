@@ -30,7 +30,8 @@ namespace netdisk::service::http
             static constexpr std::size_t request_limit = 1024U * 1024U;
 
             ArchiveTickets(boost::asio::any_io_executor executor, std::stop_token drain);
-            auto issue(ArchiveTicket ticket) -> std::optional<std::string>;
+            void revokeSession(std::int64_t owner, std::string_view digest);
+            auto issue(ArchiveTicket ticket, std::stop_token logout) -> std::optional<std::string>;
             auto take(std::string_view id, std::int64_t owner, std::string_view authority)
                 -> std::optional<ArchiveTicket>;
 

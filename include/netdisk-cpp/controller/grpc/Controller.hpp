@@ -11,6 +11,10 @@
 
 #include <grpcpp/server_builder.h>
 
+namespace netdisk::service::session
+{
+    class SessionService;
+}
 namespace netdisk::service::transfer
 {
     class UploadService;
@@ -25,12 +29,17 @@ namespace netdisk::controller::grpc
                                security::Authentication& authentication,
                                netdisk::core::work::WorkManager& workers,
                                service::transfer::UploadService* resumable = nullptr,
-                               service::transfer::BatchDownloadService* batches = nullptr);
+                               service::transfer::BatchDownloadService* batches = nullptr,
+                               service::session::SessionService* sessions = nullptr);
             void setReady(bool ready) noexcept { ready_ = ready; }
 
             auto GetCapabilities(::grpc::CallbackServerContext* context,
                                  const transfer::v1::GetCapabilitiesRequest* request,
                                  transfer::v1::GetCapabilitiesResponse* response)
+                -> ::grpc::ServerUnaryReactor* override;
+            auto Logout(::grpc::CallbackServerContext* context,
+                        const transfer::v1::LogoutRequest* request,
+                        transfer::v1::LogoutResponse* response)
                 -> ::grpc::ServerUnaryReactor* override;
             auto ListFiles(::grpc::CallbackServerContext* context,
                            const transfer::v1::ListFilesRequest* request)
@@ -104,6 +113,7 @@ namespace netdisk::controller::grpc
             std::counting_semaphore<32> uploads_{32};
             service::transfer::UploadService* resumable_;
             service::transfer::BatchDownloadService* batches_;
+            service::session::SessionService* sessions_;
             std::atomic_bool ready_{};
     };
 

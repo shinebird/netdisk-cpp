@@ -13,8 +13,10 @@ namespace netdisk::controller::http::response
     namespace beast = boost::beast;
     NETDISK_CONTROLLER_RESPONSE(websocketTicket)
     {
-        auto ticket = security::issueWebsocketTicket(
-            config, connection.user_id_, connection.getRequestProxy()->operator[]("Host"));
+        auto ticket = security::issueWebsocketTicket(config, connection);
+        if (ticket.empty())
+            co_return co_await connection.errorReply(beast::http::status::unauthorized,
+                                                     "Login expired", config);
         beast::http::fields fields;
         fields.set(beast::http::field::set_cookie,
                    "netdisk_ws=" + ticket +

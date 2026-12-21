@@ -4,6 +4,8 @@
 #include "netdisk-cpp/core/websocket/Session.hpp"
 #include "netdisk-cpp/utils/url/Matches.hpp"
 
+#include <stop_token>
+
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ssl/context.hpp>
 #include <boost/beast.hpp>
@@ -26,5 +28,6 @@ namespace netdisk::core::http
     using ResponseHandler = std::function<boost::cobalt::task<void>(
         Connection&, const boost::urls::matches&, Config&, std::uint64_t, std::any&)>;
 
-    using AuthorizationHandler = std::function<bool(RequestView&, Config&, std::int64_t&)>;
+    using AuthorizationHandler =
+        std::function<bool(RequestView&, Config&, std::int64_t&, std::stop_token*)>;
 } // namespace netdisk::core::http

@@ -8,6 +8,10 @@
 
 namespace netdisk
 {
+    namespace service::session
+    {
+        class SessionService;
+    }
     namespace service::transfer
     {
         class UploadService;
@@ -57,6 +61,7 @@ namespace netdisk
                 ~Config();
                 service::transfer::UploadService* uploads_{};
                 service::transfer::BatchDownloadService* batches_{};
+                service::session::SessionService* sessions_{};
                 [[nodiscard]] auto getCORS() -> config::CORS&;
                 [[nodiscard]] auto getPort() const -> std::uint16_t;
                 [[nodiscard]] auto getNumThreads() const -> std::uint64_t;

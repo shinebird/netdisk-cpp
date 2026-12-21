@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import {ref} from 'vue'
-import {login, loginDestination} from './session'
+import AccountMenu from './AccountMenu.vue'
+import {login, loginDestination, storedLogin} from './session'
 defineProps<{loginPage: boolean}>()
+const signedIn=!!(storedLogin().Token&&storedLogin().username)
 const username = ref(localStorage.getItem('username') ?? '')
 const password = ref('')
 const busy = ref(false)
@@ -29,7 +31,8 @@ async function submit() {
 
 <template>
   <header><nav><a class="brand" href="/user/index"><img src="/user/img/netdisk.svg" alt="">Netdisk</a>
-    <a v-if="!loginPage" href="/user/login">登录</a></nav></header>
+    <AccountMenu v-if="!loginPage&&signedIn"/>
+    <a v-else-if="!loginPage" href="/user/login">登录</a></nav></header>
   <main v-if="loginPage" class="login">
     <form @submit.prevent="submit">
       <h1>登录网盘</h1>

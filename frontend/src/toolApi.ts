@@ -1,4 +1,10 @@
-export const auth = () => ({username:localStorage.getItem('username') || '', Token:localStorage.getItem('Token') || ''})
+import {matches,storedLogin} from './session'
+
+const pageLogin=storedLogin()
+export function auth(){
+  if(!matches(pageLogin))throw new Error('登录已切换，请刷新页面。')
+  return {...pageLogin}
+}
 export const encode = (value:string) => btoa(encodeURIComponent(value))
 export function bytes(value:number) {
   const units=['B','KiB','MiB','GiB','TiB','PiB']
@@ -23,6 +29,8 @@ export interface ResumableUpload {
   crossProtocol:boolean
 }
 export interface Capabilities {
+  sessionLogout?:boolean
+  logoutAllSessions?:boolean
   listFiles?:boolean
   getFileInfo?:boolean
   browserArchiveDownload?:boolean

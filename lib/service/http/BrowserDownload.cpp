@@ -51,12 +51,23 @@ namespace netdisk::service::http
             });
     }
 
-    auto FileDownloads::issue(std::shared_ptr<FileDownloadTicket> ticket)
+    void FileDownloads::revokeSession(std::int64_t owner, std::string_view digest)
+    {
+        const std::lock_guard lock(mutex_);
+        std::erase_if(entries_,
+                      [&](const auto& item)
+                      {
+                          const auto& identity = item.second.ticket_->identity_;
+                          return identity.owner_ == owner && identity.session_digest_ == digest;
+                      });
+    }
+
+    auto FileDownloads::issue(std::shared_ptr<FileDownloadTicket> ticket, std::stop_token logout)
         -> std::optional<std::string>
     {
         const auto id = newDownloadId();
         const std::lock_guard lock(mutex_);
-        if (drain_.stop_requested())
+        if (drain_.stop_requested() || !logout.stop_possible() || logout.stop_requested())
             return {};
         const auto now = Clock::now();
         std::erase_if(entries_,

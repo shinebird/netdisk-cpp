@@ -9,6 +9,7 @@
 #include "netdisk-cpp/controller/http/security/LoginController.hpp"
 #include "netdisk-cpp/controller/http/security/VerifyUserToken.hpp"
 #include "netdisk-cpp/core/http/Server.hpp"
+#include "netdisk-cpp/service/generic/session/SessionService.hpp"
 #include "netdisk-cpp/service/http/ArchiveTickets.hpp"
 #include "netdisk-cpp/service/http/BrowserDownload.hpp"
 
@@ -22,6 +23,9 @@ namespace netdisk::controller::http
         using enum boost::beast::http::verb;
         server.addRequestHandler(post, "/service/websocket/ticket", request::transferJson);
         server.addResponseHandler(post, "/service/websocket/ticket", response::websocketTicket);
+        server.addRequestHandler(post, "/service/session/logout", security::request::logout,
+                                 16U * 1024U);
+        server.addResponseHandler(post, "/service/session/logout", security::response::logout);
         server.addRequestHandler(post, "/login", security::request::login);
         server.addResponseHandler(post, "/login", security::response::login);
 
@@ -88,6 +92,13 @@ namespace netdisk::controller::http
         server.addResponseHandler(get, save, response::browserFile(files, false));
         const auto tickets = std::make_shared<service::http::ArchiveTickets>(
             server.getExecutor(), server.getConfig().workers().drainToken());
+        if (auto* sessions = server.getConfig().sessions_)
+            sessions->onRevoke(
+                [files, tickets](std::int64_t owner, std::string_view digest)
+                {
+                    files->revokeSession(owner, digest);
+                    tickets->revokeSession(owner, digest);
+                });
         server.addRequestHandler(post, security::archive_prepare, request::browserDownload,
                                  service::http::ArchiveTickets::request_limit);
         server.addResponseHandler(post, security::archive_prepare,

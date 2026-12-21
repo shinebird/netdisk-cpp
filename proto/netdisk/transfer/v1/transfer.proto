@@ -4,6 +4,8 @@ package netdisk.transfer.v1;
 
 service Transfer {
   rpc GetCapabilities(GetCapabilitiesRequest) returns (GetCapabilitiesResponse);
+  // CURRENT is the default. ALL also requires the account password.
+  rpc Logout(LogoutRequest) returns (LogoutResponse);
   // A listing is complete only if the stream ends with OK.
   rpc ListFiles(ListFilesRequest) returns (stream ListFilesResponse);
   rpc GetFileInfo(GetFileInfoRequest) returns (GetFileInfoResponse);
@@ -41,6 +43,24 @@ message GetCapabilitiesResponse {
   bool download_archive = 8;
   bool upload_archive = 9;
   bool batch_download_links = 10;
+  bool session_logout = 11;
+  bool logout_all_sessions = 12;
+}
+
+enum LogoutScope {
+  LOGOUT_SCOPE_UNSPECIFIED = 0;
+  CURRENT = 1;
+  ALL = 2;
+}
+
+message LogoutRequest {
+  LogoutScope scope = 1;
+  optional string password = 2;
+}
+
+message LogoutResponse {
+  LogoutScope scope = 1;
+  uint32 revoked_sessions = 2;
 }
 
 message ArchiveProfile {

@@ -3,6 +3,8 @@
 #include "netdisk-cpp/core/http/Config.hpp"
 #include "netdisk-cpp/core/http/Request.hpp"
 
+#include <stop_token>
+
 namespace netdisk::service::http
 {
     struct BrowserDownloadIdentity;
@@ -24,14 +26,17 @@ namespace netdisk::controller::http::security
                     bool resume) -> std::string;
     auto downloadIdentity(core::http::Connection& connection)
         -> service::http::BrowserDownloadIdentity;
+    auto sessionSignal(const service::http::BrowserDownloadIdentity& identity,
+                       core::http::Config& config, boost::beast::http::verb method,
+                       std::string_view target) -> std::stop_token;
     auto activeSession(const service::http::BrowserDownloadIdentity& identity,
                        core::http::Config& config, boost::beast::http::verb method,
                        std::string_view target) -> bool;
     auto archiveId(std::string_view target) -> std::string_view;
     auto archiveCookie(core::http::Config& config, std::int64_t owner, std::string_view authority,
                        std::string_view id, bool clear) -> std::string;
-    auto issueWebsocketTicket(core::http::Config& config, std::int64_t owner,
-                              std::string_view authority) -> std::string;
+    auto issueWebsocketTicket(core::http::Config& config, core::http::Connection& connection)
+        -> std::string;
     auto verifyUserToken(core::http::RequestView& request, core::http::Config& config,
-                         std::int64_t& owner) -> bool;
+                         std::int64_t& owner, std::stop_token* logout = nullptr) -> bool;
 } // namespace netdisk::controller::http::security

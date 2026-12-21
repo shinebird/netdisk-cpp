@@ -49,6 +49,7 @@ namespace netdisk::service::transfer
                         boost::asio::random_access_file& file, const std::function<void()>& check)
                 -> BatchExport;
             auto list(std::int64_t owner) -> std::vector<BatchInfo>;
+            void revokeSession(std::int64_t owner, std::string_view digest);
             auto revoke(std::int64_t owner, std::string_view id) -> bool;
             auto lookup(std::string_view name, std::string_view key) -> std::optional<BatchAccess>;
 

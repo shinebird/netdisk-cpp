@@ -7,6 +7,7 @@
 #include "netdisk-cpp/core/work/Worker.hpp"
 #include "netdisk-cpp/repository/sqlite/DataBaseConnection.hpp"
 #include "netdisk-cpp/server/Runtime.hpp"
+#include "netdisk-cpp/service/generic/session/SessionService.hpp"
 #include "netdisk-cpp/service/generic/transfer/BatchDownloadService.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/http/BatchUploadReceipts.hpp"
@@ -20,6 +21,7 @@
 #include <csignal>
 #include <fstream>
 #include <iterator>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 
@@ -231,6 +233,14 @@ namespace netdisk::server
             },
             workers.drainToken());
         config.batches_ = &batches;
+        service::session::SessionService sessions(
+            workers, dependencies_.database_,
+            [&users](std::int64_t owner, const std::string& token,
+                     const std::optional<std::string>& verified)
+            { return users.revoke(owner, token, verified); });
+        sessions.onRevoke([&batches](std::int64_t owner, std::string_view digest)
+                          { batches.revokeSession(owner, digest); });
+        config.sessions_ = &sessions;
         core::http::Server http(io.get_executor(), config);
         http.setLogger(dependencies_.logger_);
         const auto receipts =
@@ -274,7 +284,7 @@ namespace netdisk::server
                 rpc = std::make_unique<core::grpc::Server>(
                     io.get_executor(), users, workers,
                     (both || options_.resumable_upload_ == "grpc") ? uploads.get() : nullptr,
-                    &batches);
+                    &batches, &sessions);
                 rpc->start(options_.grpc_listen_address_, *options_.grpc_port_, chain, key);
             }
 #endif

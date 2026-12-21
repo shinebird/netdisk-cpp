@@ -141,6 +141,19 @@ namespace netdisk::service::transfer
         return result;
     }
 
+    void BatchDownloadService::revokeSession(std::int64_t owner, std::string_view digest)
+    {
+        const std::lock_guard lock(mutex_);
+        // A still-building entry must pass the active-session check under this lock before
+        // publication.
+        std::erase_if(entries_,
+                      [&](const auto& item)
+                      {
+                          const auto& entry = item.second;
+                          return entry.ready_ && entry.owner_ == owner && entry.digest_ == digest;
+                      });
+    }
+
     auto BatchDownloadService::revoke(std::int64_t owner, std::string_view id) -> bool
     {
         const std::lock_guard lock(mutex_);

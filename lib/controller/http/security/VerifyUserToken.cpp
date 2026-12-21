@@ -3,6 +3,7 @@
 #include "netdisk-cpp/controller/http/security/AuthorizationManager.hpp"
 #include "netdisk-cpp/core/http/Connection.hpp"
 #include "netdisk-cpp/service/generic/transfer/BatchDownloadService.hpp"
+#include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/http/BrowserDownload.hpp"
 #include "netdisk-cpp/utils/Sha256.hpp"
 
@@ -24,8 +25,9 @@ namespace netdisk::controller::http::security
         }
 
         auto ticketOwner(core::http::Config& config, std::string_view cookies,
-                         std::string_view authority, std::string_view prefix = "netdisk_ws=",
-                         const std::string& issuer = "netdisk-websocket")
+                         std::string_view authority, std::string_view prefix,
+                         const std::string& issuer,
+                         service::http::BrowserDownloadIdentity* identity = nullptr)
             -> std::optional<std::int64_t>
         {
             std::optional<std::int64_t> result;
@@ -58,8 +60,13 @@ namespace netdisk::controller::http::security
                         if (error != std::errc{} || end != subject.data() + subject.size())
                             return {};
                         result = id;
-                        if (prefix == "netdisk_ws=")
-                            return id;
+                        if (identity)
+                        {
+                            identity->owner_ = id;
+                            identity->username_ = decoded.get_payload_claim("username").as_string();
+                            identity->session_digest_ =
+                                service::transfer::binary(decoded.get_id(), 32);
+                        }
                     }
                     catch (const std::exception&)
                     {
@@ -112,9 +119,9 @@ namespace netdisk::controller::http::security
         return {connection.user_id_, std::string(request->operator[]("username")),
                 digest(request->operator[]("Token")), std::string(request->operator[]("Host"))};
     }
-    auto activeSession(const service::http::BrowserDownloadIdentity& ticket,
+    auto sessionSignal(const service::http::BrowserDownloadIdentity& ticket,
                        core::http::Config& config, boost::beast::http::verb method,
-                       std::string_view target) -> bool
+                       std::string_view target) -> std::stop_token
     {
         auto& users = *config.getUserAuthenticator();
         if (const auto tokens = users.getTokens(ticket.username_))
@@ -124,11 +131,21 @@ namespace netdisk::controller::http::security
                 if (digest(token) != ticket.session_digest_)
                     continue;
                 const auto principal = users.authenticate(token, ticket.username_);
-                return principal && principal->id_ == ticket.owner_ &&
-                       config.getAuthorizationManager()->authorize(method, target, *principal);
+                if (principal && principal->id_ == ticket.owner_ &&
+                    config.getAuthorizationManager()->authorize(method, target, *principal))
+                    return users.logoutSignal(ticket.username_, token);
+                return {};
             }
         }
-        return false;
+        return {};
+    }
+
+    auto activeSession(const service::http::BrowserDownloadIdentity& ticket,
+                       core::http::Config& config, boost::beast::http::verb method,
+                       std::string_view target) -> bool
+    {
+        const auto signal = sessionSignal(ticket, config, method, target);
+        return signal.stop_possible() && !signal.stop_requested();
     }
 
     auto archiveId(std::string_view target) -> std::string_view
@@ -160,21 +177,29 @@ namespace netdisk::controller::http::security
                                      : service::http::pending_download_lifetime);
     }
 
-    auto issueWebsocketTicket(core::http::Config& config, std::int64_t owner,
-                              std::string_view authority) -> std::string
+    auto issueWebsocketTicket(core::http::Config& config, core::http::Connection& connection)
+        -> std::string
     {
+        const auto identity = downloadIdentity(connection);
+        if (!activeSession(identity, config, boost::beast::http::verb::post,
+                           "/service/websocket/ticket"))
+            return {};
         return ::jwt::create()
-            .set_subject(std::to_string(owner))
+            .set_subject(std::to_string(identity.owner_))
             .set_issuer("netdisk-websocket")
-            .set_audience(std::string(authority))
+            .set_audience(identity.authority_)
+            .set_id(service::transfer::hex(identity.session_digest_))
+            .set_payload_claim("username", ::jwt::claim(identity.username_))
             .set_expires_in(std::chrono::minutes(1))
             .sign(::jwt::algorithm::hs256{config.getAuthorizationManager()->ticketKey()});
     }
 
     auto verifyUserToken(core::http::RequestView& request, core::http::Config& config,
-                         std::int64_t& owner) -> bool
+                         std::int64_t& owner, std::stop_token* logout) -> bool
     {
         auto target = request->target();
+        if (target.starts_with("/service/session/logout") && target.contains('?'))
+            return false;
         if (target.starts_with(batch_item))
         {
             using enum boost::beast::http::verb;
@@ -234,17 +259,26 @@ namespace netdisk::controller::http::security
             return true;
         }
         const bool websocket = target.starts_with("/webSocket/");
+        // Server-to-server receipts belong to the already admitted upload.
+        if (websocket &&
+            boost::urls::url_view(target).path() == "/webSocket/batchUploadFiles/receivedFiles")
+            logout = nullptr;
         if (websocket)
         {
             const auto host = request->operator[]("Host");
             const auto origin = request->operator[]("Origin");
             if (!origin.empty() && !boost::beast::iequals(origin, "https://" + std::string(host)))
                 return false;
-            if (const auto id = origin.empty()
-                                    ? std::nullopt
-                                    : ticketOwner(config, request->operator[]("Cookie"), host))
+            service::http::BrowserDownloadIdentity identity{};
+            if (!origin.empty() && ticketOwner(config, request->operator[]("Cookie"), host,
+                                               "netdisk_ws=", "netdisk-websocket", &identity))
             {
-                owner = *id;
+                const auto signal = sessionSignal(identity, config, request->method(), target);
+                if (!signal.stop_possible() || signal.stop_requested())
+                    return false;
+                if (logout)
+                    *logout = signal;
+                owner = identity.owner_;
                 return true;
             }
         }
@@ -263,6 +297,13 @@ namespace netdisk::controller::http::security
         if (!authenticated ||
             !config.getAuthorizationManager()->authorize(request->method(), target, *authenticated))
             return false;
+        if (websocket && logout)
+        {
+            *logout = config.getUserAuthenticator()->logoutSignal(authenticated->username_,
+                                                                  std::string(token));
+            if (!logout->stop_possible() || logout->stop_requested())
+                return false;
+        }
         owner = authenticated->id_;
         return true;
     }

@@ -1,5 +1,6 @@
 #include "netdisk-cpp/controller/grpc/Controller.hpp"
 #include "netdisk-cpp/core/work/Worker.hpp"
+#include "netdisk-cpp/service/generic/session/SessionService.hpp"
 #include "netdisk-cpp/service/generic/transfer/ArchiveReader.hpp"
 #include "netdisk-cpp/service/generic/transfer/ArchiveUpload.hpp"
 #include "netdisk-cpp/service/generic/transfer/BatchDownloadService.hpp"
@@ -59,6 +60,7 @@ namespace netdisk::controller::grpc
 
         enum class Permission : std::uint8_t
         {
+            logout,
             query_capabilities,
             query_files,
             download_file,
@@ -67,7 +69,7 @@ namespace netdisk::controller::grpc
         auto allowed(const security::Principal& principal, Permission permission) -> bool
         {
             if (principal.id_ == data::User::invalid_id_ ||
-                (permission != Permission::query_capabilities &&
+                (permission != Permission::logout && permission != Permission::query_capabilities &&
                  permission != Permission::query_files && permission != Permission::download_file &&
                  permission != Permission::upload_file))
             {
@@ -727,7 +729,7 @@ namespace netdisk::controller::grpc
         auto respond(agrpc::ReactorPtr<agrpc::ServerUnaryReactor> reactor,
                      transfer::v1::GetCapabilitiesResponse* response,
                      security::Authentication& authentication, std::string token, bool ready,
-                     tx::UploadService* uploads, bool batches) -> cobalt::task<void>
+                     tx::UploadService* uploads, bool batches, bool sessions) -> cobalt::task<void>
         {
             ::grpc::Status status;
             try
@@ -737,6 +739,8 @@ namespace netdisk::controller::grpc
                 {
                     service::grpc::getCapabilities(*response);
                     response->set_batch_download_links(batches);
+                    response->set_session_logout(sessions);
+                    response->set_logout_all_sessions(sessions);
                     if (uploads)
                     {
                         auto* caps = response->mutable_resumable_upload();
@@ -762,9 +766,10 @@ namespace netdisk::controller::grpc
                                            security::Authentication& authentication,
                                            netdisk::core::work::WorkManager& workers,
                                            tx::UploadService* resumable,
-                                           tx::BatchDownloadService* batches)
+                                           tx::BatchDownloadService* batches,
+                                           service::session::SessionService* sessions)
         : executor_(std::move(executor)), authentication_(authentication), workers_(workers),
-          resumable_(resumable), batches_(batches)
+          resumable_(resumable), batches_(batches), sessions_(sessions)
     {
     }
 
@@ -781,14 +786,57 @@ namespace netdisk::controller::grpc
         asio::post(strand,
                    [strand, operation = std::move(reactor), response, auth = &authentication_,
                     token = bearer(*context), ready = ready_.load(), uploads = resumable_,
-                    batches = batches_ != nullptr]() mutable -> void
+                    batches = batches_ != nullptr,
+                    sessions = sessions_ != nullptr]() mutable -> void
                    {
                        cobalt::spawn(strand,
                                      respond(std::move(operation), response, *auth,
-                                             std::move(token), ready, uploads, batches),
+                                             std::move(token), ready, uploads, batches, sessions),
                                      asio::detached);
                    });
         return result;
+    }
+
+    auto TransferController::Logout(::grpc::CallbackServerContext* context,
+                                    const transfer::v1::LogoutRequest* request,
+                                    transfer::v1::LogoutResponse* response)
+        -> ::grpc::ServerUnaryReactor*
+    {
+        return startCall<agrpc::ServerUnaryReactor>(
+            executor_,
+            {*context, authentication_, workers_, ready_.load(), bearer(*context),
+             Permission::logout},
+            [sessions = sessions_, request,
+             response](agrpc::ServerUnaryReactor&, Request& call,
+                       std::stop_token stop) -> cobalt::task<::grpc::Status>
+            {
+                using enum ::grpc::StatusCode;
+                namespace session = service::session;
+                if (!sessions)
+                    co_return ::grpc::Status(UNAVAILABLE, "Session service unavailable");
+                const auto scope = request->scope();
+                if (scope != v1::CURRENT && scope != v1::ALL &&
+                    scope != v1::LOGOUT_SCOPE_UNSPECIFIED)
+                    co_return ::grpc::Status(INVALID_ARGUMENT, "Invalid logout scope");
+                std::optional<std::string_view> password;
+                if (request->has_password())
+                    password = request->password();
+                const auto result = co_await sessions->logout(
+                    call.owner_, call.token_,
+                    scope == v1::ALL ? session::Scope::all : session::Scope::current, password,
+                    stop);
+                if (!result)
+                {
+                    if (result.error() == session::Error::expired)
+                        co_return ::grpc::Status(UNAUTHENTICATED, "Login expired");
+                    if (result.error() == session::Error::denied)
+                        co_return ::grpc::Status(PERMISSION_DENIED, "Password verification failed");
+                    co_return ::grpc::Status(INVALID_ARGUMENT, "Invalid logout request");
+                }
+                response->set_scope(scope == v1::ALL ? v1::ALL : v1::CURRENT);
+                response->set_revoked_sessions(*result);
+                co_return ::grpc::Status::OK;
+            });
     }
 
     auto TransferController::ListFiles(::grpc::CallbackServerContext* context,

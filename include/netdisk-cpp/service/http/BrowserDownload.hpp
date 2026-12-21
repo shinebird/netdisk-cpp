@@ -59,7 +59,9 @@ namespace netdisk::service::http
         public:
             static constexpr auto retention = std::chrono::hours(2);
             FileDownloads(boost::asio::any_io_executor executor, std::stop_token drain);
-            auto issue(std::shared_ptr<FileDownloadTicket> ticket) -> std::optional<std::string>;
+            void revokeSession(std::int64_t owner, std::string_view digest);
+            auto issue(std::shared_ptr<FileDownloadTicket> ticket, std::stop_token logout)
+                -> std::optional<std::string>;
             auto claim(std::string_view id, std::int64_t owner, std::string_view authority,
                        bool range) -> std::expected<FileClaim, boost::beast::http::status>;
             void erase(std::string_view id);

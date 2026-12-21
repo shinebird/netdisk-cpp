@@ -62,6 +62,7 @@ async function probe(){
   finally{if(version===probeVersion)probing.value=false}
 }
 function message(e:unknown){return e instanceof Error?e.message:'无法完成请求'}
+defineExpose({busy})
 function disconnect(){clearTimeout(timer);if(socket){socket.onclose=null;socket.onmessage=null;socket.onopen=null;socket.close();socket=undefined}}
 function finish(){busy.value=false;stopping.value=false;disconnect()}
 async function submit(id:number, run:number){
@@ -84,7 +85,9 @@ async function submit(id:number, run:number){
 }
 async function connect(run:number){
   try{
-    if ((await capabilities())?.websocketAuth) await post('/service/websocket/ticket', {})
+    const caps=await capabilities()
+    if(generation!==run||!busy.value)return
+    if(caps?.websocketAuth)await post('/service/websocket/ticket', {})
     if (generation!==run || !busy.value) return
     const channel=new SockJS(location.origin+'/webSocket/'+tool)
     socket=channel
@@ -124,7 +127,7 @@ async function stop(){
   }catch(e){if(run===generation&&busy.value){error.value=message(e);stopping.value=false}}
 }
 onMounted(async()=>{const info=await capabilities();socksSupported.value=info?.socks5Proxy===true;if(props.upload&&info?.batchUploadArchive)local.value=info.download})
-onBeforeUnmount(()=>{generation++;disconnect()})
+onBeforeUnmount(()=>{generation++;probeVersion++;busy.value=false;disconnect()})
 </script>
 <template>
 <div class="heading"><h1>{{ upload?'批量上传':'下载并解压' }}</h1></div>

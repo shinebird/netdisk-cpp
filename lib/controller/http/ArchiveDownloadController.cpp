@@ -79,8 +79,13 @@ namespace netdisk::controller::http::response
                 co_return co_await connection.errorReply(status, "Cannot prepare archive", config);
             auto& request = connection.getRequestProxy();
             const std::string authority(request->operator[]("Host"));
-            const auto id =
-                tickets.issue({security::downloadIdentity(connection), std::move(*body)});
+            auto identity = security::downloadIdentity(connection);
+            const auto logout = security::sessionSignal(identity, config, wire::verb::post,
+                                                        security::archive_prepare);
+            const auto id = tickets.issue({std::move(identity), std::move(*body)}, logout);
+            if (!id && (!logout.stop_possible() || logout.stop_requested()))
+                co_return co_await connection.errorReply(wire::status::unauthorized,
+                                                         "Login expired", config);
             if (!id)
                 co_return co_await connection.errorReply(wire::status::too_many_requests,
                                                          "Too many pending archives", config);
