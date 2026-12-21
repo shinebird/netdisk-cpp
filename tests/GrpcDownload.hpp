@@ -12,5 +12,6 @@ namespace download_tests
     void exercise(netdisk::transfer::v1::Transfer::Stub& stub,
                   netdisk::core::work::WorkManager& workers);
     void compare(netdisk::transfer::v1::Transfer::Stub& stub, const std::string& header);
+    void stallArchive(netdisk::transfer::v1::Transfer::Stub& stub, const std::string& header);
     void stall(netdisk::transfer::v1::Transfer::Stub& stub, const std::string& header);
 } // namespace download_tests

@@ -221,6 +221,7 @@ def run(args, root):
             with (process([args.client, str(rpc)], root) as stream,
                   process([args.client, str(rpc)], root) as upload,
                   process([args.client, str(rpc)], root) as download,
+                  process([args.client, str(rpc)], root) as archive,
                   socket.create_connection((HOST, https), 3), closing(connect()) as idle,
                   closing(connect()) as stalled, closing(connect()) as active):
                 upload.stdin.write(f"stall-upload {token}\n")
@@ -232,6 +233,9 @@ def run(args, root):
                 download.stdin.write(f"stall-download {token}\n")
                 download.stdin.flush()
                 assert download.stdout.readline().strip() == "reading"
+                archive.stdin.write(f"stall-archive {token}\n")
+                archive.stdin.flush()
+                assert archive.stdout.readline().strip() == "reading"
                 child.stdin.write("mode compact\n")
                 child.stdin.flush()
                 assert child.stdout.readline().strip() == "busy"
@@ -263,9 +267,11 @@ def run(args, root):
                     assert stream.returncode == 0 and output.strip() == "ok", errors[-300:]
                     output, errors = download.communicate("resume\n", timeout=6)
                     assert download.returncode == 0 and output.strip() == "ok", errors[-300:]
+                    output, errors = archive.communicate("resume\n", timeout=6)
+                    assert archive.returncode == 0 and output.strip() == "ok", errors[-300:]
             released(https)
             released(rpc)
-        print("PASS shutdown", threads, command, "idle TLS, active reply, stalled body, gRPC list, download and upload, WSS close 1001, listener release")
+        print("PASS shutdown", threads, command, "idle TLS, active reply, stalled body, gRPC list, download, archive and upload, WSS close 1001, listener release")
 
 
 if __name__ == "__main__":

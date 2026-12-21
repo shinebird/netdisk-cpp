@@ -1,5 +1,6 @@
 #include "netdisk-cpp/controller/grpc/Controller.hpp"
 #include "netdisk-cpp/core/work/Worker.hpp"
+#include "netdisk-cpp/service/generic/transfer/ArchiveReader.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/grpc/Capabilities.hpp"
 #include "netdisk-cpp/service/grpc/Download.hpp"
@@ -234,6 +235,78 @@ namespace netdisk::controller::grpc
             co_return ::grpc::Status::OK;
         }
 
+        using ArchiveWriter = agrpc::ServerWriteReactor<v1::DownloadArchiveResponse>;
+
+        auto archiveFailure(tx::ArchiveError error) -> ::grpc::Status
+        {
+            using enum ::grpc::StatusCode;
+            using enum tx::ArchiveError;
+            switch (error)
+            {
+            case invalid:
+                return {INVALID_ARGUMENT, "Invalid archive request"};
+            case missing:
+                return {NOT_FOUND, "Source not found"};
+            case denied:
+                return {PERMISSION_DENIED, "Permission denied"};
+            case conflict:
+                return {ALREADY_EXISTS, "Conflicting top-level names"};
+            default:
+                return {INTERNAL, "Cannot prepare archive"};
+            }
+        }
+        auto downloadArchive(ArchiveWriter& reactor, Request& call, std::stop_token stop,
+                             const v1::DownloadArchiveRequest& request,
+                             std::counting_semaphore<32>& downloads) -> cobalt::task<::grpc::Status>
+        {
+            if (!downloads.try_acquire())
+                throw work::WorkException(work::WorkError::busy);
+            boost::scope::scope_exit release([&] { downloads.release(); });
+            const auto active = call.workers_.trackTransfer();
+            auto prepare = [&]
+            {
+                call.check(stop);
+                tx::ArchiveRequest options;
+                options.paths_.assign(request.paths().begin(), request.paths().end());
+                options.method_ = request.method();
+                options.codec_ = request.codec();
+                if (request.has_level())
+                    options.level_ = request.level();
+                return tx::prepareArchive(options, stop);
+            };
+            auto plan = co_await work::run(call.workers_, work::WorkKind::file, prepare, stop);
+            if (!plan)
+                co_return archiveFailure(plan.error());
+            auto permit = co_await call.workers_.acquire(work::WorkKind::stream_output, stop);
+            call.check(stop);
+            v1::DownloadArchiveResponse message;
+            auto* header = message.mutable_header();
+            header->set_method(plan->profile_->method_);
+            header->set_codec(plan->profile_->codec_);
+            header->set_extension(plan->profile_->extension_);
+            header->set_level(plan->level_);
+            tx::ArchiveReader archive(std::move(*plan), permit,
+                                      co_await cobalt::this_coro::executor, stop);
+            std::uint64_t offset{};
+            for (;;)
+            {
+                call.check(stop);
+                reactor.initiate_write(message);
+                if (!co_await reactor.wait_for_write(cobalt::use_op))
+                    throw work::WorkException(work::WorkError::cancelled);
+                call.check(stop);
+                auto* chunk = message.mutable_chunk();
+                auto& bytes = *chunk->mutable_data();
+                bytes.resize(tx::chunk_bytes);
+                const auto n = co_await archive.read(bytes);
+                if (!n)
+                    break;
+                bytes.resize(n);
+                chunk->set_offset(offset);
+                offset += n;
+            }
+            co_return ::grpc::Status::OK;
+        }
         using DownloadWriter = agrpc::ServerWriteReactor<v1::DownloadFileResponse>;
 
         auto downloadFile(DownloadWriter& reactor, Request& call, std::stop_token stop,
@@ -616,6 +689,19 @@ namespace netdisk::controller::grpc
             [request, slots = &downloads_](DownloadWriter& reactor, Request& call,
                                            std::stop_token stop)
             { return downloadFile(reactor, call, stop, *request, *slots); });
+    }
+
+    auto TransferController::DownloadArchive(::grpc::CallbackServerContext* context,
+                                             const transfer::v1::DownloadArchiveRequest* request)
+        -> ::grpc::ServerWriteReactor<transfer::v1::DownloadArchiveResponse>*
+    {
+        return startCall<ArchiveWriter>(
+            executor_,
+            {*context, authentication_, workers_, ready_.load(), bearer(*context),
+             Permission::download_file},
+            [request, slots = &downloads_](ArchiveWriter& reactor, Request& call,
+                                           std::stop_token stop)
+            { return downloadArchive(reactor, call, stop, *request, *slots); });
     }
 
     auto TransferController::UploadFile(::grpc::CallbackServerContext* context,

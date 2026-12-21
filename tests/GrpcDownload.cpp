@@ -129,6 +129,113 @@ namespace download_tests
             }
         }
 
+        struct Archive
+        {
+                grpc::ClientContext context_;
+                std::unique_ptr<grpc::ClientReader<v1::DownloadArchiveResponse>> reader_;
+                v1::DownloadArchiveResponse message_;
+                Archive(Stub& stub, const v1::DownloadArchiveRequest& request,
+                        const std::string& token = "Bearer test")
+                {
+                    if (!token.empty())
+                        context_.AddMetadata("authorization", token);
+                    context_.set_deadline(std::chrono::system_clock::now() + timeout);
+                    reader_ = stub.DownloadArchive(&context_, request);
+                }
+                void start()
+                {
+                    require(reader_->Read(&message_) && message_.has_header() &&
+                                message_.header().method() == "tar",
+                            "Missing tar archive header");
+                    require(reader_->Read(&message_) && message_.has_chunk() &&
+                                message_.chunk().offset() == 0 &&
+                                !message_.chunk().data().empty() &&
+                                message_.chunk().data().size() <= 256 * 1024,
+                            "Invalid first archive block");
+                }
+                void reject(grpc::StatusCode expected)
+                {
+                    require(!reader_->Read(&message_) && reader_->Finish().error_code() == expected,
+                            "Unexpected archive rejection");
+                }
+                void interrupted()
+                {
+                    while (reader_->Read(&message_))
+                    {
+                    }
+                    const auto status = reader_->Finish();
+                    require(status.error_code() == CANCELLED || status.error_code() == UNAVAILABLE,
+                            "Expected interrupted archive");
+                }
+        };
+
+        auto tarRequest() -> v1::DownloadArchiveRequest
+        {
+            v1::DownloadArchiveRequest r;
+            r.set_method("tar");
+            r.add_paths(requestFor("download.bin").path());
+            return r;
+        }
+
+        void checkArchives(Stub& stub, work::WorkManager& workers)
+        {
+            auto r = tarRequest();
+            Archive(stub, r, "").reject(UNAUTHENTICATED);
+            Archive(stub, r, "Bearer unknown-role").reject(PERMISSION_DENIED);
+            r.add_paths(requestFor("absent").path());
+            Archive(stub, r).reject(NOT_FOUND);
+            r.clear_paths();
+            Archive(stub, r).reject(INVALID_ARGUMENT);
+            r.add_paths("relative");
+            Archive(stub, r).reject(INVALID_ARGUMENT);
+            r = tarRequest();
+            r.set_level(1000);
+            Archive(stub, r).reject(INVALID_ARGUMENT);
+            r = tarRequest();
+            r.add_paths(requestFor("files/download.bin").path());
+            std::ofstream("files/download.bin") << "conflict";
+            Archive(stub, r).reject(ALREADY_EXISTS);
+            fs::remove("files/download.bin");
+            r = tarRequest();
+            std::deque<Archive> active;
+            for (int i = 0; i < 4; ++i)
+                active.emplace_back(stub, r).start();
+            for (int i = 0; i < 8; ++i)
+                active.emplace_back(stub, r);
+            const auto deadline = std::chrono::steady_clock::now() + 4s;
+            for (;;)
+            {
+                const auto stats = workers.statistics().archive_;
+                if (stats.running_ == 4 && stats.queued_ + stats.waiting_ == 8)
+                    break;
+                require(std::chrono::steady_clock::now() < deadline,
+                        "Archive pool did not saturate");
+                std::this_thread::sleep_for(5ms);
+            }
+            Archive(stub, r).reject(RESOURCE_EXHAUSTED);
+            for (auto& a : active)
+                a.context_.TryCancel();
+            for (auto& a : active)
+                a.interrupted();
+            waitIdle(workers);
+            Archive retry(stub, r);
+            retry.start();
+            std::uint64_t offset = retry.message_.chunk().data().size();
+            while (retry.reader_->Read(&retry.message_))
+            {
+                const auto& chunk = retry.message_.chunk();
+                require(chunk.offset() == offset && !chunk.data().empty() &&
+                            chunk.data().size() <= 256 * 1024,
+                        "Discontinuous archive");
+                offset += chunk.data().size();
+            }
+            require(retry.reader_->Finish().ok() && offset > fs::file_size("download.bin"),
+                    "Archive retry failed");
+            waitIdle(workers);
+            std::cout << "PASS archive permissions, strict selection, 4 active + 8 waiting, "
+                         "cancellation and retry\n";
+        }
+
         void checkRanges(Stub& stub)
         {
             auto empty = requestFor("files/zero");
@@ -263,6 +370,7 @@ namespace download_tests
         Stream(stub, requestFor("download.bin"), "Bearer test", true).reject(UNAUTHENTICATED);
         require(workers.statistics().general_.submitted_ == before,
                 "File accessed before authorization");
+        checkArchives(stub, workers);
         checkRanges(stub);
         checkLimits(stub, workers);
         resume(stub, "Bearer test", &workers);
@@ -310,6 +418,15 @@ namespace download_tests
         require(output.good(), "Could not save resumed test download");
     }
 
+    void stallArchive(Stub& stub, const std::string& header)
+    {
+        Archive archive(stub, tarRequest(), header);
+        archive.start();
+        std::cout << "reading" << std::endl;
+        std::string command;
+        require((std::cin >> command) && command == "resume", "Expected resume");
+        archive.interrupted();
+    }
     void stall(Stub& stub, const std::string& header)
     {
         Stream stream(stub, requestFor("download.bin"), header);

@@ -3,12 +3,10 @@
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/utils/url/HTTPParamEncodings.hpp"
 
-#include <chrono>
 #include <limits>
 #include <vector>
 
 #include <boost/asio/as_tuple.hpp>
-#include <boost/asio/steady_timer.hpp>
 #include <boost/beast/core/flat_buffer.hpp>
 #include <boost/beast/http.hpp>
 #include <boost/cobalt.hpp>
@@ -71,17 +69,7 @@ namespace netdisk::service::http
                     const auto& record = x.sink_.record();
                     const auto ex = co_await cobalt::this_coro::executor;
                     const auto origin = boost::urls::parse_uri(x.options_.server_).value();
-                    std::stop_source stop;
-                    std::stop_callback cancel(x.options_.stop_,
-                                              [source = stop]() mutable { source.request_stop(); });
-                    TransferConnection connection(ex, tls_, origin.authority(), stop.get_token());
-                    asio::steady_timer deadline(ex, std::chrono::hours(2));
-                    deadline.async_wait(
-                        [source = stop](boost::system::error_code ec) mutable
-                        {
-                            if (!ec)
-                                source.request_stop();
-                        });
+                    TransferConnection connection(ex, tls_, origin.authority(), x.options_.stop_);
                     boost::urls::url target("/service/file/download");
                     const auto path = utils::url::encodeBase64(record.remote_).value();
                     target.params().append({"path", path});
@@ -137,9 +125,7 @@ namespace netdisk::service::http
                             ec == asio::error::connection_refused ||
                             ec == asio::error::broken_pipe || ec == asio::error::timed_out ||
                             ec == asio::ssl::error::stream_truncated ||
-                            ec == wire::error::partial_message ||
-                            ec == wire::error::end_of_stream ||
-                            (stop.stop_requested() && !x.options_.stop_.stop_requested()))
+                            ec == wire::error::partial_message || ec == wire::error::end_of_stream)
                             throw tx::DownloadRetryable("Interrupted HTTPS download");
                         throw;
                     }

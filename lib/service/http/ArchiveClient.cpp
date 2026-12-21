@@ -1,0 +1,107 @@
+#include "netdisk-cpp/service/http/ArchiveClient.hpp"
+#include "TransferConnection.hpp"
+#include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
+
+#include <limits>
+#include <vector>
+
+#include <boost/asio/as_tuple.hpp>
+#include <boost/beast/core/flat_buffer.hpp>
+#include <boost/beast/http.hpp>
+#include <boost/cobalt.hpp>
+#include <boost/json.hpp>
+#include <boost/url.hpp>
+
+namespace netdisk::service::http
+{
+    namespace
+    {
+        namespace tx = service::transfer;
+        namespace asio = boost::asio;
+        namespace wire = boost::beast::http;
+        namespace cobalt = boost::cobalt;
+
+        auto encode(const tx::ArchiveTransfer& x) -> std::string
+        {
+            boost::json::array paths;
+            for (const auto& path : x.request_.paths_)
+                paths.emplace_back(path);
+            return boost::json::serialize(boost::json::object{
+                { "paths",          std::move(paths)},
+                {"method", x.plan_.profile_->method_},
+                { "codec",  x.plan_.profile_->codec_},
+                { "level",            x.plan_.level_}
+            });
+        }
+        void validate(const wire::response<wire::buffer_body>& response, tx::ArchiveTransfer& x)
+        {
+            if (response.result() != wire::status::ok)
+                throw std::runtime_error("Archive download failed with HTTP status " +
+                                         std::to_string(response.result_int()));
+            if (!response.chunked() || response.count(wire::field::transfer_encoding) != 1 ||
+                response[wire::field::transfer_encoding] != "chunked" ||
+                response.count(wire::field::content_length) ||
+                response.count(wire::field::content_encoding) ||
+                response.count(wire::field::content_range) ||
+                response.count("Netdisk-Archive-Method") != 1 ||
+                response.count("Netdisk-Archive-Codec") != 1 ||
+                response.count("Netdisk-Archive-Level") != 1 ||
+                response["Netdisk-Archive-Level"] != std::to_string(x.plan_.level_))
+                throw std::runtime_error("Invalid HTTP archive response");
+            x.accept(response["Netdisk-Archive-Method"], response["Netdisk-Archive-Codec"],
+                     x.plan_.level_);
+        }
+        struct ArchivePeer
+        {
+                const std::string& token_;
+                utils::ssl::ClientTLS tls_{true};
+                auto receive(tx::ArchiveTransfer& x) -> cobalt::task<void>
+                {
+                    const auto ex = co_await cobalt::this_coro::executor;
+                    const auto origin = boost::urls::parse_uri(x.options_.server_).value();
+                    TransferConnection connection(ex, tls_, origin.authority(), x.options_.stop_);
+
+                    wire::request<wire::string_body> request(wire::verb::post,
+                                                             "/service/file/download/archive", 11);
+                    request.set(wire::field::host, origin.encoded_authority());
+                    request.set(wire::field::content_type, "application/json");
+                    request.set("username", x.options_.username_);
+                    request.set("Token", token_);
+                    request.keep_alive(false);
+                    request.body() = encode(x);
+                    request.prepare_payload();
+                    co_await connection.connect(true, {});
+                    auto& socket = connection.stream();
+                    co_await wire::async_write(socket, request, cobalt::use_op);
+                    boost::beast::flat_buffer input;
+                    wire::response_parser<wire::buffer_body> parser;
+                    parser.body_limit(std::numeric_limits<std::uint64_t>::max());
+                    co_await wire::async_read_header(socket, input, parser, cobalt::use_op);
+                    validate(parser.get(), x);
+                    std::vector<char> block(tx::chunk_bytes);
+                    auto& body = parser.get().body();
+                    while (!parser.is_done())
+                    {
+                        body.data = block.data();
+                        body.size = block.size();
+                        auto [error, used] = co_await wire::async_read(
+                            socket, input, parser, asio::as_tuple(cobalt::use_op));
+                        if (error && error != wire::error::need_buffer)
+                            throw boost::system::system_error(error);
+                        const auto count = block.size() - body.size;
+                        if (count)
+                            co_await x.write(x.sink_.received(),
+                                             std::string_view(block.data(), count));
+                        else if (!parser.is_done())
+                            throw std::runtime_error("Empty archive read");
+                    }
+                }
+        };
+    } // namespace
+    auto downloadArchive(tx::ArchiveTransfer& x, const std::string& token)
+        -> cobalt::task<client::DownloadResult>
+    {
+        ArchivePeer peer{token};
+        co_return co_await tx::runArchive(pro::make_proxy_view<tx::ArchiveTransport>(peer), x);
+    }
+} // namespace netdisk::service::http

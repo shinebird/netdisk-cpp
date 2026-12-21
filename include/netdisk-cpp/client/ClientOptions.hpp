@@ -30,6 +30,7 @@ namespace netdisk::client
     {
             std::string phase_, task_, name_;
             std::uint64_t sent_{}, confirmed_{}, size_{};
+            bool unknown_size_{};
     };
     struct ClientOptions
     {

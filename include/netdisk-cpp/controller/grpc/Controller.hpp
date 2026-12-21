@@ -42,6 +42,10 @@ namespace netdisk::controller::grpc
                               const transfer::v1::DownloadFileRequest* request)
                 -> ::grpc::ServerWriteReactor<transfer::v1::DownloadFileResponse>* override;
 
+            auto DownloadArchive(::grpc::CallbackServerContext* context,
+                                 const transfer::v1::DownloadArchiveRequest* request)
+                -> ::grpc::ServerWriteReactor<transfer::v1::DownloadArchiveResponse>* override;
+
             auto UploadFile(::grpc::CallbackServerContext* context,
                             transfer::v1::UploadFileResponse* response)
                 -> ::grpc::ServerReadReactor<transfer::v1::UploadFileRequest>* override;

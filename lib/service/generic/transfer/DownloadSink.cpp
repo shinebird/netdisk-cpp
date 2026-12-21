@@ -221,16 +221,12 @@ namespace netdisk::service::transfer
 
     DownloadSink::~DownloadSink()
     {
-        if (!journal_ && !record_.identity_.empty() && record_.state_ != "DOWNLOADED")
+        try
         {
-            file_.reset();
-            try
-            {
-                removeStage(record_);
-            }
-            catch (...)
-            {
-            }
+            discard();
+        }
+        catch (...)
+        {
         }
     }
     void DownloadSink::state(const char* value)
@@ -238,6 +234,54 @@ namespace netdisk::service::transfer
         record_.state_ = value;
         if (journal_)
             journal_->save(record_);
+    }
+    void DownloadSink::prepareTarget(const fs::path& name)
+    {
+        auto& r = record_;
+        check(files::validUploadFileName(name), "Invalid destination name");
+        fs::create_directories(request_.destination_);
+        const auto parent = fs::canonical(request_.destination_);
+        if (!options_.state_dir_.empty() && fs::exists(options_.state_dir_))
+            check(!fs::equivalent(parent, options_.state_dir_),
+                  "Download into task directory is not allowed");
+        r.task_ = newTaskId();
+        r.server_ = options_.server_;
+        r.username_ = options_.username_;
+        r.remote_ = request_.source_;
+        r.target_ = pathText(parent / name);
+        r.expected_ = request_.expected_;
+        check(r.expected_.empty() || r.expected_.size() == 32, "Invalid expected digest");
+        r.overwrite_ = request_.confirmed_;
+        checkTarget(r);
+        r.protocol_ = options_.protocol_ == client::Protocol::grpc ? "grpc" : "http";
+        r.grpc_port_ = options_.grpc_port_;
+    }
+
+    void DownloadSink::beginArchive(const std::string& filename)
+    {
+        check(request_.archive_ && !request_.destination_.empty() && request_.task_.empty() &&
+                  request_.source_.empty() &&
+                  files::validUploadFileName(localPath(request_.archive_->name_)),
+              "Invalid archive destination");
+        prepareTarget(localPath(filename));
+        begin(0, {});
+    }
+    void DownloadSink::appendArchive(std::uint64_t offset, std::string_view block)
+    {
+        check(request_.archive_ && !journal_ && written_ == record_.size_ &&
+                  block.size() <= std::numeric_limits<std::uint64_t>::max() - written_,
+              "Invalid archive size");
+        record_.size_ += block.size();
+        append(offset, block);
+    }
+    void DownloadSink::discard()
+    {
+        if (!journal_ && !record_.identity_.empty() && record_.state_ != "DOWNLOADED")
+        {
+            file_.reset();
+            removeStage(record_);
+            record_.identity_.clear();
+        }
     }
     void DownloadSink::prepare()
     {
@@ -259,21 +303,8 @@ namespace netdisk::service::transfer
             const auto sep = request_.source_.find_last_of("/\\");
             const auto name =
                 localPath(request_.source_.substr(sep == std::string::npos ? 0 : sep + 1));
-            check(files::validUploadFileName(name), "Invalid destination name");
-            fs::create_directories(request_.destination_);
-            const auto parent = fs::canonical(request_.destination_);
-            if (!options_.state_dir_.empty() && fs::exists(options_.state_dir_))
-                check(!fs::equivalent(parent, options_.state_dir_),
-                      "Download into task directory is not allowed");
-            r.task_ = newTaskId();
-            r.server_ = options_.server_;
-            r.username_ = options_.username_;
-            r.remote_ = request_.source_;
-            r.target_ = pathText(parent / name);
-            r.expected_ = request_.expected_;
-            check(r.expected_.empty() || r.expected_.size() == 32, "Invalid expected digest");
-            r.overwrite_ = request_.confirmed_;
-            checkTarget(r);
+            prepareTarget(name);
+            return;
         }
         else
         {

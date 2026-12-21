@@ -1,8 +1,10 @@
 #include "netdisk-cpp/client/DownloadClient.hpp"
 #include "ClientValidation.hpp"
+#include "netdisk-cpp/service/http/ArchiveClient.hpp"
 #include "netdisk-cpp/service/http/DownloadClient.hpp"
 #include "netdisk-cpp/service/http/UploadClient.hpp"
 #ifdef NETDISK_ENABLE_GRPC
+    #include "netdisk-cpp/service/grpc/ArchiveClient.hpp"
     #include "netdisk-cpp/service/grpc/DownloadClient.hpp"
 #endif
 
@@ -34,6 +36,15 @@ namespace netdisk::client
         boost::scope::scope_exit release([&] { busy_ = false; });
         if (token_.empty())
             throw std::logic_error("Login required");
+        if (request.archive_)
+        {
+            service::transfer::ArchiveTransfer archive(options_, workers_, request);
+#ifdef NETDISK_ENABLE_GRPC
+            if (options_.protocol_ == Protocol::grpc)
+                co_return co_await service::grpc::downloadArchive(archive, token_);
+#endif
+            co_return co_await service::http::downloadArchive(archive, token_);
+        }
         if (!request.task_.empty() &&
             (options_.mode_ == ResumeMode::off || !request.source_.empty() ||
              !request.destination_.empty() || request.confirmed_ || !request.expected_.empty()))

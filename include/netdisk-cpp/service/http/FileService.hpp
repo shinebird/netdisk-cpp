@@ -13,6 +13,11 @@
 
 #include <boost/cobalt/task.hpp>
 
+namespace netdisk::service::transfer
+{
+    struct ArchiveRequest;
+}
+
 namespace netdisk::core::http
 {
     class Connection;
@@ -45,6 +50,9 @@ namespace netdisk::service::http
             const utils::compression::ArchiveProfile* profile_{};
             int level_{};
     };
+    auto downloadArchive(const transfer::ArchiveRequest& request,
+                         core::http::Connection& connection, core::http::Config& config)
+        -> boost::cobalt::task<void>;
     auto downloadFile(const DownloadOptions& options, core::http::Connection& connection,
                       core::http::Config& config) -> boost::cobalt::task<void>;
 } // namespace netdisk::service::http

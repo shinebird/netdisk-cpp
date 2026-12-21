@@ -26,6 +26,7 @@ namespace netdisk::service::transfer
             std::unique_ptr<std::FILE, decltype(&std::fclose)> file_{nullptr, std::fclose};
             utils::Sha256 hash_;
             std::uint64_t written_{};
+            void prepareTarget(const std::filesystem::path& name);
             void checkpoint(bool final);
             void publish();
             void state(const char* value);
@@ -38,6 +39,9 @@ namespace netdisk::service::transfer
             }
             ~DownloadSink();
             void prepare();
+            void beginArchive(const std::string& filename);
+            void appendArchive(std::uint64_t offset, std::string_view block);
+            void discard();
             void begin(std::uint64_t size, const std::string& version);
             void append(std::uint64_t offset, std::string_view block);
             void finish();

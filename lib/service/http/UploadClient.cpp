@@ -129,14 +129,18 @@ namespace netdisk::service::http
                     }
                     std::stop_callback cancel(user_stop_, [source = stop_]() mutable
                                               { source.request_stop(); });
-                    asio::steady_timer deadline(
-                        executor_, std::chrono::seconds(x ? (body.empty() ? 7200 : 180) : 60));
-                    deadline.async_wait(
-                        [source = stop_](boost::system::error_code ec) mutable
-                        {
-                            if (!ec)
-                                source.request_stop();
-                        });
+                    asio::steady_timer deadline(executor_);
+                    if (!x)
+                    {
+                        // Limit control requests only. File bodies may take arbitrarily long.
+                        deadline.expires_after(std::chrono::seconds(60));
+                        deadline.async_wait(
+                            [source = stop_](boost::system::error_code ec) mutable
+                            {
+                                if (!ec)
+                                    source.request_stop();
+                            });
+                    }
                     try
                     {
                         auto& socket = connection_->stream();

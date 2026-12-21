@@ -37,6 +37,7 @@ namespace netdisk::controller::http
         NETDISK_CONTROLLER_RESPONSE(checkFileExists);
         NETDISK_CONTROLLER_RESPONSE(batchDownloadFile);
         NETDISK_CONTROLLER_RESPONSE(download);
+        NETDISK_CONTROLLER_RESPONSE(downloadArchive);
         NETDISK_CONTROLLER_RESPONSE(upload);
         NETDISK_CONTROLLER_RESPONSE(resumableUpload);
         NETDISK_CONTROLLER_RESPONSE(batchUploadFiles);

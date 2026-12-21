@@ -103,7 +103,6 @@ export function send(owner:string,url:string,body:File|ArrayBuffer,extra:Record<
     }
     xhr.onabort=xhr.onerror=xhr.ontimeout=()=>reject(signal.reason||new UploadError(0))
     xhr.onloadend=()=>signal.removeEventListener('abort',stop)
-    if(body instanceof ArrayBuffer)xhr.timeout=180000
     signal.addEventListener('abort',stop,{once:true})
     xhr.send(body)
   })

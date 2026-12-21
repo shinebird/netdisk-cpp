@@ -114,7 +114,9 @@ namespace netdisk::tools
             {                    "confirmed", p.confirmed_},
             {               "bytesPerSecond",         rate}
         };
-        if (rate > 0 && p.sent_ <= p.size_)
+        if (p.unknown_size_)
+            info["size"] = nullptr;
+        else if (rate > 0 && p.sent_ <= p.size_)
             info["etaSeconds"] = (p.size_ - p.sent_) / rate;
         std::cerr << json::serialize(info) << '\n';
     }

@@ -1,8 +1,8 @@
 #include "netdisk-cpp/service/http/SendBatchUpload.hpp"
-#include "ArchiveName.hpp"
 #include "TransferConnection.hpp"
 #include "netdisk-cpp/core/http/detail/ChunkBuffer.hpp"
 #include "netdisk-cpp/core/work/Worker.hpp"
+#include "netdisk-cpp/service/generic/transfer/ArchiveDownload.hpp"
 #include "netdisk-cpp/utils/compression/ArchiveStream.hpp"
 #include "netdisk-cpp/utils/ssl/ClientTLS.hpp"
 
@@ -81,7 +81,8 @@ namespace netdisk::service::http
         auto prepare(const BatchUploadRequest& input, TransferSession& session)
         {
             std::vector<archive::ArchiveInput> files;
-            std::map<fs::path, fs::path, decltype(&archiveNameLess)> names(&archiveNameLess);
+            std::map<fs::path, fs::path, decltype(&transfer::archiveNameLess)> names(
+                &transfer::archiveNameLess);
             std::int64_t count{};
             auto check = [&]
             {

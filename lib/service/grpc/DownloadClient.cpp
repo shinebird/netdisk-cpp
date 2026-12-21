@@ -1,8 +1,8 @@
 #include "netdisk-cpp/service/grpc/DownloadClient.hpp"
 #include "netdisk/transfer/v1/transfer.grpc.pb.h"
 
-#include <chrono>
 #include <exception>
+#include <stop_token>
 
 #include <agrpc/client_callback.hpp>
 #include <agrpc/reactor_ptr.hpp>
@@ -79,8 +79,6 @@ namespace netdisk::service::grpc
                 auto op =
                     agrpc::make_reactor<agrpc::ClientReadReactor<pb::DownloadFileResponse>>(ex);
                 op->context().AddMetadata("authorization", "Bearer " + token_);
-                op->context().set_deadline(std::chrono::system_clock::now() +
-                                           std::chrono::hours(2));
                 op->start(&Stub::async::DownloadFile, stub_->async(), request);
                 std::stop_callback cancel(x.options_.stop_, [&] { op->context().TryCancel(); });
                 std::exception_ptr failure;

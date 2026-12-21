@@ -88,8 +88,8 @@ namespace
         }
         const auto profiles = netdisk::utils::compression::archiveProfiles();
         if (response.version() != 1 || !response.list_files() || !response.get_file_info() ||
-            !response.download_file() || !response.upload_file() || profiles.empty() ||
-            response.download_size() != static_cast<int>(profiles.size()))
+            !response.download_file() || !response.download_archive() || !response.upload_file() ||
+            profiles.empty() || response.download_size() != static_cast<int>(profiles.size()))
         {
             throw std::runtime_error("Unexpected version or number of profiles");
         }
@@ -228,6 +228,10 @@ auto main(int argc, char* argv[]) -> int
                 else if (action == "download")
                 {
                     download_tests::compare(*stub, "Bearer " + token);
+                }
+                else if (action == "stall-archive")
+                {
+                    download_tests::stallArchive(*stub, "Bearer " + token);
                 }
                 else if (action == "stall-download")
                 {

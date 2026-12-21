@@ -59,6 +59,12 @@ namespace netdisk::utils::compression
             });
     }
 
+    void ArchiveStream::cancel() noexcept
+    {
+        boost::system::error_code ignored;
+        input_.close(ignored);
+    }
+
     auto ArchiveStream::read(std::span<char> output) -> boost::cobalt::task<std::size_t>
     {
         auto [error, size] = co_await input_.async_read_some(

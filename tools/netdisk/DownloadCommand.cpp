@@ -43,6 +43,25 @@ namespace
                   << std::endl;
     }
 
+    void outputArchive(const client::DownloadResult& r, const client::ArchiveSelection& archive)
+    {
+        const auto plan = tx::selectArchive(archive.request_).value();
+        json::array sources;
+        for (const auto& path : archive.request_.paths_)
+            sources.emplace_back(path);
+        std::cout << json::serialize(json::object{
+                         {   "state",                r.state_},
+                         {"protocol",             r.protocol_},
+                         {    "path",               r.target_},
+                         { "sources",      std::move(sources)},
+                         {"fileSize", std::to_string(r.size_)},
+                         {  "sha256",      tx::hex(r.digest_)},
+                         {  "method",  plan.profile_->method_},
+                         {   "codec",   plan.profile_->codec_},
+                         {   "level",             plan.level_}
+        })
+                  << std::endl;
+    }
     auto process(client::DownloadClient& api, std::string secret,
                  const std::vector<client::DownloadRequest>& queue, Display& display)
         -> cobalt::task<void>
@@ -51,7 +70,11 @@ namespace
         for (const auto& request : queue)
         {
             display = {};
-            output(co_await api.execute(request));
+            const auto result = co_await api.execute(request);
+            if (request.archive_)
+                outputArchive(result, *request.archive_);
+            else
+                output(result);
         }
     }
 } // namespace
@@ -61,6 +84,8 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
     std::string command, server, username, protocol, mode = "auto", resume = "auto", task, digest,
                                                      directory, state;
     unsigned port = 0;
+    client::ArchiveSelection archive;
+    int level{};
     std::vector<std::string> sources;
     po::options_description desc("netdisk download [resume|status|abort|list] [options]");
     desc.add_options()("help,h", "Show usage")("command", po::value(&command), "Operation")(
@@ -70,12 +95,17 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
         "protocol", po::value(&protocol),
         "http (default) or grpc")("grpc-port", po::value(&port), "gRPC TLS port on the same host")(
         "source", po::value(&sources)->composing(),
-        "Remote absolute file, repeat for multiple files")("destination", po::value(&directory),
-                                                           "Local directory")(
+        "Remote absolute path, repeat for multiple inputs")("destination", po::value(&directory),
+                                                            "Local directory")(
         "confirmed", "Explicitly allow replacement")("resume-mode", po::value(&resume),
                                                      "auto (default), required or off")(
         "task", po::value(&task), "Local task ID")("sha256", po::value(&digest),
-                                                   "Expected SHA-256 hex for one file")(
+                                                   "Expected SHA-256 hex for one file or archive")(
+        "archive", "Stream files and directories into one archive (no resume)")(
+        "method", po::value(&archive.request_.method_), "Archive method (default zip)")(
+        "codec", po::value(&archive.request_.codec_), "Archive codec")("level", po::value(&level),
+                                                                       "Compression level")(
+        "name", po::value(&archive.name_), "Local base name without extension (default files)")(
         "state-dir", po::value(&state), "Local client task directory")(
         "work-mode", po::value(&mode), "auto, compact, dedicated or shared");
     if (args.empty() || args.front().starts_with("-"))
@@ -97,6 +127,13 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
         std::cout << desc << '\n';
         return 0;
     }
+    const bool batch = vm.count("archive") != 0;
+    if (!batch &&
+        (vm.count("method") || vm.count("codec") || vm.count("level") || vm.count("name")))
+        throw std::invalid_argument("Archive options require --archive");
+    if (batch && (command != "download" || resume == "required"))
+        throw std::invalid_argument(
+            "Generated archives cannot be resumed or managed as local tasks");
     client::ClientOptions options;
     options.state_dir_ =
         state.empty() ? stateDirectory("downloads") : fs::absolute(tx::localPath(state));
@@ -106,13 +143,24 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
     if (command == "download")
     {
         if (sources.empty() || directory.empty() || vm.count("task") ||
-            (vm.count("sha256") && sources.size() != 1))
+            (!batch && vm.count("sha256") && sources.size() != 1))
             throw std::invalid_argument(
-                "Specify --source and --destination, --sha256 requires one source");
+                "Specify --source and --destination, --sha256 requires one output");
         const auto expected = vm.count("sha256") ? tx::binary(digest, 32) : std::string{};
         const auto parent = fs::absolute(tx::localPath(directory));
-        for (const auto& source : sources)
-            queue.push_back({source, {}, expected, parent, vm.count("confirmed") != 0});
+        if (batch)
+        {
+            archive.request_.paths_ = std::move(sources);
+            if (vm.count("level"))
+                archive.request_.level_ = level;
+            if (!tx::selectArchive(archive.request_))
+                throw std::invalid_argument("Unsupported archive method, codec or level");
+            queue.push_back(
+                {{}, {}, expected, parent, vm.count("confirmed") != 0, std::move(archive)});
+        }
+        else
+            for (const auto& source : sources)
+                queue.push_back({source, {}, expected, parent, vm.count("confirmed") != 0});
     }
     else
     {

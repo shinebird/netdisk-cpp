@@ -20,6 +20,12 @@ try{
   await ctx.addInitScript(({username,Token})=>{
     localStorage.setItem('username',username)
     localStorage.setItem('Token',Token)
+    const send=XMLHttpRequest.prototype.send
+    XMLHttpRequest.prototype.send=function(body){
+      if((body instanceof File||body instanceof ArrayBuffer)&&this.timeout!==0)
+        throw new Error('Unexpected file transfer timeout')
+      return send.call(this,body)
+    }
   },{username,Token})
   page=await ctx.newPage()
   const errors=[]

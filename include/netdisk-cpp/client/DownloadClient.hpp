@@ -2,8 +2,10 @@
 #include "netdisk-cpp/client/ClientOptions.hpp"
 #include "netdisk-cpp/core/work/WorkManager.hpp"
 #include "netdisk-cpp/repository/generic/DownloadRepository.hpp"
+#include "netdisk-cpp/service/generic/transfer/ArchiveDownload.hpp"
 
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace netdisk::service::grpc
@@ -13,11 +15,17 @@ namespace netdisk::service::grpc
 
 namespace netdisk::client
 {
+    struct ArchiveSelection
+    {
+            service::transfer::ArchiveRequest request_;
+            std::string name_ = "files";
+    };
     struct DownloadRequest
     {
             std::string source_, task_, expected_;
             std::filesystem::path destination_;
             bool confirmed_{};
+            std::optional<ArchiveSelection> archive_;
     };
     using DownloadResult = repository::DownloadRecord;
 

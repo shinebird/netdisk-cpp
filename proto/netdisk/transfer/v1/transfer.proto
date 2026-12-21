@@ -9,6 +9,8 @@ service Transfer {
   rpc GetFileInfo(GetFileInfoRequest) returns (GetFileInfoResponse);
   // One header, then contiguous chunks. Only a final OK confirms completion.
   rpc DownloadFile(DownloadFileRequest) returns (stream DownloadFileResponse);
+  // Generated on demand. Only a final OK completes the archive.
+  rpc DownloadArchive(DownloadArchiveRequest) returns (stream DownloadArchiveResponse);
   // Header, contiguous chunks, commit, then half-close. Only OK confirms publication.
   rpc UploadFile(stream UploadFileRequest) returns (UploadFileResponse);
 
@@ -30,6 +32,7 @@ message GetCapabilitiesResponse {
   bool download_file = 5;
   bool upload_file = 6;
   ResumableUploadCapabilities resumable_upload = 7;
+  bool download_archive = 8;
 }
 
 message ArchiveProfile {
@@ -104,6 +107,29 @@ message DownloadChunk {
 message DownloadFileResponse {
   oneof payload {
     DownloadHeader header = 1;
+    DownloadChunk chunk = 2;
+  }
+}
+
+message DownloadArchiveRequest {
+  // Absolute UTF-8 paths. Files and directories retain their top-level names.
+  repeated string paths = 1;
+  string method = 2; // Defaults to zip.
+  string codec = 3;
+  optional int32 level = 4;
+}
+
+message ArchiveHeader {
+  string method = 1;
+  string codec = 2;
+  int32 level = 3;
+  string extension = 4;
+}
+
+message DownloadArchiveResponse {
+  oneof payload {
+    ArchiveHeader header = 1;
+    // Offset counts encoded archive bytes from zero.
     DownloadChunk chunk = 2;
   }
 }

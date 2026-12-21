@@ -4,7 +4,7 @@
 
 ## 服务启动与停止
 
-[Server](include/netdisk-cpp/server/Server.hpp) 统一管理 HTTPS、WSS 和可选的 gRPC 监听。HTTPS 和 WSS 共用端口。gRPC 使用单独的 TLS 端口，默认提供能力查询、文件列表、文件属性和普通文件上传、下载。原有的 HTTPS/WSS 接口和网页传输方式保持不变。
+[Server](include/netdisk-cpp/server/Server.hpp) 统一管理 HTTPS、WSS 和可选的 gRPC 监听。HTTPS 和 WSS 共用端口。gRPC 使用单独的 TLS 端口，默认提供能力查询、文件列表、文件属性、普通文件上传和下载，以及批量压缩下载。原有的 HTTPS/WSS 接口和网页传输方式保持不变。
 
 `NETDISK_ENABLE_GRPC` 默认关闭，与历史探针的 `NETDISK_BUILD_GRPC_PROBE` 独立。开启编译选项后仍需显式传入 `--grpc-port` 才会启动 gRPC。以下示例使用已有的 SQLite 数据库和匹配的 PEM 证书链、无口令私钥。
 
@@ -59,9 +59,9 @@ netdisk --database-path users.db --listen-address 127.0.0.1 --http-port 8443 --g
 
 1. 通过 HTTPS `POST /login` 提交 `username` 和 `password`，从成功响应取出 `Token`。HTTPS 和 WSS 保留原有请求头及浏览器票据用法。
 2. 建立信任服务端证书的 gRPC TLS 通道。每次调用添加唯一的 `authorization` 元数据，值为 `Bearer <Token>`。只传令牌，不另传用户名。请勿将令牌写入命令行或日志。
-3. 使用空请求调用 [Transfer.GetCapabilities](proto/netdisk/transfer/v1/transfer.proto)。普通用户和管理员均可查询。返回版本 1、`download` 列表以及 `list_files`、`get_file_info`、`download_file`、`upload_file` 四个开关。旧服务未返回的开关按关闭处理。`download` 与 HTTPS `GET /service/capabilities` 共用 `archiveProfiles()`，按归档方法和编解码器匹配最低、最高及默认压缩等级。
+3. 使用空请求调用 [Transfer.GetCapabilities](proto/netdisk/transfer/v1/transfer.proto)。普通用户和管理员均可查询。返回版本 1、`download` 列表以及 `list_files`、`get_file_info`、`download_file`、`upload_file`、`download_archive` 五个开关。旧服务未返回的开关按关闭处理。`download` 与 HTTPS `GET /service/capabilities` 共用 `archiveProfiles()`，按归档方法和编解码器匹配最低、最高及默认压缩等级。
 
-签名密钥与活跃会话只保存在当前 Server 实例内。令牌有效期为两小时，每位用户最多保留十个，成功认证会刷新最近使用顺序。退出重启后需重新登录。缺少凭据、重复头、校验失败、过期或已淘汰时返回 `UNAUTHENTICATED`。已认证但无权限返回 `PERMISSION_DENIED`。启动和停止期间尚能到达控制器的请求返回 `UNAVAILABLE`。
+签名密钥与活跃会话只保存在当前 Server 实例内。令牌有效期为两小时，每位用户最多保留十个，成功认证会刷新最近使用顺序。已通过鉴权的文件传输不会因令牌过期中断。新的请求（包括下一段续传和最终提交）仍需有效令牌。退出重启后需重新登录。缺少凭据、重复头、校验失败、过期或已淘汰时返回 `UNAUTHENTICATED`。已认证但无权限返回 `PERMISSION_DENIED`。启动和停止期间尚能到达控制器的请求返回 `UNAVAILABLE`。
 
 ### 文件列表与属性
 
@@ -80,7 +80,7 @@ netdisk --database-path users.db --listen-address 127.0.0.1 --http-port 8443 --g
 
 ### 普通文件下载与续传
 
-当 `download_file` 为真时，普通用户和管理员均可调用 [Transfer.DownloadFile](proto/netdisk/transfer/v1/transfer.proto)。传入服务端普通文件的 UTF-8 绝对路径和同一套 Bearer 凭据。服务账号可读取的普通文件均在此功能的访问范围内。目录下载和归档仍走 HTTPS。
+当 `download_file` 为真时，普通用户和管理员均可调用 [Transfer.DownloadFile](proto/netdisk/transfer/v1/transfer.proto)。传入服务端普通文件的 UTF-8 绝对路径和同一套 Bearer 凭据。服务账号可读取的普通文件均在此功能的访问范围内。下载目录或将多项保存到一个归档中时，请使用 `DownloadArchive` 或 HTTPS 归档接口。
 
 每次请求至多选一个字节范围，偏移从 0 开始，终点包含在内。
 
@@ -94,7 +94,7 @@ netdisk --database-path users.db --listen-address 127.0.0.1 --http-port 8443 --g
 终点超出文件时截到末尾。反向范围或零后缀返回 `INVALID_ARGUMENT`，起点到达或越过文件末尾、对空文件指定范围返回 `OUT_OF_RANGE`。非普通文件返回 `FAILED_PRECONDITION`。
 
 1. 第一条响应是 `header`，记录全长 `file_size`、实际起点 `offset`、本次长度 `length` 和版本 `version`。随后每条 `chunk` 含文件内的绝对偏移 `offset` 和最多 256 KiB 的非空 `data`。
-2. 客户端应设置截止时间，逐块核对偏移并写入临时文件。只在收到的字节连续、总数等于 `length` 且最终状态为 `OK` 时确认完成。提前 EOF 返回 `DATA_LOSS`，收尾时发现版本变化返回 `ABORTED`。
+2. 原生客户端对文件正文不设固定传输总时限，可主动取消。逐块核对偏移并写入临时文件。只在收到的字节连续、总数等于 `length` 且最终状态为 `OK` 时确认完成。提前 EOF 返回 `DATA_LOSS`，收尾时发现版本变化返回 `ABORTED`。
 3. 中断后用原 `version` 作为 `if_version`，将新的 `range.first` 设为原 `offset` 加已确认写入的字节数。只要原请求还有字节未写，就可以续传到 `offset + length - 1`，后缀请求也按这个绝对范围恢复。若已收齐但未取得最终成功状态，请重新请求原范围。版本不符在发送头消息前返回 `FAILED_PRECONDITION`，应丢弃旧进度并重新下载。
 
 同一次下载使用同一个打开的句柄。版本标记来自文件标识、大小和高精度修改时间，只能检测这些属性发生的变化。内容被改写而属性保持不变时，仍需独立的内容摘要来验证完整性。
@@ -107,7 +107,7 @@ netdisk --database-path users.db --listen-address 127.0.0.1 --http-port 8443 --g
 
 **升级提示**　请从旧启动命令中移除 `--grpc-allow-upload`。该参数已删除，继续传入会导致启动失败。原先只读的 gRPC 部署升级后也将允许普通文件上传。请核对服务账号的目录写权限和监听范围。
 
-[Transfer.UploadFile](proto/netdisk/transfer/v1/transfer.proto) 采用客户端流。使用同一套 Bearer 凭据并设置截止时间。按以下顺序发送消息。
+[Transfer.UploadFile](proto/netdisk/transfer/v1/transfer.proto) 采用客户端流。使用同一套 Bearer 凭据。原生客户端对普通上传和续传写入不设固定传输总时限。按以下顺序发送消息。
 
 1. 先发送一条 `header`，其中 `directory` 为服务端 UTF-8 绝对目录，`file_name` 是单个文件名，`file_size` 为必填字节数，范围为 0 至 2⁶³−1。目录不存在时创建。默认 `confirmed = false`，普通文件已存在或其他上传抢先发布时返回 `ALREADY_EXISTS`。只有允许覆盖时才传 `confirmed = true`。
 2. 从 0 开始发送连续的 `chunk`。每次 `offset` 等于之前已发送的字节数，`data` 为 1 至 262144 字节。空文件跳过这一步。
@@ -150,6 +150,16 @@ netdisk download resume --task TASK --protocol grpc --grpc-port 8444
 
 默认不覆盖已有文件。按 Ctrl+C 暂停，再将示例中的 `TASK` 替换为列表中的任务 ID。已知完整文件摘要时，可用 `--sha256` 指定预期值。详见[原生下载与跨协议续传](docs/native-download.md)。
 
+### 批量压缩下载
+
+`netdisk download --archive` 可通过 HTTPS 或 gRPC 把多个文件和目录打包成一个归档，默认使用 ZIP。服务端实时生成归档，客户端直接保存，支持现有全部 23 种归档配置。
+
+```powershell
+netdisk download --server https://localhost:8443 --username user --archive --method zstd --name backup --source "D:\资料\项目" --source "D:\资料\说明.txt" --destination "E:\下载"
+```
+
+此命令生成 `backup.tar.zst`。选中的顶层路径缺失时整个请求失败。原生归档下载没有固定的传输总时限，已通过鉴权的下载不受后续令牌过期影响。实时归档不支持断点续传，取消后需重新下载。详见[批量压缩下载及双协议接口](docs/native-archive-download.md)。
+
 ### 本机功能测试
 
 在项目构建依赖外准备支持回调 Reactor 的 asio-grpc、gRPC、Protobuf 及代码生成工具、Boost.Cobalt、Python 3 和 OpenSSL 命令行。示例使用独立的单配置构建目录。
@@ -167,6 +177,12 @@ Windows 下给可执行文件路径加上 `.exe`。两个脚本均支持 `--open
 
 ```sh
 python -B tests/native_download.py build/grpc-functional/tools/netdisk/netdisk --grpc --signals
+```
+
+[批量压缩下载测试](tests/native_archive_download.py) 还需要 `bsdtar`。开启 `--grpc` 时需要 PATH 中的 `protoc` 以及 Python 的 `grpcio` 和 `protobuf`，用于构造异常响应。关闭 gRPC 构建时去掉 `--grpc`。无控制台时可去掉 `--signals`。
+
+```sh
+python -B tests/native_archive_download.py build/grpc-functional/tools/netdisk/netdisk /path/to/bsdtar --grpc --signals
 ```
 
 ### 工作池回归

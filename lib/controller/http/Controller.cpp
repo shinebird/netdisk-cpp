@@ -50,6 +50,10 @@ namespace netdisk::controller::http
         server.addResponseHandler(get, "/service/capabilities", response::capabilities);
         server.addRequestHandler(get, "/service/file/download", request::download);
         server.addResponseHandler(get, "/service/file/download", response::download);
+        server.addRequestHandler(post, "/service/file/download/archive", request::transferJson,
+                                 1024U * 1024U);
+        server.addResponseHandler(post, "/service/file/download/archive",
+                                  response::downloadArchive);
         for (const auto route : {"/service/file/uploads/begin", "/service/file/uploads/status",
                                  "/service/file/uploads/list", "/service/file/uploads/commit",
                                  "/service/file/uploads/abort"})

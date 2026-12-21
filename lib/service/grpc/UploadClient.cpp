@@ -101,11 +101,9 @@ namespace netdisk::service::grpc
                 std::unique_ptr<Stub> stub_;
                 std::string token_;
                 std::stop_token stop_;
-                void configure(::grpc::ClientContext& ctx, int seconds) const
+                void authenticate(::grpc::ClientContext& ctx) const
                 {
                     ctx.AddMetadata("authorization", "Bearer " + token_);
-                    ctx.set_deadline(std::chrono::system_clock::now() +
-                                     std::chrono::seconds(seconds));
                 }
                 template <class In, class Out>
                 auto unary(void (Stub::async::*method)(::grpc::ClientContext*, const In*, Out*,
@@ -114,7 +112,9 @@ namespace netdisk::service::grpc
                 {
                     auto ex = asio::make_strand(co_await cobalt::this_coro::executor);
                     auto op = agrpc::make_reactor<agrpc::ClientUnaryReactor>(ex);
-                    configure(op->context(), 60);
+                    authenticate(op->context());
+                    op->context().set_deadline(std::chrono::system_clock::now() +
+                                               std::chrono::seconds(60));
                     op->start(method, stub_->async(), input, output);
                     std::stop_callback cancel(stop_, [&] { op->context().TryCancel(); });
                     auto status = co_await op->wait_for_finish(cobalt::use_op);
@@ -129,7 +129,7 @@ namespace netdisk::service::grpc
                     constexpr bool plain = std::is_same_v<In, pb::UploadFileRequest>;
                     auto ex = asio::make_strand(co_await cobalt::this_coro::executor);
                     auto op = agrpc::make_reactor<agrpc::ClientWriteReactor<In>>(ex);
-                    configure(op->context(), plain ? 7200 : 180);
+                    authenticate(op->context());
                     const auto& task = x.task_;
                     const auto start = x.source_->offset();
                     const auto length = plain ? task.size_ : x.source_->data().size();

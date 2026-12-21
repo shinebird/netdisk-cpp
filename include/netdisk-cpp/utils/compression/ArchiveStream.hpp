@@ -22,6 +22,8 @@ namespace netdisk::utils::compression
                           int level, const core::work::WorkPermit& permit,
                           const boost::cobalt::executor& executor, ExtractionProgress progress = {},
                           TarBlockSize tar_block_size = TarBlockSize::regular);
+            // Only the reader's strand may close the pipe.
+            void cancel() noexcept;
             auto read(std::span<char> output) -> boost::cobalt::task<std::size_t>;
 
         private:
