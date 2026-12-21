@@ -1,0 +1,47 @@
+#pragma once
+
+#include "netdisk-cpp/service/generic/transfer/TransferTask.hpp"
+
+#include <stdexcept>
+
+#include <boost/cobalt/task.hpp>
+
+#include <proxy/proxy.h>
+
+namespace netdisk::service::transfer
+{
+    enum class TaskAction
+    {
+        start,
+        list,
+        status,
+        stop
+    };
+    struct TaskCapabilities
+    {
+            struct Profile
+            {
+                    std::string method_, codec_;
+                    int min_, max_;
+            };
+            bool upload_{}, extract_{};
+            std::vector<Profile> profiles_;
+    };
+    // A definitive refusal differs from a lost reply after a start request.
+    struct TaskRefused : std::runtime_error
+    {
+            using runtime_error::runtime_error;
+    };
+    using TaskList = std::vector<TaskSnapshot>;
+
+    PRO_DEF_MEM_DISPATCH(QueryTaskFeatures, features);
+    PRO_DEF_MEM_DISPATCH(CallTask, call);
+    struct TaskTransport
+        : pro::facade_builder::add_convention<QueryTaskFeatures,
+                                              boost::cobalt::task<TaskCapabilities>()>::
+              add_convention<CallTask,
+                             boost::cobalt::task<TaskList>(TaskAction, const TaskRequest&)>::build
+    {
+    };
+    using TaskChannel = pro::proxy<TaskTransport>;
+} // namespace netdisk::service::transfer

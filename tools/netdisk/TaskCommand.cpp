@@ -1,0 +1,268 @@
+#include "Commands.hpp"
+#include "TransferCommand.hpp"
+#include "netdisk-cpp/client/TransferTaskClient.hpp"
+#include "netdisk-cpp/service/http/TaskMessage.hpp"
+
+#include <chrono>
+#include <iostream>
+#include <memory>
+#include <stdexcept>
+#include <utility>
+
+#include <boost/asio/post.hpp>
+#include <boost/asio/steady_timer.hpp>
+#include <boost/cobalt.hpp>
+#include <boost/json.hpp>
+#include <boost/program_options.hpp>
+
+namespace
+{
+    namespace client = netdisk::client;
+    namespace tx = netdisk::service::transfer;
+    namespace cobalt = boost::cobalt;
+    namespace asio = boost::asio;
+    namespace json = boost::json;
+    using netdisk::service::http::taskMessage;
+
+    void output(const client::TaskSnapshot& task)
+    {
+        if (!(std::cout << json::serialize(taskMessage(task)) << std::endl))
+            throw std::runtime_error("Cannot write task snapshot");
+    }
+
+    auto watch(client::TransferTaskClient& api, client::TaskSnapshot item, std::stop_token stop)
+        -> cobalt::task<int>
+    {
+        using Clock = std::chrono::steady_clock;
+        using enum tx::TaskState;
+        auto ex = co_await cobalt::this_coro::executor;
+        auto timer = std::make_shared<asio::steady_timer>(ex);
+        std::stop_callback cancel(stop,
+                                  [timer, ex] { asio::post(ex, [timer] { timer->cancel(); }); });
+        const auto kind = item.kind_;
+        const auto created = item.created_;
+        auto last = Clock::now();
+        auto previous = item.transferred_;
+        for (;;)
+        {
+            if (item.kind_ != kind || item.created_ != created || item.transferred_ < previous)
+                throw std::runtime_error("Inconsistent task update");
+            const auto now = Clock::now();
+            auto report = taskMessage(item);
+            const auto seconds = std::chrono::duration<double>(now - last).count();
+            report["bytesPerSecond"] = seconds > 0 ? (item.transferred_ - previous) / seconds : 0.;
+            std::cerr << json::serialize(report) << '\n';
+            if (item.state_ != queued && item.state_ != running && item.state_ != stopping)
+            {
+                output(item);
+                if (item.state_ == uncertain)
+                {
+                    std::cerr << "Check destination before retrying this upload.\n";
+                    co_return 2;
+                }
+                co_return item.state_ == succeeded ? 0 : 1;
+            }
+            last = now;
+            previous = item.transferred_;
+            if (stop.stop_requested())
+                co_return 130;
+            timer->expires_after(std::chrono::seconds(1));
+            co_await timer->async_wait(cobalt::use_op);
+            item = co_await api.status(item.id_);
+        }
+    }
+
+    struct Command
+    {
+            std::string action_, id_, password_;
+            client::ExtractionOptions extraction_;
+            client::BatchUploadOptions upload_;
+            bool wait_{};
+    };
+
+    auto run(client::TransferTaskClient& api, Command& cmd, std::stop_token stop, int& code)
+        -> cobalt::task<void>
+    {
+        co_await api.login(std::move(cmd.password_));
+        if (cmd.action_ == "list")
+        {
+            const auto tasks = co_await api.list();
+            for (const auto& task : tasks)
+                output(task);
+            co_return;
+        }
+        client::TaskSnapshot item;
+        if (cmd.action_ == "upload")
+            item = co_await api.startUpload(std::move(cmd.upload_));
+        else if (cmd.action_ == "extract")
+            item = co_await api.startExtraction(std::move(cmd.extraction_));
+        else if (cmd.action_ == "stop")
+            item = co_await api.stop(cmd.id_);
+        else
+            item = co_await api.status(cmd.id_);
+        if (cmd.wait_ || cmd.action_ == "watch")
+            code = co_await watch(api, std::move(item), stop);
+        else
+            output(item);
+    }
+} // namespace
+
+auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
+{
+    namespace po = boost::program_options;
+    if (args.empty() || args.front() == "--help" || args.front() == "-h")
+    {
+        std::cout << "Usage: netdisk task upload|extract|list|status|watch|stop [options]\n"
+                     "Use netdisk task COMMAND --help for details. Paths belong to the servers.\n"
+                     "Ctrl+C exits the local command only. Use stop to cancel a remote task.\n";
+        return args.empty() ? 1 : 0;
+    }
+    Command cmd;
+    cmd.action_ = args.front();
+    args.erase(args.begin());
+    const bool upload = cmd.action_ == "upload";
+    const bool create = upload || cmd.action_ == "extract";
+    const bool reference =
+        cmd.action_ == "watch" || cmd.action_ == "status" || cmd.action_ == "stop";
+    if (!create && !reference && cmd.action_ != "list")
+        throw std::invalid_argument("Unknown task command");
+    client::ClientOptions options;
+    auto& peer = cmd.upload_;
+    auto& proxy = upload ? peer.proxy_ : cmd.extraction_.proxy_;
+    std::string protocol = "http", mode = "auto";
+    unsigned port{}, proxy_port{};
+    int level{};
+    po::options_description desc("netdisk task " + cmd.action_ + " [options]");
+    desc.add_options()("help,h", "Show usage")("server", po::value(&options.server_),
+                                               "Executing server HTTPS origin")(
+        "username", po::value(&options.username_), "Executing server account")(
+        "password-stdin",
+        "Read passwords in order: server, upload peer, authenticated SOCKS5 proxy")(
+        "protocol", po::value(&protocol), "Control protocol: http (default) or grpc")(
+        "grpc-port", po::value(&port), "gRPC TLS port on --server")(
+        "work-mode", po::value(&mode), "auto, compact, dedicated or shared");
+    if (reference)
+        desc.add_options()("task", po::value(&cmd.id_), "32 lowercase hex digits");
+    if (create)
+    {
+        desc.add_options()("directory",
+                           po::value(upload ? &peer.directory_ : &cmd.extraction_.directory_),
+                           "Destination directory on receiving server")(
+            "wait", "Wait for completion. Interrupting detaches without stopping the task")(
+            "proxy-type", po::value(&proxy.type_), "http or socks5 on the server data path")(
+            "proxy-host", po::value(&proxy.host_),
+            "Proxy host")("proxy-port", po::value(&proxy_port),
+                          "Proxy port")("proxy-username", po::value(&proxy.username_),
+                                        "SOCKS5 username (also read proxy password)");
+        if (upload)
+            desc.add_options()("source", po::value(&peer.sources_)->composing(),
+                               "File or directory on --server (repeatable)")(
+                "peer", po::value(&peer.peer_), "Receiving server HTTPS origin")(
+                "peer-username", po::value(&peer.username_), "Receiving account")(
+                "method", po::value(&peer.method_), "Archive method (default zip)")(
+                "codec", po::value(&peer.codec_), "Archive codec")("level", po::value(&level),
+                                                                   "Compression level");
+        else
+            desc.add_options()("source", po::value(&cmd.extraction_.source_),
+                               "Archive on --server or public HTTP(S) URL")(
+                "source-stdin", "Read one source line after passwords, e.g. a private URL");
+    }
+    po::variables_map vm;
+    try
+    {
+        po::store(po::command_line_parser(args)
+                      .options(desc)
+                      .style(po::command_line_style::default_style &
+                             ~po::command_line_style::allow_guessing)
+                      .run(),
+                  vm);
+        po::notify(vm);
+    }
+    catch (const po::error&)
+    {
+        throw std::invalid_argument("Invalid task options. See netdisk task " + cmd.action_ +
+                                    " --help");
+    }
+    if (vm.count("help"))
+    {
+        std::cout << desc << '\n';
+        return 0;
+    }
+    if (options.server_.empty() || options.username_.empty())
+        throw std::invalid_argument("Specify --server and --username");
+    if (protocol == "grpc" && port && port <= 65535)
+    {
+        options.protocol_ = client::Protocol::grpc;
+        options.grpc_port_ = static_cast<std::uint16_t>(port);
+    }
+    else if (protocol != "http" || vm.count("grpc-port"))
+        throw std::invalid_argument("Check --protocol and --grpc-port");
+    if (reference && !tx::validTaskId(cmd.id_))
+        throw std::invalid_argument("Specify a valid --task");
+    if (create)
+    {
+        if (!vm.count("directory") ||
+            (upload ? peer.directory_ : cmd.extraction_.directory_).empty())
+            throw std::invalid_argument("Specify --directory");
+        if (vm.count("source") + vm.count("source-stdin") != 1)
+            throw std::invalid_argument("Specify one source option");
+        if (upload && (peer.peer_.empty() || peer.username_.empty()))
+            throw std::invalid_argument("Specify --peer and --peer-username");
+        if (vm.count("level"))
+            peer.level_ = level;
+        if (vm.count("proxy-type") || vm.count("proxy-host") || vm.count("proxy-port") ||
+            vm.count("proxy-username"))
+        {
+            if (proxy.host_.empty() || !proxy_port || proxy_port > 65535 ||
+                (proxy.type_ != "http" && proxy.type_ != "socks5") ||
+                (vm.count("proxy-username") &&
+                 (proxy.type_ != "socks5" || proxy.username_.empty())))
+                throw std::invalid_argument("Check proxy options");
+            proxy.port_ = static_cast<std::uint16_t>(proxy_port);
+        }
+        cmd.wait_ = vm.count("wait") != 0;
+    }
+    options.progress_ = [](const client::Progress& p)
+    {
+        std::cerr << json::serialize(json::object{
+                         { "phase", p.phase_},
+                         {"taskId",  p.task_}
+        })
+                  << std::endl;
+    };
+    TransferRuntime runtime(options, mode);
+    client::TransferTaskClient api(options);
+    const bool pipe = vm.count("password-stdin") != 0;
+    if (!pipe)
+        std::cerr << "Executing server ";
+    cmd.password_ = password(pipe);
+    if (upload)
+    {
+        if (!pipe)
+            std::cerr << "Receiving server ";
+        peer.password_ = password(pipe);
+    }
+    if (!proxy.username_.empty())
+    {
+        if (!pipe)
+            std::cerr << "SOCKS5 ";
+        proxy.password_ = password(pipe);
+    }
+    if (vm.count("source-stdin"))
+    {
+        if (!pipe)
+            std::cerr << "Archive source ";
+        cmd.extraction_.source_ = password(pipe);
+    }
+    int code = 0;
+    try
+    {
+        const int rc = runtime.run(run(api, cmd, options.stop_, code));
+        return rc ? rc : code;
+    }
+    catch (const client::UnconfirmedTask& error)
+    {
+        std::cerr << error.what() << '\n';
+        return 2;
+    }
+}

@@ -1,0 +1,342 @@
+#include "netdisk-cpp/service/http/TaskClient.hpp"
+#include "TransferConnection.hpp"
+#include "netdisk-cpp/service/http/UploadClient.hpp"
+
+#include <charconv>
+#include <chrono>
+#include <utility>
+
+#include <boost/asio/steady_timer.hpp>
+#include <boost/beast/core/flat_buffer.hpp>
+#include <boost/beast/http.hpp>
+#include <boost/cobalt.hpp>
+#include <boost/json.hpp>
+#include <boost/url.hpp>
+
+namespace netdisk::service::http
+{
+    namespace
+    {
+        namespace tx = service::transfer;
+        namespace wire = boost::beast::http;
+        namespace json = boost::json;
+        namespace cobalt = boost::cobalt;
+        using tx::TaskAction;
+        using tx::TaskRefused;
+
+        auto bytes(const json::value& input) -> std::uint64_t
+        {
+            const auto& text = input.as_string();
+            std::uint64_t n{};
+            const auto end = text.data() + text.size();
+            const auto [ptr, err] = std::from_chars(text.data(), end, n);
+            if (err != std::errc{} || ptr != end)
+                throw std::runtime_error("Invalid task byte count");
+            return n;
+        }
+        auto decode(const json::value& value) -> tx::TaskSnapshot
+        {
+            const auto& doc = value.as_object();
+            tx::TaskSnapshot out;
+            out.id_ = doc.at("taskId").as_string();
+            const auto& kind = doc.at("kind").as_string();
+            if (kind == "BATCH_UPLOAD")
+                out.kind_ = tx::TaskKind::batch_upload;
+            else if (kind != "DOWNLOAD_AND_EXTRACT")
+                throw std::runtime_error("Unknown task kind");
+            using enum tx::TaskState;
+            const auto& state = doc.at("state").as_string();
+            if (state == "QUEUED")
+                out.state_ = queued;
+            else if (state == "RUNNING")
+                out.state_ = running;
+            else if (state == "STOPPING")
+                out.state_ = stopping;
+            else if (state == "STOPPED")
+                out.state_ = stopped;
+            else if (state == "FAILED")
+                out.state_ = failed;
+            else if (state == "SUCCEEDED")
+                out.state_ = succeeded;
+            else if (state == "UNCERTAIN")
+                out.state_ = uncertain;
+            else
+                throw std::runtime_error("Unknown task state");
+            out.created_ = doc.at("createdAtMs").to_number<std::int64_t>();
+            if (auto p = doc.if_contains("startedAtMs"))
+                out.started_ = p->to_number<std::int64_t>();
+            if (auto p = doc.if_contains("finishedAtMs"))
+                out.finished_ = p->to_number<std::int64_t>();
+            if (auto p = doc.if_contains("errorCode"))
+                out.error_ = p->as_string();
+            const auto& progress = doc.at("progress").as_object();
+            out.file_ = progress.at("currentFile").as_string();
+            out.written_ = bytes(progress.at("currentFileBytes"));
+            out.files_ = progress.at("processedFiles").to_number<std::uint64_t>();
+            out.transferred_ = bytes(progress.at("transferredBytes"));
+            out.processed_ = bytes(progress.at("processedBytes"));
+            if (auto p = progress.if_contains("currentFileSize"))
+                out.size_ = bytes(*p);
+            if (auto p = progress.if_contains("totalFiles"))
+                out.count_ = p->to_number<std::uint64_t>();
+            if (auto p = progress.if_contains("receivedFiles"))
+                out.received_ = p->to_number<std::uint64_t>();
+            return out;
+        }
+
+        auto encode(const tx::TaskRequest& in) -> json::object
+        {
+            json::object doc{
+                {     "taskId",          in.id_},
+                {"destination", in.destination_}
+            };
+            if (in.kind_ == tx::TaskKind::batch_upload)
+            {
+                doc["host"] = in.host_;
+                doc["username"] = in.username_;
+                doc["token"] = in.token_;
+                doc["paths"] = json::value_from(in.paths_);
+                doc["method"] = in.method_;
+                doc["codec"] = in.codec_;
+                doc["level"] = in.level_;
+            }
+            else
+                doc["source"] = in.source_;
+            if (!in.proxy_type_.empty())
+            {
+                json::object proxy{
+                    {"type", in.proxy_type_},
+                    {"host", in.proxy_host_},
+                    {"port", in.proxy_port_}
+                };
+                if (!in.proxy_username_.empty())
+                {
+                    proxy["username"] = in.proxy_username_;
+                    proxy["password"] = in.proxy_password_;
+                }
+                doc["proxy"] = std::move(proxy);
+            }
+            return doc;
+        }
+
+        void checkStatus(unsigned status)
+        {
+            switch (status)
+            {
+            case 400:
+                throw TaskRefused("Invalid task request");
+            case 401:
+                throw TaskRefused("Login expired");
+            case 403:
+                throw TaskRefused("Permission denied");
+            case 404:
+                throw TaskRefused("Task or endpoint not found");
+            case 413:
+                throw TaskRefused("Task request too large");
+            case 429:
+                throw TaskRefused("Task queue full");
+            case 503:
+                throw std::runtime_error("Task server unavailable");
+            default:
+                throw std::runtime_error("Task request failed with HTTP status " +
+                                         std::to_string(status));
+            }
+        }
+
+        class Channel
+        {
+                const client::ClientOptions& options_;
+                const std::string& token_;
+                utils::ssl::ClientTLS tls_{true};
+                std::stop_source stop_;
+                std::unique_ptr<TransferConnection> connection_;
+                boost::beast::flat_buffer buffer_;
+
+            public:
+                Channel(const client::ClientOptions& options, const std::string& token)
+                    : options_(options), token_(token)
+                {
+                }
+
+                auto request(std::string_view path, const json::object& data,
+                             unsigned expected = 200, bool legacy = false)
+                    -> cobalt::task<json::value>
+                {
+                    if (options_.stop_.stop_requested())
+                        throw std::runtime_error("Task command cancelled");
+                    const auto ex = co_await cobalt::this_coro::executor;
+                    auto authority = boost::urls::parse_uri(options_.server_).value().authority();
+                    const bool get = path == "/service/capabilities";
+                    wire::request<wire::string_body> req(get ? wire::verb::get : wire::verb::post,
+                                                         path, 11);
+                    req.set(wire::field::host, authority.buffer());
+                    req.set("username", options_.username_);
+                    req.set("Token", token_);
+                    if (!get)
+                    {
+                        req.set(wire::field::content_type, "application/json");
+                        req.body() = json::serialize(data);
+                        if (req.body().size() > 1024U * 1024U)
+                            throw TaskRefused("Task request too large");
+                        req.prepare_payload();
+                    }
+                    if (!connection_)
+                    {
+                        stop_ = std::stop_source{};
+                        connection_ = std::make_unique<TransferConnection>(ex, tls_, authority,
+                                                                           stop_.get_token());
+                    }
+                    std::stop_callback cancel(options_.stop_,
+                                              [s = stop_]() mutable { s.request_stop(); });
+                    boost::asio::steady_timer deadline(ex, std::chrono::seconds(60));
+                    deadline.async_wait(
+                        [s = stop_](boost::system::error_code ec) mutable
+                        {
+                            if (!ec)
+                                s.request_stop();
+                        });
+                    try
+                    {
+                        auto& stream = connection_->stream();
+                        if (!stream.next_layer().is_open())
+                            co_await connection_->connect(true, {});
+                        co_await wire::async_write(stream, req, cobalt::use_op);
+                        wire::response_parser<wire::string_body> res;
+                        res.body_limit(4U * 1024U * 1024U);
+                        co_await wire::async_read(stream, buffer_, res, cobalt::use_op);
+                        if (!res.keep_alive())
+                            connection_.reset();
+                        const auto code = res.get().result_int();
+                        if (legacy && (code == 404 || code == 405))
+                            co_return json::value{};
+                        if (code != expected)
+                            checkStatus(code);
+                        auto doc = json::parse(res.get().body());
+                        if (!doc.is_object())
+                            throw std::runtime_error("Invalid task reply");
+                        co_return doc;
+                    }
+                    catch (...)
+                    {
+                        connection_.reset();
+                        buffer_.consume(buffer_.size());
+                        throw;
+                    }
+                }
+
+                auto features() -> cobalt::task<tx::TaskCapabilities>
+                {
+                    auto doc = co_await request("/service/capabilities", {});
+                    if (doc.at("version") != 1 || !doc.try_at("transferTasks") ||
+                        doc.at("transferTasks") != true)
+                        throw TaskRefused("Server does not support background tasks");
+                    tx::TaskCapabilities result;
+                    result.upload_ = doc.try_at("backgroundBatchUpload") &&
+                                     doc.at("backgroundBatchUpload") == true;
+                    result.extract_ = doc.try_at("backgroundExtraction") &&
+                                      doc.at("backgroundExtraction") == true;
+                    if (result.upload_)
+                        for (const auto& p : doc.at("download").as_array())
+                            result.profiles_.push_back({std::string(p.at("method").as_string()),
+                                                        std::string(p.at("codec").as_string()),
+                                                        p.at("minLevel").to_number<int>(),
+                                                        p.at("maxLevel").to_number<int>()});
+                    co_return result;
+                }
+                auto call(TaskAction action, const tx::TaskRequest& in)
+                    -> cobalt::task<tx::TaskList>
+                {
+                    tx::TaskList result;
+                    if (action == TaskAction::list)
+                    {
+                        auto doc = co_await request("/service/transfer/list", {});
+                        for (const auto& item : doc.at("tasks").as_array())
+                            result.push_back(decode(item));
+                    }
+                    else
+                    {
+                        const bool start = action == TaskAction::start;
+                        const auto path =
+                            start ? (in.kind_ == tx::TaskKind::batch_upload
+                                         ? "/service/transfer/upload"
+                                         : "/service/transfer/extract")
+                                  : (action == TaskAction::status ? "/service/transfer/status"
+                                                                  : "/service/transfer/stop");
+                        const auto body = start ? encode(in)
+                                                : json::object{
+                                                      {"taskId", in.id_}
+                        };
+                        auto doc = co_await request(path, body, start ? 202 : 200);
+                        result.push_back(decode(doc));
+                    }
+                    co_return result;
+                }
+        };
+    } // namespace
+
+    auto taskChannel(const client::ClientOptions& options, const std::string& token)
+        -> transfer::TaskChannel
+    {
+        return pro::make_proxy<transfer::TaskTransport, Channel>(options, token);
+    }
+
+    auto loginTaskPeer(const client::ClientOptions& options, const std::string& token,
+                       const tx::TaskRequest& in, const std::string& password)
+        -> cobalt::task<std::string>
+    {
+        std::string peer_token;
+        json::value capabilities;
+        if (in.proxy_type_ == "socks5")
+        {
+            // As on the web, the server reaches the peer through its own SOCKS5 tunnel.
+            Channel control(options, token);
+            json::object data{
+                {             "host",       in.host_},
+                {         "username",   in.username_},
+                {         "password",       password},
+                {"queryCapabilities",           true},
+                {        "proxyType",       "socks5"},
+                {    "proxyHostName", in.proxy_host_},
+                {        "proxyPort", in.proxy_port_}
+            };
+            if (!in.proxy_username_.empty())
+            {
+                data["proxyUsername"] = in.proxy_username_;
+                data["proxyPassword"] = in.proxy_password_;
+            }
+            auto reply = co_await control.request("/service/util/loginUploadPeer", data);
+            if (!reply.try_at("loginStatus") || reply.at("loginStatus") != "success")
+                throw std::runtime_error("Peer login through SOCKS5 failed");
+            peer_token = reply.at("Token").as_string();
+            if (peer_token.empty() || peer_token.find_first_of("\r\n") != std::string::npos)
+                throw std::runtime_error("Invalid peer login response");
+            if (auto p = reply.try_at("capabilities"))
+                capabilities = *p;
+        }
+        else
+        {
+            client::ClientOptions peer;
+            peer.server_ = "https://" + in.host_;
+            peer.username_ = in.username_;
+            peer.stop_ = options.stop_;
+            peer_token = co_await login(peer, password);
+            Channel remote(peer, peer_token);
+            capabilities = co_await remote.request("/service/capabilities", {}, 200, true);
+        }
+        if (capabilities.is_object() && capabilities.try_at("batchUploadArchive") &&
+            capabilities.at("batchUploadArchive") == true)
+        {
+            for (const auto& p : capabilities.at("download").as_array())
+                if (std::string_view(p.at("method").as_string()) == in.method_ &&
+                    std::string_view(p.at("codec").as_string()) == in.codec_ &&
+                    p.at("minLevel").to_number<int>() <= in.level_ &&
+                    in.level_ <= p.at("maxLevel").to_number<int>())
+                    co_return peer_token;
+        }
+        else if (in.method_ == "tar" || in.method_ == "xz" || in.method_ == "zstd" ||
+                 in.method_ == "gzip" || in.method_ == "bzip2" ||
+                 (in.method_ == "zip" && in.codec_ == "deflate"))
+            co_return peer_token;
+        throw std::invalid_argument("Archive format or level unsupported by receiving server");
+    }
+} // namespace netdisk::service::http

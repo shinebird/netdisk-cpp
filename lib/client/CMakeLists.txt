@@ -1,9 +1,9 @@
 find_package(Boost CONFIG REQUIRED COMPONENTS cobalt url)
-add_library(NetdiskClient STATIC FileClient.cpp UploadClient.cpp DownloadClient.cpp)
+add_library(NetdiskClient STATIC FileClient.cpp TransferTaskClient.cpp UploadClient.cpp DownloadClient.cpp)
 add_library(Netdisk::Client ALIAS NetdiskClient)
 target_include_directories(NetdiskClient PUBLIC "${CMAKE_SOURCE_DIR}/include")
 target_link_libraries(NetdiskClient PUBLIC Netdisk::Core::Work Boost::cobalt Netdisk::Service::Generic
-    PRIVATE Netdisk::Service::HTTP Boost::url)
+    PRIVATE Netdisk::Service::HTTP Netdisk::Utils Boost::url)
 if(NETDISK_ENABLE_GRPC)
     target_compile_definitions(NetdiskClient PRIVATE NETDISK_ENABLE_GRPC)
     target_link_libraries(NetdiskClient PRIVATE Netdisk::Service::GRPC)

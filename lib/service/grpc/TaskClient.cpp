@@ -1,0 +1,234 @@
+#include "netdisk-cpp/service/grpc/TaskClient.hpp"
+#include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
+#include "netdisk/transfer/v1/transfer.grpc.pb.h"
+
+#include <chrono>
+#include <memory>
+
+#include <agrpc/client_callback.hpp>
+#include <agrpc/reactor_ptr.hpp>
+
+#include <boost/asio/strand.hpp>
+#include <boost/cobalt.hpp>
+#include <boost/url.hpp>
+
+#include <grpcpp/create_channel.h>
+#include <grpcpp/security/credentials.h>
+
+namespace netdisk::service::grpc
+{
+    namespace
+    {
+        namespace tx = service::transfer;
+        namespace pb = netdisk::transfer::v1;
+        namespace cobalt = boost::cobalt;
+        using Stub = pb::Transfer::Stub;
+        using tx::TaskAction;
+        using tx::TaskRefused;
+
+        void checkStatus(const ::grpc::Status& status)
+        {
+            using enum ::grpc::StatusCode;
+            switch (status.error_code())
+            {
+            case OK:
+                return;
+            case INVALID_ARGUMENT:
+                throw TaskRefused("Invalid task request");
+            case UNAUTHENTICATED:
+                throw TaskRefused("Login expired");
+            case PERMISSION_DENIED:
+                throw TaskRefused("Permission denied");
+            case NOT_FOUND:
+                throw TaskRefused("Task not found");
+            case UNIMPLEMENTED:
+                throw TaskRefused("Task service not supported");
+            case RESOURCE_EXHAUSTED:
+                throw TaskRefused("Task queue full or limit exceeded");
+            case UNAVAILABLE:
+                throw std::runtime_error("Task server unavailable");
+            default:
+                throw std::runtime_error("Task request failed with gRPC status " +
+                                         std::to_string(status.error_code()));
+            }
+        }
+
+        auto decode(const pb::TransferTask& item) -> tx::TaskSnapshot
+        {
+            if (!item.has_progress() || item.task_id().size() != 16)
+                throw std::runtime_error("Invalid task snapshot");
+            tx::TaskSnapshot out;
+            out.id_ = tx::hex(item.task_id());
+            if (item.kind() == pb::BATCH_UPLOAD)
+                out.kind_ = tx::TaskKind::batch_upload;
+            else if (item.kind() != pb::DOWNLOAD_AND_EXTRACT)
+                throw std::runtime_error("Unknown task kind");
+            using enum tx::TaskState;
+            switch (item.state())
+            {
+            case pb::QUEUED:
+                out.state_ = queued;
+                break;
+            case pb::RUNNING:
+                out.state_ = running;
+                break;
+            case pb::STOPPING:
+                out.state_ = stopping;
+                break;
+            case pb::SUCCEEDED:
+                out.state_ = succeeded;
+                break;
+            case pb::FAILED:
+                out.state_ = failed;
+                break;
+            case pb::STOPPED:
+                out.state_ = stopped;
+                break;
+            case pb::UNCERTAIN:
+                out.state_ = uncertain;
+                break;
+            default:
+                throw std::runtime_error("Unknown task state");
+            }
+            out.created_ = item.created_at_ms();
+            out.started_ = item.started_at_ms();
+            out.finished_ = item.finished_at_ms();
+            out.error_ = item.error_code();
+            const auto& progress = item.progress();
+            out.file_ = progress.current_file();
+            out.written_ = progress.current_file_bytes();
+            out.files_ = progress.processed_files();
+            out.transferred_ = progress.transferred_bytes();
+            out.processed_ = progress.processed_bytes();
+            if (progress.has_current_file_size())
+                out.size_ = progress.current_file_size();
+            if (progress.has_total_files())
+                out.count_ = progress.total_files();
+            if (progress.has_received_files())
+                out.received_ = progress.received_files();
+            return out;
+        }
+
+        void setProxy(const tx::TaskRequest& in, pb::TransferProxy& out)
+        {
+            out.set_type(in.proxy_type_);
+            out.set_host(in.proxy_host_);
+            out.set_port(in.proxy_port_);
+            out.set_username(in.proxy_username_);
+            out.set_password(in.proxy_password_);
+        }
+
+        class Channel
+        {
+                std::unique_ptr<Stub> stub_;
+                const std::string& token_;
+                std::stop_token stop_;
+
+                template <class In, class Out>
+                auto unary(void (Stub::async::*method)(::grpc::ClientContext*, const In*, Out*,
+                                                       ::grpc::ClientUnaryReactor*),
+                           const In& in, Out& out) -> cobalt::task<void>
+                {
+                    if (stop_.stop_requested())
+                        throw TaskRefused("Task command cancelled");
+                    if (in.ByteSizeLong() > 1024U * 1024U)
+                        throw TaskRefused("Task request too large");
+                    auto ex = boost::asio::make_strand(co_await cobalt::this_coro::executor);
+                    auto op = agrpc::make_reactor<agrpc::ClientUnaryReactor>(ex);
+                    op->context().AddMetadata("authorization", "Bearer " + token_);
+                    op->context().set_deadline(std::chrono::system_clock::now() +
+                                               std::chrono::seconds(60));
+                    op->start(method, stub_->async(), in, out);
+                    std::stop_callback cancel(stop_, [&] { op->context().TryCancel(); });
+                    checkStatus(co_await op->wait_for_finish(cobalt::use_op));
+                }
+
+            public:
+                Channel(const client::ClientOptions& options, const std::string& token)
+                    : token_(token), stop_(options.stop_)
+                {
+                    const auto url = boost::urls::parse_uri(options.server_).value();
+                    auto target =
+                        std::string(url.encoded_host()) + ":" + std::to_string(options.grpc_port_);
+                    stub_ = pb::Transfer::NewStub(
+                        ::grpc::CreateChannel(target, ::grpc::SslCredentials({})));
+                }
+
+                auto features() -> cobalt::task<tx::TaskCapabilities>
+                {
+                    pb::GetCapabilitiesRequest req;
+                    pb::GetCapabilitiesResponse res;
+                    co_await unary(&Stub::async::GetCapabilities, req, res);
+                    if (res.version() != 1 || !res.transfer_tasks())
+                        throw TaskRefused("Server does not support background tasks");
+                    tx::TaskCapabilities caps;
+                    caps.upload_ = res.background_batch_upload();
+                    caps.extract_ = res.background_extraction();
+                    for (const auto& p : res.download())
+                        caps.profiles_.push_back(
+                            {p.method(), p.codec(), p.min_level(), p.max_level()});
+                    co_return caps;
+                }
+
+                auto call(TaskAction action, const tx::TaskRequest& in)
+                    -> cobalt::task<tx::TaskList>
+                {
+                    tx::TaskList result;
+                    if (action == TaskAction::list)
+                    {
+                        pb::ListTransferTasksRequest req;
+                        pb::ListTransferTasksResponse res;
+                        co_await unary(&Stub::async::ListTransferTasks, req, res);
+                        for (const auto& item : res.tasks())
+                            result.push_back(decode(item));
+                        co_return result;
+                    }
+                    const auto id = tx::binary(in.id_, 16);
+                    pb::TransferTask res;
+                    if (action != TaskAction::start)
+                    {
+                        pb::TransferTaskReference req;
+                        req.set_task_id(id);
+                        if (action == TaskAction::stop)
+                            co_await unary(&Stub::async::StopTransferTask, req, res);
+                        else
+                            co_await unary(&Stub::async::GetTransferTask, req, res);
+                    }
+                    else if (in.kind_ == tx::TaskKind::batch_upload)
+                    {
+                        pb::StartBatchUploadRequest req;
+                        req.set_task_id(id);
+                        req.set_host(in.host_);
+                        req.set_username(in.username_);
+                        req.set_token(in.token_);
+                        for (const auto& path : in.paths_)
+                            req.add_paths(path);
+                        req.set_destination(in.destination_);
+                        req.set_method(in.method_);
+                        req.set_codec(in.codec_);
+                        req.set_level(in.level_);
+                        if (!in.proxy_type_.empty())
+                            setProxy(in, *req.mutable_proxy());
+                        co_await unary(&Stub::async::StartBatchUpload, req, res);
+                    }
+                    else
+                    {
+                        pb::StartDownloadAndExtractRequest req;
+                        req.set_task_id(id);
+                        req.set_source(in.source_);
+                        req.set_destination(in.destination_);
+                        if (!in.proxy_type_.empty())
+                            setProxy(in, *req.mutable_proxy());
+                        co_await unary(&Stub::async::StartDownloadAndExtract, req, res);
+                    }
+                    result.push_back(decode(res));
+                    co_return result;
+                }
+        };
+    } // namespace
+    auto taskChannel(const client::ClientOptions& options, const std::string& token)
+        -> transfer::TaskChannel
+    {
+        return pro::make_proxy<transfer::TaskTransport, Channel>(options, token);
+    }
+} // namespace netdisk::service::grpc

@@ -13,6 +13,74 @@
 
 普通文件续传、浏览器保存文件、原生客户端本地任务和批量下载链接仍按各自的接口管理。后台归档任务不支持暂停后按归档字节偏移续传。
 
+## 原生客户端
+
+使用 `netdisk task` 管理服务器上的后台任务。执行命令的计算机只收发控制请求和进度，关闭终端后可以在网页或其他设备上使用同一账号接手。若要上传当前计算机中的文件，使用 [本机归档上传](native-archive-upload.md)。若要把归档解到当前计算机，使用 [本机下载并解包](native-archive-download.md)。
+
+### 创建任务
+
+以下 PowerShell 示例中，`source.example.com` 是执行任务的网盘，`backup.example.com` 是接收网盘。每次运行时按提示输入执行端密码，上传还需要接收端密码。
+
+```powershell
+$server = @('--server', 'https://source.example.com:8443', '--username', 'user')
+$json = netdisk task upload @server --peer https://backup.example.com:8443 `
+    --peer-username receiver --source "D:\照片" --source "D:\清单.txt" `
+    --directory "E:\备份" --method zstd --level 4
+if ($LASTEXITCODE -ne 0) { throw '未能确认任务已受理，请检查任务编号' }
+$id = ($json | ConvertFrom-Json).taskId
+netdisk task status @server --task $id
+```
+
+- `--source` 可重复，指执行端的绝对路径。`--directory` 指接收端的绝对目录。不要将同机接收目录放入源目录树。上传会沿用现有服务器批量接收的写入行为，请事先核对目标位置。
+- 默认 ZIP Deflate。使用 `--method`、`--codec`、`--level` 选择压缩配置。客户端核对执行端和接收端的能力，未指定等级时采用本版对应配置的默认值。旧版接收端只选 ZIP Deflate、tar、xz、zstd、gzip 或 bzip2。执行端必须支持后台任务，不会回退到旧同步接口。
+- 默认受理后返回。使用 `--wait` 等待终态。启动前会向标准错误流写入 `submitting` 和随机任务编号。若回执不完整或连接中断，客户端会尝试按原编号查询一次，不重新提交。主动中断时请自行检查编号。记录已丢失时还需要核对目标文件。
+
+让执行端从公共直链下载并解包，或直接解包执行端已有的文件。两种方式的保存目录都在执行端。
+
+```powershell
+netdisk task extract @server --source "https://example.com/releases/data.tar.zst" `
+    --directory "D:\导入" --wait
+netdisk task extract @server --source "D:\归档\备份.7z" --directory "D:\恢复"
+```
+
+如果 URL 包含签名或临时参数，请用 `--source-stdin` 代替 `--source`，避免写入命令行或历史记录。该选项只适用于解包任务。
+
+### 切换协议和观察任务
+
+```powershell
+netdisk task list @server
+netdisk task watch @server --task $id --protocol grpc --grpc-port 8444
+# 若决定中止远端任务，请显式执行下面的命令
+netdisk task stop @server --task $id
+```
+
+默认 `--protocol http` 通过 HTTPS 控制。`--protocol grpc` 先通过 HTTPS 登录，再连接同一主机上的 gRPC TLS 端口，要求两端启用 gRPC。证书信任配置见[原生下载](native-download.md)。控制协议不改变服务器间的数据连接。
+
+| 操作 | 标准输出 |
+| --- | --- |
+| `upload`、`extract` | 受理快照。按原编号恢复时可能已经进入后续状态 |
+| `list` | 每行一个任务，空列表不输出 |
+| `status` | 指定任务的快照 |
+| `watch` 或创建时加 `--wait` | 到达终态时输出最后快照 |
+| `stop` | 请求停止后的快照，可能仍在收尾。可用 `status` 确认最终状态 |
+
+标准输出为 UTF-8 JSON，字段见下文。观察时每秒查询一次，在标准错误流报告快照和相邻两次采样的 `bytesPerSecond`。首次采样速率为零。登录和每次控制操作有独立的 60 秒上限，观察和后台传输没有固定总时限。按 Ctrl+C 只中断本地命令。网络断开或登录到期后，可重新执行 `watch`。观察复用同一登录，每次启动独立命令会重新登录，频繁启动可能触发[账号会话上限](session-management.md)。
+
+| 退出码 | 含义 |
+| --- | --- |
+| 0 | 控制请求成功，或观察到传输成功。查询成功不保证任务成功 |
+| 1 | 参数、登录或操作失败，或等待的任务失败、已停止 |
+| 2 | 启动结果仍无法确认，或等待时收到 `UNCERTAIN`。重试前检查目标 |
+| 130 | 本地命令被中断 |
+
+### 凭据和代理
+
+使用 `--password-stdin` 时每项一行，依次输入执行端密码、上传时的接收端密码、启用 SOCKS5 认证时的代理密码、使用 `--source-stdin` 时的来源。跳过不适用的项目。命令不创建本地续传记录，不保存密码或令牌。执行端需受信任，它会在任务中使用接收端令牌和指定的代理凭据。
+
+- 使用 `--proxy-type http --proxy-host 127.0.0.1 --proxy-port 8080` 设置执行端使用的 HTTP 代理。HTTPS 数据连接使用 CONNECT。代理地址按执行端网络解释。
+- 改用 `--proxy-type socks5` 选择 SOCKS5，认证时增加 `--proxy-username`。直连和 HTTP 代理模式下，命令行所在计算机需要能直接登录接收端。SOCKS5 模式沿用网页的 HTTPS 登录辅助接口，接收端密码会交给执行端代为登录。
+- 每个命令均可使用 `--work-mode` 指定本地工作模式，默认 `auto`，不修改服务器工作池。
+
 ## 双协议控制接口
 
 使用 [HTTPS 登录](../README.md#登录与-grpc-文件访问)后的 `username` 和 `Token` 请求头，或 gRPC TLS 通道的 `authorization` 元数据 `Bearer <Token>`。HTTPS 使用 POST 和 JSON 正文。接口定义见 [transfer.proto](../proto/netdisk/transfer/v1/transfer.proto)。
@@ -106,6 +174,12 @@ gRPC 和 HTTPS 均可控制任务。批量上传的服务器间数据连接仍�
 旧网页仍可使用 `/service/util/downloadAndExtract`、`/service/util/batchUploadFiles`、`/service/util/stopTransfer` 以及原数字会话编号。旧同步传输不登记为新后台任务。连接未声明后台能力的服务时，网页沿用同步控制流程。
 
 ## 本机验证
+
+原生命令测试会启动两个独立的本机网盘实例。可选的 `--profiles` 测试全部压缩配置，`--signals` 要求运行环境能向子进程发送 SIGINT 或 Windows Ctrl+Break，`--browser` 测试网页和命令行互相接管。关闭 gRPC 的构建去掉 `--grpc`。
+
+```sh
+python -B tests/native_transfer_tasks.py build/grpc-functional/tools/netdisk/netdisk --grpc --browser --signals --profiles
+```
 
 按 [本机功能测试](../README.md#本机功能测试)构建主程序与生命周期测试程序。Windows 下为可执行文件加上 `.exe`。测试只使用回环监听、临时数据库、归档和 TLS 证书。
 

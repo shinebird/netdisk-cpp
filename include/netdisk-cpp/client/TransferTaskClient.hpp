@@ -1,0 +1,56 @@
+#pragma once
+
+#include "netdisk-cpp/client/ClientOptions.hpp"
+#include "netdisk-cpp/service/generic/transfer/TransferTask.hpp"
+
+#include <memory>
+#include <stdexcept>
+
+#include <boost/cobalt/task.hpp>
+
+namespace netdisk::client
+{
+    using TaskSnapshot = service::transfer::TaskSnapshot;
+    struct TaskProxy
+    {
+            std::string type_, host_, username_, password_;
+            std::uint16_t port_{};
+    };
+    struct ExtractionOptions
+    {
+            std::string source_, directory_;
+            TaskProxy proxy_;
+    };
+    struct BatchUploadOptions
+    {
+            std::string peer_, username_, password_, directory_;
+            std::vector<std::string> sources_;
+            std::string method_{"zip"}, codec_;
+            std::optional<int> level_;
+            TaskProxy proxy_;
+    };
+    struct UnconfirmedTask : std::runtime_error
+    {
+            using runtime_error::runtime_error;
+    };
+
+    // One signed-in control session. Remote paths are interpreted by the executing server.
+    class TransferTaskClient
+    {
+            struct Impl;
+            std::unique_ptr<Impl> impl_;
+
+        public:
+            explicit TransferTaskClient(ClientOptions options);
+            ~TransferTaskClient();
+            TransferTaskClient(const TransferTaskClient&) = delete;
+            auto operator=(const TransferTaskClient&) -> TransferTaskClient& = delete;
+
+            auto login(std::string password) -> boost::cobalt::task<void>;
+            auto startExtraction(ExtractionOptions request) -> boost::cobalt::task<TaskSnapshot>;
+            auto startUpload(BatchUploadOptions request) -> boost::cobalt::task<TaskSnapshot>;
+            auto list() -> boost::cobalt::task<std::vector<TaskSnapshot>>;
+            auto status(std::string id) -> boost::cobalt::task<TaskSnapshot>;
+            auto stop(std::string id) -> boost::cobalt::task<TaskSnapshot>;
+    };
+} // namespace netdisk::client

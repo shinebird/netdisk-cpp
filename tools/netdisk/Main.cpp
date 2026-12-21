@@ -18,6 +18,7 @@ namespace
                      "       netdisk stat --path PATH [options]\n"
                      "       netdisk upload [resume|status|abort|list] [options]\n"
                      "       netdisk download [resume|status|abort|list] [options]\n"
+                     "       netdisk task upload|extract|list|status|watch|stop [options]\n"
                      "Run netdisk COMMAND --help for details.\n";
     }
 } // namespace
@@ -46,6 +47,11 @@ int main(int argc, char** argv)
         }
         if (args.front() == "ls" || args.front() == "stat")
             return netdisk::tools::runFileCommand(std::move(args));
+        if (args.front() == "task")
+        {
+            args.erase(args.begin());
+            return netdisk::tools::runTaskCommand(std::move(args));
+        }
         if (args.front() == "upload")
         {
             args.erase(args.begin());

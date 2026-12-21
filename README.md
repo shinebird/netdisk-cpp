@@ -75,6 +75,8 @@ HTTPS `POST /service/session/logout` 和 gRPC `Transfer.Logout` 共用会话。�
 
 HTTPS 与 gRPC 可交叉启动、查询和停止任务。任务保存在当前 Server 实例内，结束后保留至多 24 小时，每用户最多 100 条、每实例最多 1,000 条。服务重启会清空记录。若显示「结果待核实」，请先检查目标文件。详见[后台任务接口与恢复说明](docs/transfer-tasks.md)。
 
+原生命令 `netdisk task` 可以管理同一批服务器任务。例如从网页启动后，在命令行执行 `netdisk task list --server https://localhost:8443 --username user` 查看任务编号，再用 `netdisk task watch --server https://localhost:8443 --username user --task <编号>` 持续观察。使用 [服务器后台任务命令](docs/transfer-tasks.md#原生客户端)从一台网盘向另一台网盘发送目录时，数据直接在两台服务器之间传输。
+
 ### 文件列表与属性
 
 使用 `netdisk ls` 浏览远端目录，使用 `netdisk stat` 查询指定路径的属性。省略 `ls` 的 `--path` 时枚举远端根目录。命令默认使用 HTTPS，均可选择 gRPC。
