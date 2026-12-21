@@ -48,7 +48,7 @@ try {
       headers: {username: localStorage.getItem('username'), Token: localStorage.getItem('Token')}
     })).status), 200)
     if (width === 1440) {
-      const listing = '**/service/file/listFiles'
+      const listing = '**/service/file/list'
       const initial = await page.locator('.filegrid').innerText()
       for (const [status, message] of [[403, '没有权限读取此目录'], [404, '找不到此目录'],
         [500, '读取文件列表失败'], [0, '请检查网络连接'], [401, '请重新登录']]) {

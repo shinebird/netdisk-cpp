@@ -73,7 +73,9 @@ netdisk ls --server https://localhost:8443 --username user --path "D:\资料"
 netdisk stat --server https://localhost:8443 --username user --protocol grpc --grpc-port 8444 --path "D:\资料\报告.pdf"
 ```
 
-标准输出每项一行 JSON。目录按服务端枚举顺序逐批返回，仅退出码为 0 才表示完整成功。HTTPS 新接口为 `POST /service/file/list` 和 `POST /service/file/info`。原网页接口以及 `netdisk upload list`、`netdisk download list` 的本机任务查询保持原有行为。详见[远端文件查询与双协议接口](docs/native-files.md)。
+标准输出每项一行 JSON。目录按服务端枚举顺序逐批返回，仅退出码为 0 才表示完整成功。HTTPS 新接口为 `POST /service/file/list` 和 `POST /service/file/info`。`netdisk upload list`、`netdisk download list` 仍查询本机任务。
+
+网页「文件管理」按服务端能力启用流式目录预览和按需刷新属性。读完并校验后全局排序，每页 100 项，可跨页选择。取消或出错时保留上次成功打开的目录。旧版服务端继续使用原列表接口。详见[远端文件查询与双协议接口](docs/native-files.md)。
 
 两个 RPC 均使用上述凭据，接受服务端的 UTF-8 绝对路径。Windows 也接受盘符形式（如 `D:`）。无需 URL 或 Base64 编码。普通用户和管理员均可查询服务进程有权读取的路径。请按部署需要限制服务账号的文件系统权限和监听地址。
 

@@ -8,14 +8,14 @@ import {chromium} from '@playwright/test'
 
 export async function openBrowser() {
   const channel = process.env.NETDISK_BROWSER_CHANNEL || 'msedge'
-  if (process.platform !== 'win32' || channel !== 'msedge') {
+  // Let Playwright own the temporary profile for installed browser channels.
+  if (process.platform !== 'win32' || channel !== 'msedge' || !process.env.NETDISK_EDGE_PATH) {
     const browser = await chromium.launch({channel})
     return {browser, close: () => browser.close()}
   }
 
   const profile = await mkdtemp(join(tmpdir(), 'netdisk-edge-'))
-  const exe = process.env.NETDISK_EDGE_PATH ||
-    join(process.env['ProgramFiles(x86)'], 'Microsoft', 'Edge', 'Application', 'msedge.exe')
+  const exe = process.env.NETDISK_EDGE_PATH
   const child = spawn(exe, ['--headless=new', '--no-first-run', '--disable-background-networking',
     '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0',
     '--user-data-dir=' + profile, 'about:blank'], {windowsHide: true, stdio: 'ignore'})

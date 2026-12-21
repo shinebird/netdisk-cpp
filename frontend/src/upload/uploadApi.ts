@@ -1,4 +1,4 @@
-import {auth,parseCapabilities} from '../toolApi'
+import {auth,type Capabilities} from '../toolApi'
 
 const root='/service/file/uploads/'
 const errors:Record<number,string>={
@@ -26,16 +26,12 @@ async function json(response:Response){
   return response.json()
 }
 
-export async function discover(owner:string) {
-  const response=await fetch('/service/capabilities',{headers:headers(owner),cache:'no-store',
-    redirect:'error',signal:AbortSignal.timeout(15000)})
-  if(response.status===404)return
-  const caps=parseCapabilities(await json(response))
-  if(!caps)throw new Error('无法识别服务器的上传能力')
+export function checkpointSize(caps?:Capabilities) {
+  if(!caps)return 0
   const step=caps.resumableUpload?.checkpointBytes
   if('resumableUpload' in caps && (!step||!Number.isSafeInteger(step)||step<1||step>8*1024*1024))
     throw new Error('服务器的分段大小不受支持')
-  return caps
+  return step||0
 }
 
 export interface Receipt {

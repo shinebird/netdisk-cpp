@@ -1,6 +1,6 @@
 import {computed,onUnmounted,reactive,ref,shallowReactive} from 'vue'
-import {auth} from '../toolApi'
-import {control,discover,UploadError,validate} from './uploadApi'
+import {auth,type Capabilities} from '../toolApi'
+import {checkpointSize,control,UploadError,validate} from './uploadApi'
 import {HashClient,SourceError} from './hashClient'
 import {legacyUpload} from './legacyUpload'
 import {remove,restore,type RecordData} from './uploadStore'
@@ -73,17 +73,15 @@ export function useUploads(refresh:(dir:string)=>void) {
     }
   }
 
-  async function initialize(){
+  async function initialize(caps?:Capabilities){
     error.value=''
     try{
-      const caps=await discover(owner)
-      step.value=caps?.resumableUpload?.checkpointBytes||0
+      step.value=checkpointSize(caps)
       if(step.value){
         try{await recover()}
         catch(e){error.value='读取历史任务失败，刷新后可重试。'+message(e)}
       }
       ready.value=true
-      return caps
     }catch(e){error.value='未能确认上传能力，请刷新后重试。'+message(e)}
   }
 
@@ -203,5 +201,5 @@ export function useUploads(refresh:(dir:string)=>void) {
     return (left?'待处理 '+left+' · ':count('error')?'上传中断：':'上传完成：')+'成功 '+count('done')+'，跳过 '+count('skipped')+
       '，失败 '+(count('error')+count('expired'))+(count('canceled')?'，取消 '+count('canceled'):'')
   })
-  return {tasks,error,ready,step,initialize,enqueue,pause,resume,cancel,clear,summary}
+  return {tasks,error,ready,step,initialize,enqueue,pause,resume,cancel,clear,summary,signal:page.signal}
 }

@@ -1,109 +1,241 @@
 <script setup lang="ts">
-import {computed,onMounted,ref,watch} from 'vue'
+import {computed,nextTick,ref,shallowReactive,triggerRef,watch} from 'vue'
 import ArchiveOptions from './ArchiveOptions.vue'
-import {auth,bytes,encode,legacy,type Profile} from './toolApi'
+import {auth,encode,legacy,type Profile} from './toolApi'
 import {useUploads} from './upload/uploadManager'
 import UploadTasks from './upload/UploadTasks.vue'
-interface Entry {absolutePath:string;fileName:string;isDirectory:boolean;fileSize:number;fileSizeAvailable?:boolean;lastModified:number}
-const entries=ref<Entry[]>([]), selected=ref<Entry[]>([]), path=ref('root'), target=ref(''), error=ref(''), loading=ref(true)
-const sort=ref(localStorage.getItem('sortMethod')||'byName'), desc=ref(localStorage.getItem('descending')==='true')
-const checks=ref(localStorage.getItem('showCheckbox')!=='false'), profiles=ref<Profile[]>(legacy), batch=ref(true)
+import {useDirectory} from './files/directory'
+import {explain,FileError} from './files/fileApi'
+import {getFileInfo} from './files/fileList'
+import {date,drive,size,title,useFileTable} from './files/fileTable'
+
+const profiles=ref<Profile[]>(legacy),batch=ref(true)
 const archive=ref<{method:string;level:number;codec?:string}>({method:'zip',level:9})
-const large=ref<HTMLDialogElement>(), input=ref<HTMLInputElement>()
-const showLarge=ref(false)
+const large=ref<HTMLDialogElement>(),input=ref<HTMLInputElement>(),grid=ref<HTMLElement>()
+const showLarge=ref(false),copyStatus=ref('')
 const locationHost=location.hostname
-const first=computed(()=>selected.value.length===1?selected.value[0]:undefined)
-const drive=(e:Entry)=>/^[a-z]:[\\/]?$/i.test(e.absolutePath) || e.absolutePath==='/'
-const title=(e:Entry)=>e.fileName || e.absolutePath
-const size=(e:Entry)=>e.isDirectory&&!drive(e)?'—':e.fileSizeAvailable===false?'无法获取':bytes(e.fileSize)
-const date=(e:Entry)=>e.lastModified?new Date(e.lastModified).toLocaleString('zh-CN',{hour12:false}):'—'
-const sorted=computed(()=>[...entries.value].sort((a,b)=>{
-  const rank=Number(b.isDirectory)-Number(a.isDirectory)
-  const ext=(e:Entry)=>title(e).split('.').pop() || ''
-  const order=sort.value==='bySize'?a.fileSize-b.fileSize:sort.value==='byDate'?a.lastModified-b.lastModified:
-    sort.value==='byExt'?ext(a).localeCompare(ext(b)):title(a).localeCompare(title(b),'zh-CN',{numeric:true})
-  return (rank||order)*(desc.value?-1:1)
-}))
-watch([sort,desc,checks],()=>{localStorage.setItem('sortMethod',sort.value);localStorage.setItem('descending',String(desc.value));localStorage.setItem('showCheckbox',String(checks.value))})
-let sequence=0
-async function list(next:string) {
-  const id=++sequence
-  loading.value=true;error.value=''
-  try {
-    const response=await fetch('/service/file/listFiles',{method:'POST',headers:{...auth(),'Content-Type':'application/json'},body:JSON.stringify({path:next})})
-    if(id!==sequence)return
-    if(response.status===401){location.assign('/user/login?next=/user/files');return}
-    if(!response.ok)throw new Error(({403:'没有权限读取此目录',404:'找不到此目录'} as Record<number,string>)[response.status] || '读取文件列表失败（HTTP '+response.status+'）')
-    const data=await response.json()
-    if(!Array.isArray(data))throw new Error('无法显示服务器返回的文件列表')
-    if(id===sequence){entries.value=data;selected.value=[];path.value=next;target.value=next==='root'?'':next}
-  } catch(e){if(id===sequence)error.value=e instanceof TypeError?'无法连接服务器，请检查网络连接':String(e instanceof Error?e.message:e)}
-  finally{
-    if(id===sequence){
-      loading.value=false
-      if(refreshAfterList){
-        refreshAfterList=false
-        if(next===path.value)void list(next)
-      }
+const uploads=useUploads(dir=>directory.refresh(dir))
+const {error:uploadError,ready,step}=uploads
+const directory=useDirectory(uploads.signal,caps=>{
+  if(caps){profiles.value=caps.download;batch.value=caps.batchDownloadArchive}
+  void uploads.initialize(caps)
+})
+const {path,target,requested,entries,preview,loading,loaded,received,error,cancelled,
+  list,cancel,parent,canInspect}=directory
+const {sort,desc,checks,selected,first,page,pages,visible,allChecked,choose,togglePage}=useFileTable(entries)
+const rows=computed(()=>loading.value?preview.value:visible.value)
+const inspecting=ref(false),infoError=ref(''),updated=ref(false)
+const unavailable=shallowReactive(new Set<string>())
+const stale=computed(()=>[...selected.keys()].some(path=>unavailable.has(path)))
+let inspectRequest:AbortController|undefined
+watch(()=>entries.value,()=>unavailable.clear())
+watch([()=>first.value?.absolutePath,loading],()=>{
+  inspectRequest?.abort()
+  inspectRequest=undefined
+  inspecting.value=false
+  infoError.value=''
+  updated.value=false
+  showLarge.value=false
+},{flush:'sync'})
+async function inspect(){
+  const entry=first.value
+  if(!entry||loading.value||inspecting.value||!canInspect.value)return
+  const request=inspectRequest=new AbortController()
+  const signal=AbortSignal.any([request.signal,uploads.signal])
+  inspecting.value=true
+  infoError.value=''
+  updated.value=false
+  try{
+    const info=await getFileInfo(entry.absolutePath,signal)
+    if(signal.aborted)return
+    const index=entries.value.indexOf(entry)
+    if(index<0)return
+    entries.value[index]=info
+    triggerRef(entries)
+    selected.set(info.absolutePath,info)
+    unavailable.delete(info.absolutePath)
+    updated.value=true
+  }catch(e){
+    if(signal.aborted)return
+    if(e instanceof FileError&&(e.status===403||e.status===404))unavailable.add(entry.absolutePath)
+    infoError.value=explain(e)
+  }finally{
+    if(inspectRequest===request){
+      inspecting.value=false
+      inspectRequest=undefined
     }
   }
 }
-function parent(){
-  const p=path.value.replaceAll('\\','/').replace(/\/$/,'')
-  const i=p.lastIndexOf('/')
-  const next=i<0?'root':p.slice(0,i)||'/'
-  list(/^[a-z]:$/i.test(next)?next+'/':next)
+
+async function go(n:number){
+  if(!Number.isInteger(n)||n<1||n>pages.value)return
+  page.value=n
+  await nextTick()
+  grid.value?.focus({preventScroll:true})
+  grid.value?.scrollIntoView({block:'start'})
 }
-function choose(e:Entry,add=false){
-  if(!add){selected.value=first.value===e?[]:[e];return}
-  selected.value=selected.value.includes(e)?selected.value.filter(v=>v!==e):[...selected.value,e]
+function jump(event:Event){
+  const field=event.target as HTMLInputElement
+  void go(field.valueAsNumber)
+  field.value=String(page.value)
 }
 function url(route:string,extra:Record<string,string>={},multi=false){
-  const targetPath=multi?JSON.stringify(selected.value.map(e=>e.absolutePath.replaceAll('\\','/'))):first.value?.absolutePath.replaceAll('\\','/') || ''
+  const targetPath=multi?JSON.stringify([...selected.keys()].map(p=>p.replaceAll('\\','/'))):
+    first.value?.absolutePath.replaceAll('\\','/')||''
   return route+'?'+new URLSearchParams({username:auth().username,token:auth().Token,path:encode(targetPath),...extra})
 }
 const zip=computed(()=>{
   const {method,level,codec}=archive.value
   const options={compressMethod:method,level:String(level),...(codec?{codec}:{})}
-  return first.value?.isDirectory?url('/service/file/download',{...options,useZip:'true'}):url('/service/file/batchDownload/zip',options,true)
+  return first.value?.isDirectory?url('/service/file/download',{...options,useZip:'true'}):
+    url('/service/file/batchDownload/zip',options,true)
 })
-let refreshAfterList=false
-const uploads=useUploads(dir=>{
-  if(dir!==path.value)return
-  if(loading.value)refreshAfterList=true
-  else void list(dir)
-})
-const {error:uploadError,ready,step}=uploads
+watch(()=>[...selected.keys()],()=>{copyStatus.value=''})
+async function copyPaths(){
+  const paths=[...selected.keys()].join('\n')
+  try{
+    await navigator.clipboard.writeText(paths)
+    if(paths===[...selected.keys()].join('\n'))copyStatus.value='路径已复制'
+  }catch{copyStatus.value='无法复制，请检查剪贴板权限'}
+}
 function upload(event:Event){
   const el=event.target as HTMLInputElement
-  uploads.enqueue(Array.from(el.files||[]),path.value)
+  if(!loading.value)uploads.enqueue(Array.from(el.files||[]),path.value)
   el.value=''
 }
-onMounted(async()=>{
-  void list('root')
-  const caps=await uploads.initialize()
-  if(caps){profiles.value=caps.download;batch.value=caps.batchDownloadArchive}
-})
 </script>
 <template>
-<div class="heading"><h1>文件管理</h1><button class="primary" :disabled="path==='root'||!ready" @click="input?.click()">上传文件</button><input ref="input" type="file" hidden multiple @change="upload"></div>
+<div class="heading"><h1>文件管理</h1>
+  <button class="primary" :disabled="loading||path==='root'||!ready" @click="input?.click()">上传文件</button>
+  <input ref="input" type="file" hidden multiple @change="upload">
+</div>
 <p v-if="uploadError" role="alert">{{ uploadError }}</p>
 <UploadTasks :uploads="uploads"/>
-<section class="card"><form class="pathbar" @submit.prevent="list(target.trim()||'root')"><button type="button" :disabled="path==='root'" @click="parent">上一级</button><label class="grow"><span class="sr">目录路径</span><input v-model="target" placeholder="输入目录路径"></label><button>转到</button></form>
-<div class="toolbar"><div><button class="plain" @click="list('root')">根目录</button><span v-if="path!=='root'" class="crumb"> / {{ path }}</span></div><details><summary>列表设置</summary><div class="options"><label>排序方式<select v-model="sort"><option value="byName">名称</option><option value="byDate">修改时间</option><option value="bySize">大小</option><option value="byExt">扩展名</option></select></label><label><input type="checkbox" v-model="desc"> 降序</label><label><input type="checkbox" v-model="checks"> 显示复选框</label><ArchiveOptions :profiles="profiles" storage-key="downloadProfile" @change="archive=$event"/></div></details></div>
-<p v-if="error" role="alert">{{ error }}</p><p v-if="ready&&path!=='root'" class="upload-tip">{{ step?'单个或多个文件可断点续传，刷新后需重新选择原文件。':'普通上传不支持断点续传。' }}文件夹请使用<a href="/user/batchUploadFiles">批量上传</a>。</p>
-<div class="filegrid"><div class="fileline columns"><span>名称</span><span>大小</span><span>修改时间</span></div>
-<div v-for="e in sorted" :key="e.absolutePath" class="fileline" :class="{chosen:selected.includes(e)}"><div class="name">
-<input v-if="checks" type="checkbox" :aria-label="'选择 '+title(e)" :checked="selected.includes(e)" @change="choose(e,true)">
-<button v-if="!checks && (e.isDirectory||drive(e))" class="plain" :aria-label="'选择 '+title(e)" @click="choose(e,true)">选择</button><span class="fileglyph" :class="{folder:e.isDirectory||drive(e)}" aria-hidden="true"></span>
-<button class="plain" @click="e.isDirectory||drive(e)?list(e.absolutePath):choose(e)" :title="title(e)">{{ title(e) }}</button></div><span>{{ size(e) }}</span><time>{{ date(e) }}</time></div></div>
-<p v-if="!entries.length" role="status">{{ loading?'正在读取目录…':'目录为空' }}</p><footer>{{ entries.length }} 个项目</footer></section>
-<section v-if="selected.length" class="card selection"><div class="heading"><h2>{{ first?title(first):'已选 '+selected.length+' 项' }}</h2><button @click="selected=[]">清除选择</button></div>
-<template v-if="first"><p>{{ first.absolutePath }}</p><p>大小 {{ size(first) }} · 修改时间 {{ date(first) }}</p><button class="preview" aria-label="放大预览" @click="showLarge=true;large?.showModal()"><img :src="url('/service/preview/fileIcon')" alt="文件预览"></button></template>
-<div class="actions"><a v-if="first" :href="url('/service/file/download')" download>下载</a><a v-if="first?.isDirectory" :href="url('/service/file/batchDownload',{domain:encode(locationHost)})" download>获取批量下载链接</a><a v-if="batch||first?.isDirectory" :href="zip" download>下载压缩包</a></div>
-<dialog ref="large" @close="showLarge=false"><img :src="first && showLarge?url('/service/preview/fileIcon',{largeIcon:'true'}):undefined" alt="大图预览"><button @click="large?.close()">关闭</button></dialog></section>
+<section class="card">
+  <form class="pathbar" @submit.prevent="list(target.trim()||'root')">
+    <button type="button" :disabled="path==='root'" @click="parent">上一级</button>
+    <label class="grow"><span class="sr">目录路径</span><input v-model="target" placeholder="输入目录路径"></label>
+    <button>转到</button>
+  </form>
+  <div class="toolbar">
+    <div><button class="plain" @click="list('root')">根目录</button><span v-if="path!=='root'" class="crumb"> / {{ path }}</span></div>
+    <details><summary>列表设置</summary><div class="options">
+      <label>排序方式<select v-model="sort">
+        <option value="byName">名称</option><option value="byDate">修改时间</option>
+        <option value="bySize">大小</option><option value="byExt">扩展名</option>
+      </select></label>
+      <label><input type="checkbox" v-model="desc"> 降序</label>
+      <label><input type="checkbox" v-model="checks"> 显示复选框</label>
+      <ArchiveOptions :profiles="profiles" storage-key="downloadProfile" @change="archive=$event"/>
+    </div></details>
+  </div>
+  <div v-if="loading" class="notice">
+    <span role="status">正在读取 {{ requested==='root'?'根目录':requested }} · 已读取 {{ received }} 项</span>
+    <button @click="cancel">取消读取</button>
+  </div>
+  <div v-else-if="error" class="notice" role="alert">
+    <span>{{ requested }} · {{ error }}{{ loaded?'，仍显示上次的目录':'' }}</span>
+    <button @click="list(requested)">重试</button>
+  </div>
+  <div v-else-if="cancelled" class="notice">
+    <span role="status">已取消读取{{ loaded?'，仍显示上次的目录':'' }}</span>
+    <button @click="list(requested)">重新读取</button>
+  </div>
+  <p v-if="ready&&!loading&&path!=='root'" class="upload-tip">{{ step?'单个或多个文件可断点续传，刷新后需重新选择原文件。':'普通上传不支持断点续传。' }}文件夹请使用<a href="/user/batchUploadFiles">批量上传</a>。</p>
+  <div v-if="!loading&&loaded&&entries.length" class="list-controls">
+    <div class="group">
+      <button @click="togglePage">{{ allChecked?'取消本页选择':'全选本页' }}</button>
+      <a v-if="selected.size" href="#selection">已选 {{ selected.size }} 项</a>
+      <button v-if="selected.size" class="plain" @click="selected.clear()">清除全部</button>
+    </div>
+    <div v-if="pages>1" class="group">
+      <button :disabled="page===1" @click="go(page-1)">上一页</button>
+      <label>第 <input type="number" aria-label="页码" :value="page" min="1" :max="pages"
+        @change="jump" @keydown.enter.prevent="jump"> / {{ pages }} 页</label>
+      <button :disabled="page===pages" @click="go(page+1)">下一页</button>
+    </div>
+  </div>
+  <div ref="grid" tabindex="-1" class="filegrid" role="group" :aria-busy="loading"
+    :aria-label="loading?'目录预览':'文件列表，第 '+page+' 页'">
+    <div class="fileline columns"><span>名称</span><span>大小</span><span>修改时间</span></div>
+    <div v-for="e in rows" :key="e.absolutePath" class="fileline" :class="{chosen:!loading&&selected.has(e.absolutePath)}">
+      <div class="name">
+        <input v-if="checks" type="checkbox" :aria-label="'选择 '+title(e)" :disabled="loading"
+          :checked="!loading&&selected.has(e.absolutePath)" @change="choose(e,true)">
+        <button v-else-if="e.isDirectory||drive(e)" class="plain" :disabled="loading"
+          :aria-label="'选择 '+title(e)" @click="choose(e,true)">选择</button>
+        <span class="fileglyph" :class="{folder:e.isDirectory||drive(e)}" aria-hidden="true"></span>
+        <button class="plain" :disabled="loading" @click="e.isDirectory||drive(e)?list(e.absolutePath):choose(e)"
+          :title="title(e)">{{ title(e) }}</button>
+      </div>
+      <span>{{ size(e) }}</span><time>{{ date(e) }}</time>
+    </div>
+  </div>
+  <template v-if="!loading&&loaded">
+    <p v-if="!entries.length&&!error&&!cancelled" role="status">目录为空</p>
+    <footer class="list-controls">
+      <span role="status">{{ entries.length }} 个项目{{ pages>1?' · 第 '+page+' / '+pages+' 页':'' }}</span>
+      <div v-if="pages>1" class="group">
+        <button :disabled="page===1" @click="go(page-1)">上一页</button>
+        <button :disabled="page===pages" @click="go(page+1)">下一页</button>
+      </div>
+    </footer>
+  </template>
+</section>
+<section v-if="!loading&&selected.size" id="selection" class="card selection" tabindex="-1">
+  <div class="heading"><h2>{{ first?title(first):'已选 '+selected.size+' 项' }}</h2>
+    <button @click="selected.clear()">清除选择</button>
+  </div>
+  <template v-if="first">
+    <p>{{ first.absolutePath }}</p>
+    <p>{{ first.isDirectory?'目录':first.isRegularFile===false?'其他类型':first.isRegularFile?'普通文件':'文件' }}
+      · 大小 {{ size(first) }}<template v-if="first.fileSize!==null&&!first.isDirectory">（{{ first.fileSize.toLocaleString('zh-CN') }} 字节）</template>
+      · 修改时间 {{ date(first) }}</p>
+    <div v-if="canInspect" class="group">
+      <button @click="inspect" :disabled="inspecting">{{ inspecting?'正在读取属性…':'刷新属性' }}</button>
+      <span v-if="updated" role="status">属性已更新</span>
+    </div>
+    <p v-if="infoError" role="alert">{{ infoError }}</p>
+    <button v-if="!stale" class="preview" aria-label="放大预览" @click="showLarge=true;large?.showModal()">
+      <img :src="url('/service/preview/fileIcon')" alt="文件预览">
+    </button>
+  </template>
+  <div v-if="stale" class="notice">
+    <span>所选项目已不可用，请刷新目录或取消选择。</span>
+    <button @click="list(path)">刷新目录</button>
+  </div>
+  <div v-else class="actions">
+    <button @click="copyPaths">复制路径</button>
+    <a v-if="first" :href="url('/service/file/download')" download>下载</a>
+    <a v-if="first?.isDirectory" :href="url('/service/file/batchDownload',{domain:encode(locationHost)})" download>获取批量下载链接</a>
+    <a v-if="batch||first?.isDirectory" :href="zip" download>下载压缩包</a>
+  </div>
+  <span role="status">{{ copyStatus }}</span>
+  <dialog ref="large" @close="showLarge=false">
+    <img :src="first && showLarge?url('/service/preview/fileIcon',{largeIcon:'true'}):undefined" alt="大图预览">
+    <button @click="large?.close()">关闭</button>
+  </dialog>
+</section>
 </template>
 
 <style scoped>
 .upload-tip {color:#526f86;font-size:14px;margin:0 0 12px}
+.notice,.list-controls,.group {display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.notice,.list-controls {justify-content:space-between;margin-bottom:12px;font-size:14px}
+.notice {background:#eff6ff;padding:8px 12px;border-radius:8px;color:#155c99}
+.notice span,.selection h2,.toolbar>div {overflow-wrap:anywhere;min-width:0}
+.notice[role=alert] {background:#fff2ec;color:#8f370d}
+.selection .heading button {flex-shrink:0}
+.selection .group {margin-bottom:12px;font-size:14px;color:#155c99}
+.list-controls button,.list-controls input {padding:6px 10px}
+.list-controls input {width:5.5em}
+.filegrid {scroll-margin-top:12px}
+.fileline:not(.columns):hover {background:#f4f9ff}
+.fileline.chosen:hover {background:#e2f0ff}
+@media(max-width:660px){
+  .group {gap:6px}
+  .list-controls input {width:4em}
+  .list-controls button,.list-controls input {padding:6px}
+  .fileline>span {overflow-wrap:anywhere}
+}
 </style>

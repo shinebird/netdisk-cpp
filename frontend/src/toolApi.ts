@@ -22,12 +22,22 @@ export interface ResumableUpload {
   persistent:boolean
   crossProtocol:boolean
 }
-export function parseCapabilities(data:any) {
+export interface Capabilities {
+  listFiles?:boolean
+  getFileInfo?:boolean
+  resumableUpload?:ResumableUpload
+  socks5Proxy?:boolean
+  websocketAuth?:boolean
+  download:Profile[]
+  batchDownloadArchive:boolean
+  batchUploadArchive:boolean
+}
+export function parseCapabilities(data:any):Capabilities|undefined {
     if (data?.version===1 && Array.isArray(data.download) && data.download.length &&
       data.download.every((p:Profile)=>typeof p?.method==='string' && typeof p.codec==='string' &&
         [p.minLevel,p.maxLevel,p.defaultLevel].every(Number.isSafeInteger) &&
         p.minLevel<=p.defaultLevel && p.defaultLevel<=p.maxLevel && p.maxLevel-p.minLevel<=128))
-      return data as {resumableUpload?:ResumableUpload;socks5Proxy?:boolean;websocketAuth?:boolean;download:Profile[];batchDownloadArchive:boolean;batchUploadArchive:boolean}
+      return data
 }
 export async function capabilities(origin='',headers=auth()) {
   try {
