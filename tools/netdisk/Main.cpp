@@ -15,7 +15,9 @@ namespace
     {
         std::cout << "Usage: netdisk [serve] --http-port PORT --database-path PATH [options]\n"
                      "       netdisk upload [resume|status|abort|list] [options]\n"
-                     "Run netdisk serve --help or netdisk upload --help for details.\n";
+                     "       netdisk download [resume|status|abort|list] [options]\n"
+                     "Run netdisk serve --help, netdisk upload --help or netdisk download --help "
+                     "for details.\n";
     }
 } // namespace
 #ifdef _WIN32
@@ -33,7 +35,7 @@ int main(int argc, char** argv)
         for (int i = 1; i < argc; ++i)
             args.push_back(pathText(fs::path(argv[i])));
 
-        // Dispatch before constructing either the server or the upload client.
+        // Dispatch before constructing the server or a transfer client.
         if (boost::iequals(pathText(executable.stem()), "netdisk-upload"))
             return netdisk::tools::runUpload(std::move(args), true);
         if (args.empty() || args.front() == "--help" || args.front() == "-h")
@@ -45,6 +47,11 @@ int main(int argc, char** argv)
         {
             args.erase(args.begin());
             return netdisk::tools::runUpload(std::move(args), false);
+        }
+        if (args.front() == "download")
+        {
+            args.erase(args.begin());
+            return netdisk::tools::runDownload(std::move(args));
         }
         auto program = pathText(executable.filename());
         if (args.front() == "serve")

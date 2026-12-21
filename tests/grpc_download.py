@@ -35,7 +35,7 @@ def compare_downloads(root, connect, user_token, admin_token, verify, uploaded=(
     references = []
 
     def case(path, offset, length, **selection):
-        headers = {"username": "user", "Token": user_token}
+        headers = {"username": "user", "Token": user_token, "Netdisk-Download": "file-v1"}
         if "first" in selection:
             headers["Range"] = f"bytes={selection['first']}-{selection.get('last', '')}"
         elif "suffix" in selection:
@@ -49,12 +49,14 @@ def compare_downloads(root, connect, user_token, admin_token, verify, uploaded=(
                 assert response.getheader("Content-Range") == (
                     f"bytes {offset}-{offset + length - 1}/{path.stat().st_size}")
             assert int(response.getheader("Content-Length")) == length
+            version = response.getheader("Netdisk-File-Version")
+            assert version and len(version) == 64
             data = response.read()
         with path.open("rb") as reader:
             reader.seek(offset)
             assert data == reader.read(length)
         cases.append(dict(path=path.as_posix(), offset=offset, length=length,
-                          size=path.stat().st_size, **selection))
+                          size=path.stat().st_size, version=version, **selection))
         references.append(data)
 
     case(source, 0, size)

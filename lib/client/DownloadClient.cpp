@@ -1,0 +1,50 @@
+#include "netdisk-cpp/client/DownloadClient.hpp"
+#include "ClientValidation.hpp"
+#include "netdisk-cpp/service/http/DownloadClient.hpp"
+#include "netdisk-cpp/service/http/UploadClient.hpp"
+#ifdef NETDISK_ENABLE_GRPC
+    #include "netdisk-cpp/service/grpc/DownloadClient.hpp"
+#endif
+
+#include <stdexcept>
+#include <utility>
+
+#include <boost/scope/scope_exit.hpp>
+
+namespace netdisk::client
+{
+    DownloadClient::DownloadClient(ClientOptions options, core::work::WorkManager& workers)
+        : options_(std::move(options)), workers_(workers)
+    {
+        validateOptions(options_);
+    }
+    auto DownloadClient::login(std::string password) -> boost::cobalt::task<void>
+    {
+        if (std::exchange(busy_, true))
+            throw std::logic_error("Download client busy");
+        boost::scope::scope_exit release([&] { busy_ = false; });
+        grpc_.reset();
+        token_.clear();
+        token_ = co_await service::http::login(options_, password);
+    }
+    auto DownloadClient::execute(DownloadRequest request) -> boost::cobalt::task<DownloadResult>
+    {
+        if (std::exchange(busy_, true))
+            throw std::logic_error("Download client busy");
+        boost::scope::scope_exit release([&] { busy_ = false; });
+        if (token_.empty())
+            throw std::logic_error("Login required");
+        if (!request.task_.empty() &&
+            (options_.mode_ == ResumeMode::off || !request.source_.empty() ||
+             !request.destination_.empty() || request.confirmed_ || !request.expected_.empty()))
+            throw std::invalid_argument("Resume uses the original task settings");
+        service::transfer::DownloadTransfer transfer{
+            options_, workers_, {options_, request}
+        };
+#ifdef NETDISK_ENABLE_GRPC
+        if (options_.protocol_ == Protocol::grpc)
+            co_return co_await service::grpc::download(transfer, token_, grpc_);
+#endif
+        co_return co_await service::http::download(transfer, token_);
+    }
+} // namespace netdisk::client

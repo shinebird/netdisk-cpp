@@ -1,0 +1,155 @@
+#include "netdisk-cpp/service/http/DownloadClient.hpp"
+#include "TransferConnection.hpp"
+#include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
+#include "netdisk-cpp/utils/url/HTTPParamEncodings.hpp"
+
+#include <chrono>
+#include <limits>
+#include <vector>
+
+#include <boost/asio/as_tuple.hpp>
+#include <boost/asio/steady_timer.hpp>
+#include <boost/beast/core/flat_buffer.hpp>
+#include <boost/beast/http.hpp>
+#include <boost/cobalt.hpp>
+#include <boost/url.hpp>
+
+namespace netdisk::service::http
+{
+    namespace
+    {
+        namespace tx = service::transfer;
+        namespace asio = boost::asio;
+        namespace wire = boost::beast::http;
+        namespace cobalt = boost::cobalt;
+        using Response = wire::response<wire::buffer_body>;
+
+        auto validate(const Response& head, const repository::DownloadRecord& record)
+            -> std::uint64_t
+        {
+            const auto status = head.result_int();
+            if (status == 412 || (status == 416 && !record.version_.empty()))
+                throw tx::FileChanged{};
+            if (status == 502 || status == 503 || status == 504)
+                throw tx::DownloadRetryable("HTTPS service unavailable");
+            const auto first = record.confirmed_;
+            if (status != (first ? 206U : 200U))
+                throw std::runtime_error("Unexpected HTTP status " + std::to_string(status));
+            if (head.count(wire::field::content_length) != 1 || head.chunked() ||
+                head.count(wire::field::content_encoding) ||
+                head.count(wire::field::content_range) != (first ? 1U : 0U) ||
+                head.count("Netdisk-File-Version") > 1)
+                throw std::runtime_error("Invalid HTTP download headers");
+            const auto version = head["Netdisk-File-Version"];
+            if (head.count("Netdisk-File-Version") && version.empty())
+                throw std::runtime_error("Empty file version");
+            if (version.empty())
+            {
+                // A legacy server appends the archive extension to the alias for directories.
+                if (!record.version_.empty() || head.count(wire::field::content_disposition) != 1 ||
+                    head[wire::field::content_disposition] !=
+                        "attachment; " + utils::url::encodeContentDispositionFileName(
+                                             "netdisk-file", "netdisk-file"))
+                    throw std::runtime_error("Expected a regular file download");
+            }
+            if (!first)
+                return 0;
+            if (record.size_ <= first ||
+                head[wire::field::content_range] != "bytes " + std::to_string(first) + "-" +
+                                                        std::to_string(record.size_ - 1) + "/" +
+                                                        std::to_string(record.size_))
+                throw std::runtime_error("Mismatched Content-Range");
+            return first;
+        }
+
+        struct DownloadPeer
+        {
+                const std::string& token_;
+                utils::ssl::ClientTLS tls_{true};
+                auto receive(tx::DownloadTransfer& x) -> cobalt::task<void>
+                {
+                    const auto& record = x.sink_.record();
+                    const auto ex = co_await cobalt::this_coro::executor;
+                    const auto origin = boost::urls::parse_uri(x.options_.server_).value();
+                    std::stop_source stop;
+                    std::stop_callback cancel(x.options_.stop_,
+                                              [source = stop]() mutable { source.request_stop(); });
+                    TransferConnection connection(ex, tls_, origin.authority(), stop.get_token());
+                    asio::steady_timer deadline(ex, std::chrono::hours(2));
+                    deadline.async_wait(
+                        [source = stop](boost::system::error_code ec) mutable
+                        {
+                            if (!ec)
+                                source.request_stop();
+                        });
+                    boost::urls::url target("/service/file/download");
+                    const auto path = utils::url::encodeBase64(record.remote_).value();
+                    target.params().append({"path", path});
+                    target.params().append({"alias", "netdisk-file"});
+                    wire::request<wire::empty_body> request(wire::verb::get, target.buffer(), 11);
+                    request.set(wire::field::host, origin.encoded_authority());
+                    request.set("username", x.options_.username_);
+                    request.set("Token", token_);
+                    request.set("Netdisk-Download", "file-v1");
+                    request.keep_alive(false);
+                    if (!record.version_.empty())
+                        request.set("Netdisk-If-Version", record.version_);
+                    if (record.confirmed_)
+                        request.set(wire::field::range,
+                                    "bytes=" + std::to_string(record.confirmed_) + "-");
+
+                    try
+                    {
+                        co_await connection.connect(true, {});
+                        auto& socket = connection.stream();
+                        co_await wire::async_write(socket, request, cobalt::use_op);
+                        boost::beast::flat_buffer input;
+                        wire::response_parser<wire::buffer_body> parser;
+                        parser.body_limit(std::numeric_limits<std::int64_t>::max());
+                        co_await wire::async_read_header(socket, input, parser, cobalt::use_op);
+                        auto& response = parser.get();
+                        const auto first = validate(response, record);
+                        const auto length = parser.content_length().value();
+                        const std::string version(response["Netdisk-File-Version"]);
+                        co_await x.begin(first ? record.size_ : length, first, length, version);
+                        std::vector<char> block(tx::chunk_bytes);
+                        auto& body = response.body();
+                        while (!parser.is_done())
+                        {
+                            body.data = block.data();
+                            body.size = block.size();
+                            auto [error, used] = co_await wire::async_read(
+                                socket, input, parser, asio::as_tuple(cobalt::use_op));
+                            if (error && error != wire::error::need_buffer)
+                                throw boost::system::system_error(error);
+                            if (body.size == block.size())
+                                throw std::runtime_error("Empty download read");
+                            co_await x.write(
+                                x.sink_.received(),
+                                std::string_view(block.data(), block.size() - body.size));
+                        }
+                    }
+                    catch (const boost::system::system_error& e)
+                    {
+                        const auto ec = e.code();
+                        if (ec == asio::error::connection_reset || ec == asio::error::eof ||
+                            ec == asio::error::connection_aborted ||
+                            ec == asio::error::connection_refused ||
+                            ec == asio::error::broken_pipe || ec == asio::error::timed_out ||
+                            ec == asio::ssl::error::stream_truncated ||
+                            ec == wire::error::partial_message ||
+                            ec == wire::error::end_of_stream ||
+                            (stop.stop_requested() && !x.options_.stop_.stop_requested()))
+                            throw tx::DownloadRetryable("Interrupted HTTPS download");
+                        throw;
+                    }
+                }
+        };
+    } // namespace
+    auto download(tx::DownloadTransfer& x, const std::string& token)
+        -> cobalt::task<client::DownloadResult>
+    {
+        DownloadPeer peer{token};
+        co_return co_await tx::runDownload(pro::make_proxy_view<tx::DownloadTransport>(peer), x);
+    }
+} // namespace netdisk::service::http

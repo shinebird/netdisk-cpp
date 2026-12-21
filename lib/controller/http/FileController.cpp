@@ -262,7 +262,23 @@ namespace netdisk::controller::http
 
         NETDISK_CONTROLLER_REQUEST(download)
         {
-            extra_data = parseDownload(parser.get().target(), false);
+            const auto& req = parser.get();
+            auto opts = parseDownload(req.target(), false);
+            if (opts && (req.count("Netdisk-Download") || req.count("Netdisk-If-Version")))
+            {
+                if (req.count("Netdisk-Download") != 1 || req["Netdisk-Download"] != "file-v1" ||
+                    req.count("Netdisk-If-Version") > 1 ||
+                    req.count(boost::beast::http::field::range) > 1 ||
+                    (req.count("Netdisk-If-Version") && req["Netdisk-If-Version"].empty()) ||
+                    opts->profile_ || !std::get<std::filesystem::path>(opts->source_).is_absolute())
+                    opts.reset();
+                else
+                {
+                    opts->versioned_ = true;
+                    opts->if_version_ = req["Netdisk-If-Version"];
+                }
+            }
+            extra_data = std::move(opts);
             co_return co_await internal::defaultHandler<boost::beast::http::dynamic_body, true>(
                 parser, stream, buffer);
         }
@@ -433,6 +449,8 @@ namespace netdisk::controller::http
                     {         "socks5Proxy",                true},
                     {       "websocketAuth",                true},
                     {"batchDownloadArchive",                true},
+                    {        "downloadFile",                true},
+                    {   "versionedDownload",                true},
                     {  "batchUploadArchive",                true},
                 };
                 if (config.uploads_)

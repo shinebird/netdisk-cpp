@@ -1,6 +1,7 @@
 #pragma once
 
-#include <algorithm>
+#include "netdisk-cpp/service/generic/transfer/DownloadSource.hpp"
+
 #include <charconv>
 #include <cstdint>
 #include <optional>
@@ -8,11 +9,7 @@
 
 namespace netdisk::service::http::detail
 {
-    struct FileRange
-    {
-            std::uint64_t offset_;
-            std::uint64_t count_;
-    };
+    using transfer::FileRange;
 
     inline auto parseNumber(std::string_view value) -> std::optional<std::uint64_t>
     {
@@ -54,16 +51,12 @@ namespace netdisk::service::http::detail
             {
                 return {};
             }
-            auto count = std::min(*suffix, size);
-            return FileRange{.offset_ = size - count, .count_ = count};
+            return transfer::selectSuffix(size, *suffix);
         }
         const auto start = parseNumber(first);
         const auto end = last.empty() ? std::optional(size - 1) : parseNumber(last);
-        if (!start || !end || *start >= size || *end < *start)
-        {
+        if (!start || !end)
             return {};
-        }
-        return FileRange{.offset_ = *start, .count_ = std::min(*end, size - 1) - *start + 1};
+        return transfer::selectBytes(size, *start, *end);
     }
-
 } // namespace netdisk::service::http::detail

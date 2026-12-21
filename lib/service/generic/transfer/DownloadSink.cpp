@@ -1,0 +1,431 @@
+#include "netdisk-cpp/service/generic/transfer/DownloadSink.hpp"
+#include "netdisk-cpp/service/generic/transfer/UploadJournal.hpp"
+#include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
+#include "netdisk-cpp/service/generic/transfer/UploadSource.hpp"
+#include "netdisk-cpp/utils/filesystem/TemporaryUpload.hpp"
+
+#include <algorithm>
+#include <cerrno>
+#include <format>
+#include <limits>
+#include <mutex>
+#include <system_error>
+#include <utility>
+
+#ifdef _WIN32
+    #include <fcntl.h>
+    #include <io.h>
+    #include <windows.h>
+#else
+    #include <fcntl.h>
+    #include <sys/stat.h>
+    #include <unistd.h>
+#endif
+
+namespace netdisk::service::transfer
+{
+    namespace fs = std::filesystem;
+    namespace files = utils::filesystem;
+    namespace
+    {
+        using File = std::unique_ptr<std::FILE, decltype(&std::fclose)>;
+        using repository::DownloadRecord;
+
+        [[noreturn]] void ioFailure()
+        {
+            throw std::system_error(errno ? errno : EIO, std::generic_category(),
+                                    "Local download file");
+        }
+
+        void check(bool condition, const char* message)
+        {
+            if (!condition)
+                throw std::runtime_error(message);
+        }
+
+        auto target(const DownloadRecord& r) -> fs::path
+        {
+            const auto path = localPath(r.target_);
+            check(path.is_absolute() && files::validUploadFileName(path.filename()) &&
+                      !files::reservedUploadPath(path) &&
+                      fs::canonical(path.parent_path()) == path.parent_path(),
+                  "Invalid local destination");
+            return path;
+        }
+        auto stage(const DownloadRecord& r) -> fs::path
+        {
+            return target(r).parent_path() / (".netdisk-download-" + r.task_ + ".part");
+        }
+
+        enum class Access
+        {
+            create,
+            resume,
+            inspect
+        };
+        auto openFile(const fs::path& path, Access access) -> File
+        {
+            const bool readOnly = access == Access::inspect;
+            const bool create = access == Access::create;
+#ifdef _WIN32
+            const auto handle =
+                CreateFileW(path.c_str(), readOnly ? GENERIC_READ : GENERIC_READ | GENERIC_WRITE,
+                            FILE_SHARE_READ, nullptr, create ? CREATE_NEW : OPEN_EXISTING,
+                            FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+            if (handle == INVALID_HANDLE_VALUE)
+                throw std::system_error(static_cast<int>(GetLastError()), std::system_category(),
+                                        "Open download file");
+            int fd = _open_osfhandle(reinterpret_cast<intptr_t>(handle),
+                                     _O_BINARY | (readOnly ? _O_RDONLY : _O_RDWR));
+            if (fd < 0)
+            {
+                CloseHandle(handle);
+                ioFailure();
+            }
+            auto* stream = _fdopen(fd, readOnly ? "rb" : "r+b");
+            if (!stream)
+            {
+                _close(fd);
+                ioFailure();
+            }
+#else
+            const int flags = O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK | (readOnly ? O_RDONLY : O_RDWR);
+            int fd = ::open(path.c_str(), flags | (create ? O_CREAT | O_EXCL : 0), 0600);
+            if (fd < 0)
+                ioFailure();
+            auto* stream = fdopen(fd, readOnly ? "rb" : "r+b");
+            if (!stream)
+            {
+                ::close(fd);
+                ioFailure();
+            }
+#endif
+            return File(stream, std::fclose);
+        }
+
+        struct Identity
+        {
+                std::string id_;
+                std::uint64_t size_;
+        };
+        auto inspect(const File& file, bool unique = true) -> Identity
+        {
+#ifdef _WIN32
+            BY_HANDLE_FILE_INFORMATION info{};
+            auto handle = reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(file.get())));
+            check(
+                GetFileType(handle) == FILE_TYPE_DISK &&
+                    GetFileInformationByHandle(handle, &info) &&
+                    !(info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT |
+                                               FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_DEVICE)) &&
+                    (!unique || info.nNumberOfLinks == 1),
+                "Unsafe local download file");
+            return {std::format("{}:{}:{}@{}:{}", info.dwVolumeSerialNumber, info.nFileIndexHigh,
+                                info.nFileIndexLow, info.ftCreationTime.dwHighDateTime,
+                                info.ftCreationTime.dwLowDateTime),
+                    (std::uint64_t(info.nFileSizeHigh) << 32) | info.nFileSizeLow};
+#else
+            struct stat st{};
+            check(!fstat(fileno(file.get()), &st) && S_ISREG(st.st_mode) && st.st_size >= 0 &&
+                      (!unique || st.st_nlink == 1),
+                  "Unsafe local download file");
+            return {std::format("{}:{}", st.st_dev, st.st_ino),
+                    static_cast<std::uint64_t>(st.st_size)};
+#endif
+        }
+        void sync(const File& file)
+        {
+            if (std::fflush(file.get()))
+                ioFailure();
+#ifdef _WIN32
+            if (_commit(_fileno(file.get())))
+                ioFailure();
+#else
+            if (fsync(fileno(file.get())))
+                ioFailure();
+#endif
+        }
+        void seekAndTrim(const File& file, std::uint64_t n)
+        {
+#ifdef _WIN32
+            if (_fseeki64(file.get(), static_cast<__int64>(n), SEEK_SET) ||
+                _chsize_s(_fileno(file.get()), static_cast<__int64>(n)))
+                ioFailure();
+#else
+            if (fseeko(file.get(), static_cast<off_t>(n), SEEK_SET) ||
+                ftruncate(fileno(file.get()), static_cast<off_t>(n)))
+                ioFailure();
+#endif
+        }
+
+        auto rebuild(const File& file, std::uint64_t size, std::stop_token stop) -> utils::Sha256
+        {
+            utils::Sha256 hash;
+            auto block = std::make_unique_for_overwrite<char[]>(chunk_bytes);
+            while (size)
+            {
+                check(!stop.stop_requested(), "Download stopped");
+                auto n = static_cast<std::size_t>(std::min<std::uint64_t>(size, chunk_bytes));
+                if (std::fread(block.get(), 1, n, file.get()) != n)
+                    ioFailure();
+                hash.add({block.get(), n});
+                size -= n;
+            }
+            return hash;
+        }
+        void removeStage(const DownloadRecord& r)
+        {
+            const auto path = stage(r);
+            if (!fs::exists(fs::symlink_status(path)))
+                return;
+            check(inspect(openFile(path, Access::inspect)).id_ == r.identity_,
+                  "Staging file changed");
+            fs::remove(path);
+        }
+        void checkTarget(const DownloadRecord& r)
+        {
+            const auto path = target(r);
+            if (!fs::exists(fs::symlink_status(path)))
+                return;
+            check(r.overwrite_, "File already exists");
+            static_cast<void>(inspect(openFile(path, Access::inspect)));
+        }
+        // POSIX no-replace publication can leave both names after a crash.
+        auto recoverPublication(const DownloadRecord& r, std::stop_token stop) -> bool
+        {
+            const auto dest = target(r);
+            const auto temp = stage(r);
+            const bool pending = fs::exists(fs::symlink_status(temp));
+            if (pending && (!fs::exists(fs::symlink_status(dest)) || !fs::equivalent(dest, temp)))
+                return false;
+            auto file = openFile(dest, Access::inspect);
+            const auto info = inspect(file, !pending);
+            // On Windows a rename can inherit the recently deleted target's creation time.
+            // Use the stable file ID plus a full digest only for an already published file.
+            auto stable = [](std::string_view id) { return id.substr(0, id.find('@')); };
+            check(stable(info.id_) == stable(r.identity_) && info.size_ == r.size_ &&
+                      r.confirmed_ == r.size_ && r.digest_.size() == 32 && r.digest_ == r.prefix_ &&
+                      (r.expected_.empty() || r.expected_ == r.digest_) &&
+                      rebuild(file, r.size_, stop).digest() == r.digest_,
+                  "Cannot confirm prior publication");
+            if (pending)
+            {
+                check(fs::is_regular_file(fs::symlink_status(temp)) &&
+                          fs::hard_link_count(temp) == 2,
+                      "Unsafe staged link");
+                fs::remove(temp);
+            }
+            return true;
+        }
+    } // namespace
+
+    DownloadSink::~DownloadSink()
+    {
+        if (!journal_ && !record_.identity_.empty() && record_.state_ != "DOWNLOADED")
+        {
+            file_.reset();
+            try
+            {
+                removeStage(record_);
+            }
+            catch (...)
+            {
+            }
+        }
+    }
+    void DownloadSink::state(const char* value)
+    {
+        record_.state_ = value;
+        if (journal_)
+            journal_->save(record_);
+    }
+    void DownloadSink::prepare()
+    {
+        auto& r = record_;
+        const auto stop = options_.stop_;
+        check(!stop.stop_requested(), "Download stopped");
+        if (!journal_ && request_.task_.empty())
+        {
+            check(!request_.source_.empty() && !request_.source_.contains('\0') &&
+                      !request_.destination_.empty(),
+                  "Missing download path");
+            const auto& source = request_.source_;
+            const bool absolute = source.starts_with('/') || source.starts_with("\\\\") ||
+                                  (source.size() >= 3 && source[1] == ':' &&
+                                   (source[2] == '/' || source[2] == '\\') &&
+                                   ((source[0] >= 'a' && source[0] <= 'z') ||
+                                    (source[0] >= 'A' && source[0] <= 'Z')));
+            check(absolute, "Expected absolute remote file path");
+            const auto sep = request_.source_.find_last_of("/\\");
+            const auto name =
+                localPath(request_.source_.substr(sep == std::string::npos ? 0 : sep + 1));
+            check(files::validUploadFileName(name), "Invalid destination name");
+            fs::create_directories(request_.destination_);
+            const auto parent = fs::canonical(request_.destination_);
+            if (!options_.state_dir_.empty() && fs::exists(options_.state_dir_))
+                check(!fs::equivalent(parent, options_.state_dir_),
+                      "Download into task directory is not allowed");
+            r.task_ = newTaskId();
+            r.server_ = options_.server_;
+            r.username_ = options_.username_;
+            r.remote_ = request_.source_;
+            r.target_ = pathText(parent / name);
+            r.expected_ = request_.expected_;
+            check(r.expected_.empty() || r.expected_.size() == 32, "Invalid expected digest");
+            r.overwrite_ = request_.confirmed_;
+            checkTarget(r);
+        }
+        else
+        {
+            if (!journal_)
+                journal_ = std::make_unique<DownloadJournal>(options_.state_dir_, request_.task_);
+            r = journal_->load();
+            check(r.server_ == options_.server_ && r.username_ == options_.username_,
+                  "Download owner mismatch");
+            check(r.state_ != "STALE" && r.state_ != "FAILED",
+                  "Discard failed task before downloading again");
+            if (r.state_ == "PUBLISHING" && recoverPublication(r, stop))
+            {
+                journal_->erase();
+                r.state_ = "DOWNLOADED";
+                return;
+            }
+            checkTarget(r);
+            file_ = openFile(stage(r), Access::resume);
+            const auto info = inspect(file_);
+            check(info.id_ == r.identity_ && info.size_ >= r.confirmed_,
+                  "Staging file changed or too short");
+            hash_ = rebuild(file_, r.confirmed_, stop);
+            check(hash_.digest() == r.prefix_, "Local download prefix changed");
+            written_ = r.confirmed_;
+            if (r.state_ == "READY" || r.state_ == "PUBLISHING")
+            {
+                check(info.size_ == r.size_ && written_ == r.size_ && r.digest_ == r.prefix_ &&
+                          (r.expected_.empty() || r.expected_ == r.digest_),
+                      "Invalid completed download");
+                publish();
+                return;
+            }
+            check(!written_ || written_ < r.size_, "Missing final download status");
+            seekAndTrim(file_, written_);
+        }
+        r.protocol_ = options_.protocol_ == client::Protocol::grpc ? "grpc" : "http";
+        r.grpc_port_ = options_.grpc_port_;
+    }
+
+    void DownloadSink::begin(std::uint64_t size, const std::string& version)
+    {
+        auto& r = record_;
+        if (journal_)
+        {
+            if (size != r.size_ || version != r.version_)
+                throw FileChanged{};
+            state("DOWNLOADING");
+            return;
+        }
+        check(size <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()),
+              "File too large");
+        const bool persist = options_.mode_ != client::ResumeMode::off && !version.empty();
+        if (!persist && options_.mode_ == client::ResumeMode::required)
+            throw std::runtime_error("Server does not support versioned downloads");
+        r.version_ = version;
+        r.size_ = size;
+        r.state_ = "DOWNLOADING";
+        r.prefix_ = hash_.digest();
+        file_ = openFile(stage(r), Access::create);
+        r.identity_ = inspect(file_).id_;
+        if (persist)
+        {
+            auto db = std::make_unique<DownloadJournal>(options_.state_dir_, r.task_);
+            db->insert(r);
+            journal_ = std::move(db);
+        }
+    }
+    void DownloadSink::checkpoint(bool final)
+    {
+        sync(file_);
+        auto next = record_;
+        next.prefix_ = hash_.digest();
+        next.confirmed_ = written_;
+        if (final)
+        {
+            next.digest_ = next.prefix_;
+            next.state_ = "READY";
+        }
+        if (journal_)
+            journal_->save(next);
+        record_ = std::move(next);
+    }
+    void DownloadSink::append(std::uint64_t offset, std::string_view block)
+    {
+        check(file_ && offset == written_ && !block.empty() && block.size() <= chunk_bytes &&
+                  written_ <= record_.size_ && block.size() <= record_.size_ - written_,
+              "Invalid download chunk");
+        while (!block.empty())
+        {
+            check(!options_.stop_.stop_requested(), "Download stopped");
+            auto n =
+                std::min<std::size_t>(block.size(), checkpoint_bytes - written_ % checkpoint_bytes);
+            if (std::fwrite(block.data(), 1, n, file_.get()) != n)
+                ioFailure();
+            hash_.add(block.substr(0, n));
+            written_ += n;
+            block.remove_prefix(n);
+            // Never checkpoint the final byte before a complete HTTP message or gRPC OK.
+            if (journal_ && written_ % checkpoint_bytes == 0 && written_ < record_.size_)
+                checkpoint(false);
+        }
+    }
+
+    void DownloadSink::finish()
+    {
+        check(file_ && written_ == record_.size_, "Short download");
+        if (!record_.expected_.empty() && hash_.digest() != record_.expected_)
+        {
+            state("FAILED");
+            throw std::runtime_error("SHA-256 mismatch");
+        }
+        checkpoint(true);
+        publish();
+    }
+
+    void DownloadSink::publish()
+    {
+        check(!options_.stop_.stop_requested(), "Download stopped");
+        if (std::fclose(file_.release()))
+            ioFailure();
+        auto path = stage(record_);
+        const auto dest = target(record_);
+        state("PUBLISHING");
+        {
+            std::lock_guard lock(files::publicationMutex());
+            const auto info = inspect(openFile(path, Access::inspect));
+            check(info.id_ == record_.identity_ && info.size_ == record_.size_,
+                  "Staging file changed");
+            checkTarget(record_);
+            check(!options_.stop_.stop_requested(), "Download stopped");
+            check(files::publishUpload(path, dest, record_.overwrite_), "File already exists");
+            if (!path.empty())
+                fs::remove(path);
+        }
+        if (journal_)
+            journal_->erase();
+        else
+            record_.task_.clear();
+        record_.state_ = "DOWNLOADED";
+    }
+    void DownloadSink::pause(bool stale)
+    {
+        file_.reset();
+        if (journal_ && record_.state_ == "DOWNLOADING")
+            state(stale ? "STALE" : "PAUSED");
+    }
+    void DownloadSink::abort(const fs::path& directory, const std::string& task)
+    {
+        DownloadJournal journal(directory, task);
+        const auto record = journal.load();
+        if (record.state_ != "PUBLISHING" || !recoverPublication(record, {}))
+            removeStage(record);
+        journal.erase();
+    }
+} // namespace netdisk::service::transfer

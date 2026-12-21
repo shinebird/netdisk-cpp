@@ -187,7 +187,7 @@ namespace netdisk::service::http
             co_return co_await connection.errorReply(status, "Unable to access download path",
                                                      config);
         }
-        if (!directory && !regular)
+        if ((!directory || options.versioned_) && !regular)
         {
             co_return co_await connection.errorReply(http::status::bad_request,
                                                      "Unsupported file type", config);
@@ -220,10 +220,16 @@ namespace netdisk::service::http
         asio::random_access_file file(executor);
         const auto utf8 = path.u8string();
         boost::system::error_code ec;
+        transfer::FileSnapshot initial;
         auto open = [&]() -> std::uint64_t
         {
             file.open(reinterpret_cast<const char*>(utf8.c_str()), asio::file_base::read_only, ec);
-            return ec ? 0 : file.size();
+            if (ec)
+                return 0;
+            if (!options.versioned_)
+                return file.size();
+            initial = transfer::snapshot(file);
+            return initial.size_;
         };
         const auto size =
             co_await core::work::run(config.workers(), core::work::WorkKind::file, open, stop);
@@ -234,7 +240,12 @@ namespace netdisk::service::http
                                                          : http::status::not_found,
                                                      "Unable to open download", config);
         }
+        if (!options.if_version_.empty() && options.if_version_ != initial.version_)
+            co_return co_await connection.errorReply(http::status::precondition_failed,
+                                                     "File version mismatch", config);
         auto fields = attachment(name);
+        if (options.versioned_)
+            fields.set("Netdisk-File-Version", initial.version_);
         fields.set(http::field::accept_ranges, "bytes");
         auto header = connection.getRequestProxy()->operator[](http::field::range);
         const auto range = detail::selectRange(header, size);
@@ -254,10 +265,35 @@ namespace netdisk::service::http
                                               range->offset_ + range->count_ - 1, size);
                        }());
         }
-        co_await connection.streamReply(header.empty() ? http::status::ok
-                                                       : http::status::partial_content,
-                                        core::http::fromFile(file, range->offset_), range->count_,
-                                        contentType(path), config, fields);
+        auto source = core::http::fromFile(file, range->offset_);
+        if (options.versioned_)
+        {
+            // Do not release the last bytes until the open file has been checked again.
+            auto remaining = range->count_;
+            auto unchanged = [&] { return transfer::snapshot(file).version_ == initial.version_; };
+            auto read = [&](std::span<char> block) -> cobalt::task<std::size_t>
+            {
+                auto n = co_await source(block);
+                if (!n || n > remaining)
+                    throw std::runtime_error("Invalid download read");
+                remaining -= n;
+                if (!remaining &&
+                    !co_await core::work::run(config.workers(), core::work::WorkKind::file,
+                                              unchanged, stop))
+                    throw std::runtime_error("File changed during download");
+                co_return n;
+            };
+            if (!remaining && !co_await core::work::run(
+                                  config.workers(), core::work::WorkKind::file, unchanged, stop))
+                co_return co_await connection.errorReply(http::status::precondition_failed,
+                                                         "File version mismatch", config);
+            co_return co_await connection.streamReply(
+                header.empty() ? http::status::ok : http::status::partial_content, read,
+                range->count_, contentType(path), config, fields);
+        }
+        co_await connection.streamReply(
+            header.empty() ? http::status::ok : http::status::partial_content, std::move(source),
+            range->count_, contentType(path), config, fields);
         if (archive)
         {
             auto timer = std::make_shared<asio::steady_timer>(executor, std::chrono::seconds(5));

@@ -284,6 +284,7 @@ namespace download_tests
             const auto& item = value.as_object();
             Request request;
             request.set_path(std::string(item.at("path").as_string()));
+            request.set_if_version(std::string(item.at("version").as_string()));
             if (item.contains("first"))
                 request.mutable_range()->set_first(item.at("first").to_number<std::uint64_t>());
             if (item.contains("last"))

@@ -1,0 +1,130 @@
+#include "netdisk-cpp/repository/sqlite/DownloadRepository.hpp"
+
+#include <stdexcept>
+
+namespace netdisk::repository::sqlite
+{
+    namespace
+    {
+        auto database(const std::filesystem::path& directory) -> std::string
+        {
+            if (directory.empty())
+                throw std::invalid_argument("Missing download state directory");
+            std::filesystem::create_directories(directory);
+            auto name = (directory / "downloads.db").u8string();
+            return {name.begin(), name.end()};
+        }
+
+        const std::string columns =
+            "task_id,server,username,protocol,remote_path,local_path,stage_identity,file_version,"
+            "prefix_sha256,expected_sha256,final_sha256,state,file_size,confirmed_bytes,grpc_port,"
+            "overwrite";
+        auto read(SQLite::Statement& q) -> DownloadRecord
+        {
+            DownloadRecord r;
+            int i{};
+            for (auto* field :
+                 {&r.task_, &r.server_, &r.username_, &r.protocol_, &r.remote_, &r.target_,
+                  &r.identity_, &r.version_, &r.prefix_, &r.expected_, &r.digest_, &r.state_})
+                *field = q.getColumn(i++).getString();
+            const auto size = q.getColumn(12).getInt64();
+            const auto confirmed = q.getColumn(13).getInt64();
+            const auto port = q.getColumn(14).getInt64();
+            if (size < 0 || confirmed < 0 || confirmed > size || port < 0 || port > 65535 ||
+                r.prefix_.size() != 32 || r.version_.empty() || r.identity_.empty() ||
+                (!r.expected_.empty() && r.expected_.size() != 32) ||
+                (!r.digest_.empty() && r.digest_.size() != 32))
+                throw std::runtime_error("Invalid download record");
+            r.size_ = size;
+            r.confirmed_ = confirmed;
+            r.grpc_port_ = static_cast<std::uint16_t>(port);
+            r.overwrite_ = q.getColumn(15).getInt() == 1;
+            return r;
+        }
+        void blob(SQLite::Statement& q, int index, const std::string& bytes)
+        {
+            q.bind(index, bytes.data(), static_cast<int>(bytes.size()));
+        }
+    } // namespace
+
+    DownloadRepository::DownloadRepository(const std::filesystem::path& directory)
+        : db_(database(directory), SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE)
+    {
+        db_.exec("PRAGMA busy_timeout=5000");
+        db_.exec("PRAGMA synchronous=FULL");
+        db_.exec(
+            "CREATE TABLE IF NOT EXISTS download_task("
+            "task_id TEXT PRIMARY KEY, server TEXT NOT NULL, username TEXT NOT NULL,"
+            "protocol TEXT NOT NULL CHECK(protocol IN ('http','grpc')),remote_path TEXT NOT NULL,"
+            "local_path TEXT NOT NULL,stage_identity TEXT NOT NULL,file_version TEXT NOT NULL,"
+            "prefix_sha256 BLOB NOT NULL,expected_sha256 BLOB NOT NULL,final_sha256 BLOB NOT NULL,"
+            "state TEXT NOT NULL CHECK(state IN "
+            "('DOWNLOADING','PAUSED','STALE','FAILED','READY','PUBLISHING')),"
+            "file_size INTEGER NOT NULL CHECK(file_size>=0),"
+            "confirmed_bytes INTEGER NOT NULL CHECK(confirmed_bytes BETWEEN 0 AND file_size),"
+            "grpc_port INTEGER NOT NULL CHECK(grpc_port BETWEEN 0 AND 65535),"
+            "overwrite INTEGER NOT NULL CHECK(overwrite IN (0,1)),"
+            "updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')))");
+    }
+
+    auto DownloadRepository::load(const std::string& task) -> DownloadRecord
+    {
+        SQLite::Statement q(db_, "SELECT " + columns + " FROM download_task WHERE task_id=?");
+        q.bind(1, task);
+        if (!q.executeStep())
+            throw std::runtime_error("Unknown download task");
+        return read(q);
+    }
+    auto DownloadRepository::list() -> std::vector<DownloadRecord>
+    {
+        SQLite::Statement q(db_, "SELECT " + columns +
+                                     " FROM download_task ORDER BY updated_at DESC,task_id");
+        std::vector<DownloadRecord> rows;
+        while (q.executeStep())
+            rows.push_back(read(q));
+        return rows;
+    }
+    void DownloadRepository::insert(const DownloadRecord& r)
+    {
+        SQLite::Statement q(db_, "INSERT INTO download_task(" + columns +
+                                     ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
+        int i = 1;
+        for (const auto* v : {&r.task_, &r.server_, &r.username_, &r.protocol_, &r.remote_,
+                              &r.target_, &r.identity_, &r.version_})
+            q.bind(i++, *v);
+        blob(q, 9, r.prefix_);
+        blob(q, 10, r.expected_);
+        blob(q, 11, r.digest_);
+        q.bind(12, r.state_);
+        q.bind(13, static_cast<std::int64_t>(r.size_));
+        q.bind(14, static_cast<std::int64_t>(r.confirmed_));
+        q.bind(15, static_cast<int>(r.grpc_port_));
+        q.bind(16, static_cast<int>(r.overwrite_));
+        q.exec();
+    }
+    void DownloadRepository::save(const DownloadRecord& r)
+    {
+        SQLite::Statement q(
+            db_,
+            "UPDATE download_task SET confirmed_bytes=?,prefix_sha256=?,final_sha256=?,state=?,"
+            "protocol=?,grpc_port=?,updated_at=strftime('%s','now') WHERE task_id=? AND "
+            "stage_identity=?");
+        q.bind(1, static_cast<std::int64_t>(r.confirmed_));
+        blob(q, 2, r.prefix_);
+        blob(q, 3, r.digest_);
+        q.bind(4, r.state_);
+        q.bind(5, r.protocol_);
+        q.bind(6, static_cast<int>(r.grpc_port_));
+        q.bind(7, r.task_);
+        q.bind(8, r.identity_);
+        if (q.exec() != 1)
+            throw std::runtime_error("Download record changed");
+    }
+    void DownloadRepository::erase(const std::string& task)
+    {
+        SQLite::Statement q(db_, "DELETE FROM download_task WHERE task_id=?");
+        q.bind(1, task);
+        if (q.exec() != 1)
+            throw std::runtime_error("Unknown download task");
+    }
+} // namespace netdisk::repository::sqlite

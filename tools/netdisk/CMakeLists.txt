@@ -6,7 +6,8 @@ list(APPEND CMAKE_MODULE_PATH "${PROJECT_SOURCE_DIR}/cmake")
 string(REGEX REPLACE "/include.*$" "" Boost_ROOT ${Boost_INCLUDE_DIRS})
 set(Boost_LIBRARY_DIR "${Boost_ROOT}/lib" CACHE PATH "${Boost_ROOT}/lib")
 
-set(netdisk-main_sources Main.cpp CommandLine.cpp ServerCommand.cpp UploadCommand.cpp)
+set(netdisk-main_sources Main.cpp CommandLine.cpp ServerCommand.cpp TransferCommand.cpp
+    UploadCommand.cpp DownloadCommand.cpp)
 
 if(MSVC)
     set(netdisk-main_sources ${netdisk-main_sources} ${CMAKE_SOURCE_DIR}/misc/CommonWindows.manifest)

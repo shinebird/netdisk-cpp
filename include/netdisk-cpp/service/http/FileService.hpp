@@ -40,6 +40,8 @@ namespace netdisk::service::http
     {
             std::variant<std::filesystem::path, std::vector<std::filesystem::path>> source_;
             std::string alias_;
+            bool versioned_{};
+            std::string if_version_;
             const utils::compression::ArchiveProfile* profile_{};
             int level_{};
     };

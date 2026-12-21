@@ -11,7 +11,8 @@ set(Boost_LIBRARY_DIR "${Boost_ROOT}/lib" CACHE PATH "${Boost_ROOT}/lib")
 add_library(NetdiskRepoistorySQLite STATIC ${generated_sources}
     DataBaseConnection.cpp
     UserRepository.cpp
-    UploadRepository.cpp)
+    UploadRepository.cpp
+    DownloadRepository.cpp)
 add_library(Netdisk::Repoistory::SQLite ALIAS NetdiskRepoistorySQLite)
 target_include_directories(NetdiskRepoistorySQLite PUBLIC ${Boost_INCLUDE_DIRS})
 target_include_directories(NetdiskRepoistorySQLite PUBLIC ${CMAKE_SOURCE_DIR}/include)

@@ -138,6 +138,18 @@ netdisk upload resume --task "替换为本地任务的 task"
 
 默认按服务能力选择续传或普通上传。`--resume-mode required` 要求续传可用。只有新建任务可以选择普通上传。`--source` 可重复指定文件，默认不覆盖。按 Ctrl+C 退出后，用 `list` 找到本机未完成的续传任务，再用 `resume` 继续。证书信任、跨协议恢复、回执和取消见[原生客户端说明](docs/resumable-upload.md#原生客户端)。
 
+### 原生下载客户端
+
+`netdisk download` 支持通过 HTTPS 或 gRPC 下载一个或多个普通文件。两端使用相同的文件版本，可在中断后切换协议继续。下载进度保存在客户端，无需打开服务端上传续传开关。
+
+```powershell
+netdisk download --server https://localhost:8443 --username user --source "D:\资料\报告.pdf" --destination "E:\收件"
+netdisk download list
+netdisk download resume --task TASK --protocol grpc --grpc-port 8444
+```
+
+默认不覆盖已有文件。按 Ctrl+C 暂停，再将示例中的 `TASK` 替换为列表中的任务 ID。已知完整文件摘要时，可用 `--sha256` 指定预期值。详见[原生下载与跨协议续传](docs/native-download.md)。
+
 ### 本机功能测试
 
 在项目构建依赖外准备支持回调 Reactor 的 asio-grpc、gRPC、Protobuf 及代码生成工具、Boost.Cobalt、Python 3 和 OpenSSL 命令行。示例使用独立的单配置构建目录。
@@ -150,6 +162,12 @@ python -B tests/server.py build/grpc-functional/tools/netdisk/netdisk build/grpc
 ```
 
 Windows 下给可执行文件路径加上 `.exe`。两个脚本均支持 `--openssl` 指定程序路径。[文件访问测试](tests/grpc_capabilities.py) 覆盖能力字段、长路径分批、慢读、过载、取消、续传、文件变更、上传顺序、并发覆盖冲突及截止时间。[集成测试](tests/server.py) 使用临时数据库、一次性证书和 IPv4 回环端口，验证真实登录、跨协议会话、HTTPS 与 gRPC 文件属性一致性、上传授权、断连清理、端口冲突回滚和活动停机。[下载对照](tests/grpc_download.py) 逐字节比较 HTTPS 与 gRPC 的结果并核对 SHA-256，临时目录需支持稀疏文件，以检查超过 4 GiB 的偏移。可加 `--off <另一个关闭 gRPC 构建的主程序路径>` 检验关闭构建对显式启用请求的拒绝。
+
+[原生下载测试](tests/native_download.py) 使用独立任务库和本机 TLS，检查下载、暂停、跨协议恢复、文件替换、摘要不符、发布恢复及错误的 Range 响应。关闭 gRPC 构建时去掉 `--grpc`。没有控制台时去掉 `--signals`，仍会测试强制终止进程后的恢复。
+
+```sh
+python -B tests/native_download.py build/grpc-functional/tools/netdisk/netdisk --grpc --signals
+```
 
 ### 工作池回归
 

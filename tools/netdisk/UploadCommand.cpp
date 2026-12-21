@@ -1,106 +1,33 @@
 #include "Commands.hpp"
+#include "TransferCommand.hpp"
 #include "netdisk-cpp/client/UploadClient.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadJournal.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadSource.hpp"
 
-#include <chrono>
-#include <csignal>
-#include <cstdlib>
 #include <filesystem>
 #include <iostream>
 #include <stdexcept>
 #include <utility>
 #include <vector>
 
-#include <boost/asio/bind_executor.hpp>
-#include <boost/asio/io_context.hpp>
-#include <boost/asio/signal_set.hpp>
-#include <boost/asio/strand.hpp>
 #include <boost/cobalt.hpp>
 #include <boost/json.hpp>
 #include <boost/program_options.hpp>
-#include <boost/scope/scope_exit.hpp>
-
-#ifdef _WIN32
-    #include <windows.h>
-#else
-    #include <termios.h>
-    #include <unistd.h>
-#endif
 
 namespace
 {
-    namespace asio = boost::asio;
     namespace cobalt = boost::cobalt;
     namespace po = boost::program_options;
     namespace json = boost::json;
     namespace fs = std::filesystem;
     namespace client = netdisk::client;
-    namespace work = netdisk::core::work;
+    using netdisk::tools::Display;
     namespace tx = netdisk::service::transfer;
     using client::Action;
     using client::Protocol;
     using client::ResumeMode;
 
-    auto stateDirectory() -> fs::path
-    {
-#ifdef _WIN32
-        if (auto* base = _wgetenv(L"LOCALAPPDATA"))
-            return fs::path(base) / "Netdisk" / "uploads";
-#else
-        if (auto* base = std::getenv("XDG_STATE_HOME"))
-            return fs::path(base) / "netdisk" / "uploads";
-        if (auto* base = std::getenv("HOME"))
-            return fs::path(base) / ".local" / "state" / "netdisk" / "uploads";
-#endif
-        throw std::runtime_error("Specify --state-dir");
-    }
-    auto password(bool pipe) -> std::string
-    {
-        std::string value;
-        if (!pipe)
-        {
-#ifdef _WIN32
-            auto console = GetStdHandle(STD_INPUT_HANDLE);
-            DWORD mode{};
-            if (!GetConsoleMode(console, &mode) ||
-                !SetConsoleMode(console, mode & ~ENABLE_ECHO_INPUT))
-                throw std::runtime_error("For redirected input use --password-stdin");
-            boost::scope::scope_exit restore([&] { SetConsoleMode(console, mode); });
-            std::cerr << "Password: ";
-            std::wstring wide(4096, L'\0');
-            DWORD n{};
-            if (!ReadConsoleW(console, wide.data(), static_cast<DWORD>(wide.size()), &n, nullptr) ||
-                !n)
-                throw std::runtime_error("Password input failed");
-            wide.resize(n);
-            while (!wide.empty() && (wide.back() == L'\n' || wide.back() == L'\r'))
-                wide.pop_back();
-            const std::u8string u = fs::path(wide).u8string();
-            value.assign(u.begin(), u.end());
-#else
-            termios old{};
-            if (tcgetattr(STDIN_FILENO, &old))
-                throw std::runtime_error("For redirected input use --password-stdin");
-            auto disabled = old;
-            disabled.c_lflag &= ~ECHO;
-            if (tcsetattr(STDIN_FILENO, TCSANOW, &disabled))
-                throw std::runtime_error("Cannot disable echo");
-            boost::scope::scope_exit restore([&] { tcsetattr(STDIN_FILENO, TCSANOW, &old); });
-            std::cerr << "Password: ";
-            std::getline(std::cin, value);
-#endif
-            std::cerr << '\n';
-        }
-        else
-            std::getline(std::cin, value);
-        if (!value.empty() && value.back() == '\r')
-            value.pop_back();
-        if (value.empty())
-            throw std::runtime_error("Missing password");
-        return value;
-    }
     void output(const client::Result& r)
     {
         std::cout << json::serialize(json::object{
@@ -116,42 +43,6 @@ namespace
         })
                   << std::endl;
     }
-    class Display
-    {
-            using Clock = std::chrono::steady_clock;
-            Clock::time_point start_{}, last_{};
-            std::uint64_t base_{};
-            bool initialized_{};
-
-        public:
-            void operator()(const client::Progress& p)
-            {
-                const auto now = Clock::now();
-                if (!initialized_)
-                {
-                    start_ = now;
-                    base_ = p.confirmed_;
-                    initialized_ = true;
-                }
-                if (p.phase_ == "sending" && now - last_ < std::chrono::milliseconds(200))
-                    return;
-                last_ = now;
-                const auto seconds = std::chrono::duration<double>(now - start_).count();
-                const auto rate = seconds > 0 && p.sent_ > base_ ? (p.sent_ - base_) / seconds : 0.;
-                json::object info{
-                    {         "phase",     p.phase_},
-                    {          "task",      p.task_},
-                    {      "fileName",      p.name_},
-                    {          "size",      p.size_},
-                    {          "sent",      p.sent_},
-                    {     "confirmed", p.confirmed_},
-                    {"bytesPerSecond",         rate}
-                };
-                if (rate > 0 && p.sent_ <= p.size_)
-                    info["etaSeconds"] = (p.size_ - p.sent_) / rate;
-                std::cerr << json::serialize(info) << '\n';
-            }
-    };
     auto process(client::UploadClient& api, std::string secret,
                  const std::vector<client::Request>& queue, Display& display) -> cobalt::task<void>
     {
@@ -204,7 +95,8 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
         return command.empty() && !vm.count("help") ? 1 : 0;
     }
     client::ClientOptions options;
-    options.state_dir_ = state.empty() ? stateDirectory() : fs::absolute(tx::localPath(state));
+    options.state_dir_ =
+        state.empty() ? stateDirectory("uploads") : fs::absolute(tx::localPath(state));
     tx::UploadJournal journal(options.state_dir_);
     if (command == "list")
     {
@@ -288,41 +180,9 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
     options.grpc_port_ = static_cast<std::uint16_t>(port);
     Display display;
     options.progress_ = std::ref(display);
-    asio::io_context io{1};
-    auto strand = asio::make_strand(io);
-    std::stop_source stop;
-    options.stop_ = stop.get_token();
-    work::WorkOptions settings;
-    settings.mode_ = work::parseWorkMode(mode);
-    work::WorkManager workers(io.get_executor(), settings);
-    client::UploadClient api(options, workers);
+    TransferRuntime runtime(options, mode);
+    client::UploadClient api(options, runtime.workers_);
     std::cerr << "Signing in to " << server << " as " << username << '\n';
     auto secret = password(vm.count("password-stdin") != 0);
-    workers.start();
-    asio::signal_set signals(io, SIGINT, SIGTERM);
-#ifdef SIGBREAK
-    signals.add(SIGBREAK);
-#endif
-    signals.async_wait(
-        [&](boost::system::error_code ec, int)
-        {
-            if (!ec)
-                stop.request_stop();
-        });
-    std::exception_ptr error;
-    cobalt::this_thread::set_executor(io.get_executor());
-    cobalt::spawn(strand, process(api, std::move(secret), queue, display),
-                  asio::bind_executor(strand,
-                                      [&](std::exception_ptr e)
-                                      {
-                                          error = e;
-                                          signals.cancel();
-                                          workers.requestStop();
-                                      }));
-    io.run();
-    if (stop.stop_requested())
-        return 130;
-    if (error)
-        std::rethrow_exception(error);
-    return 0;
+    return runtime.run(process(api, std::move(secret), queue, display));
 }

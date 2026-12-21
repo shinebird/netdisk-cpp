@@ -39,7 +39,8 @@ namespace netdisk::utils::filesystem
                 if (ch >= L'A' && ch <= L'Z')
                     ch += L'a' - L'A';
 #endif
-            if (name.starts_with(fs::path(".netdisk-upload-").native()))
+            if (name.starts_with(fs::path(".netdisk-upload-").native()) ||
+                name.starts_with(fs::path(".netdisk-download-").native()))
                 return true;
             if (name != fs::path("uploads.db").native() &&
                 !name.starts_with(fs::path("uploads.db-").native()))
