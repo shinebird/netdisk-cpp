@@ -29,7 +29,8 @@ namespace netdisk::utils::compression
             std::unique_ptr<State> state_;
 
         public:
-            StagedExtraction(const std::filesystem::path& root, bool confirmed);
+            StagedExtraction(const std::filesystem::path& root, bool confirmed,
+                             const std::filesystem::path& protected_directory = {});
             ~StagedExtraction();
             void directory(const std::filesystem::path& relative);
             auto open(const std::filesystem::path& relative)

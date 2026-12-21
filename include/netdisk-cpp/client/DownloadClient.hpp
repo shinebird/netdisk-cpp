@@ -29,6 +29,16 @@ namespace netdisk::client
     };
     using DownloadResult = repository::DownloadRecord;
 
+    struct ExtractionResult
+    {
+            std::string format_, filter_, sha256_;
+            std::uint64_t archive_size_{}, extracted_size_{}, files_{}, directories_{};
+    };
+
+    // Direct links have no Netdisk session. The source is a single HTTP(S) URL.
+    auto extractUrl(const ClientOptions& options, core::work::WorkManager& workers,
+                    DownloadRequest request) -> boost::cobalt::task<ExtractionResult>;
+
     // Local management functions are synchronous. No login or network access is needed.
     auto downloads(const std::filesystem::path& directory) -> std::vector<DownloadResult>;
     auto downloadStatus(const std::filesystem::path& directory, const std::string& task)
@@ -48,6 +58,7 @@ namespace netdisk::client
             DownloadClient(const DownloadClient&) = delete;
             DownloadClient& operator=(const DownloadClient&) = delete;
             auto login(std::string password) -> boost::cobalt::task<void>;
+            auto extract(DownloadRequest request) -> boost::cobalt::task<ExtractionResult>;
             auto execute(DownloadRequest request) -> boost::cobalt::task<DownloadResult>;
     };
 } // namespace netdisk::client

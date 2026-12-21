@@ -91,6 +91,22 @@ namespace netdisk::utils::compression
 #endif
                 }
         };
+        void checkDestination(const Path& path, const Path& reserved)
+        {
+            if (reserved.empty())
+                return;
+            auto it = path.begin();
+            const Less less;
+            for (const auto& part : reserved)
+            {
+                if (part.empty())
+                    continue;
+                if (it == path.end() || less(*it, part) || less(part, *it))
+                    return;
+                ++it;
+            }
+            throw InvalidArchive("Cannot extract into the download task directory");
+        }
         struct Pending
         {
                 Path relative_, stage_;
@@ -116,6 +132,7 @@ namespace netdisk::utils::compression
     {
             Directory root_;
             bool confirmed_;
+            Path reserved_;
             std::vector<Pending> pending_;
             std::set<Path, Less> names_;
             std::uint64_t directories_{}, bytes_{}, published_{};
@@ -123,6 +140,8 @@ namespace netdisk::utils::compression
 
             void remember(const Path& path)
             {
+                if (!reserved_.empty())
+                    checkDestination(root_.path() / path, reserved_);
                 const auto length = path.native().size() * sizeof(Path::value_type);
                 if (names_.size() >= max_entries || length > max_paths - path_bytes_ ||
                     path.native().size() > 32767)
@@ -136,9 +155,16 @@ namespace netdisk::utils::compression
                 path_bytes_ += length;
             }
     };
-    StagedExtraction::StagedExtraction(const Path& root, bool confirmed)
-        : state_(std::make_unique<State>(Directory(root), confirmed))
+    StagedExtraction::StagedExtraction(const Path& root, bool confirmed,
+                                       const Path& protected_directory)
     {
+        Path reserved;
+        if (!protected_directory.empty())
+        {
+            reserved = fs::weakly_canonical(fs::absolute(protected_directory));
+            checkDestination(fs::weakly_canonical(root), reserved);
+        }
+        state_ = std::make_unique<State>(Directory(root), confirmed, std::move(reserved));
     }
     StagedExtraction::~StagedExtraction()
     {

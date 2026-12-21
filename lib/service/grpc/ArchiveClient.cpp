@@ -47,7 +47,7 @@ namespace netdisk::service::grpc
                             ex);
                     op->context().AddMetadata("authorization", "Bearer " + token_);
                     op->start(&Stub::async::DownloadArchive, stub->async(), request);
-                    std::stop_callback cancel(x.options_.stop_, [&] { op->context().TryCancel(); });
+                    std::stop_callback cancel(x.stop(), [&] { op->context().TryCancel(); });
                     std::exception_ptr failure;
                     try
                     {
@@ -89,6 +89,13 @@ namespace netdisk::service::grpc
                 }
         };
     } // namespace
+    auto extractArchive(tx::ArchiveTransfer& x, const std::string& token)
+        -> cobalt::task<client::ExtractionResult>
+    {
+        ArchivePeer peer{token};
+        co_return co_await tx::runExtraction(pro::make_proxy_view<tx::ArchiveTransport>(peer), x);
+    }
+
     auto downloadArchive(tx::ArchiveTransfer& x, const std::string& token)
         -> cobalt::task<client::DownloadResult>
     {

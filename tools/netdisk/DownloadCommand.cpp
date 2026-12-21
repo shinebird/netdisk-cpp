@@ -4,12 +4,15 @@
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadSource.hpp"
 
+#include <algorithm>
 #include <filesystem>
 #include <iostream>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 #include <vector>
 
+#include <boost/algorithm/string/predicate.hpp>
 #include <boost/cobalt.hpp>
 #include <boost/json.hpp>
 #include <boost/program_options.hpp>
@@ -62,14 +65,62 @@ namespace
         })
                   << std::endl;
     }
-    auto process(client::DownloadClient& api, std::string secret,
-                 const std::vector<client::DownloadRequest>& queue, Display& display)
+    auto isLink(const std::string& value) -> bool
+    {
+        return boost::istarts_with(value, "http://") || boost::istarts_with(value, "https://");
+    }
+
+    void outputExtraction(const client::ExtractionResult& r, const client::DownloadRequest& request,
+                          std::size_t index, std::string_view protocol)
+    {
+        json::object result{
+            {         "state",                        "EXTRACTED"},
+            {   "sourceIndex",                              index},
+            {          "path", tx::pathText(request.destination_)},
+            {        "format",                          r.format_},
+            {        "filter",                          r.filter_},
+            {   "archiveSize",    std::to_string(r.archive_size_)},
+            { "extractedSize",  std::to_string(r.extracted_size_)},
+            {     "fileCount",           std::to_string(r.files_)},
+            {"directoryCount",     std::to_string(r.directories_)},
+            {        "sha256",                          r.sha256_}
+        };
+        result["protocol"] = protocol;
+        result["sha256Verified"] = !request.expected_.empty();
+        std::cout << json::serialize(result) << std::endl;
+    }
+
+    auto extractUrls(const client::ClientOptions& options,
+                     netdisk::core::work::WorkManager& workers,
+                     const std::vector<client::DownloadRequest>& queue, Display& display)
         -> cobalt::task<void>
+    {
+        std::size_t index{};
+        for (const auto& request : queue)
+        {
+            display = {};
+            std::cerr << "Extracting URL " << ++index << " of " << queue.size() << '\n';
+            const auto result = co_await client::extractUrl(options, workers, request);
+            outputExtraction(result, request, index,
+                             boost::istarts_with(request.source_, "https:") ? "https" : "http");
+        }
+    }
+
+    auto process(client::DownloadClient& api, std::string secret, bool extract,
+                 client::Protocol protocol, const std::vector<client::DownloadRequest>& queue,
+                 Display& display) -> cobalt::task<void>
     {
         co_await api.login(std::move(secret));
         for (const auto& request : queue)
         {
             display = {};
+            if (extract)
+            {
+                const auto result = co_await api.extract(request);
+                outputExtraction(result, request, 1,
+                                 protocol == client::Protocol::grpc ? "grpc" : "http");
+                continue;
+            }
             const auto result = co_await api.execute(request);
             if (request.archive_)
                 outputArchive(result, *request.archive_);
@@ -95,13 +146,14 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
         "protocol", po::value(&protocol),
         "http (default) or grpc")("grpc-port", po::value(&port), "gRPC TLS port on the same host")(
         "source", po::value(&sources)->composing(),
-        "Remote absolute path, repeat for multiple inputs")("destination", po::value(&directory),
-                                                            "Local directory")(
+        "Remote absolute path or HTTP(S) archive URL with --archive --extract, repeatable")(
+        "destination", po::value(&directory), "Local directory")(
         "confirmed", "Explicitly allow replacement")("resume-mode", po::value(&resume),
                                                      "auto (default), required or off")(
         "task", po::value(&task), "Local task ID")("sha256", po::value(&digest),
                                                    "Expected SHA-256 hex for one file or archive")(
         "archive", "Stream files and directories into one archive (no resume)")(
+        "extract", "Extract into the destination instead of saving the archive")(
         "method", po::value(&archive.request_.method_), "Archive method (default zip)")(
         "codec", po::value(&archive.request_.codec_), "Archive codec")("level", po::value(&level),
                                                                        "Compression level")(
@@ -128,6 +180,18 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
         return 0;
     }
     const bool batch = vm.count("archive") != 0;
+    const bool extract = vm.count("extract") != 0;
+    if (extract && (!batch || vm.count("name")))
+        throw std::invalid_argument("--extract requires --archive and cannot use --name");
+    const bool direct = std::ranges::any_of(sources, isLink);
+    if (direct &&
+        (!extract || !std::ranges::all_of(sources, isLink) || vm.count("server") ||
+         vm.count("username") || vm.count("password-stdin") || vm.count("grpc-port") ||
+         (!protocol.empty() && protocol != "http") || vm.count("method") || vm.count("codec") ||
+         vm.count("level") || (vm.count("sha256") && sources.size() != 1)))
+        throw std::invalid_argument(
+            "Use --archive --extract with only HTTP(S) links, no Netdisk login or compression "
+            "options, and --sha256 only for a single link");
     if (!batch &&
         (vm.count("method") || vm.count("codec") || vm.count("level") || vm.count("name")))
         throw std::invalid_argument("Archive options require --archive");
@@ -147,8 +211,15 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
             throw std::invalid_argument(
                 "Specify --source and --destination, --sha256 requires one output");
         const auto expected = vm.count("sha256") ? tx::binary(digest, 32) : std::string{};
-        const auto parent = fs::absolute(tx::localPath(directory));
-        if (batch)
+        auto parent = fs::absolute(tx::localPath(directory));
+        if (extract)
+            parent = parent.lexically_normal();
+        if (direct)
+        {
+            for (const auto& url : sources)
+                queue.push_back({url, {}, expected, parent, vm.count("confirmed") != 0});
+        }
+        else if (batch)
         {
             archive.request_.paths_ = std::move(sources);
             if (vm.count("level"))
@@ -214,7 +285,8 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
         options.mode_ = client::ResumeMode::off;
     else if (resume != "auto")
         throw std::invalid_argument("Invalid resume mode");
-    if (server.empty() || username.empty() || port > 65535 || (vm.count("grpc-port") && !port))
+    if (!direct &&
+        (server.empty() || username.empty() || port > 65535 || (vm.count("grpc-port") && !port)))
         throw std::invalid_argument("Check --server, --username and --grpc-port");
     options.server_ = server;
     options.username_ = username;
@@ -222,8 +294,10 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
     Display display;
     options.progress_ = std::ref(display);
     TransferRuntime runtime(options, mode);
+    if (direct)
+        return runtime.run(extractUrls(options, runtime.workers_, queue, display));
     client::DownloadClient api(options, runtime.workers_);
     std::cerr << "Signing in to " << server << " as " << username << '\n';
     auto secret = password(vm.count("password-stdin") != 0);
-    return runtime.run(process(api, std::move(secret), queue, display));
+    return runtime.run(process(api, std::move(secret), extract, options.protocol_, queue, display));
 }

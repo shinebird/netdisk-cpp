@@ -29,6 +29,34 @@ namespace netdisk::client
         token_.clear();
         token_ = co_await service::http::login(options_, password);
     }
+    auto extractUrl(const ClientOptions& options, core::work::WorkManager& workers,
+                    DownloadRequest request) -> boost::cobalt::task<ExtractionResult>
+    {
+        if (request.source_.empty() || request.archive_ || !request.task_.empty() ||
+            options.protocol_ != Protocol::http || !options.server_.empty() ||
+            !options.username_.empty() || options.grpc_port_)
+            throw std::invalid_argument(
+                "Expected a direct archive URL without Netdisk credentials");
+        co_return co_await service::http::extractUrl(options, workers, request);
+    }
+
+    auto DownloadClient::extract(DownloadRequest request) -> boost::cobalt::task<ExtractionResult>
+    {
+        if (std::exchange(busy_, true))
+            throw std::logic_error("Download client busy");
+        boost::scope::scope_exit release([&] { busy_ = false; });
+        if (token_.empty())
+            throw std::logic_error("Login required");
+        if (!request.archive_ || !request.source_.empty() || !request.task_.empty())
+            throw std::invalid_argument("Expected archive selection");
+        service::transfer::ArchiveTransfer archive(options_, workers_, request);
+#ifdef NETDISK_ENABLE_GRPC
+        if (options_.protocol_ == Protocol::grpc)
+            co_return co_await service::grpc::extractArchive(archive, token_);
+#endif
+        co_return co_await service::http::extractArchive(archive, token_);
+    }
+
     auto DownloadClient::execute(DownloadRequest request) -> boost::cobalt::task<DownloadResult>
     {
         if (std::exchange(busy_, true))

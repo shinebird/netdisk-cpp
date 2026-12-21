@@ -170,6 +170,15 @@ netdisk download --server https://localhost:8443 --username user --archive --met
 
 此命令生成 `backup.tar.zst`。选中的顶层路径缺失时整个请求失败。原生归档下载没有固定的传输总时限，已通过鉴权的下载不受后续令牌过期影响。实时归档不支持断点续传，取消后需重新下载。详见[批量压缩下载及双协议接口](docs/native-archive-download.md)。
 
+加上 `--extract` 可直接解包到本地目录。网盘路径通过 HTTPS 或 gRPC 下载，也可以直接提供一个或多个 HTTP(S) 归档链接。直链模式不需要网盘账号，和网页的“下载并解压”共用 libarchive 的内容识别逻辑。
+
+```powershell
+netdisk download --server https://localhost:8443 --username user --archive --extract --source "D:\资料\项目" --destination "E:\下载"
+netdisk download --archive --extract --source "https://example.org/download?id=42" --destination "E:\下载"
+```
+
+原生客户端默认拒绝同名文件。多个链接按顺序处理，遇到错误就停止，已成功的结果保留。详见[归档格式、校验和覆盖规则](docs/native-archive-download.md#下载并解包)。
+
 ### 本机功能测试
 
 在项目构建依赖外准备支持回调 Reactor 的 asio-grpc、gRPC、Protobuf 及代码生成工具、Boost.Cobalt、Python 3 和 OpenSSL 命令行。示例使用独立的单配置构建目录。
@@ -193,6 +202,12 @@ python -B tests/native_download.py build/grpc-functional/tools/netdisk/netdisk -
 
 ```sh
 python -B tests/native_archive_download.py build/grpc-functional/tools/netdisk/netdisk /path/to/bsdtar --grpc --signals
+```
+
+[下载并解包测试](tests/native_archive_extract.py) 同时覆盖网盘路径、HTTP(S) 直链和网页接口。需要支持 7-Zip、CPIO、ar、XAR 和 ISO9660 写入的 `bsdtar`。可选的 Java 和 libarchive 样本见[兼容性测试](docs/native-archive-download.md#兼容性测试)。
+
+```sh
+python -B tests/native_archive_extract.py build/grpc-functional/tools/netdisk/netdisk /path/to/bsdtar --grpc --signals
 ```
 
 [批量压缩上传测试](tests/native_archive_upload.py) 使用本机 TLS 验证两端回执、逐文件摘要、空目录、中断、并发竞争和停机。gRPC 测试需要 `protoc`、`grpcio` 和 `protobuf`。关闭 gRPC 时去掉 `--grpc` 和 `--lifecycle` 及其路径。无控制台时去掉 `--signals`。

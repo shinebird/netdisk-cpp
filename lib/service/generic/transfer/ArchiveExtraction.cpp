@@ -1,0 +1,279 @@
+#include "netdisk-cpp/service/generic/transfer/ArchiveExtraction.hpp"
+#include "netdisk-cpp/client/DownloadClient.hpp"
+#include "netdisk-cpp/core/work/Worker.hpp"
+#include "netdisk-cpp/service/generic/transfer/ArchiveBuffer.hpp"
+#include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
+#include "netdisk-cpp/service/generic/transfer/UploadSource.hpp"
+#include "netdisk-cpp/utils/Sha256.hpp"
+#include "netdisk-cpp/utils/compression/CompressUtil.hpp"
+#include "netdisk-cpp/utils/compression/StagedExtraction.hpp"
+#include "netdisk-cpp/utils/filesystem/UploadPath.hpp"
+
+#include <array>
+#include <chrono>
+#include <exception>
+#include <optional>
+
+#include <boost/cobalt.hpp>
+#include <boost/scope/scope_exit.hpp>
+
+namespace netdisk::service::transfer
+{
+    namespace work = core::work;
+    namespace compression = utils::compression;
+    namespace cobalt = boost::cobalt;
+    namespace asio = boost::asio;
+
+    auto ArchiveReceiver::append(std::uint64_t offset, std::span<const char> data)
+        -> cobalt::task<bool>
+    {
+        if (data.empty() || data.size() > chunk_bytes || offset != received_)
+            throw UploadError(Issue::invalid, "Invalid archive chunk");
+        if (data.size() > (1ULL << 40) - received_)
+            throw UploadError(Issue::limit, "Archive too large");
+        if (!co_await input_.write(data))
+            co_return false;
+        received_ += data.size();
+        co_return true;
+    }
+    namespace
+    {
+        struct Extraction
+        {
+                Extraction(const cobalt::executor& ex, detail::ExtractionTarget& target,
+                           std::stop_token stop)
+                    : input_(ex), target_(target), stop_(stop), executor_(ex)
+                {
+                }
+                ArchiveBuffer input_;
+                detail::ExtractionTarget& target_;
+                std::stop_source network_;
+                std::stop_token stop_;
+                cobalt::executor executor_;
+                std::chrono::steady_clock::time_point last_{};
+                std::string current_;
+
+                void report(const char* phase, std::uint64_t received,
+                            const compression::StagedExtraction& stage, bool force = false)
+                {
+                    if (!target_.client_ || !target_.client_->progress_)
+                        return;
+                    const auto now = std::chrono::steady_clock::now();
+                    if (!force && now - last_ < std::chrono::milliseconds(200))
+                        return;
+                    last_ = now;
+                    client::Progress snapshot{.phase_ = phase,
+                                              .name_ = current_,
+                                              .sent_ = received,
+                                              .unknown_size_ = true,
+                                              .files_ = stage.files(),
+                                              .source_bytes_ = stage.bytes(),
+                                              .extracting_ = true};
+                    // Only the network strand calls the user's progress handler.
+                    asio::post(executor_, [notify = target_.client_->progress_,
+                                           p = std::move(snapshot)] { notify(p); });
+                }
+
+                // Written by the network strand before finishWriting, read after EOF under
+                // the buffer mutex. An aborted transport never supplies a valid digest.
+                std::optional<std::string> expected_;
+                void check() const
+                {
+                    if (stop_.stop_requested())
+                        throw work::WorkException(work::WorkError::cancelled);
+                }
+                auto unpack() -> ArchiveReceipt
+                {
+                    check();
+                    compression::StagedExtraction stage(
+                        target_.root_, target_.confirmed_,
+                        target_.client_ ? target_.client_->state_dir_ : std::filesystem::path{});
+                    utils::Sha256 hash;
+                    std::uint64_t bytes{};
+                    auto read = [&](std::span<char> output)
+                    {
+                        check();
+                        auto n = input_.read(output);
+                        check();
+                        if (n)
+                        {
+                            hash.add({output.data(), n});
+                            bytes += n;
+                            report(current_.empty() ? "receiving" : "extracting", bytes, stage);
+                        }
+                        return n;
+                    };
+                    compression::ExtractionProgress progress{.stop_ = stop_, .stage_ = &stage};
+                    if (target_.client_)
+                    {
+                        progress.update_ =
+                            [&](const std::filesystem::path& path, std::int64_t, std::uint64_t done)
+                        {
+                            check();
+                            const bool first = current_.empty();
+                            if (!done)
+                                current_ = pathText(path);
+                            report("extracting", bytes, stage, first);
+                        };
+                        progress.detected_ = [&](std::string_view format, std::string_view filter)
+                        {
+                            target_.format_ = format;
+                            target_.filter_ = filter;
+                        };
+                    }
+                    compression::extractArchive(read, target_.root_, target_.method_, {}, progress);
+                    // A tar reader can stop before the last padding or even before the
+                    // transport commit. Digest every byte and wait for clean EOF.
+                    std::array<char, 64 * 1024> rest;
+                    while (read(rest))
+                    {
+                    }
+                    check();
+                    report("verifying", bytes, stage, true);
+                    auto digest = hash.digest();
+                    if (!expected_ || !bytes)
+                        throw UploadError(Issue::invalid, "Incomplete archive transfer");
+                    if ((!target_.client_ || !expected_->empty()) && *expected_ != digest)
+                        throw UploadError(Issue::digest, "Archive digest mismatch");
+                    try
+                    {
+                        report("publishing", bytes, stage, true);
+                        stage.publish([&] { check(); });
+                    }
+                    catch (...)
+                    {
+                        if (stage.published())
+                            throw PartialPublication(stage.published());
+                        throw;
+                    }
+                    return {bytes, stage.bytes(), stage.files(), stage.directories(),
+                            std::move(digest)};
+                }
+        };
+        auto start(asio::executor_arg_t, cobalt::executor, const work::WorkPermit& permit,
+                   Extraction& job) -> cobalt::promise<ArchiveReceipt>
+        {
+            boost::scope::scope_exit wake(
+                [&]
+                {
+                    job.input_.finishReading();
+                    // An invalid archive may be detected while the peer is stalled on a read.
+                    if (job.target_.client_)
+                        job.network_.request_stop();
+                });
+            auto extract = [&]
+            {
+                try
+                {
+                    return job.unpack();
+                }
+                catch (const compression::InvalidArchive&)
+                {
+                    throw UploadError(Issue::invalid, "Invalid archive");
+                }
+                catch (const compression::ExistingFile&)
+                {
+                    throw UploadError(Issue::exists, "File already exists");
+                }
+                catch (const compression::ArchiveLimit&)
+                {
+                    throw UploadError(Issue::limit, "Archive limit exceeded");
+                }
+                catch (const std::system_error& e)
+                {
+                    auto code = e.code();
+                    if (code == std::errc::not_a_directory || code == std::errc::file_exists ||
+                        code == std::errc::too_many_symbolic_link_levels ||
+                        code == std::errc::device_or_resource_busy)
+                        throw UploadError(Issue::conflict, "Conflicting archive path");
+                    throw;
+                }
+            };
+            co_return co_await work::run(permit, extract);
+        }
+    } // namespace
+    auto detail::receiveStaged(work::WorkManager& workers, ExtractionTarget& target,
+                               pro::proxy_view<ArchiveBodySource> source, std::stop_token stop)
+        -> cobalt::task<ArchiveReceipt>
+    {
+        const auto active = workers.trackTransfer();
+        const auto& root = target.root_;
+        auto permit = co_await workers.acquire(
+            target.client_ ? work::WorkKind::extraction : work::WorkKind::stream_input, stop);
+        auto validate = [&]
+        {
+            for (const auto& part : root.relative_path())
+                if (part == ".." || utils::filesystem::reservedUploadPath(part))
+                    throw UploadError(Issue::denied, "Reserved destination");
+            if (utils::filesystem::reservedUploadPath(root))
+                throw UploadError(Issue::denied, "Reserved destination");
+        };
+        co_await work::run(permit, validate);
+        const auto ex = co_await cobalt::this_coro::executor;
+        auto buffer = std::make_unique<Extraction>(ex, target, stop);
+        auto& job = *buffer;
+        std::stop_callback cancel(stop,
+                                  [&]
+                                  {
+                                      job.network_.request_stop();
+                                      job.input_.cancel();
+                                  });
+        auto extraction = start(asio::executor_arg, ex, permit, job);
+        ArchiveReceiver receiver(job.input_, job.network_.get_token());
+        std::exception_ptr failure;
+        try
+        {
+            auto digest = co_await source->receive(receiver);
+            if (digest.size() == 32 || (target.client_ && digest.empty()))
+                job.expected_ = std::move(digest);
+        }
+        catch (...)
+        {
+            if (!job.network_.stop_requested() || stop.stop_requested())
+                failure = std::current_exception();
+        }
+        job.input_.finishWriting();
+        co_await cobalt::this_coro::reset_cancellation_state(asio::disable_cancellation());
+        ArchiveReceipt result;
+        try
+        {
+            result = co_await extraction;
+        }
+        catch (...)
+        {
+            if (!failure)
+                throw;
+        }
+        if (failure)
+            std::rethrow_exception(failure);
+        co_return result;
+    }
+
+    auto extractDownload(const client::ClientOptions& options, work::WorkManager& workers,
+                         const client::DownloadRequest& request, std::string_view method,
+                         pro::proxy_view<ArchiveDownloadSource> source)
+        -> cobalt::task<client::ExtractionResult>
+    {
+        if (options.mode_ == client::ResumeMode::required || !request.destination_.is_absolute() ||
+            (!request.expected_.empty() && request.expected_.size() != 32))
+            throw std::invalid_argument("Invalid archive extraction options");
+        struct Body
+        {
+                pro::proxy_view<ArchiveDownloadSource> source_;
+                const std::string& expected_;
+                auto receive(ArchiveReceiver& receiver) -> cobalt::task<std::string>
+                {
+                    co_await source_->receive(receiver);
+                    co_return expected_;
+                }
+        };
+        Body body{source, request.expected_};
+        detail::ExtractionTarget target{request.destination_, method, request.confirmed_, &options};
+        auto receipt = co_await detail::receiveStaged(
+            workers, target, pro::make_proxy_view<ArchiveBodySource>(body), options.stop_);
+        co_return client::ExtractionResult{std::move(target.format_), std::move(target.filter_),
+                                           hex(receipt.digest_),      receipt.archive_size_,
+                                           receipt.extracted_size_,   receipt.files_,
+                                           receipt.directories_};
+    }
+} // namespace netdisk::service::transfer

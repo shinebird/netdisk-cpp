@@ -454,6 +454,12 @@ namespace netdisk::utils::compression
                 checkRead(result, reader);
             }
             checkMethod(reader, method);
+            if (progress.detected_)
+            {
+                const auto* format = archive_format_name(reader);
+                const auto* filter = archive_filter_name(reader, 0);
+                progress.detected_(format ? format : "", filter ? filter : "");
+            }
             std::optional<detail::ExtractionDirectory> destination;
             if (!progress.stage_)
                 destination.emplace(root);
@@ -474,6 +480,9 @@ namespace netdisk::utils::compression
                 }
                 if (type == AE_IFDIR)
                 {
+                    // Many tar/cpio writers emit an explicit entry for the archive root.
+                    if (method.empty() && output == ".")
+                        continue;
                     if (progress.stage_)
                         progress.stage_->directory(output);
                     else
@@ -510,6 +519,8 @@ namespace netdisk::utils::compression
                 la_ssize_t size{};
                 while ((size = archive_read_data(reader, buffer.data(), buffer.size())) > 0)
                 {
+                    if (progress.stop_.stop_requested())
+                        throw std::runtime_error("Extraction stopped");
                     const auto count = static_cast<std::size_t>(size);
                     if (progress.stage_)
                         progress.stage_->account(count);
@@ -588,12 +599,25 @@ namespace netdisk::utils::compression
                 check(ARCHIVE_FATAL, reader.get());
             }
             check(archive_read_support_format_tar(reader.get()), reader.get());
-            // The Java sender uses UTF-8 in ordinary TAR headers without a PAX charset.
-            // Keep libarchive's native charset for callers auto-detecting arbitrary local archives.
-            if (!method.empty())
+            // Java emits UTF-8 in ordinary TAR headers, even without a PAX charset.
+            // Apply this to URL streams too. Local files retain their native fallback.
+            if (!seekable || !method.empty())
             {
                 check(archive_read_set_format_option(reader.get(), "tar", "hdrcharset", "UTF-8"),
                       reader.get());
+            }
+            if (method.empty())
+            {
+                // Direct links and the web extractor accept additional file archives.
+                // Do not turn arbitrary input into a single raw file or an mtree manifest.
+                check(archive_read_support_format_rar(reader.get()), reader.get());
+                check(archive_read_support_format_rar5(reader.get()), reader.get());
+                check(archive_read_support_format_cab(reader.get()), reader.get());
+                check(archive_read_support_format_cpio(reader.get()), reader.get());
+                check(archive_read_support_format_lha(reader.get()), reader.get());
+                check(archive_read_support_format_ar(reader.get()), reader.get());
+                check(archive_read_support_format_xar(reader.get()), reader.get());
+                check(archive_read_support_format_iso9660(reader.get()), reader.get());
             }
             check(archive_read_support_format_7zip(reader.get()), reader.get());
             check(seekable ? archive_read_support_format_zip(reader.get())

@@ -1,7 +1,9 @@
 #include "netdisk-cpp/service/http/ArchiveClient.hpp"
+#include "ArchiveUrl.hpp"
 #include "TransferConnection.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 
+#include <array>
 #include <limits>
 #include <vector>
 
@@ -59,7 +61,7 @@ namespace netdisk::service::http
                 {
                     const auto ex = co_await cobalt::this_coro::executor;
                     const auto origin = boost::urls::parse_uri(x.options_.server_).value();
-                    TransferConnection connection(ex, tls_, origin.authority(), x.options_.stop_);
+                    TransferConnection connection(ex, tls_, origin.authority(), x.stop());
 
                     wire::request<wire::string_body> request(wire::verb::post,
                                                              "/service/file/download/archive", 11);
@@ -90,14 +92,51 @@ namespace netdisk::service::http
                             throw boost::system::system_error(error);
                         const auto count = block.size() - body.size;
                         if (count)
-                            co_await x.write(x.sink_.received(),
-                                             std::string_view(block.data(), count));
+                            co_await x.write(x.received(), std::string_view(block.data(), count));
                         else if (!parser.is_done())
                             throw std::runtime_error("Empty archive read");
                     }
                 }
         };
+
+        struct DirectSource
+        {
+                const std::string& url_;
+                utils::ssl::ClientTLS tls_{true};
+                auto receive(tx::ArchiveReceiver& receiver) -> cobalt::task<void>
+                {
+                    auto consume = [&](core::http::StreamSource source) -> cobalt::task<void>
+                    {
+                        std::array<char, 64 * 1024> bytes;
+                        while (auto n = co_await source(bytes))
+                        {
+                            if (!co_await receiver.append(receiver.received(),
+                                                          std::span(bytes).first(n)))
+                                throw std::runtime_error("Extraction stopped");
+                        }
+                    };
+                    const TransferProxy direct;
+                    co_await fetchArchive(url_, tls_, direct, receiver.stop(), consume);
+                }
+        };
     } // namespace
+
+    auto extractUrl(const client::ClientOptions& options, core::work::WorkManager& workers,
+                    const client::DownloadRequest& request)
+        -> cobalt::task<client::ExtractionResult>
+    {
+        DirectSource source{request.source_};
+        co_return co_await tx::extractDownload(
+            options, workers, request, {}, pro::make_proxy_view<tx::ArchiveDownloadSource>(source));
+    }
+
+    auto extractArchive(tx::ArchiveTransfer& x, const std::string& token)
+        -> cobalt::task<client::ExtractionResult>
+    {
+        ArchivePeer peer{token};
+        co_return co_await tx::runExtraction(pro::make_proxy_view<tx::ArchiveTransport>(peer), x);
+    }
+
     auto downloadArchive(tx::ArchiveTransfer& x, const std::string& token)
         -> cobalt::task<client::DownloadResult>
     {

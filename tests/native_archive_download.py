@@ -78,8 +78,10 @@ def contract(f, docs, note, conflict):
     return caps["download"]
 
 
-def interrupt(f, big, protocol):
+def interrupt(f, big, protocol, *, extract=False):
     cmd = f.args("download", "--archive", "--source", big, "--method", "tar", protocol=protocol)
+    if extract:
+        cmd.append("--extract")
     flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
     with subprocess.Popen(cmd, cwd=f.root, env=f.env, stdin=subprocess.PIPE, stderr=subprocess.PIPE,
                           stdout=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
@@ -291,7 +293,18 @@ def faults(f, grpc):
                     mode[0] = case
                     f.call(*common, "--confirmed", protocol=protocol, error=True)
                     assert target.read_bytes() == b"original" and list(f.destination.iterdir()) == [target]
+                # Even when the decoder saw a complete file, an invalid terminal status
+                # must keep the old destination and discard every staged file.
+                member = f.destination / "sample"
+                member.write_bytes(b"old")
+                for case in failures:
+                    mode[0] = case
+                    f.call(*common, "--extract", "--confirmed", protocol=protocol, error=True)
+                    assert member.read_bytes() == b"old" and not list(f.destination.glob("*.part"))
                 mode[0] = "complete"
+                extracted, = f.call(*common, "--extract", "--confirmed", protocol=protocol)
+                assert extracted["sha256Verified"] and member.read_bytes() == b"x" * 377
+                member.unlink()
                 row, = f.call(*common, "--confirmed", protocol=protocol)
                 assert target.read_bytes() == payload and row["sha256"] == sha(source)
                 target.unlink()

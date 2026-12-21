@@ -1,11 +1,11 @@
 #include "netdisk-cpp/service/http/DownloadAndExtract.hpp"
-#include "TransferConnection.hpp"
+#include "ArchiveUrl.hpp"
 #include "netdisk-cpp/core/work/Worker.hpp"
 #include "netdisk-cpp/service/http/Upload.hpp"
 
+#include <boost/algorithm/string/predicate.hpp>
 #include <boost/asio/stream_file.hpp>
 #include <boost/asio/write.hpp>
-#include <boost/url.hpp>
 
 namespace netdisk::service::http
 {
@@ -104,33 +104,6 @@ namespace netdisk::service::http
                                              progress) != http::status::ok)
                 throw archive::InvalidArchive("Invalid archive");
         }
-
-        template <class Stream>
-        auto fetch(Stream& stream, const http::request<http::empty_body>& request,
-                   const ExtractionRequest& input, const core::work::WorkPermit& permit,
-                   const archive::ExtractionProgress& progress, std::stop_token stop)
-            -> cobalt::task<std::optional<std::string>>
-        {
-            co_await http::async_write(stream, request, cobalt::use_op);
-            boost::beast::flat_buffer buffer;
-            http::response_parser<http::buffer_body> parser;
-            parser.body_limit(boost::none);
-            co_await http::async_read_header(stream, buffer, parser, cobalt::use_op);
-            auto code = parser.get().result_int();
-            if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308)
-            {
-                auto location = parser.get()[http::field::location];
-                if (location.empty())
-                    throw std::runtime_error("Missing redirect");
-                co_return std::string(location);
-            }
-            if (code < 200 || code >= 300)
-                throw std::runtime_error("Upstream HTTP error");
-            buffer.reserve(64U * 1024U);
-            co_await consume(core::http::fromHttpBody(stream, buffer, parser), input, permit,
-                             progress, stop);
-            co_return std::nullopt;
-        }
     } // namespace
 
     auto downloadAndExtract(const ExtractionRequest& input, core::http::Config& config,
@@ -158,7 +131,8 @@ namespace netdisk::service::http
                 else
                     session->total_.fetch_add(written - file->written_.exchange(written));
             }};
-        if (!input.source_.starts_with("https://") && !input.source_.starts_with("http://"))
+        if (!boost::istarts_with(input.source_, "https://") &&
+            !boost::istarts_with(input.source_, "http://"))
         {
             auto text = std::string_view(input.source_);
             auto first = text.find_first_not_of(" \t\r\n\"'");
@@ -177,39 +151,8 @@ namespace netdisk::service::http
             co_await core::work::run(permit, extract);
             co_return;
         }
-        auto executor = co_await cobalt::this_coro::executor;
-        boost::urls::url url(input.source_);
-        for (int redirects = 0; redirects <= 10; ++redirects)
-        {
-            bool tls = url.scheme() == "https";
-            if ((!tls && url.scheme() != "http") || url.has_userinfo() || url.host().empty())
-                throw std::invalid_argument("Invalid URL");
-            url.remove_fragment();
-            TransferConnection peer(executor, config.getClientTLS(),
-                                    boost::urls::parse_authority(url.encoded_authority()).value(),
-                                    stop);
-            if (stop.stop_requested())
-                throw std::runtime_error("Stopped");
-            co_await peer.connect(tls, input.proxy_);
-            std::string target = url.encoded_path().empty() ? "/" : std::string(url.encoded_path());
-            if (url.has_query())
-                target += "?" + std::string(url.encoded_query());
-            if (!tls && input.proxy_.type_ == ProxyType::http)
-                target = url.buffer();
-            http::request<http::empty_body> request(http::verb::get, target, 11);
-            request.set(http::field::host, url.encoded_authority());
-            std::optional<std::string> location;
-            if (tls)
-            {
-                location = co_await fetch(peer.stream(), request, input, permit, progress, stop);
-            }
-            else
-                location = co_await fetch(peer.stream().next_layer(), request, input, permit,
-                                          progress, stop);
-            if (!location)
-                co_return;
-            url.resolve(boost::urls::parse_uri_reference(*location).value()).value();
-        }
-        throw std::runtime_error("Too many redirects");
+        auto receive = [&](core::http::StreamSource source)
+        { return consume(std::move(source), input, permit, progress, stop); };
+        co_await fetchArchive(input.source_, config.getClientTLS(), input.proxy_, stop, receive);
     }
 } // namespace netdisk::service::http

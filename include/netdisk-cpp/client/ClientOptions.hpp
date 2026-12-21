@@ -35,6 +35,7 @@ namespace netdisk::client
             bool unknown_size_{};
             bool archive_upload_{};
             std::uint64_t files_{}, source_bytes_{};
+            bool extracting_{};
     };
     struct ClientOptions
     {

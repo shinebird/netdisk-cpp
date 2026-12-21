@@ -107,13 +107,13 @@ namespace netdisk::tools
         const auto seconds = std::chrono::duration<double>(now - start_).count();
         const auto rate = seconds > 0 && p.sent_ > base_ ? (p.sent_ - base_) / seconds : 0.;
         json::object info{
-            {                        "phase",     p.phase_},
-            {                         "task",      p.task_},
-            {                     "fileName",      p.name_},
-            {                         "size",      p.size_},
-            {receiving ? "received" : "sent",      p.sent_},
-            {                    "confirmed", p.confirmed_},
-            {               "bytesPerSecond",         rate}
+            {                                           "phase",     p.phase_},
+            {                                            "task",      p.task_},
+            {                                        "fileName",      p.name_},
+            {                                            "size",      p.size_},
+            {(receiving || p.extracting_) ? "received" : "sent",      p.sent_},
+            {                                       "confirmed", p.confirmed_},
+            {                                  "bytesPerSecond",         rate}
         };
         if (p.archive_upload_)
         {
@@ -122,6 +122,15 @@ namespace netdisk::tools
             info["archiveBytes"] = p.sent_;
             info["sourceBytes"] = p.source_bytes_;
             info.erase("confirmed");
+        }
+        if (p.extracting_)
+        {
+            info["currentFile"] = p.name_;
+            info["filesStarted"] = p.files_;
+            info["archiveBytes"] = p.sent_;
+            info["extractedBytes"] = p.source_bytes_;
+            info.erase("confirmed");
+            info.erase("task");
         }
         if (p.unknown_size_)
             info["size"] = nullptr;
