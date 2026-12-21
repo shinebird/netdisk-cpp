@@ -378,22 +378,22 @@ namespace netdisk::controller::http
             auto build = [arguments = std::move(params), port = config.getPort(),
                           move_path] -> std::optional<std::string>
             {
-                const std::filesystem::path file_path = arguments.at("path");
+                const auto file_path = request::utf8Path(arguments.at("path"));
                 if (!(std::filesystem::exists(file_path) &&
                       utils::filesystem::isDirectory(file_path).value_or(false)))
                 {
                     return std::nullopt;
                 }
-                if (move_path)
+                try
                 {
-                    std::vector<std::filesystem::path> paths;
-                    std::flat_set<std::filesystem::path> dirs;
-                    service::http::pathMapping(file_path, file_path, paths, dirs);
-                    return utils::string::joinWithNewline(service::http::moveFileCmd(paths, dirs));
+                    return utils::string::joinWithNewline(service::http::legacyBatch(
+                        file_path, arguments.at("username"), arguments.at("token"),
+                        arguments.at("domain"), port, move_path));
                 }
-                return utils::string::joinWithNewline(service::http::batchDownloadLinks(
-                    file_path, arguments.at("username"), arguments.at("token"),
-                    arguments.at("domain"), port));
+                catch (const std::exception&)
+                {
+                    return std::nullopt;
+                }
             };
             const auto content = co_await core::work::run(
                 config.workers(), core::work::WorkKind::file, std::move(build));
@@ -445,21 +445,22 @@ namespace netdisk::controller::http
                     });
                 }
                 boost::json::object result{
-                    {               "version",                   1},
-                    {              "download", std::move(profiles)},
-                    {           "socks5Proxy",                true},
-                    {         "websocketAuth",                true},
-                    {             "listFiles",                true},
-                    {           "getFileInfo",                true},
-                    {  "batchDownloadArchive",                true},
-                    {          "downloadFile",                true},
-                    {     "versionedDownload",                true},
-                    {       "downloadArchive",                true},
-                    {"browserArchiveDownload",                true},
-                    {   "browserFileDownload",                true},
-                    {    "browserFilePreview",                true},
-                    {         "uploadArchive",                true},
-                    {    "batchUploadArchive",                true},
+                    {               "version",                          1},
+                    {              "download",        std::move(profiles)},
+                    {           "socks5Proxy",                       true},
+                    {         "websocketAuth",                       true},
+                    {             "listFiles",                       true},
+                    {           "getFileInfo",                       true},
+                    {  "batchDownloadArchive",                       true},
+                    {    "batchDownloadLinks", config.batches_ != nullptr},
+                    {          "downloadFile",                       true},
+                    {     "versionedDownload",                       true},
+                    {       "downloadArchive",                       true},
+                    {"browserArchiveDownload",                       true},
+                    {   "browserFileDownload",                       true},
+                    {    "browserFilePreview",                       true},
+                    {         "uploadArchive",                       true},
+                    {    "batchUploadArchive",                       true},
                 };
                 if (config.uploads_)
                 {

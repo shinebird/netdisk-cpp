@@ -12,8 +12,9 @@ namespace netdisk::core::grpc
     Server::Server(boost::asio::any_io_executor executor,
                    controller::security::Authentication& authentication,
                    netdisk::core::work::WorkManager& workers,
-                   service::transfer::UploadService* resumable)
-        : controller_(std::move(executor), authentication, workers, resumable)
+                   service::transfer::UploadService* resumable,
+                   service::transfer::BatchDownloadService* batches)
+        : controller_(std::move(executor), authentication, workers, resumable, batches)
     {
     }
 

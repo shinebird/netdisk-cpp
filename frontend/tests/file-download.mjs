@@ -87,6 +87,61 @@ try{
   assert.ok(!await page.evaluate(()=>document.cookie.includes('netdisk_file')))
   console.log('PASS browser file, PNG object URL lifecycle, Range, empty, directory .7z, mobile')
 
+  const base=origin+'/service/file/batchDownload/'
+  const exportButton=button('获取批量下载链接')
+  const chooseGroup=async()=>{
+    await button('清除全部').click()
+    await page.getByLabel('选择 导出目录').check()
+  }
+  await chooseGroup()
+  const [listFile,create]=await Promise.all([page.waitForEvent('download'),page.waitForRequest(base+'create'),exportButton.tap()])
+  assert.equal(listFile.suggestedFilename(),'batch_download_link.txt')
+  assert.equal(create.method(),'POST')
+  assert.deepEqual(create.postDataJSON(),{path:path('导出目录')})
+  const links=await readFile(await listFile.path(),'utf8')
+  const urls=links.trim().split(/\r?\n/)
+  assert.equal(urls.length,2)
+  for(const [i,url] of urls.entries()){
+    const parsed=new URL(url)
+    assert.equal(parsed.origin,origin)
+    assert.equal(parsed.pathname,'/service/file/batchDownload/item/'+(i?'move_path.ps1':'1.txt'))
+    assert.ok(/^\?key=[a-f0-9]{32}$/.test(parsed.search))
+    assert.ok(!links.includes(Token))
+  }
+  assert.equal(await (await ctx.request.get(urls[0])).text(),'test')
+  const [saved]=await Promise.all([page.waitForEvent('download'),button('保存链接文件').tap()])
+  assert.equal(await readFile(await saved.path(),'utf8'),links)
+  const key=new URL(urls[0]).searchParams.get('key')
+  assert.ok(!await page.evaluate(key=>JSON.stringify(localStorage).includes(key)||JSON.stringify(sessionStorage).includes(key),key))
+  assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth))
+  await open(origin)
+  await button('查看有效任务').click()
+  await button('撤销链接').waitFor()
+  assert.equal(await button('保存链接文件').count(),0)
+  await button('撤销链接').click()
+  await page.getByText(/链接已撤销/).waitFor()
+  assert.equal((await ctx.request.get(urls[0])).status(),401)
+  await page.getByLabel('选择 导出目录').check()
+  let release
+  const gate=new Promise(resolve=>{release=resolve})
+  await page.route(base+'create',async route=>{
+    const response=await route.fetch()
+    await gate
+    await route.fulfill({response})
+  })
+  const revoked=page.waitForResponse(base+'revoke')
+  await exportButton.click()
+  await button('取消生成').click()
+  release()
+  assert.equal((await revoked).status(),200)
+  await page.unroute(base+'create')
+  await page.route(base+'create',r=>r.fulfill({status:429}))
+  await exportButton.click()
+  await page.getByText(/任务数量或内存达到上限/).waitFor()
+  assert.ok(!requests.some(req=>req.url().includes('/service/file/batchDownload?')))
+  await page.unroute(base+'create')
+  console.log('PASS batch TXT, credential-free storage, refresh, revoke, late cancellation, no downgrade')
+
   // Keep the first preview and first preparation pending, then deliver each after cancellation.
   await page.evaluate(({icon,prepare})=>{
     const fetch=window.fetch

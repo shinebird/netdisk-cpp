@@ -19,6 +19,10 @@ def exercise(f):
     folder.mkdir()
     (folder / "图片 +#.png").write_bytes(sample_png(b"\x10\x50\x96"))
     (folder / "空目录").mkdir()
+    group = folder / "导出目录"
+    group.mkdir()
+    (group / "嵌套").mkdir()
+    (group / "嵌套" / "项目.txt").write_bytes(b"test")
     (folder / "空文件.txt").touch()
     (folder / "中断.bin").write_bytes(os.urandom(2 * 1024 * 1024 + 377))
     cut = threading.Event()

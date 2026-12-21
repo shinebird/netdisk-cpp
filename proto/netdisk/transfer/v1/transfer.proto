@@ -16,6 +16,10 @@ service Transfer {
   // One header, contiguous archive chunks, one commit, then a clean half-close.
   rpc UploadArchive(stream UploadArchiveRequest) returns (UploadArchiveResponse);
 
+  rpc CreateBatchDownloadLinks(CreateBatchDownloadLinksRequest) returns (CreateBatchDownloadLinksResponse);
+  rpc ListBatchDownloadLinks(ListBatchDownloadLinksRequest) returns (ListBatchDownloadLinksResponse);
+  rpc RevokeBatchDownloadLinks(RevokeBatchDownloadLinksRequest) returns (RevokeBatchDownloadLinksResponse);
+
   rpc BeginUpload(BeginUploadRequest) returns (UploadStatus);
   rpc GetUploadStatus(UploadReference) returns (UploadStatus);
   rpc ListUploads(ListUploadsRequest) returns (ListUploadsResponse);
@@ -36,6 +40,7 @@ message GetCapabilitiesResponse {
   ResumableUploadCapabilities resumable_upload = 7;
   bool download_archive = 8;
   bool upload_archive = 9;
+  bool batch_download_links = 10;
 }
 
 message ArchiveProfile {
@@ -279,3 +284,30 @@ message ListUploadsResponse {
   repeated UploadStatus uploads = 1;
   bytes next_id = 2;
 }
+
+message CreateBatchDownloadLinksRequest { string path = 1; }
+
+message BatchDownloadInfo {
+  string batch_id = 1;
+  int64 expires_at_ms = 2;
+  uint32 file_count = 3;
+  uint32 directory_count = 4;
+  uint64 total_bytes = 5;
+  string path = 6;
+}
+
+message BatchDownloadItem {
+  string name = 1;
+  // Treat as a secret. Use only on the original HTTPS server.
+  string key = 2;
+}
+
+message CreateBatchDownloadLinksResponse {
+  BatchDownloadInfo batch = 1;
+  repeated BatchDownloadItem items = 2;
+}
+
+message ListBatchDownloadLinksRequest {}
+message ListBatchDownloadLinksResponse { repeated BatchDownloadInfo batches = 1; }
+message RevokeBatchDownloadLinksRequest { string batch_id = 1; }
+message RevokeBatchDownloadLinksResponse {}

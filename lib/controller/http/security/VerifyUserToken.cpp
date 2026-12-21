@@ -2,6 +2,7 @@
 #include "netdisk-cpp/controller/generic/security/UserAuthenticator.hpp"
 #include "netdisk-cpp/controller/http/security/AuthorizationManager.hpp"
 #include "netdisk-cpp/core/http/Connection.hpp"
+#include "netdisk-cpp/service/generic/transfer/BatchDownloadService.hpp"
 #include "netdisk-cpp/service/http/BrowserDownload.hpp"
 #include "netdisk-cpp/utils/Sha256.hpp"
 
@@ -174,6 +175,27 @@ namespace netdisk::controller::http::security
                          std::int64_t& owner) -> bool
     {
         auto target = request->target();
+        if (target.starts_with(batch_item))
+        {
+            using enum boost::beast::http::verb;
+            auto method = request->method();
+            if ((method != get && method != head) || !config.batches_)
+                return false;
+            const auto query = target.find("?key=");
+            if (query == target.npos || query < batch_item.size())
+                return false;
+            auto grant =
+                config.batches_->lookup(target.substr(batch_item.size(), query - batch_item.size()),
+                                        target.substr(query + 5));
+            if (!grant)
+                return false;
+            const service::http::BrowserDownloadIdentity identity{
+                grant->owner_, grant->username_, grant->digest_, {}};
+            if (!activeSession(identity, config, method, target))
+                return false;
+            owner = identity.owner_;
+            return true;
+        }
         if (request->method() == boost::beast::http::verb::get && target.starts_with(file_save))
         {
             const auto id = fileId(target);

@@ -24,7 +24,7 @@ export async function discoverFiles(signal:AbortSignal){
   if(response.status===404)return
   if(!response.ok)throw new FileError(response.status,'查询服务器能力失败（HTTP '+response.status+'）')
   const caps=parseCapabilities(await response.json())
-  if(!caps||[caps.listFiles,caps.getFileInfo,caps.browserArchiveDownload,caps.browserFileDownload,caps.browserFilePreview]
+  if(!caps||[caps.listFiles,caps.getFileInfo,caps.browserArchiveDownload,caps.browserFileDownload,caps.browserFilePreview,caps.batchDownloadLinks]
     .some(v=>v!==undefined&&typeof v!=='boolean'))
     throw new Error('无法识别服务器的文件查询能力')
   return caps

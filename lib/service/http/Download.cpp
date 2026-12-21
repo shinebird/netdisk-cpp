@@ -5,6 +5,7 @@
 #include "netdisk-cpp/mime_types/MimeTypes.hpp"
 #include "netdisk-cpp/service/generic/transfer/ArchiveDownload.hpp"
 #include "netdisk-cpp/service/generic/transfer/ArchiveReader.hpp"
+#include "netdisk-cpp/service/generic/transfer/BatchDownload.hpp"
 #include "netdisk-cpp/service/http/BrowserDownload.hpp"
 #include "netdisk-cpp/service/http/FileService.hpp"
 #include "netdisk-cpp/utils/Config.h"
@@ -145,6 +146,18 @@ namespace netdisk::service::http
         bool directory{}, regular{};
         auto inspect = [&]
         {
+            if (options.batch_)
+            {
+                try
+                {
+                    transfer::checkBatchPath(std::get<fs::path>(options.source_));
+                }
+                catch (const std::system_error& e)
+                {
+                    error = e.code();
+                    return;
+                }
+            }
             path = fs::canonical(std::get<fs::path>(options.source_), error);
             if (!error && utils::filesystem::reservedUploadPath(path))
                 error = std::make_error_code(std::errc::permission_denied);
@@ -230,7 +243,7 @@ namespace netdisk::service::http
             co_return co_await connection.errorReply(http::status::precondition_failed,
                                                      "File version mismatch", config);
         auto fields = attachment(name);
-        if (claim)
+        if (claim || options.batch_)
         {
             const auto tag = "\"" + initial.version_ + "\"";
             const auto condition = connection.getRequestProxy()->operator[](http::field::if_range);
@@ -239,13 +252,17 @@ namespace netdisk::service::http
                                                          "File version mismatch", config);
             fields.set(http::field::etag, tag);
             fields.set(http::field::cache_control, "private, no-store");
-            if (claim->first_)
+            if (claim && claim->first_)
                 fields.set(http::field::set_cookie, claim->cookie_);
         }
         if (options.versioned_)
             fields.set("Netdisk-File-Version", initial.version_);
         fields.set(http::field::accept_ranges, "bytes");
         auto header = connection.getRequestProxy()->operator[](http::field::range);
+        // aria2 requests bytes=0- even on the first GET. An empty representation
+        // can only be returned in full, never as a zero-length 206.
+        if (options.batch_ && !size && header == "bytes=0-")
+            header = {};
         const auto range = detail::selectRange(header, size);
         if (!range)
         {
@@ -325,5 +342,39 @@ namespace netdisk::service::http
                 std::move(source), range->count_, contentType(path), config, fields);
         if (archive)
             retain();
+    }
+    auto downloadMapping(std::string_view script, std::string_view version,
+                         core::http::Connection& connection, core::http::Config& config)
+        -> boost::cobalt::task<void>
+    {
+        auto fields = attachment(transfer::restore_name);
+        fields.set(http::field::cache_control, "private, no-store");
+        fields.set(http::field::accept_ranges, "bytes");
+        const auto tag = "\"" + std::string(version) + "\"";
+        fields.set(http::field::etag, tag);
+        auto& request = connection.getRequestProxy();
+        const auto condition = request->operator[](http::field::if_range);
+        if (!condition.empty() && condition != tag)
+            co_return co_await connection.errorReply(http::status::precondition_failed,
+                                                     "Mapping version mismatch", config);
+        const auto rangeText = request->operator[](http::field::range);
+        const auto range = detail::selectRange(rangeText, script.size());
+        if (!range)
+        {
+            fields.set(http::field::content_range, "bytes */" + std::to_string(script.size()));
+            co_return co_await connection.staticBodyReply(http::status::range_not_satisfiable, "",
+                                                          0, "text/plain", config, fields);
+        }
+        if (!rangeText.empty())
+            fields.set(http::field::content_range,
+                       [&]() NO_INLINE
+                       {
+                           return std::format("bytes {}-{}/{}", range->offset_,
+                                              range->offset_ + range->count_ - 1, script.size());
+                       }());
+        co_await connection.staticBodyReply(
+            rangeText.empty() ? http::status::ok : http::status::partial_content,
+            script.substr(range->offset_, range->count_), range->count_, "application/octet-stream",
+            config, fields);
     }
 } // namespace netdisk::service::http

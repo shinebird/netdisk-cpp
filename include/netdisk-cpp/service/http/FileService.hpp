@@ -6,7 +6,6 @@
 
 #include <expected>
 #include <filesystem>
-#include <flat_set>
 #include <string>
 #include <string_view>
 #include <variant>
@@ -34,16 +33,12 @@ namespace netdisk::service::http
 
     auto checkFileExists(const std::filesystem::path& path) -> bool;
 
-    auto batchDownloadLinks(const std::filesystem::path& file_path, std::string_view username,
-                            std::string_view token, std::string_view domain, std::uint16_t port)
+    auto legacyBatch(const std::filesystem::path& root, std::string_view username,
+                     std::string_view token, std::string_view domain, std::uint16_t port, bool move)
         -> std::vector<std::string>;
-
-    auto moveFileCmd(const std::vector<std::filesystem::path>& paths,
-                     const std::flat_set<std::filesystem::path>& dirs) -> std::vector<std::string>;
-
-    auto pathMapping(const std::filesystem::path& file_path, const std::filesystem::path& path,
-                     std::vector<std::filesystem::path>& paths,
-                     std::flat_set<std::filesystem::path>& dirs) -> void;
+    auto downloadMapping(std::string_view script, std::string_view version,
+                         core::http::Connection& connection, core::http::Config& config)
+        -> boost::cobalt::task<void>;
 
     struct DownloadOptions
     {
@@ -53,6 +48,7 @@ namespace netdisk::service::http
             std::string if_version_;
             const utils::compression::ArchiveProfile* profile_{};
             int level_{};
+            bool batch_{};
     };
     struct FileClaim;
     auto archiveStatus(transfer::ArchiveError error) -> boost::beast::http::status;

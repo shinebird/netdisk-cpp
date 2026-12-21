@@ -1,18 +1,20 @@
 #include "netdisk-cpp/service/http/FileService.hpp"
 #include "netdisk-cpp/data/ShareableFile.hpp"
+#include "netdisk-cpp/service/generic/transfer/BatchDownload.hpp"
+#include "netdisk-cpp/service/generic/transfer/UploadSource.hpp"
 #include "netdisk-cpp/utils/filesystem/FileQuery.hpp"
 #include "netdisk-cpp/utils/filesystem/ListRoots.hpp"
 #include "netdisk-cpp/utils/filesystem/UploadPath.hpp"
 #include "netdisk-cpp/utils/url/HTTPParamEncodings.hpp"
 
-#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <format>
-#include <iterator>
 #include <string>
 #include <system_error>
+
+#include <boost/url.hpp>
 
 #include <oneapi/tbb/parallel_for.h>
 
@@ -73,87 +75,46 @@ namespace netdisk::service::http
                utils::filesystem::isRegularFile(path).value_or(false);
     }
 
-    auto batchDownloadLinks(const std::filesystem::path& file_path, std::string_view username,
-                            std::string_view token, std::string_view domain, std::uint16_t port)
+    auto legacyBatch(const std::filesystem::path& root, std::string_view username,
+                     std::string_view token, std::string_view domain, std::uint16_t port, bool move)
         -> std::vector<std::string>
     {
-        std::vector<std::filesystem::path> paths;
-        for (const auto& entry : std::filesystem::recursive_directory_iterator(
-                 file_path, std::filesystem::directory_options::follow_directory_symlink |
-                                std::filesystem::directory_options::skip_permission_denied))
-        {
-            if (!utils::filesystem::reservedUploadPath(entry.path()))
-                paths.emplace_back(entry.path());
-        }
+        auto manifest = transfer::buildBatch(root, nullptr, [] {});
         std::vector<std::string> result;
-        result.resize(paths.size() + 1);
-        oneapi::tbb::parallel_for(
-            std::size_t{0}, paths.size(),
-            [&](std::size_t index) -> void
-            {
-                const auto& path = paths.at(index);
-                result.at(index) = std::format(
-                    "https://{}:{}/service/file/download?token={}&username={}&path={}&alias={}{}",
-                    domain, port, token, username,
-                    utils::url::encodeBase64(std::bit_cast<char*>(path.generic_u8string().data()))
-                        .value_or(""),
-                    index + 1, std::bit_cast<char*>(path.extension().generic_u8string().data()));
-            });
-        result.back() = std::format(
-            "https://{}:{}/service/file/"
-            "batchDownload?token={}&username={}&path={}&domain={}&movePath=true",
-            domain, port, token, username,
-            utils::url::encodeBase64(std::bit_cast<char*>(file_path.generic_u8string().data()))
-                .value_or(""),
-            utils::url::encodeBase64(domain).value_or(""));
-
-        return result;
-    }
-
-    auto moveFileCmd(const std::vector<std::filesystem::path>& paths,
-                     const std::flat_set<std::filesystem::path>& dirs) -> std::vector<std::string>
-    {
-        std::vector<std::string> result;
-        result.resize(paths.size() + dirs.size());
-        oneapi::tbb::parallel_for(
-            std::size_t{0}, dirs.size(),
-            [&](std::size_t index) -> void
-            {
-                const auto& path = *std::next(dirs.begin(), static_cast<std::ptrdiff_t>(index));
-                result.at(index) =
-                    std::format(R"(New-Item '{}' -ItemType Directory)",
-                                std::bit_cast<char*>(path.generic_u8string().data()));
-            });
-        oneapi::tbb::parallel_for(
-            std::size_t{0}, paths.size(),
-            [&](std::size_t index) -> void
-            {
-                const auto& path = paths.at(index);
-                result.at(dirs.size() + index) =
-                    std::format(R"(Move-Item '{}{}' '{}')", index + 1,
-                                std::bit_cast<char*>(path.extension().generic_u8string().data()),
-                                std::bit_cast<char*>(path.generic_u8string().data()));
-            });
-        return result;
-    }
-
-    auto pathMapping(const std::filesystem::path& file_path, const std::filesystem::path& path,
-                     std::vector<std::filesystem::path>& paths,
-                     std::flat_set<std::filesystem::path>& dirs) -> void
-    {
-        dirs.emplace(std::filesystem::relative(file_path, path).parent_path());
-        if (!utils::filesystem::isDirectory(file_path).value_or(false))
+        auto quoted = [](std::string_view name)
         {
-            paths.emplace_back(std::filesystem::relative(file_path, path));
-            return;
-        }
-        for (const auto& entry : std::filesystem::directory_iterator(
-                 file_path, std::filesystem::directory_options::follow_directory_symlink |
-                                std::filesystem::directory_options::skip_permission_denied))
+            std::string out = "'";
+            for (char c : name)
+            {
+                out += c;
+                if (c == '\'')
+                    out += c;
+            }
+            return out + "'";
+        };
+        if (move)
         {
-            if (!utils::filesystem::reservedUploadPath(entry.path()))
-                pathMapping(entry.path(), path, paths, dirs);
+            for (const auto& dir : manifest.directories_)
+                result.push_back("New-Item " + quoted(dir) + " -ItemType Directory");
+            for (const auto& f : manifest.files_)
+                result.push_back("Move-Item -LiteralPath " + quoted(f.alias_) + " -Destination " +
+                                 quoted(f.relative_path_));
+            return result;
         }
-        dirs.erase("");
+        auto escape = [](std::string_view value)
+        { return boost::urls::encode(value, boost::urls::unreserved_chars); };
+        auto encoded = [&](std::string_view value)
+        { return escape(utils::url::encodeBase64(value).value()); };
+        const auto base = std::format("https://{}:{}/service/file/", domain, port);
+        const auto login =
+            std::format("?token={}&username={}&path=", escape(token), escape(username));
+        for (const auto& f : manifest.files_)
+        {
+            auto path = transfer::pathText(manifest.root_ / transfer::localPath(f.relative_path_));
+            result.push_back(base + "download" + login + encoded(path) + "&alias=" + f.alias_);
+        }
+        result.push_back(base + "batchDownload" + login + encoded(transfer::pathText(root)) +
+                         "&domain=" + encoded(domain) + "&movePath=true");
+        return result;
     }
 } // namespace netdisk::service::http

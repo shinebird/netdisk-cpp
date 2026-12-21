@@ -4,7 +4,7 @@
 
 ## 服务启动与停止
 
-[Server](include/netdisk-cpp/server/Server.hpp) 统一管理 HTTPS、WSS 和可选的 gRPC 监听。HTTPS 和 WSS 共用端口。gRPC 使用单独的 TLS 端口，默认提供能力查询、文件列表、文件属性、普通文件上传和下载，以及批量压缩上传和下载。原有的 HTTPS/WSS 接口和网页传输方式保持不变。
+[Server](include/netdisk-cpp/server/Server.hpp) 统一管理 HTTPS、WSS 和可选的 gRPC 监听。HTTPS 和 WSS 共用端口。gRPC 使用单独的 TLS 端口，默认提供能力查询、文件列表、文件属性、普通文件上传和下载，批量压缩上传和下载，以及批量下载链接管理。批量链接中的文件由 HTTPS 提供。
 
 `NETDISK_ENABLE_GRPC` 默认关闭，与历史探针的 `NETDISK_BUILD_GRPC_PROBE` 独立。开启编译选项后仍需显式传入 `--grpc-port` 才会启动 gRPC。以下示例使用已有的 SQLite 数据库和匹配的 PEM 证书链、无口令私钥。
 
@@ -59,7 +59,7 @@ netdisk --database-path users.db --listen-address 127.0.0.1 --http-port 8443 --g
 
 1. 通过 HTTPS `POST /login` 提交 `username` 和 `password`，从成功响应取出 `Token`。HTTPS 和 WSS 保留原有请求头及浏览器票据用法。
 2. 建立信任服务端证书的 gRPC TLS 通道。每次调用添加唯一的 `authorization` 元数据，值为 `Bearer <Token>`。只传令牌，不另传用户名。请勿将令牌写入命令行或日志。
-3. 使用空请求调用 [Transfer.GetCapabilities](proto/netdisk/transfer/v1/transfer.proto)。普通用户和管理员均可查询。返回版本 1、`download` 列表以及 `list_files`、`get_file_info`、`download_file`、`upload_file`、`download_archive`、`upload_archive` 六个开关。旧服务未返回的开关按关闭处理。`download` 与 HTTPS `GET /service/capabilities` 共用 `archiveProfiles()`，按归档方法和编解码器匹配最低、最高及默认压缩等级。
+3. 使用空请求调用 [Transfer.GetCapabilities](proto/netdisk/transfer/v1/transfer.proto)。普通用户和管理员均可查询。返回版本 1、`download` 列表以及 `list_files`、`get_file_info`、`download_file`、`upload_file`、`download_archive`、`upload_archive`、`batch_download_links` 七个开关。旧服务未返回的开关按关闭处理。`download` 与 HTTPS `GET /service/capabilities` 共用 `archiveProfiles()`，按归档方法和编解码器匹配最低、最高及默认压缩等级。
 
 签名密钥与活跃会话只保存在当前 Server 实例内。令牌有效期为两小时，每位用户最多保留十个，成功认证会刷新最近使用顺序。已通过鉴权的文件传输不会因令牌过期中断。新的请求（包括下一段续传和最终提交）仍需有效令牌。退出重启后需重新登录。缺少凭据、重复头、校验失败、过期或已淘汰时返回 `UNAUTHENTICATED`。已认证但无权限返回 `PERMISSION_DENIED`。启动和停止期间尚能到达控制器的请求返回 `UNAVAILABLE`。
 
@@ -77,7 +77,9 @@ netdisk stat --server https://localhost:8443 --username user --protocol grpc --g
 
 网页「文件管理」按服务端能力启用流式目录预览和按需刷新属性。读完并校验后全局排序，每页 100 项，可跨页选择。取消或出错时保留上次成功打开的目录。旧版服务端继续使用原列表接口。详见[远端文件查询与双协议接口](docs/native-files.md)。
 
-点击「下载」保存普通文件或目录的 `.7z`。支持[浏览器下载与预览](docs/native-download.md#浏览器下载与预览)的服务端通过 HTTPS 正文接收路径，下载和预览地址均不含用户名、登录令牌或源路径。浏览器可为同一版本的文件请求剩余字节，能否自动恢复取决于浏览器。旧版服务端和「获取批量下载链接」仍使用含登录信息的旧接口，请勿分享这些地址。
+点击「下载」保存普通文件或目录的 `.7z`。支持[浏览器下载与预览](docs/native-download.md#浏览器下载与预览)的服务端通过 HTTPS 正文接收路径，下载和预览地址均不含用户名、登录令牌或源路径。浏览器可为同一版本的文件请求剩余字节，能否自动恢复取决于浏览器。旧版服务端仍使用含登录信息的旧接口，请勿分享这些地址。
+
+单选目录后，点击「获取批量下载链接」，将 `batch_download_link.txt` 导入下载工具，全部保存到同一个空目录。检查随附的 `move_path.ps1` 后可手动恢复文件名和目录结构。新链接只含编号文件名和该项的临时密钥。**持有链接即可读取对应内容**，请妥善保管文本文件，下载后可在「批量下载链接」中撤销整批链接。详见[使用方法、权限和双协议接口](docs/batch-download.md)。
 
 在「文件管理」跨页勾选文件和目录，点击「下载压缩包」。支持 [浏览器归档下载](docs/native-archive-download.md#浏览器归档下载) 的服务端通过 HTTPS 正文接收清单，下载地址只含一次下载的编号。清单上限为 1 MiB。准备阶段可在页面取消，开始下载后请在浏览器下载管理器中查看进度或取消。
 

@@ -71,7 +71,7 @@ HTTPS 复用 `GET /service/file/download?path=...` 和原登录头，路径按�
 
 在「文件管理」选择一项，点击「下载」可直接保存文件，选择目录则保存该目录的 `.7z`。准备期间可取消，交给浏览器后请在下载管理器查看进度或取消。网页不把文件正文读入内存。需要自选压缩格式或合并多项时，使用[下载压缩包](native-archive-download.md#浏览器归档下载)。
 
-网页分别检查 `GET /service/capabilities` 的 `browserFileDownload` 和 `browserFilePreview`。这两项只用于浏览器。原生 HTTPS 与 gRPC 的下载接口、文件版本和本地任务不变。旧服务端和批量链接的行为见[文件页兼容说明](native-files.md)。
+网页分别检查 `GET /service/capabilities` 的 `browserFileDownload` 和 `browserFilePreview`。这两项只用于浏览器。原生 HTTPS 与 gRPC 的下载接口、文件版本和本地任务不变。[批量下载链接](batch-download.md)使用独立的逐项密钥，下载工具可在有效期内重复请求。旧版服务端行为见[文件页兼容说明](native-files.md)。
 
 ### 准备与领取
 

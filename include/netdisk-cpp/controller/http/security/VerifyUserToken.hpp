@@ -17,6 +17,7 @@ namespace netdisk::controller::http::security
     inline constexpr std::string_view archive_save = "/service/file/download/archive/save";
     inline constexpr std::string_view file_prepare = "/service/file/download/prepare";
     inline constexpr std::string_view file_save = "/service/file/download/save/";
+    inline constexpr std::string_view batch_item = "/service/file/batchDownload/item/";
     auto fileId(std::string_view target) -> std::string_view;
     auto fileCookie(core::http::Config& config,
                     const service::http::BrowserDownloadIdentity& identity, std::string_view id,

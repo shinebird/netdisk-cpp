@@ -7,9 +7,11 @@
 #include "netdisk-cpp/core/work/Worker.hpp"
 #include "netdisk-cpp/repository/sqlite/DataBaseConnection.hpp"
 #include "netdisk-cpp/server/Runtime.hpp"
+#include "netdisk-cpp/service/generic/transfer/BatchDownloadService.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/http/BatchUploadReceipts.hpp"
 #include "netdisk-cpp/service/http/TransferSession.hpp"
+#include "netdisk-cpp/utils/Sha256.hpp"
 
 #ifdef NETDISK_ENABLE_GRPC
     #include "netdisk-cpp/core/grpc/Server.hpp"
@@ -214,6 +216,21 @@ namespace netdisk::server
                 both);
         if (both || options_.resumable_upload_ == "http")
             config.uploads_ = uploads.get();
+        service::transfer::BatchDownloadService batches(
+            [&users](std::string_view name, std::string_view digest)
+            {
+                if (auto tokens = users.getTokens(std::string(name)))
+                    for (const auto& token : *tokens)
+                    {
+                        utils::Sha256 hash;
+                        hash.add(token);
+                        if (hash.digest() == digest)
+                            return true;
+                    }
+                return false;
+            },
+            workers.drainToken());
+        config.batches_ = &batches;
         core::http::Server http(io.get_executor(), config);
         http.setLogger(dependencies_.logger_);
         const auto receipts =
@@ -256,7 +273,8 @@ namespace netdisk::server
             {
                 rpc = std::make_unique<core::grpc::Server>(
                     io.get_executor(), users, workers,
-                    (both || options_.resumable_upload_ == "grpc") ? uploads.get() : nullptr);
+                    (both || options_.resumable_upload_ == "grpc") ? uploads.get() : nullptr,
+                    &batches);
                 rpc->start(options_.grpc_listen_address_, *options_.grpc_port_, chain, key);
             }
 #endif

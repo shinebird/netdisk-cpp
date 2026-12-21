@@ -14,7 +14,8 @@
 namespace netdisk::service::transfer
 {
     class UploadService;
-}
+    class BatchDownloadService;
+} // namespace netdisk::service::transfer
 namespace netdisk::controller::grpc
 {
     class TransferController final : public transfer::v1::Transfer::CallbackService
@@ -23,7 +24,8 @@ namespace netdisk::controller::grpc
             TransferController(boost::asio::any_io_executor executor,
                                security::Authentication& authentication,
                                netdisk::core::work::WorkManager& workers,
-                               service::transfer::UploadService* resumable = nullptr);
+                               service::transfer::UploadService* resumable = nullptr,
+                               service::transfer::BatchDownloadService* batches = nullptr);
             void setReady(bool ready) noexcept { ready_ = ready; }
 
             auto GetCapabilities(::grpc::CallbackServerContext* context,
@@ -53,6 +55,21 @@ namespace netdisk::controller::grpc
             auto UploadArchive(::grpc::CallbackServerContext* context,
                                transfer::v1::UploadArchiveResponse* response)
                 -> ::grpc::ServerReadReactor<transfer::v1::UploadArchiveRequest>* override;
+
+            auto
+            CreateBatchDownloadLinks(::grpc::CallbackServerContext* context,
+                                     const transfer::v1::CreateBatchDownloadLinksRequest* request,
+                                     transfer::v1::CreateBatchDownloadLinksResponse* response)
+                -> ::grpc::ServerUnaryReactor* override;
+            auto ListBatchDownloadLinks(::grpc::CallbackServerContext* context,
+                                        const transfer::v1::ListBatchDownloadLinksRequest* request,
+                                        transfer::v1::ListBatchDownloadLinksResponse* response)
+                -> ::grpc::ServerUnaryReactor* override;
+            auto
+            RevokeBatchDownloadLinks(::grpc::CallbackServerContext* context,
+                                     const transfer::v1::RevokeBatchDownloadLinksRequest* request,
+                                     transfer::v1::RevokeBatchDownloadLinksResponse* response)
+                -> ::grpc::ServerUnaryReactor* override;
 
             auto BeginUpload(::grpc::CallbackServerContext* context,
                              const transfer::v1::BeginUploadRequest* request,
@@ -86,6 +103,7 @@ namespace netdisk::controller::grpc
             std::counting_semaphore<32> downloads_{32};
             std::counting_semaphore<32> uploads_{32};
             service::transfer::UploadService* resumable_;
+            service::transfer::BatchDownloadService* batches_;
             std::atomic_bool ready_{};
     };
 

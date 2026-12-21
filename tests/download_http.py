@@ -298,10 +298,14 @@ def run(executable, bsdtar, root, threads=3):
                              domain=base64.b64encode(b"localhost").decode(),
                              path=base64.b64encode(quote(str(batch), safe="").encode()).decode())
         status, _, links = request("/service/file/batchDownload?" + urlencode(batch_options))
-        assert status == 200 and links.count(b"/service/file/download?") == 3, links
+        assert status == 200 and links.count(b"/service/file/download?") == 2
+        assert b"alias=1.txt" in links and b"alias=2.txt" in links
+        assert links.splitlines()[-1].endswith(b"movePath=true")
         status, _, commands = request("/service/file/batchDownload?" +
                                       urlencode(dict(batch_options, movePath="true")))
         assert status == 200 and commands.count(b"Move-Item ") == 2, commands
+        assert b"'1.txt' -Destination 'one.txt'" in commands
+        assert b"'2.txt' -Destination 'sub/two.txt'" in commands
         assert commands.index(b"New-Item ") < commands.index(b"Move-Item "), commands
         status, _, body = request("/service/capabilities")
         assert status == 200

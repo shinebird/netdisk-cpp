@@ -6,6 +6,8 @@ import {useUploads} from './upload/uploadManager'
 import UploadTasks from './upload/UploadTasks.vue'
 import {useDirectory} from './files/directory'
 import {archiveDownload} from './files/archiveDownload'
+import BatchDownloads from './files/BatchDownloads.vue'
+import {useBatchDownloads} from './files/batchDownload'
 import {batchLinks,fileDownload} from './files/fileDownload'
 import {useBrowserDownload} from './files/browserDownload'
 import {useFilePreview} from './files/filePreview'
@@ -21,7 +23,9 @@ const archives=ref(false),files=ref(false),previews=ref(false)
 const uploads=useUploads(dir=>directory.refresh(dir))
 const {error:uploadError,ready,step}=uploads
 const {preparing,status,failure,download,cancelPreparation,reset}=useBrowserDownload(uploads.signal)
+const linksEnabled=ref(false),links=useBatchDownloads(uploads.signal)
 const directory=useDirectory(uploads.signal,caps=>{
+  linksEnabled.value=caps?.batchDownloadLinks===true
   archives.value=caps?.browserArchiveDownload===true
   files.value=caps?.browserFileDownload===true
   previews.value=caps?.browserFilePreview===true
@@ -90,12 +94,19 @@ function jump(event:Event){
   void go(field.valueAsNumber)
   field.value=String(page.value)
 }
+async function exportLinks(path:string){
+  if(!linksEnabled.value)return download(batchLinks(path))
+  void links.run('create',path)
+  await nextTick()
+  document.getElementById('batch-links')?.scrollIntoView({block:'nearest'})
+}
 function downloadSelection(){
   if(!loading.value&&!stale.value&&selected.size)
     void download(archiveDownload([...selected.keys()],!!first.value?.isDirectory,archive.value,archives.value))
 }
 watch([()=>[...selected.keys()],archive,loading,stale],()=>{
   copyStatus.value=''
+  links.cancel()
   reset()
 })
 async function copyPaths(){
@@ -217,12 +228,13 @@ function upload(event:Event){
     <button v-if="first" :disabled="!!preparing" @click="download(fileDownload(first.absolutePath,files))">
       {{ preparing==='file'?'正在准备下载…':'下载' }}
     </button>
-    <button v-if="first?.isDirectory" :disabled="!!preparing" @click="download(batchLinks(first.absolutePath))">获取批量下载链接</button>
+    <button v-if="first?.isDirectory" :disabled="!!preparing||!!links.busy.value" @click="exportLinks(first.absolutePath)">获取批量下载链接</button>
     <button v-if="archives||batch||first?.isDirectory" :disabled="!!preparing" @click="downloadSelection">
       {{ preparing==='archive'?'正在准备压缩包…':'下载压缩包' }}
     </button>
     <button v-if="preparing" @click="cancelPreparation">取消准备</button>
   </div>
+  <p v-if="first?.isDirectory&&!linksEnabled" class="upload-tip">旧版批量下载链接含登录信息，请勿分享。</p>
   <p v-if="status" role="status">{{ status }}</p>
   <p v-if="failure" role="alert">{{ failure }}</p>
   <span role="status">{{ copyStatus }}</span>
@@ -232,6 +244,7 @@ function upload(event:Event){
     <button @click="large?.close()">关闭</button>
   </dialog>
 </section>
+<BatchDownloads v-if="linksEnabled" id="batch-links" :tasks="links"/>
 </template>
 
 <style scoped>

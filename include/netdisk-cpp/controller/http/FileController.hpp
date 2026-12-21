@@ -19,6 +19,8 @@ namespace netdisk::controller::http
         NETDISK_CONTROLLER_REQUEST(getShareableFiles);
         NETDISK_CONTROLLER_REQUEST(checkFileExists);
         NETDISK_CONTROLLER_REQUEST(batchDownloadFile);
+        NETDISK_CONTROLLER_REQUEST(batchLinks);
+        NETDISK_CONTROLLER_REQUEST(batchItem);
         NETDISK_CONTROLLER_REQUEST(batchDownloadZip);
         NETDISK_CONTROLLER_REQUEST(download);
         NETDISK_CONTROLLER_REQUEST(upload);
@@ -38,6 +40,8 @@ namespace netdisk::controller::http
         NETDISK_CONTROLLER_RESPONSE(getShareableFiles);
         NETDISK_CONTROLLER_RESPONSE(checkFileExists);
         NETDISK_CONTROLLER_RESPONSE(batchDownloadFile);
+        NETDISK_CONTROLLER_RESPONSE(batchLinks);
+        NETDISK_CONTROLLER_RESPONSE(batchItem);
         NETDISK_CONTROLLER_RESPONSE(download);
         NETDISK_CONTROLLER_RESPONSE(downloadArchive);
         auto browserArchive(std::shared_ptr<service::http::ArchiveTickets> tickets, bool prepare)

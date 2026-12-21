@@ -2,6 +2,7 @@
 #include "netdisk-cpp/core/work/Worker.hpp"
 #include "netdisk-cpp/service/generic/transfer/ArchiveReader.hpp"
 #include "netdisk-cpp/service/generic/transfer/ArchiveUpload.hpp"
+#include "netdisk-cpp/service/generic/transfer/BatchDownloadService.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/grpc/Capabilities.hpp"
 #include "netdisk-cpp/service/grpc/Download.hpp"
@@ -99,6 +100,10 @@ namespace netdisk::controller::grpc
             try
             {
                 throw;
+            }
+            catch (const tx::BatchBusy&)
+            {
+                return {RESOURCE_EXHAUSTED, "Too many batch downloads"};
             }
             catch (const tx::PartialPublication& error)
             {
@@ -565,6 +570,61 @@ namespace netdisk::controller::grpc
             return result;
         }
 
+        void describeBatch(const tx::BatchInfo& in, v1::BatchDownloadInfo& out)
+        {
+            out.set_batch_id(in.id_);
+            out.set_path(in.path_);
+            out.set_file_count(in.files_);
+            out.set_directory_count(in.directories_);
+            out.set_expires_at_ms(in.expires_);
+            out.set_total_bytes(in.bytes_);
+        }
+
+        auto batchControl(Request& call, std::stop_token stop, tx::BatchDownloadService* batches,
+                          const v1::CreateBatchDownloadLinksRequest* create,
+                          v1::CreateBatchDownloadLinksResponse* result,
+                          v1::ListBatchDownloadLinksResponse* list,
+                          const v1::RevokeBatchDownloadLinksRequest* revoke)
+            -> cobalt::task<::grpc::Status>
+        {
+            if (!batches)
+                co_return ::grpc::Status(::grpc::UNAVAILABLE, "Service unavailable");
+            asio::random_access_file file(co_await cobalt::this_coro::executor);
+            auto invoke = [&]() -> ::grpc::Status
+            {
+                auto check = [&] { call.check(stop); };
+                check();
+                if (create)
+                {
+                    auto batch =
+                        batches->create(call.owner_, call.token_, create->path(), file, check);
+                    describeBatch(batch.info_, *result->mutable_batch());
+                    for (auto& item : batch.items_)
+                    {
+                        auto* out = result->add_items();
+                        out->set_name(std::move(item.name_));
+                        out->set_key(std::move(item.key_));
+                    }
+                }
+                else if (list)
+                {
+                    for (const auto& batch : batches->list(call.owner_))
+                        describeBatch(batch, *list->add_batches());
+                }
+                else
+                {
+                    if (revoke->batch_id().size() != 32 ||
+                        revoke->batch_id().find_first_not_of("0123456789abcdef") !=
+                            std::string::npos)
+                        return {::grpc::INVALID_ARGUMENT, "Invalid batch id"};
+                    if (!batches->revoke(call.owner_, revoke->batch_id()))
+                        return {::grpc::NOT_FOUND, "Batch not found"};
+                }
+                return ::grpc::Status::OK;
+            };
+            co_return co_await work::run(call.workers_, work::WorkKind::file, invoke, stop);
+        }
+
         void receipt(const tx::UploadRecord& r, v1::UploadReceipt& out)
         {
             out.set_upload_id(r.id_);
@@ -667,7 +727,7 @@ namespace netdisk::controller::grpc
         auto respond(agrpc::ReactorPtr<agrpc::ServerUnaryReactor> reactor,
                      transfer::v1::GetCapabilitiesResponse* response,
                      security::Authentication& authentication, std::string token, bool ready,
-                     tx::UploadService* uploads) -> cobalt::task<void>
+                     tx::UploadService* uploads, bool batches) -> cobalt::task<void>
         {
             ::grpc::Status status;
             try
@@ -676,6 +736,7 @@ namespace netdisk::controller::grpc
                 if (status.ok())
                 {
                     service::grpc::getCapabilities(*response);
+                    response->set_batch_download_links(batches);
                     if (uploads)
                     {
                         auto* caps = response->mutable_resumable_upload();
@@ -700,9 +761,10 @@ namespace netdisk::controller::grpc
     TransferController::TransferController(boost::asio::any_io_executor executor,
                                            security::Authentication& authentication,
                                            netdisk::core::work::WorkManager& workers,
-                                           tx::UploadService* resumable)
+                                           tx::UploadService* resumable,
+                                           tx::BatchDownloadService* batches)
         : executor_(std::move(executor)), authentication_(authentication), workers_(workers),
-          resumable_(resumable)
+          resumable_(resumable), batches_(batches)
     {
     }
 
@@ -718,12 +780,12 @@ namespace netdisk::controller::grpc
         // Construct the Cobalt task on the application executor, off the gRPC callback thread.
         asio::post(strand,
                    [strand, operation = std::move(reactor), response, auth = &authentication_,
-                    token = bearer(*context), ready = ready_.load(),
-                    uploads = resumable_]() mutable -> void
+                    token = bearer(*context), ready = ready_.load(), uploads = resumable_,
+                    batches = batches_ != nullptr]() mutable -> void
                    {
                        cobalt::spawn(strand,
                                      respond(std::move(operation), response, *auth,
-                                             std::move(token), ready, uploads),
+                                             std::move(token), ready, uploads, batches),
                                      asio::detached);
                    });
         return result;
@@ -934,6 +996,43 @@ namespace netdisk::controller::grpc
             { return writeParts(reactor, call, stop, uploads, *response); });
     }
 
+    auto TransferController::CreateBatchDownloadLinks(
+        ::grpc::CallbackServerContext* context, const v1::CreateBatchDownloadLinksRequest* request,
+        v1::CreateBatchDownloadLinksResponse* response) -> ::grpc::ServerUnaryReactor*
+    {
+        return startCall<agrpc::ServerUnaryReactor>(
+            executor_,
+            {*context, authentication_, workers_, ready_.load(), bearer(*context),
+             Permission::download_file},
+            [batches = batches_, request, response](agrpc::ServerUnaryReactor&, Request& call,
+                                                    std::stop_token stop)
+            { return batchControl(call, stop, batches, request, response, nullptr, nullptr); });
+    }
+    auto TransferController::ListBatchDownloadLinks(::grpc::CallbackServerContext* context,
+                                                    const v1::ListBatchDownloadLinksRequest*,
+                                                    v1::ListBatchDownloadLinksResponse* response)
+        -> ::grpc::ServerUnaryReactor*
+    {
+        return startCall<agrpc::ServerUnaryReactor>(
+            executor_,
+            {*context, authentication_, workers_, ready_.load(), bearer(*context),
+             Permission::download_file},
+            [batches = batches_, response](agrpc::ServerUnaryReactor&, Request& call,
+                                           std::stop_token stop)
+            { return batchControl(call, stop, batches, nullptr, nullptr, response, nullptr); });
+    }
+    auto TransferController::RevokeBatchDownloadLinks(
+        ::grpc::CallbackServerContext* context, const v1::RevokeBatchDownloadLinksRequest* request,
+        v1::RevokeBatchDownloadLinksResponse*) -> ::grpc::ServerUnaryReactor*
+    {
+        return startCall<agrpc::ServerUnaryReactor>(
+            executor_,
+            {*context, authentication_, workers_, ready_.load(), bearer(*context),
+             Permission::download_file},
+            [batches = batches_, request](agrpc::ServerUnaryReactor&, Request& call,
+                                          std::stop_token stop)
+            { return batchControl(call, stop, batches, nullptr, nullptr, nullptr, request); });
+    }
     void registerAll(::grpc::ServerBuilder& builder, TransferController& controller)
     {
         builder.RegisterService(&controller);

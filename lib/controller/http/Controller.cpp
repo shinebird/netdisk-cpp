@@ -47,6 +47,20 @@ namespace netdisk::controller::http
         server.addResponseHandler(post, "/service/file/listFiles", response::getShareableFiles);
         server.addRequestHandler(post, "/service/file/checkFileExists", request::checkFileExists);
         server.addResponseHandler(post, "/service/file/checkFileExists", response::checkFileExists);
+        for (const auto route :
+             {"/service/file/batchDownload/create", "/service/file/batchDownload/list",
+              "/service/file/batchDownload/revoke"})
+        {
+            server.addRequestHandler(post, route, request::batchLinks, 256U * 1024U);
+            server.addResponseHandler(post, route, response::batchLinks);
+        }
+        for (auto method : {get, head})
+        {
+            server.addRequestHandler(method, "/service/file/batchDownload/item/{name}",
+                                     request::batchItem, 0);
+            server.addResponseHandler(method, "/service/file/batchDownload/item/{name}",
+                                      response::batchItem);
+        }
         server.addRequestHandler(get, "/service/file/batchDownload", request::batchDownloadFile);
         server.addResponseHandler(get, "/service/file/batchDownload", response::batchDownloadFile);
         server.addRequestHandler(get, "/service/file/batchDownload/zip", request::batchDownloadZip);
@@ -126,6 +140,9 @@ namespace netdisk::controller::http
         server.getConfig().getCORS().addMapping("/{path+}", std::move(cors_registration));
 
         auto* authorization_manager = server.getConfig().getAuthorizationManager();
+        authorization_manager->addAuthorizationHandler(head,
+                                                       "/service/file/batchDownload/item/{name}",
+                                                       security::authorization_rules::serviceGet);
         authorization_manager->addAuthorizationHandler(get, "/service/{path+}",
                                                        security::authorization_rules::serviceGet);
         authorization_manager->addAuthorizationHandler(post, "/service/{path+}",

@@ -2,12 +2,10 @@
 #include "netdisk-cpp/core/http/detail/WriteStream.hpp"
 #include "netdisk-cpp/mime_types/MimeTypes.hpp"
 #include "netdisk-cpp/utils/Config.h"
-#include "netdisk-cpp/utils/log/Logger.hpp"
 
 #include <filesystem>
 #include <format>
 #include <stdexcept>
-#include <vector>
 
 #include <boost/asio/redirect_error.hpp>
 #include <boost/asio/use_awaitable.hpp>
@@ -17,6 +15,8 @@
 #include <boost/beast/http/fields_fwd.hpp>
 #include <boost/beast/http/impl/write.hpp>
 #include <boost/beast/version.hpp>
+
+#include <spdlog/spdlog.h>
 
 namespace netdisk::core::http
 {
@@ -29,7 +29,7 @@ namespace netdisk::core::http
         {                                                                                          \
             SPDLOG_LOGGER_WARN(spdlog::get("multi_logger"),                                        \
                                R"(Unable to add CORS headers for response "{}")",                  \
-                               (request)->target());                                               \
+                               (request)->target().substr(0, (request)->target().find('?')));      \
         }();                                                                                       \
     }
 
@@ -69,7 +69,16 @@ namespace netdisk::core::http
         res.keep_alive(request_->keep_alive());
         std::error_code error_code;
         ADD_CORS_HEADERS(request_, res, error_code)
-        co_await detail::writeStream(socket_, res, source, length, response_started_);
+        if (request_->method() == http::verb::head)
+        {
+            if (length)
+                res.content_length(*length);
+            http::response_serializer<http::empty_body> serializer(res);
+            response_started_ = true;
+            co_await http::async_write_header(socket_, serializer, boost::cobalt::use_op);
+        }
+        else
+            co_await detail::writeStream(socket_, res, source, length, response_started_);
         if (!res.keep_alive())
         {
             boost::system::error_code ignored;
@@ -91,7 +100,7 @@ namespace netdisk::core::http
         res.keep_alive(request_->keep_alive());
         for (const auto& item : extra_fields)
         {
-            res.insert(item.name(), item.value());
+            res.insert(item.name_string(), item.value());
         }
         std::error_code error_code;
         ADD_CORS_HEADERS(request_, res, error_code)
@@ -103,6 +112,11 @@ namespace netdisk::core::http
         boost::beast::http::response_serializer<boost::beast::http::buffer_body> serializer(res);
         response_started_ = true;
         co_await boost::beast::http::async_write_header(socket_, serializer, boost::cobalt::use_op);
+        if (request_->method() == boost::beast::http::verb::head)
+        {
+            COMMON_SHUTDOWN_SSL
+            co_return;
+        }
         std::size_t offset = 0;
         constexpr std::size_t chunk_size = 64 * 1024;
         boost::beast::error_code ec;
