@@ -1,4 +1,5 @@
 #include "netdisk-cpp/service/http/UploadClient.hpp"
+#include "ArchiveUploadClient.hpp"
 #include "TransferConnection.hpp"
 #include "netdisk-cpp/core/http/detail/ChunkBuffer.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
@@ -309,6 +310,31 @@ namespace netdisk::service::http
                 }
         };
     } // namespace
+    auto checkArchivePeer(const tx::ArchiveUploadTransfer& x, const std::string& token)
+        -> cobalt::task<void>
+    {
+        Peer peer(co_await cobalt::this_coro::executor, x.options_);
+        Header request(wire::verb::get, "/service/capabilities", 11);
+        request.set("username", x.options_.username_);
+        request.set("Token", token);
+        auto response = co_await peer.request(request, {});
+        if (response.result_int() != 200)
+            throw std::runtime_error("Archive capabilities unavailable");
+        auto doc = json::parse(response.body());
+        const auto* enabled = doc.as_object().if_contains("uploadArchive");
+        if (enabled && *enabled == true && doc.at("version") == 1)
+        {
+            for (const auto& p : doc.at("download").as_array())
+            {
+                if (std::string_view(p.at("method").as_string()) == x.plan_.profile_->method_ &&
+                    std::string_view(p.at("codec").as_string()) == x.plan_.profile_->codec_ &&
+                    p.at("minLevel").as_int64() <= x.plan_.level_ &&
+                    p.at("maxLevel").as_int64() >= x.plan_.level_)
+                    co_return;
+            }
+        }
+        throw std::runtime_error("Unsupported archive upload or compression profile");
+    }
     auto login(const client::ClientOptions& options, const std::string& password)
         -> cobalt::task<std::string>
     {

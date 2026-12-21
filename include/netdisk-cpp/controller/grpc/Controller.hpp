@@ -50,6 +50,10 @@ namespace netdisk::controller::grpc
                             transfer::v1::UploadFileResponse* response)
                 -> ::grpc::ServerReadReactor<transfer::v1::UploadFileRequest>* override;
 
+            auto UploadArchive(::grpc::CallbackServerContext* context,
+                               transfer::v1::UploadArchiveResponse* response)
+                -> ::grpc::ServerReadReactor<transfer::v1::UploadArchiveRequest>* override;
+
             auto BeginUpload(::grpc::CallbackServerContext* context,
                              const transfer::v1::BeginUploadRequest* request,
                              transfer::v1::UploadStatus* response)

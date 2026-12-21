@@ -66,6 +66,9 @@ namespace netdisk::controller::http
         server.addResponseHandler(post, "/service/file/uploads/write", response::resumableUpload);
         server.addRequestHandler(post, "/service/file/upload", request::upload, std::nullopt);
         server.addResponseHandler(post, "/service/file/upload", response::upload);
+        server.addRequestHandler(post, "/service/file/upload/archive", request::uploadArchive,
+                                 std::nullopt);
+        server.addResponseHandler(post, "/service/file/upload/archive", response::uploadArchive);
         server.addRequestHandler(post, "/service/file/batchUploadFiles",
                                  std::bind_front(request::batchUploadFiles, receipts),
                                  std::nullopt);

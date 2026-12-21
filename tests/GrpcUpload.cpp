@@ -242,6 +242,63 @@ namespace upload_tests
             require(read(target) == "xyz", "Confirmed upload did not replace target");
         }
 
+        void checkArchiveUploads(Stub& stub, work::WorkManager& workers)
+        {
+            using Message = v1::UploadArchiveRequest;
+            struct Archive
+            {
+                    grpc::ClientContext context_;
+                    v1::UploadArchiveResponse response_;
+                    std::unique_ptr<grpc::ClientWriter<Message>> writer_;
+
+                    Archive(Stub& stub, const std::string& auth)
+                    {
+                        if (!auth.empty())
+                            context_.AddMetadata("authorization", auth);
+                        context_.set_deadline(std::chrono::system_clock::now() + timeout);
+                        writer_ = stub.UploadArchive(&context_, &response_);
+                        Message request;
+                        auto* header = request.mutable_header();
+                        const auto text = directory.generic_u8string();
+                        header->set_directory(std::string(text.begin(), text.end()));
+                        header->set_method("tar");
+                        writer_->Write(request);
+                    }
+
+                    void expect(grpc::StatusCode code)
+                    {
+                        writer_->WritesDone();
+                        require(writer_->Finish().error_code() == code,
+                                "Unexpected archive upload status");
+                    }
+            };
+            Archive(stub, "").expect(UNAUTHENTICATED);
+            Archive(stub, "Bearer unknown-role").expect(PERMISSION_DENIED);
+            std::deque<Archive> pending;
+            for (int i = 0; i < 12; ++i)
+                pending.emplace_back(stub, "Bearer test");
+            const auto deadline = std::chrono::steady_clock::now() + 5s;
+            for (;;)
+            {
+                const auto stats = workers.statistics().archive_;
+                if (stats.running_ == 4 && stats.queued_ + stats.waiting_ == 8)
+                    break;
+                require(std::chrono::steady_clock::now() < deadline,
+                        "Archive readers did not saturate");
+                std::this_thread::sleep_for(5ms);
+            }
+            Archive(stub, "Bearer test").expect(RESOURCE_EXHAUSTED);
+            for (auto& reader : pending)
+                reader.context_.TryCancel();
+            for (auto& reader : pending)
+                reader.expect(CANCELLED);
+            waitFor(workers, 0);
+            Archive(stub, "Bearer test").expect(INVALID_ARGUMENT);
+            waitFor(workers, 0);
+            std::cout << "PASS archive upload roles, 4 active + 8 waiting, cancellation, cleanup "
+                         "and retry\n";
+        }
+
         void checkLimits(Stub& stub, work::WorkManager& workers)
         {
             std::deque<Stream> streams;
@@ -286,6 +343,7 @@ namespace upload_tests
         checkMessages(stub);
         checkPublication(stub, workers);
         checkLimits(stub, workers);
+        checkArchiveUploads(stub, workers);
         waitFor(workers, 0);
         std::cout << "PASS upload messages, half-close, publication, concurrent conflict, "
                      "cancellation, deadline, retry and 32 slow streams\n";

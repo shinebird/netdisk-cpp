@@ -1,0 +1,162 @@
+#include "ArchiveUploadClient.hpp"
+#include "TransferConnection.hpp"
+#include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
+#include "netdisk-cpp/service/http/ArchiveDigest.hpp"
+#include "netdisk-cpp/service/http/UploadClient.hpp"
+#include "netdisk-cpp/utils/url/HTTPParamEncodings.hpp"
+
+#include <charconv>
+#include <exception>
+
+#include <boost/beast/core/flat_buffer.hpp>
+#include <boost/beast/http.hpp>
+#include <boost/cobalt.hpp>
+#include <boost/json.hpp>
+#include <boost/url.hpp>
+
+namespace netdisk::service::http
+{
+    namespace
+    {
+        namespace tx = service::transfer;
+        namespace detail = core::http::detail;
+        namespace wire = boost::beast::http;
+        namespace json = boost::json;
+        namespace cobalt = boost::cobalt;
+        namespace asio = boost::asio;
+        using Response = wire::response<wire::string_body>;
+        auto number(const json::value& field) -> std::uint64_t
+        {
+            const auto& text = field.as_string();
+            std::uint64_t value{};
+            auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+            if (error != std::errc{} || end != text.data() + text.size())
+                throw std::runtime_error("Invalid archive receipt");
+            return value;
+        }
+        [[noreturn]] void reject(const Response& response)
+        {
+            boost::system::error_code ec;
+            auto doc = json::parse(response.body(), ec);
+            if (!ec && doc.is_object() && doc.as_object().contains("state") &&
+                doc.at("state") == "PARTIAL")
+                throw std::runtime_error("Partial archive publication: " +
+                                         std::to_string(number(doc.at("published"))));
+            throw std::runtime_error("Archive upload HTTP " +
+                                     std::to_string(response.result_int()));
+        }
+        auto receipt(const Response& response) -> tx::ArchiveReceipt
+        {
+            auto doc = json::parse(response.body());
+            if (doc.at("state") != "COMMITTED")
+                throw std::runtime_error("Archive upload not confirmed");
+            return {number(doc.at("archiveSize")), number(doc.at("extractedSize")),
+                    number(doc.at("fileCount")), number(doc.at("directoryCount")),
+                    tx::binary(std::string_view(doc.at("sha256").as_string()), 32)};
+        }
+        struct ArchivePeer
+        {
+                const std::string& token_;
+                utils::ssl::ClientTLS tls_{true};
+                auto send(tx::ArchiveUploadTransfer& x) -> cobalt::task<tx::ArchiveReceipt>
+                {
+                    co_await checkArchivePeer(x, token_);
+                    const auto executor = co_await cobalt::this_coro::executor;
+                    auto url = boost::urls::parse_uri(x.options_.server_).value();
+                    const auto& profile = *x.plan_.profile_;
+                    const bool tar = profile.method_ == "tar";
+                    using Block = utils::compression::TarBlockSize;
+                    auto block = tar ? Block::large : Block::regular;
+                    auto capacity = static_cast<std::size_t>(block);
+                    TransferConnection peer(executor, tls_, url.authority(), x.options_.stop_,
+                                            tar ? capacity + detail::tls_output_overhead : 0);
+                    co_await peer.connect(true, {});
+                    auto& stream = peer.stream();
+                    wire::request<wire::empty_body> request(wire::verb::post,
+                                                            "/service/file/upload/archive", 11);
+                    request.set(wire::field::host, url.encoded_authority());
+                    request.set("username", x.options_.username_);
+                    request.set("Token", token_);
+                    request.set(wire::field::content_type, "application/octet-stream");
+                    request.set("Netdisk-Archive-Directory",
+                                utils::url::encodeBase64(x.request_.directory_).value());
+                    request.set("Netdisk-Archive-Method", profile.method_);
+                    if (!profile.codec_.empty())
+                        request.set("Netdisk-Archive-Codec", profile.codec_);
+                    request.set("Netdisk-Archive-Level", std::to_string(x.plan_.level_));
+                    request.set("Netdisk-Archive-Confirmed",
+                                x.request_.confirmed_ ? "true" : "false");
+                    request.set(wire::field::expect, "100-continue");
+                    request.set(wire::field::trailer, "Content-Digest");
+                    request.chunked(true);
+                    request.keep_alive(false);
+                    wire::request_serializer<wire::empty_body> serializer(request);
+                    co_await wire::async_write_header(stream, serializer, cobalt::use_op);
+                    boost::beast::flat_buffer input;
+                    wire::response_parser<wire::string_body> interim;
+                    interim.body_limit(65536);
+                    co_await wire::async_read(stream, input, interim, cobalt::use_op);
+                    if (interim.get().result() != wire::status::continue_)
+                        reject(interim.get());
+                    x.start(executor, block);
+                    bool terminating = false;
+                    tx::ArchiveReceipt result;
+                    auto transmit = [&]() -> cobalt::task<void>
+                    {
+                        detail::ChunkBuffer buffer(capacity);
+                        while (const auto n = co_await x.read(buffer.payload()))
+                        {
+                            co_await writeArchiveFrame(stream, buffer, n);
+                            x.advance(n);
+                        }
+                        wire::fields trailers;
+                        trailers.set(wire::field::content_digest, contentDigest(x.digest()));
+                        const auto end = wire::make_chunk_last(trailers);
+                        terminating = true;
+                        co_await asio::async_write(stream, end, cobalt::use_op);
+                    };
+                    auto receive = [&]() -> cobalt::task<void>
+                    {
+                        wire::response_parser<wire::string_body> parser;
+                        parser.body_limit(65536);
+                        co_await wire::async_read(stream, input, parser, cobalt::use_op);
+                        if (parser.get().result_int() != 200)
+                            reject(parser.get());
+                        if (!terminating)
+                            throw std::runtime_error("Premature archive response");
+                        result = receipt(parser.get());
+                    };
+                    std::exception_ptr failure;
+                    auto guard = [&](cobalt::task<void> op) -> cobalt::task<void>
+                    {
+                        try
+                        {
+                            co_await std::move(op);
+                        }
+                        catch (...)
+                        {
+                            if (!failure)
+                                failure = std::current_exception();
+                            x.cancel();
+                            boost::system::error_code ignored;
+                            stream.next_layer().cancel(ignored);
+                            stream.next_layer().shutdown(asio::ip::tcp::socket::shutdown_both,
+                                                         ignored);
+                        }
+                    };
+                    co_await cobalt::join(guard(transmit()), guard(receive()));
+                    if (failure)
+                        std::rethrow_exception(failure);
+                    co_return result;
+                }
+        };
+    } // namespace
+    auto uploadArchive(const client::ClientOptions& options, core::work::WorkManager& workers,
+                       const client::ArchiveUploadRequest& request, const std::string& token)
+        -> cobalt::task<client::ArchiveUploadResult>
+    {
+        ArchivePeer peer{token};
+        co_return co_await tx::runArchiveUpload(
+            options, workers, request, pro::make_proxy_view<tx::ArchiveUploadTransport>(peer));
+    }
+} // namespace netdisk::service::http

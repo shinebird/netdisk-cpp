@@ -98,7 +98,8 @@ namespace netdisk::tools
             initialized_ = true;
         }
         const bool receiving = p.phase_ == "receiving";
-        if ((p.phase_ == "sending" || (receiving && confirmed_ == p.confirmed_)) &&
+        if ((p.phase_ == "transferring" || p.phase_ == "sending" ||
+             (receiving && confirmed_ == p.confirmed_)) &&
             now - last_ < std::chrono::milliseconds(200))
             return;
         last_ = now;
@@ -114,6 +115,14 @@ namespace netdisk::tools
             {                    "confirmed", p.confirmed_},
             {               "bytesPerSecond",         rate}
         };
+        if (p.archive_upload_)
+        {
+            info["currentFile"] = p.name_;
+            info["filesProcessed"] = p.files_;
+            info["archiveBytes"] = p.sent_;
+            info["sourceBytes"] = p.source_bytes_;
+            info.erase("confirmed");
+        }
         if (p.unknown_size_)
             info["size"] = nullptr;
         else if (rate > 0 && p.sent_ <= p.size_)

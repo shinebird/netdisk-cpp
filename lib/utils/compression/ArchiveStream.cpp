@@ -39,6 +39,8 @@ namespace netdisk::utils::compression
                 {
                     auto sink = [&](std::span<const char> bytes)
                     {
+                        if (updates.encoded_)
+                            updates.encoded_(bytes);
                         // Avoid Asio's default 64 KiB limit per pipe write.
                         asio::write(pipe, asio::buffer(bytes.data(), bytes.size()),
                                     [total = bytes.size()](const boost::system::error_code& error,

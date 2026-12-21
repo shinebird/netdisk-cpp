@@ -1,14 +1,11 @@
 #include "netdisk-cpp/core/work/Worker.hpp"
+#include "netdisk-cpp/service/generic/transfer/ArchiveBuffer.hpp"
 #include "netdisk-cpp/service/http/Upload.hpp"
 #include "netdisk-cpp/utils/compression/CompressUtil.hpp"
 
-#include <algorithm>
 #include <array>
-#include <condition_variable>
-#include <mutex>
 #include <utility>
 
-#include <boost/asio/experimental/concurrent_channel.hpp>
 #include <boost/cobalt/promise.hpp>
 #include <boost/scope/scope_exit.hpp>
 
@@ -23,90 +20,7 @@ namespace netdisk::service::http
     {
         constexpr std::size_t block_size = 64U * 1024U;
 
-        // One HTTP producer and one blocking archive reader per transfer.
-        class ArchiveBuffer
-        {
-            public:
-                explicit ArchiveBuffer(const cobalt::executor& executor) : writable_(executor, 1) {}
-
-                auto write(std::span<const char> bytes) -> cobalt::task<void>
-                {
-                    for (;;)
-                    {
-                        {
-                            std::scoped_lock lock(mutex_);
-                            if (reader_done_)
-                            {
-                                co_return;
-                            }
-                            if (bytes.size() <= storage_.size() - size_)
-                            {
-                                const auto tail = (head_ + size_) % storage_.size();
-                                const auto first = std::min(bytes.size(), storage_.size() - tail);
-                                std::ranges::copy(bytes.first(first),
-                                                  std::span(storage_).subspan(tail).begin());
-                                std::ranges::copy(bytes.subspan(first), storage_.begin());
-                                size_ += bytes.size();
-                                break;
-                            }
-                            writer_waiting_ = true;
-                        }
-                        co_await writable_.async_receive(cobalt::use_op);
-                    }
-                    readable_.notify_one();
-                }
-
-                auto read(std::span<char> out) -> std::size_t
-                {
-                    std::unique_lock lock(mutex_);
-                    readable_.wait(lock, [&]() -> bool { return size_ != 0 || writer_done_; });
-                    const auto count = std::min({out.size(), size_, storage_.size() - head_});
-                    std::ranges::copy(std::span(storage_).subspan(head_, count), out.begin());
-                    head_ = (head_ + count) % storage_.size();
-                    size_ -= count;
-                    const bool wake = std::exchange(writer_waiting_, false);
-                    lock.unlock();
-                    if (wake)
-                    {
-                        writable_.try_send(boost::system::error_code{}, true);
-                    }
-                    return count;
-                }
-
-                void finishWriting()
-                {
-                    {
-                        std::scoped_lock lock(mutex_);
-                        writer_done_ = true;
-                    }
-                    readable_.notify_one();
-                }
-
-                void finishReading()
-                {
-                    {
-                        std::scoped_lock lock(mutex_);
-                        reader_done_ = true;
-                        if (!std::exchange(writer_waiting_, false))
-                        {
-                            return;
-                        }
-                    }
-                    writable_.try_send(boost::system::error_code{}, true);
-                }
-
-            private:
-                std::array<char, 4 * block_size> storage_{};
-                std::size_t head_{};
-                std::size_t size_{};
-                std::mutex mutex_;
-                std::condition_variable readable_;
-                asio::experimental::concurrent_channel<void(boost::system::error_code, bool)>
-                    writable_;
-                bool writer_waiting_{};
-                bool writer_done_{};
-                bool reader_done_{};
-        };
+        using transfer::ArchiveBuffer;
 
         auto extract(ArchiveBuffer& input, const std::filesystem::path& destination,
                      std::string_view method, const compression::FileStarted& file_started,

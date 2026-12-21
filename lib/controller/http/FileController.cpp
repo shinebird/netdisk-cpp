@@ -499,6 +499,7 @@ namespace netdisk::controller::http
                     {        "downloadFile",                true},
                     {   "versionedDownload",                true},
                     {     "downloadArchive",                true},
+                    {       "uploadArchive",                true},
                     {  "batchUploadArchive",                true},
                 };
                 if (config.uploads_)

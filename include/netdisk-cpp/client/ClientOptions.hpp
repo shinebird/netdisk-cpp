@@ -3,8 +3,10 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <optional>
 #include <stop_token>
 #include <string>
+#include <vector>
 
 namespace netdisk::client
 {
@@ -31,6 +33,8 @@ namespace netdisk::client
             std::string phase_, task_, name_;
             std::uint64_t sent_{}, confirmed_{}, size_{};
             bool unknown_size_{};
+            bool archive_upload_{};
+            std::uint64_t files_{}, source_bytes_{};
     };
     struct ClientOptions
     {
@@ -41,6 +45,19 @@ namespace netdisk::client
             std::filesystem::path state_dir_;
             std::stop_token stop_;
             std::function<void(const Progress&)> progress_;
+    };
+    struct ArchiveUploadRequest
+    {
+            std::vector<std::filesystem::path> sources_;
+            std::string directory_, method_, codec_;
+            std::optional<int> level_;
+            bool confirmed_{};
+    };
+    struct ArchiveUploadResult
+    {
+            std::string method_, codec_, sha256_;
+            int level_{};
+            std::uint64_t archive_size_{}, extracted_size_{}, files_{}, directories_{};
     };
     struct Request
     {

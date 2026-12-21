@@ -47,6 +47,7 @@ add_library(NetdiskUtils STATIC ssl/SSL.cpp ssl/ClientTLS.cpp url/MatchesImpl.cp
     string/StringUtils.cpp
     compression/ArchiveStream.cpp
     compression/CompressUtil.cpp
+    compression/StagedExtraction.cpp
     compression/CompressConfig.cpp)
 add_library(Netdisk::Utils ALIAS NetdiskUtils)
 target_include_directories(NetdiskUtils PUBLIC ${Boost_INCLUDE_DIRS})

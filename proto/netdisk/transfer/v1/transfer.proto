@@ -13,6 +13,8 @@ service Transfer {
   rpc DownloadArchive(DownloadArchiveRequest) returns (stream DownloadArchiveResponse);
   // Header, contiguous chunks, commit, then half-close. Only OK confirms publication.
   rpc UploadFile(stream UploadFileRequest) returns (UploadFileResponse);
+  // One header, contiguous archive chunks, one commit, then a clean half-close.
+  rpc UploadArchive(stream UploadArchiveRequest) returns (UploadArchiveResponse);
 
   rpc BeginUpload(BeginUploadRequest) returns (UploadStatus);
   rpc GetUploadStatus(UploadReference) returns (UploadStatus);
@@ -33,6 +35,7 @@ message GetCapabilitiesResponse {
   bool upload_file = 6;
   ResumableUploadCapabilities resumable_upload = 7;
   bool download_archive = 8;
+  bool upload_archive = 9;
 }
 
 message ArchiveProfile {
@@ -163,6 +166,35 @@ message UploadFileRequest {
 
 message UploadFileResponse {
   uint64 bytes_written = 1;
+}
+
+message UploadArchiveHeader {
+  string directory = 1;
+  string method = 2;
+  string codec = 3;
+  optional int32 level = 4;
+  bool confirmed = 5;
+}
+
+message UploadArchiveCommit {
+  uint64 archive_size = 1;
+  bytes sha256 = 2; // Raw digest of the complete encoded archive, including padding.
+}
+
+message UploadArchiveRequest {
+  oneof payload {
+    UploadArchiveHeader header = 1;
+    UploadChunk chunk = 2;
+    UploadArchiveCommit commit = 3;
+  }
+}
+
+message UploadArchiveResponse {
+  uint64 archive_size = 1;
+  uint64 extracted_size = 2;
+  uint64 file_count = 3;
+  uint64 directory_count = 4;
+  bytes sha256 = 5;
 }
 
 message ResumableUploadCapabilities {

@@ -1,4 +1,5 @@
 #include "netdisk-cpp/service/grpc/UploadClient.hpp"
+#include "netdisk-cpp/service/generic/transfer/ArchiveUploadTask.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadTask.hpp"
 #include "netdisk/transfer/v1/transfer.grpc.pb.h"
@@ -218,6 +219,96 @@ namespace netdisk::service::grpc
                     stub_ = pb::Transfer::NewStub(
                         ::grpc::CreateChannel(target, ::grpc::SslCredentials({})));
                 }
+                auto send(tx::ArchiveUploadTransfer& x) -> cobalt::task<tx::ArchiveReceipt>
+                {
+                    pb::GetCapabilitiesRequest query;
+                    pb::GetCapabilitiesResponse caps;
+                    co_await unary(&Stub::async::GetCapabilities, query, caps);
+                    const auto& profile = *x.plan_.profile_;
+                    bool match = false;
+                    for (const auto& p : caps.download())
+                    {
+                        if (p.method() == profile.method_ && p.codec() == profile.codec_ &&
+                            p.min_level() <= x.plan_.level_ && p.max_level() >= x.plan_.level_)
+                            match = true;
+                    }
+                    if (caps.version() != 1 || !caps.upload_archive() || !match)
+                        throw std::runtime_error(
+                            "Unsupported archive upload or compression profile");
+                    const auto executor = co_await cobalt::this_coro::executor;
+                    auto op =
+                        agrpc::make_reactor<agrpc::ClientWriteReactor<pb::UploadArchiveRequest>>(
+                            asio::make_strand(executor));
+                    authenticate(op->context());
+                    pb::UploadArchiveRequest message;
+                    pb::UploadArchiveResponse response;
+                    auto* header = message.mutable_header();
+                    header->set_directory(x.request_.directory_);
+                    header->set_method(std::string(profile.method_));
+                    header->set_codec(std::string(profile.codec_));
+                    header->set_level(x.plan_.level_);
+                    header->set_confirmed(x.request_.confirmed_);
+                    auto write = [&]() -> cobalt::task<bool>
+                    {
+                        op->initiate_write(message);
+                        co_return co_await op->wait_for_write(cobalt::use_op);
+                    };
+                    op->start(&Stub::async::UploadArchive, stub_->async(), response);
+                    std::stop_callback cancel(stop_, [&] { op->context().TryCancel(); });
+                    bool ok = false;
+                    std::exception_ptr failure;
+                    try
+                    {
+                        ok = co_await write();
+                        if (ok)
+                            x.start(executor, x.plan_.blockSize());
+                        while (ok)
+                        {
+                            auto* chunk = message.mutable_chunk();
+                            chunk->set_offset(x.sent());
+                            auto& data = *chunk->mutable_data();
+                            data.resize(tx::chunk_bytes);
+                            auto count = co_await x.read(std::span(data));
+                            if (!count)
+                                break;
+                            data.resize(count);
+                            ok = co_await write();
+                            if (ok)
+                                x.advance(count);
+                        }
+                        if (ok)
+                        {
+                            auto* commit = message.mutable_commit();
+                            commit->set_archive_size(x.sent());
+                            commit->set_sha256(x.digest());
+                            ok = co_await write();
+                        }
+                        if (ok)
+                        {
+                            op->initiate_writes_done();
+                            ok = co_await op->wait_for_writes_done(cobalt::use_op);
+                        }
+                    }
+                    catch (...)
+                    {
+                        failure = std::current_exception();
+                        op->context().TryCancel();
+                    }
+                    if (!ok)
+                        x.cancel();
+                    const auto status = co_await op->wait_for_finish(cobalt::use_op);
+                    if (failure)
+                        std::rethrow_exception(failure);
+                    if (!status.ok() &&
+                        status.error_message().starts_with("Partial archive publication: "))
+                        throw std::runtime_error(status.error_message());
+                    checkStatus(status);
+                    if (!ok)
+                        throw std::runtime_error("Archive upload not confirmed");
+                    co_return tx::ArchiveReceipt{response.archive_size(), response.extracted_size(),
+                                                 response.file_count(), response.directory_count(),
+                                                 response.sha256()};
+                }
                 auto exchange(Operation op, Transfer& x) -> cobalt::task<Reply>
                 {
                     x.check();
@@ -292,6 +383,16 @@ namespace netdisk::service::grpc
             using Client::Client;
     };
 
+    auto uploadArchive(const client::ClientOptions& options, core::work::WorkManager& workers,
+                       const client::ArchiveUploadRequest& request, const std::string& token,
+                       std::shared_ptr<UploadSession>& session)
+        -> cobalt::task<client::ArchiveUploadResult>
+    {
+        if (!session)
+            session = std::make_shared<UploadSession>(options, token);
+        co_return co_await tx::runArchiveUpload(
+            options, workers, request, pro::make_proxy_view<tx::ArchiveUploadTransport>(*session));
+    }
     auto upload(Transfer& transfer, const client::Request& request, const std::string& token,
                 std::shared_ptr<UploadSession>& session) -> cobalt::task<client::Result>
     {

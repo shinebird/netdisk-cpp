@@ -1,6 +1,7 @@
 #include "netdisk-cpp/controller/grpc/Controller.hpp"
 #include "netdisk-cpp/core/work/Worker.hpp"
 #include "netdisk-cpp/service/generic/transfer/ArchiveReader.hpp"
+#include "netdisk-cpp/service/generic/transfer/ArchiveUpload.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/grpc/Capabilities.hpp"
 #include "netdisk-cpp/service/grpc/Download.hpp"
@@ -98,6 +99,11 @@ namespace netdisk::controller::grpc
             try
             {
                 throw;
+            }
+            catch (const tx::PartialPublication& error)
+            {
+                return {INTERNAL,
+                        "Partial archive publication: " + std::to_string(error.published_)};
             }
             catch (const tx::UploadError& error)
             {
@@ -365,6 +371,72 @@ namespace netdisk::controller::grpc
                 return file->verify();
             };
             co_return co_await work::run(call.workers_, work::WorkKind::file, verify, stop);
+        }
+
+        using ArchiveUploadReader = agrpc::ServerReadReactor<v1::UploadArchiveRequest>;
+        struct ArchiveSource
+        {
+                ArchiveUploadReader& reactor_;
+                Request& call_;
+                std::stop_token stop_;
+                auto receive(tx::ArchiveReceiver& receiver) -> cobalt::task<std::string>
+                {
+                    std::string digest;
+                    v1::UploadArchiveRequest message;
+                    for (;;)
+                    {
+                        call_.check(stop_);
+                        message.Clear();
+                        reactor_.initiate_read(message);
+                        const auto read = co_await reactor_.wait_for_read(cobalt::use_op);
+                        call_.check(stop_);
+                        if (!read)
+                            break;
+                        if (!digest.empty())
+                            throw tx::UploadError(tx::Issue::invalid,
+                                                  "Message after archive commit");
+                        if (message.has_chunk())
+                        {
+                            const auto& chunk = message.chunk();
+                            if (!co_await receiver.append(chunk.offset(), std::span(chunk.data())))
+                                co_return std::string{};
+                        }
+                        else if (message.has_commit() && message.commit().sha256().size() == 32 &&
+                                 message.commit().archive_size() == receiver.received())
+                        {
+                            digest = message.commit().sha256();
+                        }
+                        else
+                            throw tx::UploadError(tx::Issue::invalid, "Invalid archive message");
+                    }
+                    if (digest.empty())
+                        throw tx::UploadError(tx::Issue::invalid, "Missing archive commit");
+                    co_return digest;
+                }
+        };
+        auto uploadArchive(ArchiveUploadReader& reactor, Request& call, std::stop_token stop,
+                           v1::UploadArchiveResponse& response) -> cobalt::task<::grpc::Status>
+        {
+            v1::UploadArchiveRequest first;
+            reactor.initiate_read(first);
+            const auto read = co_await reactor.wait_for_read(cobalt::use_op);
+            call.check(stop);
+            if (!read || !first.has_header())
+                co_return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Expected archive header");
+            const auto& in = first.header();
+            tx::ArchiveUploadHeader header{
+                in.directory(), in.method(), in.codec(), {}, in.confirmed()};
+            if (in.has_level())
+                header.level_ = in.level();
+            ArchiveSource source{reactor, call, stop};
+            auto receipt = co_await tx::receiveArchive(
+                call.workers_, header, pro::make_proxy_view<tx::ArchiveUploadSource>(source), stop);
+            response.set_archive_size(receipt.archive_size_);
+            response.set_extracted_size(receipt.extracted_size_);
+            response.set_file_count(receipt.files_);
+            response.set_directory_count(receipt.directories_);
+            response.set_sha256(std::move(receipt.digest_));
+            co_return ::grpc::Status::OK;
         }
 
         using UploadReader = agrpc::ServerReadReactor<v1::UploadFileRequest>;
@@ -715,6 +787,18 @@ namespace netdisk::controller::grpc
             [response, slots = resumable_ ? &resumable_->writers_ : &uploads_](
                 UploadReader& reactor, Request& call, std::stop_token stop)
             { return uploadFile(reactor, call, stop, *response, *slots); });
+    }
+
+    auto TransferController::UploadArchive(::grpc::CallbackServerContext* context,
+                                           transfer::v1::UploadArchiveResponse* response)
+        -> ::grpc::ServerReadReactor<transfer::v1::UploadArchiveRequest>*
+    {
+        return startCall<ArchiveUploadReader>(
+            executor_,
+            {*context, authentication_, workers_, ready_.load(), bearer(*context),
+             Permission::upload_file},
+            [response](ArchiveUploadReader& reactor, Request& call, std::stop_token stop)
+            { return uploadArchive(reactor, call, stop, *response); });
     }
 
     auto TransferController::BeginUpload(::grpc::CallbackServerContext* context,

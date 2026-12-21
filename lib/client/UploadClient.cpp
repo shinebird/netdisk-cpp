@@ -26,6 +26,21 @@ namespace netdisk::client
         token_.clear();
         token_ = co_await service::http::login(options_, password);
     }
+    auto UploadClient::uploadArchive(ArchiveUploadRequest request)
+        -> boost::cobalt::task<ArchiveUploadResult>
+    {
+        if (std::exchange(busy_, true))
+            throw std::logic_error("Upload client busy");
+        boost::scope::scope_exit release([&] { busy_ = false; });
+        if (token_.empty())
+            throw std::logic_error("Login required");
+#ifdef NETDISK_ENABLE_GRPC
+        if (options_.protocol_ == Protocol::grpc)
+            co_return co_await service::grpc::uploadArchive(options_, workers_, request, token_,
+                                                            grpc_);
+#endif
+        co_return co_await service::http::uploadArchive(options_, workers_, request, token_);
+    }
     auto UploadClient::execute(Request request) -> boost::cobalt::task<Result>
     {
         if (std::exchange(busy_, true))

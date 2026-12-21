@@ -1,5 +1,5 @@
 find_package(Boost CONFIG REQUIRED COMPONENTS cobalt json)
-add_library(NetdiskServiceGeneric STATIC transfer/ArchiveDownload.cpp transfer/ArchiveTask.cpp transfer/DownloadSource.cpp transfer/DownloadJournal.cpp
+add_library(NetdiskServiceGeneric STATIC transfer/ArchiveUploadTask.cpp transfer/ArchiveUpload.cpp transfer/ArchiveCommon.cpp transfer/ArchiveDownload.cpp transfer/ArchiveTask.cpp transfer/DownloadSource.cpp transfer/DownloadJournal.cpp
     transfer/DownloadSink.cpp transfer/DownloadTask.cpp transfer/UploadService.cpp transfer/UploadEncoding.cpp
     transfer/UploadSource.cpp transfer/UploadJournal.cpp transfer/UploadTask.cpp)
 add_library(Netdisk::Service::Generic ALIAS NetdiskServiceGeneric)

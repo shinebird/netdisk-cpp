@@ -11,6 +11,9 @@
     #ifndef NOMINMAX
         #define NOMINMAX
     #endif
+    #ifndef WIN32_LEAN_AND_MEAN
+        #define WIN32_LEAN_AND_MEAN
+    #endif
     #include <share.h>
     #include <windows.h>
 #else
@@ -69,7 +72,8 @@ namespace netdisk::utils::compression::detail
 
             // The caller keeps root open throughout extraction. Only pin the entry's
             // subdirectories.
-            ExtractionDirectory(const ExtractionDirectory& root, const Path& relative)
+            ExtractionDirectory(const ExtractionDirectory& root, const Path& relative,
+                                bool create = true)
                 : path_(root.path_)
             {
 #ifndef _WIN32
@@ -80,11 +84,11 @@ namespace netdisk::utils::compression::detail
                                             "Duplicate extraction root");
                 }
 #endif
-                openDirectories(relative);
+                openDirectories(relative, create);
             }
 
         private:
-            void openDirectories(const Path& relative)
+            void openDirectories(const Path& relative, bool create = true)
             {
                 for (const auto& part : relative)
                 {
@@ -102,7 +106,8 @@ namespace netdisk::utils::compression::detail
                             FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
                     };
                     auto* handle = open();
-                    if (handle == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND)
+                    if (create && handle == INVALID_HANDLE_VALUE &&
+                        GetLastError() == ERROR_FILE_NOT_FOUND)
                     {
                         if (CreateDirectoryW(path_.c_str(), nullptr) == FALSE &&
                             GetLastError() != ERROR_ALREADY_EXISTS)
@@ -130,7 +135,7 @@ namespace netdisk::utils::compression::detail
 #else
                     constexpr int flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
                     int next = ::openat(descriptor_.get(), part.c_str(), flags);
-                    if (next < 0 && errno == ENOENT)
+                    if (create && next < 0 && errno == ENOENT)
                     {
                         if (::mkdirat(descriptor_.get(), part.c_str(), 0777) != 0 &&
                             errno != EEXIST)
@@ -151,7 +156,11 @@ namespace netdisk::utils::compression::detail
             }
 
         public:
-            [[nodiscard]] auto replaceFile(const Path& name) const
+            auto path() const -> const Path& { return path_; }
+#ifndef _WIN32
+            auto descriptor() const -> int { return descriptor_.get(); }
+#endif
+            [[nodiscard]] auto replaceFile(const Path& name, bool replace = true) const
                 -> std::unique_ptr<std::FILE, decltype(&std::fclose)>
             {
 #ifdef _WIN32
@@ -159,7 +168,8 @@ namespace netdisk::utils::compression::detail
                 const auto attributes = GetFileAttributesW(path.c_str());
                 if (attributes != INVALID_FILE_ATTRIBUTES)
                 {
-                    if ((attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT |
+                    if (!replace ||
+                        (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT |
                                        FILE_ATTRIBUTE_DEVICE)) != 0)
                     {
                         conflict(path);
@@ -179,7 +189,7 @@ namespace netdisk::utils::compression::detail
                 struct stat status{};
                 if (::fstatat(descriptor_.get(), name.c_str(), &status, AT_SYMLINK_NOFOLLOW) == 0)
                 {
-                    if (!S_ISREG(status.st_mode))
+                    if (!replace || !S_ISREG(status.st_mode))
                     {
                         conflict(path_ / name);
                     }

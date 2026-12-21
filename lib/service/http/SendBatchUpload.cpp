@@ -1,4 +1,5 @@
 #include "netdisk-cpp/service/http/SendBatchUpload.hpp"
+#include "ArchiveUploadClient.hpp"
 #include "TransferConnection.hpp"
 #include "netdisk-cpp/core/http/detail/ChunkBuffer.hpp"
 #include "netdisk-cpp/core/work/Worker.hpp"
@@ -351,10 +352,7 @@ namespace netdisk::service::http
             for (;;)
             {
                 const auto size = co_await source.read(buffer.payload());
-                const auto frame = buffer.frame(size);
-                co_await asio::async_write(peer.stream(), frame,
-                                           http_detail::WriteRemaining{frame.size()},
-                                           cobalt::use_op);
+                co_await writeArchiveFrame(peer.stream(), buffer, size);
                 if (size == 0)
                 {
                     break;

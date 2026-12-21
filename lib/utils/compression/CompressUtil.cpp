@@ -1,5 +1,6 @@
 #include "netdisk-cpp/utils/compression/CompressUtil.hpp"
 #include "ExtractionDirectory.hpp"
+#include "netdisk-cpp/utils/compression/StagedExtraction.hpp"
 #include "netdisk-cpp/utils/filesystem/UploadPath.hpp"
 
 #include <algorithm>
@@ -10,6 +11,7 @@
 #include <exception>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -301,6 +303,8 @@ namespace netdisk::utils::compression
             archive_entry_set_perm(entry.get(), directory ? 0755 : 0644);
             auto remaining = directory ? 0 : fs::file_size(path);
             const auto size_before = remaining;
+            if (directory && progress.directory_)
+                progress.directory_();
             if (!directory && progress.update_)
                 progress.update_(relative, size_before, 0);
             // This libarchive ZIP/LZMA writer emits an invalid stream for a zero-byte member.
@@ -342,6 +346,10 @@ namespace netdisk::utils::compression
                         progress.update_(relative, size_before, size_before - remaining);
                 }
             }
+            if (!directory && progress.encoded_ &&
+                (fs::file_size(path) != size_before ||
+                 fs::file_time_type::clock::to_sys(fs::last_write_time(path)) != modified))
+                throw std::runtime_error("File changed during compression");
             check(archive_write_finish_entry(writer), writer);
         }
 
@@ -446,7 +454,9 @@ namespace netdisk::utils::compression
                 checkRead(result, reader);
             }
             checkMethod(reader, method);
-            const detail::ExtractionDirectory destination(root);
+            std::optional<detail::ExtractionDirectory> destination;
+            if (!progress.stage_)
+                destination.emplace(root);
             for (; result != ARCHIVE_EOF; result = archive_read_next_header(reader, &entry))
             {
                 if (progress.stop_.stop_requested())
@@ -464,14 +474,21 @@ namespace netdisk::utils::compression
                 }
                 if (type == AE_IFDIR)
                 {
-                    const detail::ExtractionDirectory directory(destination, output);
+                    if (progress.stage_)
+                        progress.stage_->directory(output);
+                    else
+                    {
+                        const detail::ExtractionDirectory directory(*destination, output);
+                    }
                     continue;
                 }
                 if (!output.has_filename() || output == ".")
                 {
                     throw InvalidArchive("Missing archive filename");
                 }
-                const detail::ExtractionDirectory parent(destination, output.parent_path());
+                std::optional<detail::ExtractionDirectory> parent;
+                if (!progress.stage_)
+                    parent.emplace(*destination, output.parent_path());
                 if (file_started)
                 {
                     file_started();
@@ -488,11 +505,14 @@ namespace netdisk::utils::compression
                             written);
                 };
                 report();
-                auto file = parent.replaceFile(output.filename());
+                auto file = progress.stage_ ? progress.stage_->open(output)
+                                            : parent->replaceFile(output.filename());
                 la_ssize_t size{};
                 while ((size = archive_read_data(reader, buffer.data(), buffer.size())) > 0)
                 {
                     const auto count = static_cast<std::size_t>(size);
+                    if (progress.stage_)
+                        progress.stage_->account(count);
                     if (std::fwrite(buffer.data(), 1, count, file.get()) != count)
                     {
                         throw std::system_error(errno, std::generic_category(),
@@ -504,6 +524,13 @@ namespace netdisk::utils::compression
                 if (size < 0)
                 {
                     checkRead(ARCHIVE_FATAL, reader);
+                }
+                if (progress.stage_)
+                {
+                    std::optional<std::int64_t> modified;
+                    if (archive_entry_mtime_is_set(entry))
+                        modified = archive_entry_mtime(entry);
+                    progress.stage_->finish(file.get(), modified);
                 }
                 if (std::fclose(file.release()) != 0)
                 {

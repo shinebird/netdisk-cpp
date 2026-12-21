@@ -28,6 +28,32 @@ namespace
     using client::Protocol;
     using client::ResumeMode;
 
+    void outputArchive(const client::ArchiveUploadResult& r,
+                       const client::ArchiveUploadRequest& req, Protocol protocol)
+    {
+        std::cout << json::serialize(json::object{
+                         {         "state",                                  "COMMITTED"},
+                         {      "protocol", protocol == Protocol::grpc ? "grpc" : "http"},
+                         {     "directory",                               req.directory_},
+                         {        "method",                                    r.method_},
+                         {         "codec",                                     r.codec_},
+                         {         "level",                                     r.level_},
+                         {   "archiveSize",              std::to_string(r.archive_size_)},
+                         { "extractedSize",            std::to_string(r.extracted_size_)},
+                         {     "fileCount",                     std::to_string(r.files_)},
+                         {"directoryCount",               std::to_string(r.directories_)},
+                         {        "sha256",                                    r.sha256_}
+        })
+                  << std::endl;
+    }
+    auto processArchive(client::UploadClient& api, std::string secret,
+                        const client::ArchiveUploadRequest& request, Protocol protocol)
+        -> cobalt::task<void>
+    {
+        co_await api.login(std::move(secret));
+        auto result = co_await api.uploadArchive(request);
+        outputArchive(result, request, protocol);
+    }
     void output(const client::Result& r)
     {
         std::cout << json::serialize(json::object{
@@ -59,6 +85,8 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
 {
     std::string command, server, username, protocol, mode = "auto", resume = "auto", task, id,
                                                      directory, state;
+    client::ArchiveUploadRequest archive;
+    int level{};
     unsigned port = 0;
     std::vector<std::string> sources;
     po::options_description desc(legacy ? "netdisk-upload upload|resume|status|abort|list [options]"
@@ -69,13 +97,19 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
                                                      "Read one password line from stdin")(
         "protocol", po::value(&protocol),
         "http (default) or grpc")("grpc-port", po::value(&port), "gRPC TLS port on the same host")(
-        "source", po::value(&sources)->composing(), "Local file, repeat for multiple files")(
+        "source", po::value(&sources)->composing(),
+        "Local file or archive source, repeat for multiple paths")(
         "destination", po::value(&directory), "Remote absolute directory")(
         "confirmed", "Explicitly allow replacement")("resume-mode", po::value(&resume),
                                                      "auto (default), required or off")(
         "task", po::value(&task), "Local task ID")("upload-id", po::value(&id), "Remote upload ID")(
         "state-dir", po::value(&state), "Local client task directory")(
         "work-mode", po::value(&mode), "auto, compact, dedicated or shared");
+    desc.add_options()("archive",
+                       "Send files and directories as one archive for remote extraction")(
+        "method", po::value(&archive.method_), "Archive method (default zip)")(
+        "codec", po::value(&archive.codec_), "Archive codec")("level", po::value(&level),
+                                                              "Compression level");
     if (!legacy && (args.empty() || args.front().starts_with("-")))
         args.insert(args.begin(), "upload");
     po::positional_options_description positional;
@@ -94,6 +128,19 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
         std::cout << desc << '\n';
         return command.empty() && !vm.count("help") ? 1 : 0;
     }
+    const bool batch = vm.count("archive") != 0;
+    if (batch)
+    {
+        if (command != "upload" || resume == "required" || !task.empty() || !id.empty())
+            throw std::invalid_argument(
+                "Archive uploads cannot be resumed or combined with task operations");
+        if (vm.count("level"))
+            archive.level_ = level;
+        archive.confirmed_ = vm.count("confirmed") != 0;
+        archive.directory_ = directory;
+    }
+    else if (vm.count("method") || vm.count("level") || vm.count("codec"))
+        throw std::invalid_argument("Compression options require --archive");
     client::ClientOptions options;
     options.state_dir_ =
         state.empty() ? stateDirectory("uploads") : fs::absolute(tx::localPath(state));
@@ -122,12 +169,19 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
         if (sources.empty() || directory.empty() || !id.empty() || !task.empty())
             throw std::invalid_argument("Specify --source and --destination");
         for (const auto& source : sources)
-            queue.push_back({Action::upload,
-                             tx::localPath(source),
-                             directory,
-                             {},
-                             {},
-                             vm.count("confirmed") != 0});
+            if (batch)
+            {
+                if (source.empty())
+                    throw std::invalid_argument("Empty archive source");
+                archive.sources_.push_back(tx::localPath(source));
+            }
+            else
+                queue.push_back({Action::upload,
+                                 tx::localPath(source),
+                                 directory,
+                                 {},
+                                 {},
+                                 vm.count("confirmed") != 0});
     }
     else
     {
@@ -184,5 +238,7 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
     client::UploadClient api(options, runtime.workers_);
     std::cerr << "Signing in to " << server << " as " << username << '\n';
     auto secret = password(vm.count("password-stdin") != 0);
+    if (batch)
+        return runtime.run(processArchive(api, std::move(secret), archive, options.protocol_));
     return runtime.run(process(api, std::move(secret), queue, display));
 }

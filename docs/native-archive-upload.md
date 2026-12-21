@@ -1,0 +1,89 @@
+# 原生批量压缩上传
+
+使用 `netdisk upload --archive` 将多个本地文件和目录打包成一条流。服务端将文件解包到指定目录，保留顶层名称、子目录和空目录。普通上传继续使用 `netdisk upload`。网页的批量上传仍由 exe 处理文件与网络传输，原 HTTPS 控制接口和 WSS 进度推送保持兼容。
+
+## 使用示例
+
+通过 HTTPS 上传一个文件夹和一份说明，默认使用 ZIP。
+
+```powershell
+netdisk upload --server https://localhost:8443 --username user --archive --source "D:\资料\项目" --source "D:\资料\说明.txt" --destination "E:\收件"
+```
+
+完成后，服务端将出现 `E:\收件\项目\` 和 `E:\收件\说明.txt`。通过 gRPC 上传相同内容时，可选用 tar + Zstandard。
+
+```powershell
+netdisk upload --server https://localhost:8443 --username user --protocol grpc --grpc-port 8444 --archive --method zstd --level 4 --source "D:\资料\项目" --source "D:\资料\说明.txt" --destination "E:\备份"
+```
+
+两种方式均通过 `--server` 指定的 HTTPS 服务登录。普通用户和管理员沿用普通上传权限，目标受服务账号的文件系统权限约束。请按提示输入密码，自动化场景可用 `--password-stdin`。证书信任设置见[原生客户端](resumable-upload.md#原生客户端)。gRPC 需要两端构建时启用 `NETDISK_ENABLE_GRPC`，服务端开启 `--grpc-port`。
+
+| 选项 | 行为 |
+| --- | --- |
+| `--source` | 可多次指定本地文件或目录。相对路径从客户端当前目录解析。重复选择同一路径会去重。两个不同源使用同一顶层名称时拒绝上传。 |
+| `--destination` | 服务端绝对目录。按需创建缺失的目录，合并已有目录，保留未涉及的其他内容。 |
+| `--method` | 默认 `zip`。选择 `tar` 仅打包，选择 `zstd` 生成压缩的 tar 流。 |
+| `--codec`、`--level` | 选择方法允许的编码器与整数压缩等级，省略时使用配置默认值。 |
+| `--confirmed` | 明确允许替换同名普通文件。默认拒绝覆盖，文件与目录类型冲突时始终拒绝。 |
+| `--resume-mode` | `auto` 和 `off` 均发起一次实时归档。`required`、任务 ID 和续传操作不能与归档上传组合。 |
+
+发送端先检查顶层源。缺失和保留路径会导致请求失败。目录内跳过保留的临时文件和非普通文件条目。顶层路径会先解析到真实位置，目录遍历不会跟随内部符号链接。请避免在传输中修改源树，尤其不要把同一台机器上的接收目录设在源目录内。读取普通文件时会复查大小和修改时间，目录树没有一致性快照保证。
+
+## 进度与回执
+
+客户端在标准错误输出 JSON 进度。因压缩长度事先未知，`size` 为 `null`，不估计剩余时间。`sourceBytes` 和 `filesProcessed` 表示源端已处理的数据，`currentFile` 是当前或最近处理的文件。压缩线程可能领先发送线程。`archiveBytes` 和 `bytesPerSecond` 按发出的归档正文统计。进入 `verifying` 时仍需等待服务端确认。
+
+标准输出的成功回执包含 `state=COMMITTED`、协议、目录、方法、编码器、等级，以及以下字段。计数和字节数在 JSON 中使用十进制字符串。
+
+| 字段 | 校验内容 |
+| --- | --- |
+| `archiveSize`、`sha256` | 完整归档正文长度及其 SHA-256，小写十六进制。包括归档尾部填充，不含 HTTP 分块和 gRPC 消息封装。 |
+| `extractedSize` | 解出的所有普通文件的字节总数。 |
+| `fileCount`、`directoryCount` | 普通文件数及归档中的显式目录条目数。空文件、空目录各计一项。 |
+
+两端按归档字节增量计算摘要，服务端将其与提交值比较。客户端再次核对回执的五个值。生产路径无需为计算进度预扫描整个源树，也不会为摘要重读所有解出文件。功能测试另行重读落盘文件并逐个比对 SHA-256。
+
+## 发布与失败恢复
+
+1. 服务端边接收边解包。每个普通文件写入其目标父目录中独占创建的 `.netdisk-upload-*.part`。目录可提前创建。7z 解包可能需要随机访问，服务端会额外暂存归档。
+2. 拒绝归档内的绝对路径、父目录跳转、链接、特殊文件、重复条目和保留名称。检查解包目录路径，避免经符号链接或 Windows 重解析点写入。单次归档正文与解出文件总量各上限 1 TiB，条目上限 100 万，条目相对路径按本机编码合计上限 64 MiB，单条上限 32,767 个本机路径字符单元。文件系统和磁盘空间仍可能施加更低限制。
+3. 即使解包器提前读到归档结尾，仍等待完整正文和协议结束标志。确认所有文件关闭成功、归档摘要匹配后，先预检整批暂存文件和目标身份，再逐个复查并在同目录发布。尽量保留普通文件的修改时间。
+4. **整批发布不具备事务原子性。** 发布前失败会清理本次暂存文件，保留原文件。已创建的目录可能留下。发布中途失败时，已经发布的文件保留，能返回错误时附带已发布文件数。强制终止服务进程或外部改动目录可能导致暂存文件残留。
+5. Ctrl+C、断连或停机会中止传输。正文没有固定总时限，令牌过期不会打断已经通过鉴权的请求。后续新请求仍需有效令牌。此功能不依赖 `--resumable-upload`，不登记续传任务，不写入持久化幂等回执。若丢失回执、校验失败或收到部分发布错误，请先核对目标内容，再决定是否从头上传。客户端不会自动重传或开启覆盖。
+
+## 双协议接口
+
+HTTPS `GET /service/capabilities` 的 `uploadArchive` 与 gRPC `GetCapabilities` 的 `upload_archive` 分别表示该协议支持此功能。原生客户端要求版本 1，按 `download` 中的 23 种共用配置核对方法、编码器及等级。旧版 `batchUploadArchive` 仅表示原网页批量上传可用。所选协议不支持时终止，避免静默更换接口。
+
+### HTTPS
+
+向 `POST /service/file/upload/archive` 发送 HTTP/1.1 请求。沿用登录后的 `username` 和 `Token`，使用以下请求头。
+
+| 字段 | 值 |
+| --- | --- |
+| `Content-Type` | `application/octet-stream` |
+| `Transfer-Encoding` | `chunked`。省略 `Content-Length`、`Content-Encoding`。 |
+| `Expect` | 原生客户端发送 `100-continue`，收到临时响应后再开始压缩发送。 |
+| `Trailer` | `Content-Digest`。摘要只放在终止块后的尾字段中。 |
+| `Netdisk-Archive-Directory` | UTF-8 目录先按 `encodeURIComponent` 编码，再做标准 Base64 编码。 |
+| `Netdisk-Archive-Method` | 归档方法。 |
+| `Netdisk-Archive-Codec`、`Netdisk-Archive-Level` | 可选编码器和十进制等级。 |
+| `Netdisk-Archive-Confirmed` | 可选 `true` 或 `false`，默认 `false`。 |
+
+只有生产成功才写入一次零长度终止块和一个 `Content-Digest: sha-256=:<Base64>:` 尾字段。Base64 输入是原始的 32 字节 SHA-256。代理必须保留分块传输及尾字段。成功返回 HTTP 200 和 JSON 回执。格式错误返回 400，路径冲突返回 409，摘要不匹配返回 422，超过限制返回 413，工作池不可用返回 503。发生部分发布时返回 500，JSON 中包含 `state=PARTIAL` 和 `published`。
+
+### gRPC
+
+[Transfer.UploadArchive](../proto/netdisk/transfer/v1/transfer.proto) 使用 TLS、Bearer 鉴权和客户端流。
+
+1. 一条 `header` 携带 `directory`、`method`、`codec`、可选 `level` 与 `confirmed`。
+2. 按顺序发送非空 `chunk`，每条最多 256 KiB，`offset` 从零按已发送归档字节数递增。
+3. 一条 `commit` 携带 `archive_size` 和 32 字节原始 `sha256`。随后正常半关闭发送方向，等待最终状态和 `UploadArchiveResponse`。
+
+缺失提交、错序或提交后继续发消息返回 `INVALID_ARGUMENT`。摘要不匹配返回 `DATA_LOSS`。未授权覆盖的同名文件返回 `ALREADY_EXISTS`，其他目标冲突可返回 `FAILED_PRECONDITION`。超出限制或队列满返回 `RESOURCE_EXHAUSTED`。部分发布返回 `INTERNAL`，错误信息包含已发布文件数。
+
+## 调度与验证
+
+网络收发沿用 Asio、Cobalt 与每连接或 RPC 的串行调度，gRPC 使用 Reactor。主动归档使用上传工作池，服务端流式解包使用归档池。默认最多同时执行 4 个归档任务并额外等待 8 个，与其他归档业务共享。每路接收管道为 256 KiB。HTTPS 纯 tar 发送复用 1 MiB 正文块与 1,028 KiB TLS 输出容量，其他方法使用 64 KiB 正文块。
+
+按 [README 的构建和测试步骤](../README.md#本机功能测试) 运行 [原生归档上传测试](../tests/native_archive_upload.py)。用 `--grpc` 验证两种协议和同目标并发竞争，`--signals` 验证主动取消，`--lifecycle` 配合 gRPC 验证两路在途上传同时停机。Windows 额外通过占用第二个目的文件验证部分发布。

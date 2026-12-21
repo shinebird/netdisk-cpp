@@ -32,11 +32,16 @@ namespace netdisk::utils::compression
     using ArchiveSource = std::function<std::size_t(std::span<char>)>;
     using FileStarted = std::function<void()>;
 
+    class StagedExtraction;
     struct ExtractionProgress
     {
             std::stop_token stop_;
             // Called on the archive worker before opening each regular file and after each write.
             std::function<void(const std::filesystem::path&, std::int64_t, std::uint64_t)> update_;
+            // Optional archive upload hooks, invoked on the archive worker.
+            std::function<void()> directory_;
+            std::function<void(std::span<const char>)> encoded_;
+            StagedExtraction* stage_{};
     };
 
     struct ArchiveInput

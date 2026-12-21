@@ -23,6 +23,7 @@ namespace netdisk::controller::http
         NETDISK_CONTROLLER_REQUEST(batchDownloadZip);
         NETDISK_CONTROLLER_REQUEST(download);
         NETDISK_CONTROLLER_REQUEST(upload);
+        NETDISK_CONTROLLER_REQUEST(uploadArchive);
         NETDISK_CONTROLLER_REQUEST(writeUpload);
         NETDISK_CONTROLLER_REQUEST(batchUploadFiles,
                                    std::shared_ptr<service::http::BatchUploadReceipts> receipts);
@@ -39,6 +40,7 @@ namespace netdisk::controller::http
         NETDISK_CONTROLLER_RESPONSE(download);
         NETDISK_CONTROLLER_RESPONSE(downloadArchive);
         NETDISK_CONTROLLER_RESPONSE(upload);
+        NETDISK_CONTROLLER_RESPONSE(uploadArchive);
         NETDISK_CONTROLLER_RESPONSE(resumableUpload);
         NETDISK_CONTROLLER_RESPONSE(batchUploadFiles);
         NETDISK_CONTROLLER_RESPONSE(downloadAndExtract);

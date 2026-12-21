@@ -25,6 +25,8 @@ namespace netdisk::client
             UploadClient(const UploadClient&) = delete;
             auto operator=(const UploadClient&) -> UploadClient& = delete;
             auto login(std::string password) -> boost::cobalt::task<void>;
+            auto uploadArchive(ArchiveUploadRequest request)
+                -> boost::cobalt::task<ArchiveUploadResult>;
             auto execute(Request request) -> boost::cobalt::task<Result>;
     };
 } // namespace netdisk::client
