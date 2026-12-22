@@ -3,8 +3,11 @@
 #include "netdisk-cpp/client/ClientOptions.hpp"
 #include "netdisk-cpp/service/generic/transfer/TaskTransport.hpp"
 
+#include <boost/json/fwd.hpp>
+
 namespace netdisk::service::http
 {
+    auto decodeTask(const boost::json::value& value) -> transfer::TaskSnapshot;
     auto supportsArchiveDownload(const client::ClientOptions& options, const std::string& token,
                                  std::string_view method, std::string_view codec, int level)
         -> boost::cobalt::task<bool>;

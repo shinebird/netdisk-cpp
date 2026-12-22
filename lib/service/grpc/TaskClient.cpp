@@ -46,7 +46,7 @@ namespace netdisk::service::grpc
             case RESOURCE_EXHAUSTED:
                 throw TaskRefused("Task queue full or limit exceeded");
             case UNAVAILABLE:
-                throw std::runtime_error("Task server unavailable");
+                throw tx::TaskUnavailable("Task server unavailable");
             default:
                 throw std::runtime_error("Task request failed with gRPC status " +
                                          std::to_string(status.error_code()));

@@ -5,6 +5,7 @@
 #include "netdisk-cpp/core/work/Worker.hpp"
 #include "netdisk-cpp/service/generic/transfer/ArchiveDownload.hpp"
 #include "netdisk-cpp/service/generic/transfer/TransferTask.hpp"
+#include "netdisk-cpp/service/websocket/Client.hpp"
 #include "netdisk-cpp/utils/compression/ArchiveStream.hpp"
 #include "netdisk-cpp/utils/ssl/ClientTLS.hpp"
 
@@ -17,7 +18,7 @@
 
 #include <boost/asio/connect.hpp>
 #include <boost/asio/write.hpp>
-#include <boost/beast/websocket/ssl.hpp>
+#include <boost/beast/http.hpp>
 #include <boost/cobalt.hpp>
 #include <boost/json.hpp>
 #include <boost/scope/scope_exit.hpp>
@@ -126,37 +127,22 @@ namespace netdisk::service::http
             session.count_ = count;
             return files;
         }
-        using Wire = beast::websocket::stream<TLS::Stream&>;
-        auto message(Wire& ws) -> cobalt::task<json::value>
-        {
-            beast::flat_buffer buffer;
-            co_await ws.async_read(buffer, cobalt::use_op);
-            co_return json::parse(beast::buffers_to_string(buffer.data()));
-        }
         struct ReceiptConnection
         {
                 TransferConnection peer_;
-                Wire ws_;
+                websocket::Client ws_;
                 ReceiptConnection(const cobalt::executor& executor, TLS& tls,
                                   const BatchUploadRequest& input, std::stop_token stop)
                     : peer_(executor, tls, boost::urls::parse_authority(input.host_).value(), stop),
-                      ws_(peer_.stream())
+                      ws_(peer_.stream(), 8192)
                 {
-                    ws_.read_message_max(8192);
                 }
                 auto open(const BatchUploadRequest& input) -> cobalt::task<std::int64_t>
                 {
                     co_await peer_.connect(true, input.proxy_);
-                    ws_.set_option(beast::websocket::stream_base::decorator(
-                        [username = input.username_,
-                         token = input.token_](beast::websocket::request_type& request)
-                        {
-                            request.set("username", username);
-                            request.set("Token", token);
-                        }));
-                    co_await ws_.async_handshake(
-                        input.host_, "/webSocket/batchUploadFiles/websocket", cobalt::use_op);
-                    auto greeting = co_await message(ws_);
+                    co_await ws_.open(input.host_, "/webSocket/batchUploadFiles/websocket",
+                                      input.username_, input.token_);
+                    auto greeting = co_await ws_.receive();
                     co_return greeting.at("currentId").as_int64();
                 }
         };
@@ -173,12 +159,12 @@ namespace netdisk::service::http
                     {
                         wire = std::make_unique<ReceiptConnection>(executor, tls, input, stop);
                         co_await wire->open(input);
-                        auto command = json::serialize(json::object{
+                        json::value command = json::object{
                             {"id", id}
-                        });
-                        co_await wire->ws_.async_write(asio::buffer(command), cobalt::use_op);
+                        };
+                        co_await wire->ws_.send(command);
                     }
-                    auto receipt = co_await message(wire->ws_);
+                    auto receipt = co_await wire->ws_.receive();
                     if (receipt.at("remoteId") == id)
                         session.received_ = receipt.at("receivedId").as_int64();
                 }

@@ -52,10 +52,15 @@ class Tasks(Fixture):
             child.stdin.write((self.secret + "\n").encode())
             child.stdin.close()
             try:
+                initial = True
                 for line in child.stderr:
                     if line.startswith(b"{"):
                         report = json.loads(line)
                         assert report["taskId"] == task_id and report["state"] == "RUNNING"
+                        if initial:
+                            # Interrupt only after the first update following the status query.
+                            initial = False
+                            continue
                         child.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT)
                         assert child.wait(timeout=12) == 130
                         return

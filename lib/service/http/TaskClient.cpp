@@ -220,7 +220,7 @@ namespace netdisk::service::http
             case 429:
                 throw TaskRefused("Task queue full");
             case 503:
-                throw std::runtime_error("Task server unavailable");
+                throw tx::TaskUnavailable("Task server unavailable");
             default:
                 throw std::runtime_error("Task request failed with HTTP status " +
                                          std::to_string(status));
@@ -378,6 +378,11 @@ namespace netdisk::service::http
                 }
         };
     } // namespace
+
+    auto decodeTask(const boost::json::value& value) -> transfer::TaskSnapshot
+    {
+        return decode(value);
+    }
 
     auto supportsArchiveDownload(const client::ClientOptions& options, const std::string& token,
                                  std::string_view method, std::string_view codec, int level)

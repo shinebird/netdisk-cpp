@@ -34,6 +34,10 @@ namespace netdisk::service::transfer
     {
             using runtime_error::runtime_error;
     };
+    struct TaskUnavailable : std::runtime_error
+    {
+            using runtime_error::runtime_error;
+    };
     using TaskList = std::vector<TaskSnapshot>;
 
     PRO_DEF_MEM_DISPATCH(QueryTaskFeatures, features);

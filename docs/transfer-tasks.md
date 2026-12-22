@@ -201,7 +201,7 @@ netdisk task stop @server --task $id
 | `verify` | 使用原任务核实接收端回执，返回最新快照 |
 | `stop` | 请求停止后的快照，可能仍在收尾。可用 `status` 确认最终状态 |
 
-标准输出为 UTF-8 JSON，字段见下文。观察时每秒查询一次，在标准错误流报告快照和相邻两次采样的 `bytesPerSecond`。首次采样速率为零。登录和每次控制操作有独立的 60 秒上限，观察和后台传输没有固定总时限。按 Ctrl+C 只中断本地命令。网络断开或登录到期后，可重新执行 `watch`。观察复用同一登录，每次启动独立命令会重新登录，频繁启动可能触发[账号会话上限](session-management.md)。
+标准输出为 UTF-8 JSON，字段见下文。观察期间，进度快照写入标准错误流，另含按相邻采样计算的 `bytesPerSecond`。首次采样和断线恢复后重新计速时，该值为零。标准输出只写一次最终快照，方便脚本读取。登录和每次控制操作有独立的 60 秒上限，观察和后台传输没有固定总时限。
 
 | 退出码 | 含义 |
 | --- | --- |
@@ -209,6 +209,31 @@ netdisk task stop @server --task $id
 | 1 | 参数、登录或操作失败，或等待的任务失败、已停止 |
 | 2 | 启动结果仍无法确认，或等待时收到 `UNCERTAIN`。重试前检查目标 |
 | 130 | 本地命令被中断 |
+
+### 实时观察与断线恢复
+
+`task watch`、`task upload --wait` 和 `task extract --wait` 支持 `--watch-mode`。执行端是 `--server` 指定的网盘。即使控制命令用 gRPC，进度连接也使用执行端的 HTTPS 主机和端口、相同的证书信任配置及登录令牌。`--peer`、服务器间的数据协议和代理选项不改变进度连接的地址。
+
+```powershell
+# 默认自动选择。$id 是已经受理的任务编号
+netdisk task watch @server --task $id
+# gRPC 查询状态，要求 WSS 推送
+netdisk task watch @server --task $id --protocol grpc --grpc-port 8444 --watch-mode wss
+# 在不允许 WebSocket 的网络中只用原控制协议查询
+netdisk task watch @server --task $id --watch-mode poll
+```
+
+| 模式 | 观察方式 |
+| --- | --- |
+| `auto`（默认） | 优先订阅 WSS。服务明确不支持升级，或连续断线且重连用尽时，改为轮询 |
+| `wss` | 使用同样的订阅、断线补查和重连。仍需观察且无法订阅时报告失败，不持续轮询 |
+| `poll` | 不建立 WSS 连接，约每秒通过原控制协议查询一次 |
+
+`watch` 先查指定任务，`--wait` 直接使用受理快照。任务已结束时两者都立即返回。活动任务按类型使用[现有进度通道](#状态与进度)，每次连接只订阅该任务。收到完整且通过校验的终态后结束观察。正常推送期间不发送周期性状态查询。
+
+建连、握手和订阅合计最多等待 15 秒。等待每次推送的上限为 10 秒。连接意外中断时，客户端先通过原控制协议查询同一任务。若已结束则返回终态，否则按 1、2、4 秒间隔最多重连三次。连续收到两条有效推送后重置重试次数。补查遇到临时网络故障或服务不可用时也按此间隔最多重试三次。鉴权失败、证书校验失败、消息损坏或任务不匹配时报告错误，不自动改用轮询。
+
+**中断观察不停止远端任务。** 按 Ctrl+C 只退出本地命令。即使指定 `--watch-mode wss`，创建任务也先于订阅，观察失败时任务可能已在执行。请记下标准错误流中的任务编号，使用 `status` 或 `watch` 核对。客户端只恢复观察，不重发创建请求。要停止任务，请显式执行 `task stop`。本次观察复用一次登录，登录失效后需重新执行命令。频繁启动命令可能触发[账号会话上限](session-management.md)。
 
 ### 凭据和代理
 
@@ -365,7 +390,7 @@ gRPC 控制请求对应 `StartBatchUploadRequest.grpc_target`。目标主机不�
 
 网络速度由相邻快照的传输字节增量和经过时间估算。进度条表示当前文件，大小未知时不估计完成百分比。
 
-使用原有的 `/webSocket/downloadAndExtract` 或 `/webSocket/batchUploadFiles` SockJS 通道。浏览器先用 `POST /service/websocket/ticket` 获取票据，连接后发送只含 `taskId` 的 JSON 指令。每个连接可独立关注一项任务。重连后需重新关联。不存在、类型不符或不属于当前账号的任务均返回 `NOT_FOUND`。原生 WebSocket 也可在相应路径后追加 `/websocket`。
+使用原有的 `/webSocket/downloadAndExtract` 或 `/webSocket/batchUploadFiles` SockJS 通道。浏览器先用 `POST /service/websocket/ticket` 获取票据，连接后发送只含 `taskId` 的 JSON 指令。每个连接可独立关注一项任务。重连后需重新关联。不存在、类型不符或不属于当前账号的任务均返回 `NOT_FOUND`。原生客户端在相应路径后追加 `/websocket`，用 `username` 和 `Token` 请求头鉴权。收到 `currentId` 后发送 `{"taskId":"<任务编号>"}`，每条后续文本消息都是指定任务的完整快照或错误。`currentId` 仅标识本次连接。
 
 | 控制请求异常 | HTTPS | gRPC |
 | --- | --- | --- |
@@ -416,6 +441,12 @@ python -B tests/server_archive_grpc.py build/grpc-functional/tools/netdisk/netdi
 
 ```sh
 python -B tests/native_transfer_tasks.py build/grpc-functional/tools/netdisk/netdisk --grpc --browser --signals --profiles
+```
+
+[观察测试](../tests/transfer_task_watch.py)分别用真实服务器和可控 TLS 对端核对订阅次数、终态、断线重连、轮询回退、登录撤销和消息校验。可加 `--previous <旧版程序>`，交叉验证新客户端连接旧服务器及旧客户端连接新服务器。
+
+```sh
+python -B tests/transfer_task_watch.py build/grpc-functional/tools/netdisk/netdisk --grpc
 ```
 
 要与原 Java 服务互测，请用独立测试账号和空的目标目录，按[向原 Java 版上传](#向原-java-版上传)分别发送六种格式。每种格式使用不同目录，包含中文文件名、空文件、空目录和长度为 1 MiB 加 377 字节的文件。完成后在两端逐个比对文件 SHA-256 并核对目录结构。再用 `--protocol grpc --grpc-port <执行端端口>` 重复同样的上传，接收端仍只需 HTTPS。

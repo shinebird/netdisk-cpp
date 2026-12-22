@@ -3,6 +3,8 @@
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/http/TaskClient.hpp"
 #include "netdisk-cpp/service/http/UploadClient.hpp"
+#include "netdisk-cpp/service/websocket/Client.hpp"
+#include "netdisk-cpp/service/websocket/TaskObserver.hpp"
 #include "netdisk-cpp/utils/compression/CompressUtil.hpp"
 #ifdef NETDISK_ENABLE_GRPC
     #include "netdisk-cpp/service/grpc/TaskClient.hpp"
@@ -10,9 +12,15 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <set>
+#include <stop_token>
 #include <utility>
 
+#include <boost/asio/post.hpp>
+#include <boost/asio/steady_timer.hpp>
+#include <boost/cobalt/op.hpp>
+#include <boost/cobalt/this_coro.hpp>
 #include <boost/scope/scope_exit.hpp>
 
 #include <openssl/rand.h>
@@ -20,11 +28,19 @@
 namespace netdisk::client
 {
     namespace tx = service::transfer;
+    namespace ws = service::websocket;
+    namespace asio = boost::asio;
     namespace cobalt = boost::cobalt;
     using tx::TaskAction;
 
     namespace
     {
+        auto active(tx::TaskState state) -> bool
+        {
+            using enum tx::TaskState;
+            return state == queued || state == running || state == stopping;
+        }
+
         void checkReceipt(const TaskSnapshot& item)
         {
             const bool verified =
@@ -50,6 +66,28 @@ namespace netdisk::client
                  r->archive_size_ != item.transferred_ || r->extracted_size_ != item.processed_ ||
                  r->files_ != item.files_ || (!pull && item.received_ != r->files_)))
                 throw std::runtime_error("Inconsistent task receipt");
+        }
+
+        // A partial history record can omit bytes already observed on the live connection.
+        // Return true if the previous rate sample can no longer be used.
+        auto checkUpdate(const TaskSnapshot& item, const TaskSnapshot& next) -> bool
+        {
+            using enum tx::TaskState;
+            const bool reset = (next.restored_ || next.error_ == "HISTORY_UNAVAILABLE") &&
+                               next.progress_incomplete_ &&
+                               (next.state_ == stopped || next.state_ == uncertain);
+            if (next.id_ != item.id_ || next.kind_ != item.kind_ ||
+                next.created_ != item.created_ || next.peer_protocol_ != item.peer_protocol_ ||
+                next.pull_protocol_ != item.pull_protocol_ ||
+                next.verified_https_ != item.verified_https_ ||
+                next.confirmed_ != item.confirmed_ ||
+                (!reset && next.transferred_ < item.transferred_) ||
+                (next.state_ == queued && item.state_ != queued) ||
+                (item.state_ == stopping && active(next.state_) && next.state_ != stopping) ||
+                (next.restored_ && active(next.state_)))
+                throw std::runtime_error("Inconsistent task update");
+            checkReceipt(next);
+            return reset;
         }
     } // namespace
 
@@ -137,6 +175,132 @@ namespace netdisk::client
         tx::TaskRequest request;
         request.id_ = std::move(id);
         co_return co_await x.single(TaskAction::status, request);
+    }
+
+    auto TransferTaskClient::watch(TaskSnapshot item, TaskConsumer consume, WatchMode mode)
+        -> cobalt::task<TaskSnapshot>
+    {
+        auto& x = *impl_;
+        x.begin();
+        boost::scope::scope_exit release([&] { x.busy_ = false; });
+        if (!tx::validTaskId(item.id_) || item.created_ <= 0)
+            throw std::invalid_argument("Invalid task reference");
+        checkReceipt(item);
+        const auto stop = x.options_.stop_;
+        auto ex = co_await cobalt::this_coro::executor;
+        auto timer = std::make_shared<asio::steady_timer>(ex);
+        std::stop_callback cancel(stop,
+                                  [timer, ex] { asio::post(ex, [timer] { timer->cancel(); }); });
+        tx::TaskRequest request;
+        request.id_ = item.id_;
+        std::unique_ptr<ws::TaskObserver> observer;
+        auto pause = [&](unsigned seconds) -> cobalt::task<void>
+        {
+            if (stop.stop_requested())
+                throw std::runtime_error("Task observation cancelled");
+            timer->expires_after(std::chrono::seconds(seconds));
+            co_await timer->async_wait(cobalt::use_op);
+        };
+        // A dropped WSS connection may also leave the idle HTTPS control connection stale.
+        // Only retry status reads. A rejected login or malformed response is final.
+        auto recheck = [&]() -> cobalt::task<TaskSnapshot>
+        {
+            for (unsigned i = 0;; ++i)
+            {
+                if (stop.stop_requested())
+                    throw std::runtime_error("Task observation cancelled");
+                try
+                {
+                    co_return co_await x.single(TaskAction::status, request);
+                }
+                catch (const tx::TaskUnavailable&)
+                {
+                    if (i >= 3)
+                        throw;
+                }
+                catch (const boost::system::system_error& e)
+                {
+                    if (i >= 3 || !ws::interrupted(e.code()))
+                        throw;
+                }
+                co_await pause(1U << i);
+            }
+        };
+        auto accept = [&](TaskSnapshot next, bool baseline)
+        {
+            const bool reset = checkUpdate(item, next);
+            item = std::move(next);
+            consume(item, reset || baseline);
+        };
+
+        consume(item, true);
+        unsigned retries{};
+        while (active(item.state_))
+        {
+            if (mode == WatchMode::poll)
+            {
+                co_await pause(1);
+                accept(co_await x.single(TaskAction::status, request), false);
+                continue;
+            }
+            if (stop.stop_requested())
+                throw std::runtime_error("Task observation cancelled");
+            const bool connecting = !observer;
+            if (connecting)
+                observer = std::make_unique<ws::TaskObserver>(ex, x.options_);
+            std::optional<TaskSnapshot> next;
+            try
+            {
+                if (connecting)
+                    co_await observer->subscribe(x.token_, item);
+                next = co_await observer->next();
+            }
+            catch (const ws::UpgradeUnavailable&)
+            {
+                if (mode != WatchMode::automatic)
+                    throw;
+                mode = WatchMode::poll;
+            }
+            catch (const boost::system::system_error& e)
+            {
+                if (stop.stop_requested() || !ws::interrupted(e.code()))
+                    throw;
+            }
+            if (next)
+            {
+                accept(std::move(*next), connecting && retries != 0);
+                // A peer sending one snapshot and immediately disconnecting is still unstable.
+                if (!connecting)
+                    retries = 0;
+                continue;
+            }
+
+            observer.reset();
+            accept(co_await recheck(), true);
+            if (!active(item.state_) || mode == WatchMode::poll)
+                continue;
+            if (retries < 3)
+            {
+                co_await pause(1U << retries);
+                ++retries;
+            }
+            else if (mode == WatchMode::automatic)
+                mode = WatchMode::poll;
+            else
+                throw std::runtime_error("Cannot restore WSS task observation");
+        }
+        if (observer)
+        {
+            // A complete, validated terminal snapshot is independent of the close handshake.
+            try
+            {
+                co_await observer->close();
+            }
+            catch (const boost::system::system_error&)
+            {
+            }
+        }
+        co_return item;
     }
 
     auto TransferTaskClient::stop(std::string id) -> cobalt::task<TaskSnapshot>

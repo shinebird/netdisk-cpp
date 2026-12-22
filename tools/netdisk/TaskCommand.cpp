@@ -6,12 +6,9 @@
 
 #include <chrono>
 #include <iostream>
-#include <memory>
 #include <stdexcept>
 #include <utility>
 
-#include <boost/asio/post.hpp>
-#include <boost/asio/steady_timer.hpp>
 #include <boost/cobalt.hpp>
 #include <boost/json.hpp>
 #include <boost/program_options.hpp>
@@ -21,7 +18,6 @@ namespace
     namespace client = netdisk::client;
     namespace tx = netdisk::service::transfer;
     namespace cobalt = boost::cobalt;
-    namespace asio = boost::asio;
     namespace json = boost::json;
     using netdisk::service::http::taskMessage;
 
@@ -31,59 +27,45 @@ namespace
             throw std::runtime_error("Cannot write task snapshot");
     }
 
-    auto watch(client::TransferTaskClient& api, client::TaskSnapshot item, std::stop_token stop)
+    auto watch(client::TransferTaskClient& api, client::TaskSnapshot item, client::WatchMode mode)
         -> cobalt::task<int>
     {
         using Clock = std::chrono::steady_clock;
-        using enum tx::TaskState;
-        auto ex = co_await cobalt::this_coro::executor;
-        auto timer = std::make_shared<asio::steady_timer>(ex);
-        std::stop_callback cancel(stop,
-                                  [timer, ex] { asio::post(ex, [timer] { timer->cancel(); }); });
-        const auto kind = item.kind_;
-        const auto created = item.created_;
-        const auto protocol = item.peer_protocol_;
-        const auto pull = item.pull_protocol_;
-        const bool verified = item.verified_https_;
-        const bool confirmed = item.confirmed_;
         auto last = Clock::now();
-        auto previous = item.transferred_;
-        for (;;)
+        std::uint64_t previous{};
+        auto report = [&](const client::TaskSnapshot& update, bool reset)
         {
-            const bool reset = (item.restored_ || item.error_ == "HISTORY_UNAVAILABLE") &&
-                               item.progress_incomplete_ &&
-                               (item.state_ == stopped || item.state_ == uncertain);
-            if (item.kind_ != kind || item.created_ != created ||
-                (!reset && item.transferred_ < previous) || item.peer_protocol_ != protocol ||
-                item.pull_protocol_ != pull || item.verified_https_ != verified ||
-                item.confirmed_ != confirmed)
-                throw std::runtime_error("Inconsistent task update");
             const auto now = Clock::now();
-            auto report = taskMessage(item);
             const auto seconds = std::chrono::duration<double>(now - last).count();
-            report["bytesPerSecond"] =
-                !reset && seconds > 0 ? (item.transferred_ - previous) / seconds : 0.;
-            std::cerr << json::serialize(report) << '\n';
-            if (item.state_ != queued && item.state_ != running && item.state_ != stopping)
-            {
-                output(item);
-                if (item.progress_incomplete_)
-                    std::cerr << "Progress is incomplete. Check the destination before retrying.\n";
-                if (item.state_ == uncertain)
-                {
-                    std::cerr << "Check destination before retrying this transfer.\n";
-                    co_return 2;
-                }
-                co_return item.state_ == succeeded ? 0 : 1;
-            }
+            auto message = taskMessage(update);
+            message["bytesPerSecond"] =
+                !reset && seconds > 0 ? (update.transferred_ - previous) / seconds : 0.;
+            std::cerr << json::serialize(message) << '\n';
             last = now;
-            previous = item.transferred_;
-            if (stop.stop_requested())
-                co_return 130;
-            timer->expires_after(std::chrono::seconds(1));
-            co_await timer->async_wait(cobalt::use_op);
-            item = co_await api.status(item.id_);
+            previous = update.transferred_;
+        };
+        const auto id = item.id_;
+        client::TaskSnapshot result;
+        try
+        {
+            result = co_await api.watch(std::move(item), report, mode);
         }
+        catch (...)
+        {
+            std::cerr << "Observation interrupted. The task may still be running. "
+                         "Check with netdisk task status --task "
+                      << id << " and the original server options.\n";
+            throw;
+        }
+        output(result);
+        if (result.progress_incomplete_)
+            std::cerr << "Progress is incomplete. Check the destination before retrying.\n";
+        if (result.state_ == tx::TaskState::uncertain)
+        {
+            std::cerr << "Check destination before retrying this transfer.\n";
+            co_return 2;
+        }
+        co_return result.state_ == tx::TaskState::succeeded ? 0 : 1;
     }
 
     struct Command
@@ -93,10 +75,10 @@ namespace
             client::PeerArchiveOptions peer_;
             std::string expected_;
             bool wait_{};
+            client::WatchMode watch_mode_{client::WatchMode::automatic};
     };
 
-    auto run(client::TransferTaskClient& api, Command& cmd, std::stop_token stop, int& code)
-        -> cobalt::task<void>
+    auto run(client::TransferTaskClient& api, Command& cmd, int& code) -> cobalt::task<void>
     {
         co_await api.login(std::move(cmd.password_));
         if (cmd.action_ == "list")
@@ -125,7 +107,7 @@ namespace
         else
             item = co_await api.status(cmd.id_);
         if (cmd.wait_ || cmd.action_ == "watch")
-            code = co_await watch(api, std::move(item), stop);
+            code = co_await watch(api, std::move(item), cmd.watch_mode_);
         else
             output(item);
     }
@@ -166,6 +148,9 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
         "protocol", po::value(&protocol), "Control protocol: http (default) or grpc")(
         "grpc-port", po::value(&port), "gRPC TLS port on --server")(
         "work-mode", po::value(&mode), "auto, compact, dedicated or shared");
+    if (create || cmd.action_ == "watch")
+        desc.add_options()("watch-mode", po::value<std::string>(),
+                           "Progress with watch or --wait: auto (default), wss or poll");
     if (reference)
         desc.add_options()("task", po::value(&cmd.id_), "32 lowercase hex digits");
     if (cmd.action_ == "verify")
@@ -225,6 +210,18 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
     {
         std::cout << desc << '\n';
         return 0;
+    }
+    if (vm.count("watch-mode"))
+    {
+        if (create && !vm.count("wait"))
+            throw std::invalid_argument("--watch-mode requires watch or --wait");
+        const auto& value = vm.at("watch-mode").as<std::string>();
+        if (value == "poll")
+            cmd.watch_mode_ = client::WatchMode::poll;
+        else if (value == "wss")
+            cmd.watch_mode_ = client::WatchMode::wss;
+        else if (value != "auto")
+            throw std::invalid_argument("Expected --watch-mode auto, wss or poll");
     }
     if (options.server_.empty() || options.username_.empty())
         throw std::invalid_argument("Specify --server and --username");
@@ -348,7 +345,7 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
     int code = 0;
     try
     {
-        const int rc = runtime.run(run(api, cmd, options.stop_, code));
+        const int rc = runtime.run(run(api, cmd, code));
         return rc ? rc : code;
     }
     catch (const client::UnconfirmedTask& error)

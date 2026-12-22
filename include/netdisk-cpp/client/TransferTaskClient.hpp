@@ -3,6 +3,7 @@
 #include "netdisk-cpp/client/ClientOptions.hpp"
 #include "netdisk-cpp/service/generic/transfer/TransferTask.hpp"
 
+#include <functional>
 #include <memory>
 #include <stdexcept>
 
@@ -11,6 +12,16 @@
 namespace netdisk::client
 {
     using TaskSnapshot = service::transfer::TaskSnapshot;
+    enum class WatchMode
+    {
+        automatic,
+        wss,
+        poll
+    };
+
+    // Reset the rate baseline on the first snapshot and after a connection interruption.
+    using TaskConsumer = std::function<void(const TaskSnapshot&, bool reset)>;
+
     struct TaskProxy
     {
             std::string type_, host_, username_, password_;
@@ -63,6 +74,8 @@ namespace netdisk::client
             auto startUpload(BatchUploadOptions request) -> boost::cobalt::task<TaskSnapshot>;
             auto list() -> boost::cobalt::task<std::vector<TaskSnapshot>>;
             auto status(std::string id) -> boost::cobalt::task<TaskSnapshot>;
+            auto watch(TaskSnapshot initial, TaskConsumer consume,
+                       WatchMode mode = WatchMode::automatic) -> boost::cobalt::task<TaskSnapshot>;
             auto stop(std::string id) -> boost::cobalt::task<TaskSnapshot>;
     };
 } // namespace netdisk::client
