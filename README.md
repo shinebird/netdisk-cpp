@@ -211,7 +211,7 @@ netdisk upload --server https://localhost:8443 --username user --archive --metho
 
 ### 批量压缩下载
 
-`netdisk download --archive` 可通过 HTTPS 或 gRPC 把多个文件和目录打包成一个归档，默认使用 ZIP。服务端实时生成归档，客户端直接保存，支持现有全部 23 种归档配置。
+`netdisk download --archive` 可通过 HTTPS 或 gRPC 把多个文件和目录打包成一个归档，默认使用 ZIP。服务端实时生成归档，客户端直接保存，支持现有全部 23 种归档配置。加上 [`--relative-to`](docs/native-archive-download.md#保留目录结构) 可保留所选项相对于远端基目录的路径，让不同目录的同名文件进入同一归档。网页在支持此功能的递归搜索结果中默认保留目录结构。
 
 ```powershell
 netdisk download --server https://localhost:8443 --username user --archive --method zstd --name backup --source "D:\资料\项目" --source "D:\资料\说明.txt" --destination "E:\下载"

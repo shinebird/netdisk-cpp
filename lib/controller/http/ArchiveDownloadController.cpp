@@ -5,7 +5,7 @@
 #include "netdisk-cpp/service/http/ArchiveTickets.hpp"
 #include "netdisk-cpp/service/http/FileService.hpp"
 
-#include <optional>
+#include <expected>
 #include <utility>
 
 #include <boost/json.hpp>
@@ -18,25 +18,38 @@ namespace netdisk::controller::http::response
         namespace tx = service::transfer;
         namespace work = core::work;
         using Tickets = service::http::ArchiveTickets;
+        static_assert(Tickets::request_limit == tx::archive_request_bytes);
         auto parseArchive(const boost::json::value& body)
-            -> std::optional<service::transfer::ArchiveRequest>
+            -> std::expected<tx::ArchiveRequest, wire::status>
         {
             const auto* object = body.if_object();
             if (!object)
-                return {};
+                return std::unexpected(wire::status::bad_request);
             const auto* paths = object->if_contains("paths");
+            tx::ArchiveRequest request;
+            if (const auto* tree = object->if_contains("tree"))
+            {
+                if (paths || !tree->is_object() || tree->as_object().size() != 2)
+                    return std::unexpected(wire::status::bad_request);
+                const auto* base = tree->as_object().if_contains("basePath");
+                if (!base || !base->is_string())
+                    return std::unexpected(wire::status::bad_request);
+                request.base_path_.emplace(base->as_string());
+                paths = tree->as_object().if_contains("paths");
+            }
             if (!paths || !paths->is_array())
-                return {};
-            service::transfer::ArchiveRequest request;
+                return std::unexpected(wire::status::bad_request);
+            if (request.base_path_ && paths->as_array().size() > tx::archive_tree_selections)
+                return std::unexpected(wire::status::payload_too_large);
             for (const auto& path : paths->as_array())
             {
                 if (!path.is_string())
-                    return {};
+                    return std::unexpected(wire::status::bad_request);
                 request.paths_.emplace_back(path.as_string());
             }
             for (const auto& [key, value] : *object)
             {
-                if (key == "paths")
+                if (key == "paths" || key == "tree")
                     continue;
                 if (key == "method" && value.is_string())
                     request.method_ = value.as_string();
@@ -45,15 +58,17 @@ namespace netdisk::controller::http::response
                 else if (key == "level" && value.is_int64() && std::in_range<int>(value.as_int64()))
                     request.level_ = static_cast<int>(value.as_int64());
                 else
-                    return {};
+                    return std::unexpected(wire::status::bad_request);
             }
             return request;
         }
-        auto decode(std::string_view body) -> std::optional<tx::ArchiveRequest>
+        auto decode(std::string_view body) -> std::expected<tx::ArchiveRequest, wire::status>
         {
             boost::system::error_code ec;
             auto json = boost::json::parse(body, ec);
-            return ec ? std::nullopt : parseArchive(json);
+            if (ec)
+                return std::unexpected(wire::status::bad_request);
+            return parseArchive(json);
         }
 
         auto prepareArchive(Tickets& tickets, core::http::Connection& connection,
@@ -70,7 +85,7 @@ namespace netdisk::controller::http::response
             {
                 const auto request = decode(*body);
                 if (!request)
-                    return wire::status::bad_request;
+                    return request.error();
                 const auto plan = tx::prepareArchive(*request, stop);
                 return plan ? wire::status::ok : service::http::archiveStatus(plan.error());
             };
@@ -122,7 +137,7 @@ namespace netdisk::controller::http::response
             const auto selection = co_await work::run(config.workers(), work::WorkKind::file, parse,
                                                       config.workers().stopToken());
             if (!selection)
-                co_return co_await connection.errorReply(wire::status::bad_request,
+                co_return co_await connection.errorReply(selection.error(),
                                                          "Invalid archive request", config);
             // Recheck the original paths against the current filesystem, not the preflight plan.
             co_await service::http::downloadArchive(
@@ -146,8 +161,10 @@ namespace netdisk::controller::http::response
     NETDISK_CONTROLLER_RESPONSE(downloadArchive)
     {
         auto request = parseArchive(std::any_cast<const boost::json::value&>(extra_data));
-        if (!request ||
-            !connection.getRequestProxy()->operator[](boost::beast::http::field::range).empty())
+        if (!request)
+            co_return co_await connection.errorReply(request.error(), "Invalid archive request",
+                                                     config);
+        if (!connection.getRequestProxy()->operator[](boost::beast::http::field::range).empty())
             co_return co_await connection.errorReply(boost::beast::http::status::bad_request,
                                                      "Invalid archive request", config);
         co_await service::http::downloadArchive(*request, connection, config);

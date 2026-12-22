@@ -3,6 +3,7 @@
 #include "netdisk-cpp/core/work/Worker.hpp"
 #include "netdisk-cpp/mime_types/MimeTypes.hpp"
 #include "netdisk-cpp/service/generic/files/FileSearch.hpp"
+#include "netdisk-cpp/service/generic/transfer/ArchiveDownload.hpp"
 #include "netdisk-cpp/service/generic/transfer/TransferTaskService.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/http/FileService.hpp"
@@ -476,6 +477,11 @@ namespace netdisk::controller::http
                     {           "browserFilePreview",                                                 true},
                     {                "uploadArchive",                                                 true},
                     {           "batchUploadArchive",                                                 true},
+                };
+                result["archiveTree"] = boost::json::object{
+                    {        "version",    service::transfer::archive_tree_version},
+                    {  "maxSelections", service::transfer::archive_tree_selections},
+                    {"maxRequestBytes",   service::transfer::archive_request_bytes}
                 };
                 result["fileSearch"] = boost::json::object{
                     {   "version",                           1},

@@ -92,7 +92,10 @@ namespace netdisk::service::transfer
 
     auto selectArchive(const ArchiveRequest& request) -> std::expected<ArchivePlan, ArchiveError>
     {
-        if (request.paths_.empty())
+        if (request.base_path_ && request.paths_.size() > archive_tree_selections)
+            return std::unexpected(ArchiveError::too_large);
+        if (request.paths_.empty() || (request.base_path_ && (request.base_path_->empty() ||
+                                                              request.base_path_->contains('\0'))))
             return std::unexpected(ArchiveError::invalid);
         const auto* profile = compression::findProfile(
             request.method_.empty() ? std::string_view("zip") : std::string_view(request.method_),
@@ -113,6 +116,14 @@ namespace netdisk::service::transfer
             return plan;
         try
         {
+            if (request.base_path_)
+            {
+                auto inputs = treeInputs(request, stop);
+                if (!inputs)
+                    return std::unexpected(inputs.error());
+                plan->inputs_ = std::move(*inputs);
+                return plan;
+            }
             std::vector<fs::path> paths;
             paths.reserve(request.paths_.size());
             for (const auto& value : request.paths_)

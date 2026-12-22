@@ -22,16 +22,32 @@ export function containing(path:string){
   return /^[a-z]:$/i.test(parent)?parent+'/':parent||'/'
 }
 
-export function archiveConflict(selected:Map<string,Entry>){
+// Preview only. The server derives and validates every archive name independently.
+function normalized(path:string){
+  return path.replaceAll('\\','/').replace(/\/+/g,'/').replace(/\/\.(?=\/|$)/g,'').replace(/\/$/,'')
+}
+export function archivePreview(selected:Map<string,Entry>,base:string){
+  const prefix=normalized(base)+'/'
+  const names:string[]=[]
+  for(const item of selected.values()){
+    const path=normalized(item.absolutePath)
+    if(!path.startsWith(prefix))return []
+    names.push(path.slice(prefix.length)+(item.isDirectory?'/':''))
+    if(names.length===20)break
+  }
+  return names
+}
+
+export function archiveConflict(selected:Map<string,Entry>,relative=false){
   if(selected.size<2)return ''
   const names=new Set<string>(),dirs=new Set<string>()
   for(const item of selected.values()){
-    if(names.has(item.fileName))return '多个项目同名，请分开下载压缩包。'
+    if(!relative&&names.has(item.fileName))return '多个项目同名，请分开下载压缩包。'
     names.add(item.fileName)
-    if(item.isDirectory)dirs.add(item.absolutePath)
+    if(item.isDirectory)dirs.add(normalized(item.absolutePath))
   }
   for(const path of selected.keys()){
-    let parent=containing(path)
+    let parent=containing(normalized(path))
     while(parent!==containing(parent)){
       if(dirs.has(parent))return '已同时选择目录和其中的项目，请取消重复选择。'
       parent=containing(parent)

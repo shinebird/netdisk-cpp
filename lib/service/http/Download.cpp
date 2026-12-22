@@ -35,6 +35,8 @@ namespace netdisk::service::http
             return http::status::forbidden;
         case missing:
             return http::status::not_found;
+        case too_large:
+            return http::status::payload_too_large;
         case conflict:
             return http::status::conflict;
         default:
@@ -82,6 +84,8 @@ namespace netdisk::service::http
             }
             if (native)
             {
+                if (plan.inputs_.front().layout_ == compression::ArchiveLayout::relative)
+                    fields.set("Netdisk-Archive-Layout", "relative");
                 fields.set("Netdisk-Archive-Method", profile->method_);
                 fields.set("Netdisk-Archive-Codec", profile->codec_);
                 fields.set("Netdisk-Archive-Level", std::to_string(plan.level_));

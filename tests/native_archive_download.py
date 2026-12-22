@@ -122,6 +122,7 @@ def exercise(f, args):
     expected = {"docs": None, "docs/nested": None, "docs/empty": None,
                 "docs/zero": sha(docs / "zero"), "docs/nested/" + leaf.name: sha(leaf),
                 note.name: sha(note)}
+    relative = {**expected, "elsewhere": None, "elsewhere/readme.txt": sha(conflict)}
     big = f.root / "large.bin"
     big.write_bytes(os.urandom(9 * MIB + 377))
     with closing(sqlite3.connect(f.root / "users.db")) as conn, conn:
@@ -168,8 +169,11 @@ def exercise(f, args):
                 assert row["method"] == profile["method"] and row["codec"] == profile["codec"]
                 assert Path(row["path"]).name.startswith("归档 +.")
                 check_tree(args.bsdtar, f, row, expected)
+                row, = get("--relative-to", f.root, "--source", conflict, "--source", docs,
+                           "--source", conflict, *options)
+                check_tree(args.bsdtar, f, row, relative)
             assert not list(f.destination.iterdir()) and not (f.state / "downloads.db").exists()
-            print("PASS all 23 profiles, tree hashes, empty entries, admin, overwrite and digest", protocol)
+            print("PASS flat and relative layouts in all 23 profiles, tree hashes, empty entries, admin, overwrite and digest", protocol)
 
 
 def grpc_peer(f, payload, mode):
@@ -190,7 +194,8 @@ def grpc_peer(f, payload, mode):
         remaining = context.time_remaining()
         if remaining is not None and remaining <= 2 * 60 * 60:
             context.abort(grpc.StatusCode.FAILED_PRECONDITION, "Unexpected archive deadline")
-        header = response(header=dict(method="zip", codec="deflate", level=9, extension=".zip"))
+        header = response(header=dict(method="zip", codec="deflate", level=9, extension=".zip",
+                                      relative_paths=mode[0] == "wrong-layout"))
         if mode[0] != "no-header":
             yield header
         if mode[0] == "duplicate":
@@ -262,6 +267,8 @@ def faults(f, grpc):
             self.send_header("Netdisk-Archive-Method", "zip")
             self.send_header("Netdisk-Archive-Codec", "store" if mode[0] == "codec" else "deflate")
             self.send_header("Netdisk-Archive-Level", "9")
+            if mode[0] == "wrong-layout":
+                self.send_header("Netdisk-Archive-Layout", "relative")
             self.send_header("Transfer-Encoding", "chunked")
             self.end_headers()
             if mode[0] == "locked":
@@ -289,6 +296,7 @@ def faults(f, grpc):
             common = ("download", "--archive", "--source", source, "--sha256", sha(source))
             for protocol, failures in cases.items():
                 target.write_bytes(b"original")
+                failures.append("wrong-layout")
                 for case in failures:
                     mode[0] = case
                     f.call(*common, "--confirmed", protocol=protocol, error=True)

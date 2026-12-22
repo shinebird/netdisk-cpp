@@ -1,10 +1,11 @@
 #include "netdisk-cpp/service/grpc/Capabilities.hpp"
 #include "netdisk-cpp/service/generic/files/FileSearch.hpp"
+#include "netdisk-cpp/service/generic/transfer/ArchiveDownload.hpp"
 #include "netdisk-cpp/utils/compression/CompressUtil.hpp"
 
 namespace netdisk::service::grpc
 {
-    void getCapabilities(transfer::v1::GetCapabilitiesResponse& response)
+    void getCapabilities(::netdisk::transfer::v1::GetCapabilitiesResponse& response)
     {
         response.Clear();
         response.set_version(1);
@@ -17,6 +18,10 @@ namespace netdisk::service::grpc
         response.set_get_file_info(true);
         response.set_download_file(true);
         response.set_download_archive(true);
+        auto& tree = *response.mutable_archive_tree();
+        tree.set_version(transfer::archive_tree_version);
+        tree.set_max_selections(transfer::archive_tree_selections);
+        tree.set_max_request_bytes(transfer::archive_request_bytes);
         response.set_upload_file(true);
         response.set_upload_archive(true);
         for (const auto& profile : utils::compression::archiveProfiles())

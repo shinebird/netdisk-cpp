@@ -87,6 +87,10 @@ namespace
             return;
         }
         const auto profiles = netdisk::utils::compression::archiveProfiles();
+        const auto& tree = response.archive_tree();
+        if (tree.version() != 1 || tree.max_selections() != 10000 ||
+            tree.max_request_bytes() != 1048576)
+            throw std::runtime_error("Unexpected archive tree capabilities");
         const auto& search = response.file_search();
         if (search.version() != 1 || search.max_results() != 10000 || search.max_depth() != 64 ||
             search.max_scanned() != 1000000)

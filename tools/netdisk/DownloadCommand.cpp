@@ -154,6 +154,8 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
         "task", po::value(&task), "Local task ID")("sha256", po::value(&digest),
                                                    "Expected SHA-256 hex for one file or archive")(
         "archive", "Stream files and directories into one archive (no resume)")(
+        "relative-to", po::value<std::string>(),
+        "Keep paths below this remote directory in --archive")(
         "extract", "Extract into the destination instead of saving the archive")(
         "method", po::value(&archive.request_.method_), "Archive method (default zip)")(
         "codec", po::value(&archive.request_.codec_), "Archive codec")("level", po::value(&level),
@@ -185,6 +187,13 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
     if (extract && (!batch || vm.count("name")))
         throw std::invalid_argument("--extract requires --archive and cannot use --name");
     const bool direct = std::ranges::any_of(sources, isLink);
+    if (vm.count("relative-to"))
+    {
+        const auto& base = vm.at("relative-to").as<std::string>();
+        if (!batch || direct || base.empty() || isLink(base))
+            throw std::invalid_argument("--relative-to requires --archive with Netdisk paths");
+        archive.request_.base_path_ = base;
+    }
     if (direct &&
         (!extract || !std::ranges::all_of(sources, isLink) || vm.count("server") ||
          vm.count("username") || vm.count("password-stdin") || vm.count("grpc-port") ||
@@ -226,7 +235,7 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
             if (vm.count("level"))
                 archive.request_.level_ = level;
             if (!tx::selectArchive(archive.request_))
-                throw std::invalid_argument("Unsupported archive method, codec or level");
+                throw std::invalid_argument("Invalid archive selection, method, codec or level");
             queue.push_back(
                 {{}, {}, expected, parent, vm.count("confirmed") != 0, std::move(archive)});
         }

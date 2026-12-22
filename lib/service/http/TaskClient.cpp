@@ -1,5 +1,6 @@
 #include "netdisk-cpp/service/http/TaskClient.hpp"
 #include "TransferConnection.hpp"
+#include "netdisk-cpp/service/generic/transfer/ArchiveDownload.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/http/UploadClient.hpp"
 
@@ -459,7 +460,8 @@ namespace netdisk::service::http
     }
 
     auto supportsArchiveDownload(const client::ClientOptions& options, const std::string& token,
-                                 std::string_view method, std::string_view codec, int level)
+                                 std::string_view method, std::string_view codec, int level,
+                                 std::size_t tree_entries, std::size_t request_bytes)
         -> cobalt::task<bool>
     {
         Channel remote(options, token);
@@ -476,6 +478,14 @@ namespace netdisk::service::http
         if (caps.at("version") != 1 || !caps.try_at("downloadArchive") ||
             caps.at("downloadArchive") != true)
             co_return false;
+        if (tree_entries)
+        {
+            const auto* tree = caps.as_object().if_contains("archiveTree");
+            if (!tree || !tree->is_object() || tree->at("version") != tx::archive_tree_version ||
+                tree->at("maxSelections").to_number<std::size_t>() < tree_entries ||
+                tree->at("maxRequestBytes").to_number<std::size_t>() < request_bytes)
+                co_return false;
+        }
         for (const auto& p : caps.at("download").as_array())
             if (std::string_view(p.at("method").as_string()) == method &&
                 std::string_view(p.at("codec").as_string()) == codec &&

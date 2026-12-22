@@ -29,18 +29,29 @@ namespace netdisk::service::http
             boost::json::array paths;
             for (const auto& path : x.request_.paths_)
                 paths.emplace_back(path);
-            return boost::json::serialize(boost::json::object{
-                { "paths",          std::move(paths)},
+            boost::json::object body{
                 {"method", x.plan_.profile_->method_},
                 { "codec",  x.plan_.profile_->codec_},
                 { "level",            x.plan_.level_}
-            });
+            };
+            if (x.request_.base_path_)
+                body["tree"] = boost::json::object{
+                    {"basePath", *x.request_.base_path_},
+                    {   "paths",       std::move(paths)}
+                };
+            else
+                body["paths"] = std::move(paths);
+            return boost::json::serialize(body);
         }
         void validate(const wire::response<wire::buffer_body>& response, tx::ArchiveTransfer& x)
         {
             if (response.result() != wire::status::ok)
                 throw std::runtime_error("Archive download failed with HTTP status " +
                                          std::to_string(response.result_int()));
+            if (x.request_.base_path_ ? (response.count("Netdisk-Archive-Layout") != 1 ||
+                                         response["Netdisk-Archive-Layout"] != "relative")
+                                      : response.count("Netdisk-Archive-Layout") != 0)
+                throw std::runtime_error("Unexpected archive layout");
             if (!response.chunked() || response.count(wire::field::transfer_encoding) != 1 ||
                 response[wire::field::transfer_encoding] != "chunked" ||
                 response.count(wire::field::content_length) ||
@@ -73,6 +84,17 @@ namespace netdisk::service::http
                     request.set("Token", token_);
                     request.keep_alive(false);
                     request.body() = encode(x);
+                    if (x.request_.base_path_)
+                    {
+                        const auto bytes = request.body().size();
+                        if (bytes > tx::archive_request_bytes)
+                            throw std::invalid_argument("Archive request too large");
+                        const auto& profile = *x.plan_.profile_;
+                        if (!co_await supportsArchiveDownload(x.options_, token_, profile.method_,
+                                                              profile.codec_, x.plan_.level_,
+                                                              x.request_.paths_.size(), bytes))
+                            throw std::runtime_error("Unsupported relative archive download");
+                    }
                     request.prepare_payload();
                     co_await connection.connect(true, {});
                     auto& socket = connection.stream();

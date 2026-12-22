@@ -2,6 +2,7 @@
 
 #include "netdisk-cpp/utils/compression/CompressUtil.hpp"
 
+#include <cstdint>
 #include <expected>
 #include <optional>
 #include <string>
@@ -9,12 +10,17 @@
 
 namespace netdisk::service::transfer
 {
+    inline constexpr std::uint32_t archive_tree_version = 1;
+    inline constexpr std::uint32_t archive_tree_selections = 10000;
+    inline constexpr std::uint32_t archive_request_bytes = 1024U * 1024U;
+
     enum class ArchiveError
     {
         invalid,
         missing,
         denied,
         conflict,
+        too_large,
         failed
     };
     struct ArchiveRequest
@@ -22,6 +28,7 @@ namespace netdisk::service::transfer
             std::vector<std::string> paths_;
             std::string method_, codec_;
             std::optional<int> level_;
+            std::optional<std::string> base_path_;
     };
     struct ArchivePlan
     {
@@ -33,6 +40,8 @@ namespace netdisk::service::transfer
     auto archiveNameLess(const std::filesystem::path& left, const std::filesystem::path& right)
         -> bool;
     auto selectArchive(const ArchiveRequest& request) -> std::expected<ArchivePlan, ArchiveError>;
+    auto treeInputs(const ArchiveRequest& request, std::stop_token stop)
+        -> std::expected<std::vector<utils::compression::ArchiveInput>, ArchiveError>;
     auto prepareArchive(const ArchiveRequest& request, std::stop_token stop)
         -> std::expected<ArchivePlan, ArchiveError>;
     // The original browser route accepts an empty list and skips missing inputs.

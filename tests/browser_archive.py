@@ -85,6 +85,21 @@ def exercise(f, bsdtar, expiry, lifecycle):
         assert code == 200
         caps = json.loads(caps)
         assert caps["browserArchiveDownload"] and caps["downloadArchive"]
+        tree = json.dumps({"tree": {"basePath": str(f.root), "paths": [str(note), str(other)]}}).encode()
+        prepare(tree, 401, login={})
+        prepare(tree, 400, Origin="https://localhost")
+        ticket = prepare(tree.ljust(MIB))
+        res, payload = save(ticket)
+        assert res.getheader("Netdisk-Archive-Layout") == "relative"
+        with zipfile.ZipFile(BytesIO(payload)) as archive:
+            assert sorted(archive.namelist()) == ["docs/note.txt", "note.txt"]
+            assert archive.read("note.txt") == b"note" and archive.read("docs/note.txt") == b""
+        save(ticket, (410,))
+        removed = prepare(tree)
+        other.unlink()
+        save(removed, (404,))
+        other.touch()
+        print("PASS relative archive ticket, recheck, same-name contents and one-time use")
         single = manifest(note)
         prepare(single, 401, login={})
         prepare(single, 400, Origin="")

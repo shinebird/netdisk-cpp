@@ -1,7 +1,7 @@
 #include "netdisk-cpp/utils/compression/CompressUtil.hpp"
 #include "ExtractionDirectory.hpp"
 #include "netdisk-cpp/utils/compression/StagedExtraction.hpp"
-#include "netdisk-cpp/utils/filesystem/UploadPath.hpp"
+#include "netdisk-cpp/utils/filesystem/TemporaryUpload.hpp"
 
 #include <algorithm>
 #include <array>
@@ -281,15 +281,43 @@ namespace netdisk::utils::compression
             check(archive_write_set_bytes_in_last_block(writer, 1), writer);
         }
 
-        void addEntry(archive* writer, const fs::path& path, const fs::path& relative,
-                      const ArchiveProfile& profile, const ExtractionProgress& progress)
+        auto linkOrJunction(const fs::path& path) -> bool
         {
+#ifdef _WIN32
+            const auto attributes = GetFileAttributesW(path.c_str());
+            if (attributes == INVALID_FILE_ATTRIBUTES)
+                throw std::system_error(static_cast<int>(GetLastError()), std::system_category());
+            return (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+#else
+            return fs::is_symlink(fs::symlink_status(path));
+#endif
+        }
+
+        void checkEntryName(const fs::path& name)
+        {
+            if (name.empty() || name.has_root_path())
+                throw std::invalid_argument("Invalid relative archive name");
+            for (const auto& part : name)
+                if (!utils::filesystem::validUploadFileName(part) ||
+                    part.native().find_first_of(fs::path("\\:").native()) !=
+                        fs::path::string_type::npos)
+                    throw std::invalid_argument("Invalid archive component");
+        }
+
+        void addEntry(archive* writer, const fs::path& path, const fs::path& relative,
+                      const ArchiveProfile& profile, const ExtractionProgress& progress,
+                      bool tree = false)
+        {
+            if (tree)
+                checkEntryName(relative);
             if (progress.stop_.stop_requested())
                 throw std::runtime_error("Compression stopped");
             const auto status = fs::symlink_status(path);
             const bool directory = fs::is_directory(status);
             if (!directory && !fs::is_regular_file(status))
             {
+                if (tree)
+                    throw std::runtime_error("Unsupported or missing archive entry");
                 return;
             }
             std::unique_ptr<archive_entry, decltype(&archive_entry_free)> entry(archive_entry_new(),
@@ -346,7 +374,7 @@ namespace netdisk::utils::compression
                         progress.update_(relative, size_before, size_before - remaining);
                 }
             }
-            if (!directory && progress.encoded_ &&
+            if (!directory && (tree || progress.encoded_) &&
                 (fs::file_size(path) != size_before ||
                  fs::file_time_type::clock::to_sys(fs::last_write_time(path)) != modified))
                 throw std::runtime_error("File changed during compression");
@@ -648,6 +676,24 @@ namespace netdisk::utils::compression
         }
     }
 
+    auto archiveSourceVersion(const fs::path& source) -> std::string
+    {
+        auto path = source.root_path();
+        for (const auto& part : source.relative_path())
+        {
+            path /= part;
+            if (linkOrJunction(path) || utils::filesystem::reservedUploadPath(path))
+                throw std::system_error(std::make_error_code(std::errc::permission_denied));
+        }
+        if (fs::is_directory(source))
+            return "dir:" + std::to_string(std::chrono::duration_cast<std::chrono::microseconds>(
+                                               fs::last_write_time(source).time_since_epoch())
+                                               .count());
+        if (const auto info = utils::filesystem::uploadSnapshot(source, false))
+            return info->version();
+        throw std::invalid_argument("Unsupported archive source");
+    }
+
     auto archiveTemporaryRoot() -> const fs::path&
     {
         static TemporaryDirectory temporary(fs::canonical(fs::temp_directory_path()));
@@ -691,19 +737,31 @@ namespace netdisk::utils::compression
         {
             check(archive_write_open(writer.get(), &output, nullptr, Output::write, nullptr),
                   writer.get());
-            for (const auto& [input, name] : inputs)
+            for (const auto& input : inputs)
             {
-                const auto source = fs::canonical(input);
+                const auto& name = input.entry_name_;
+                const bool tree = input.layout_ == ArchiveLayout::relative;
+                auto verify = [&]
+                {
+                    if (tree && archiveSourceVersion(input.source_) != input.version_)
+                        throw std::runtime_error("Archive source changed");
+                };
+                verify();
+                const auto source = tree ? input.source_ : fs::canonical(input.source_);
                 if (utils::filesystem::reservedUploadPath(source))
                     throw std::system_error(std::make_error_code(std::errc::permission_denied));
-                if (!name.empty() && (name != name.filename() || name == "." || name == ".."))
+                if (!tree && !name.empty() &&
+                    (name != name.filename() || name == "." || name == ".."))
                 {
                     throw std::invalid_argument("Invalid top-level archive name");
                 }
+                if (tree && name.empty())
+                    throw std::invalid_argument("Missing relative archive name");
                 if (fs::is_regular_file(source))
                 {
                     addEntry(writer.get(), source, name.empty() ? source.filename() : name, profile,
-                             progress);
+                             progress, tree);
+                    verify();
                     continue;
                 }
                 if (!fs::is_directory(source))
@@ -712,19 +770,21 @@ namespace netdisk::utils::compression
                 }
                 if (!name.empty())
                 {
-                    addEntry(writer.get(), source, name, profile, progress);
+                    addEntry(writer.get(), source, name, profile, progress, tree);
                 }
                 for (fs::recursive_directory_iterator it(source), end; it != end; ++it)
                 {
-                    if (it->path() == archiveTemporaryRoot() ||
+                    if ((tree && linkOrJunction(it->path())) ||
+                        it->path() == archiveTemporaryRoot() ||
                         utils::filesystem::reservedUploadPath(it->path()))
                     {
                         it.disable_recursion_pending();
                         continue;
                     }
                     addEntry(writer.get(), it->path(), name / it->path().lexically_relative(source),
-                             profile, progress);
+                             profile, progress, tree);
                 }
+                verify();
             }
             check(archive_write_close(writer.get()), writer.get());
         }

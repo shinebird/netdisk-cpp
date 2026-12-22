@@ -24,6 +24,7 @@ netdisk download --server https://localhost:8443 --username user --protocol grpc
 | --- | --- |
 | `--archive` | 启用实时归档。省略时仍按普通文件逐个下载。 |
 | `--source` | 指定一个远端绝对路径，可重复使用。文件和目录可以混选。 |
+| `--relative-to` | 指定远端基目录，保留每个选中项相对该目录的路径。可配合 `--extract` 使用，仅适用于网盘归档。 |
 | `--destination` | 指定本地目录。请与本机下载任务库目录分开。 |
 | `--name` | 归档基础名称，默认 `files`。只接受单个名称，不带目录。客户端自动追加所选格式的扩展名。 |
 | `--method` | 默认 `zip`。`tar` 表示仅打包，`zstd` 生成 `.tar.zst`。 |
@@ -34,9 +35,24 @@ netdisk download --server https://localhost:8443 --username user --protocol grpc
 
 可选配置与服务端能力查询的 `download` 列表一致。文件排列顺序、修改时间、压缩选项等都会影响归档摘要。校验两次生成的归档是否包含相同文件时，建议分别解包并比较目录结构和每个文件的 SHA-256。
 
+## 保留目录结构
+
+例如，两个项目各有一份 `报告.pdf`，可将共同的上级目录指定为基目录。
+
+```powershell
+netdisk download --server https://localhost:8443 --username user --archive --relative-to "D:\资料" --source "D:\资料\项目A\报告.pdf" --source "D:\资料\项目B\报告.pdf" --destination "E:\收件"
+```
+
+归档中会有 `项目A/报告.pdf` 和 `项目B/报告.pdf`。加上 `--protocol grpc --grpc-port 8444` 可使用相同布局从 gRPC 下载。加上 `--extract` 可将这两个相对路径直接还原到本地目录。省略 `--relative-to` 时沿用原有顶层布局。
+
+- 基目录须是服务端存在的绝对目录。每个源都须是其下级的绝对路径。不能选基目录本身、其他盘符、同前缀的相邻目录或带 `..` 的路径。Windows 支持混用两种路径分隔符。
+- 选中文件只打包该文件。选中目录包含完整可归档子树和空目录。重复选择同一项只归档一次。同时选中父目录及其子项会被拒绝，调整选择后重试。
+- 显式路径不得经过符号链接、Windows 联接点等重解析点或受保护的暂存路径。遍历目录时跳过这些项目。准备及传输时会检查来源，文件系统仍可能在遍历时发生变化。
+- 新客户端先查服务端能力，再核对响应声明。缺少相应能力或声明时会失败，保留原目标。可手动去掉该选项使用旧布局，此时需自行处理同名冲突。HTTP(S) 直链的归档结构由来源决定，不接受 `--relative-to`。
+
 ## 保存归档时的文件选择与结束条件
 
-- 每个选中目录保留顶层名称，包括其下的空目录。相同顶层名称指向同一来源时只打包一次，指向不同来源时拒绝请求。Windows 顶层名称比较忽略大小写。
+- 默认布局下，每个选中目录保留顶层名称，包括其下的空目录。相同顶层名称指向同一来源时只打包一次，指向不同来源时拒绝请求。Windows 顶层名称比较忽略大小写。
 - 任一选中的顶层路径不存在、类型不支持或无权访问时，整个请求失败。目录遍历沿用现有归档规则，排除归档临时目录和受保护的暂存文件。实时遍历不创建文件系统快照。
 - 标准错误流的进度 JSON 包含 `received` 和 `bytesPerSecond`，`size` 为 `null`，不显示预计完成时间。标准输出成功后给出一行 JSON，含 `state`、`protocol`、`sources`、`path`、`method`、`codec`、`level`、`fileSize` 和 `sha256`。`fileSize` 为归档总字节数的十进制字符串。
 - 只有收到完整响应、可选摘要匹配并成功同步文件后，客户端才在目标目录发布归档。正常取消、传输失败和写入失败会清理本次暂存文件。强制结束进程或断电可能遗留 `.netdisk-download-*.part`，请先确认文件归属再清理。
@@ -83,6 +99,13 @@ netdisk download --archive --extract --source "https://example.org/download?id=4
 
 ## 兼容性测试
 
+[相对路径测试](../tests/archive_tree.py) 会核对同名文件、空目录、来源范围、选择冲突、请求上限和实际解包。可选的 `--previous` 指向不支持目录布局的旧版程序，双向验证兼容性。
+
+```powershell
+python -B tests/archive_tree.py build/p31/ON/tools/netdisk/netdisk.exe --grpc --previous build/p30/ON/tools/netdisk/netdisk.exe
+python -B tests/native_archive_download.py build/p31/ON/tools/netdisk/netdisk.exe bsdtar.exe --grpc --signals
+```
+
 [下载并解包测试](../tests/native_archive_extract.py) 使用本机 HTTP、HTTPS 和可选的 gRPC 服务。关闭 gRPC 的构建去掉 `--grpc`，没有控制台时去掉 `--signals`。
 
 ```powershell
@@ -105,7 +128,22 @@ HTTPS 通过 `GET /service/capabilities` 的 `downloadArchive` 判断是否支�
 }
 ```
 
-`paths` 为非空字符串数组，其他字段可省略。HTTP/1.1 返回 200 和分块正文。`Netdisk-Archive-Method`、`Netdisk-Archive-Codec`、`Netdisk-Archive-Level` 标明实际选项。仅当收到正常结束块才表示归档生成完成。请勿发送 Range。现有网页 GET 接口及 `batchDownloadArchive` 能力仍保留，旧接口允许跳过缺失路径或生成空包。
+默认布局的 `paths` 为非空字符串数组，其他字段可省略。相对布局要求 HTTPS 能力 `archiveTree.version` 或 gRPC 能力 `archive_tree.version` 为 1。请求用 `tree` 替代顶层 `paths`，其余压缩选项不变。
+
+```json
+{
+  "tree": {
+    "basePath": "D:/资料",
+    "paths": ["D:/资料/项目A/报告.pdf", "D:/资料/项目B/报告.pdf"]
+  },
+  "method": "zip",
+  "level": 9
+}
+```
+
+对应的 Protobuf 字段为 `DownloadArchiveRequest.tree.base_path` 和 `tree.paths`，顶层 `paths` 必须留空。服务端从基目录和源路径计算条目名。相对布局的显式选择最多 10,000 项，去重前计数。请求最大 1 MiB，分别按 UTF-8 JSON 正文及序列化的 Protobuf 消息计算。能力字段为 `maxSelections`、`maxRequestBytes`，gRPC 对应 `max_selections`、`max_request_bytes`。成功时 HTTPS 响应包含 `Netdisk-Archive-Layout: relative`，gRPC 首条消息的 `ArchiveHeader.relative_paths` 为真。
+
+HTTP/1.1 返回 200 和分块正文。`Netdisk-Archive-Method`、`Netdisk-Archive-Codec`、`Netdisk-Archive-Level` 标明实际选项。仅当收到正常结束块才表示归档生成完成。请勿发送 Range。现有网页 GET 接口及 `batchDownloadArchive` 能力仍保留，旧接口允许跳过缺失路径或生成空包。
 
 gRPC 通过 `GetCapabilitiesResponse.download_archive` 判断支持情况，使用 Bearer 凭据调用 [Transfer.DownloadArchive](../proto/netdisk/transfer/v1/transfer.proto)。首条为 `ArchiveHeader`，其后每条为一个不超过 256 KiB 的非空 `DownloadChunk`。偏移从 0 开始连续计算，单位为归档字节。只有最终状态为 OK 才表示成功。
 
@@ -115,7 +153,8 @@ gRPC 通过 `GetCapabilitiesResponse.download_archive` 判断支持情况，使�
 | 无权限 | 403 | PERMISSION_DENIED |
 | 非法参数 | 400 | INVALID_ARGUMENT |
 | 源文件不存在 | 404 | NOT_FOUND |
-| 顶层重名 | 409 | ALREADY_EXISTS |
+| 归档路径冲突或父子重复选择 | 409 | ALREADY_EXISTS |
+| 相对布局的选择数或请求大小超限 | 413 | RESOURCE_EXHAUSTED |
 | 工作池已满 | 503 | RESOURCE_EXHAUSTED |
 
 上述 HTTP 状态适用于响应开始之前。已发送响应头后发生归档错误时，服务器中断正文，客户端必须丢弃本次数据。
@@ -124,7 +163,7 @@ gRPC 通过 `GetCapabilitiesResponse.download_archive` 判断支持情况，使�
 
 在「文件管理」选择项目后点击「下载压缩包」。页面通过 `GET /service/capabilities` 的 `browserArchiveDownload` 判断能否使用以下流程。它只负责将现有归档流交给浏览器。原生 HTTPS 的 `POST /service/file/download/archive` 和 gRPC 的 `DownloadArchive` 仍一次调用完成，不需要领取票据。
 
-1. 页面同源提交 `POST /service/file/download/archive/prepare`。请求头为 `username`、`Token` 和 `Content-Type: application/json`。正文与上面的原生 HTTPS 一致，包含 `paths` 及可选的 `method`、`codec`、`level`。整个 UTF-8 正文最多 1 MiB。服务端在文件工作池检查配置、选中的顶层路径和同名冲突，此时还未开始打包。
+1. 页面同源提交 `POST /service/file/download/archive/prepare`。请求头为 `username`、`Token` 和 `Content-Type: application/json`。正文与上面的原生 HTTPS 一致，包含 `paths` 或 `tree` 及可选的 `method`、`codec`、`level`。整个 UTF-8 正文最多 1 MiB。服务端在文件工作池检查配置、选中的顶层路径和同名冲突，此时还未开始打包。
 2. 成功返回 `{"downloadId":"<32 位小写十六进制编号>","expiresIn":60}`。每个编号对应独立的签名 Cookie，使用 `Secure`、`HttpOnly`、`SameSite=Strict`，路径限于 `/service/file/download/archive/save`。两次请求的 `Origin` 都必须与 HTTPS 的 `Host` 一致。反向代理应保留外部主机名和端口，并将两次请求交给同一服务实例。
 3. 页面用空表单提交 `POST /service/file/download/archive/save?id=<downloadId>`，由浏览器携带对应 Cookie。编号本身不能领取文件。服务端一次性取走清单，复查原登录会话、权限和路径，随后实时生成 `files` 加对应扩展名的附件。两步都不支持 Range。成功响应禁止缓存，发送附件时清除该 Cookie。
 

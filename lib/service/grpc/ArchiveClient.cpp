@@ -31,7 +31,8 @@ namespace netdisk::service::grpc
                 const std::string& token_;
                 tx::TaskSession* task_{};
 
-                auto checkCapabilities(Stub& stub, tx::ArchiveTransfer& x) -> cobalt::task<void>
+                auto checkCapabilities(Stub& stub, tx::ArchiveTransfer& x, std::size_t bytes)
+                    -> cobalt::task<void>
                 {
                     pb::GetCapabilitiesRequest request;
                     pb::GetCapabilitiesResponse response;
@@ -43,7 +44,12 @@ namespace netdisk::service::grpc
                     op->start(&Stub::async::GetCapabilities, stub.async(), request, response);
                     std::stop_callback cancel(x.stop(), [&] { op->context().TryCancel(); });
                     const auto status = co_await op->wait_for_finish(cobalt::use_op);
-                    if (status.ok() && response.version() == 1 && response.download_archive())
+                    const auto& tree = response.archive_tree();
+                    if (status.ok() && response.version() == 1 && response.download_archive() &&
+                        (!x.request_.base_path_ ||
+                         (tree.version() == tx::archive_tree_version &&
+                          tree.max_selections() >= x.request_.paths_.size() &&
+                          tree.max_request_bytes() >= bytes)))
                     {
                         for (const auto& p : response.download())
                             if (p.method() == x.plan_.profile_->method_ &&
@@ -51,9 +57,10 @@ namespace netdisk::service::grpc
                                 p.min_level() <= x.plan_.level_ && x.plan_.level_ <= p.max_level())
                                 co_return;
                     }
-                    task_->rejected_ = status.ok() ||
-                                       status.error_code() == ::grpc::UNAUTHENTICATED ||
-                                       status.error_code() == ::grpc::PERMISSION_DENIED;
+                    if (task_)
+                        task_->rejected_ = status.ok() ||
+                                           status.error_code() == ::grpc::UNAUTHENTICATED ||
+                                           status.error_code() == ::grpc::PERMISSION_DENIED;
                     throw std::runtime_error("Archive capability check failed");
                 }
 
@@ -67,14 +74,21 @@ namespace netdisk::service::grpc
                         args.SetInt(GRPC_ARG_ENABLE_HTTP_PROXY, 0);
                     auto stub = pb::Transfer::NewStub(::grpc::CreateCustomChannel(
                         target, ::grpc::SslCredentials({x.options_.trust_.pem(), {}, {}}), args));
-                    if (task_)
-                        co_await checkCapabilities(*stub, x);
                     pb::DownloadArchiveRequest request;
+                    const auto& base = x.request_.base_path_;
+                    if (base)
+                        request.mutable_tree()->set_base_path(*base);
+                    auto* paths =
+                        base ? request.mutable_tree()->mutable_paths() : request.mutable_paths();
                     for (const auto& path : x.request_.paths_)
-                        request.add_paths(path);
+                        *paths->Add() = path;
                     request.set_method(x.plan_.profile_->method_);
                     request.set_codec(x.plan_.profile_->codec_);
                     request.set_level(x.plan_.level_);
+                    if (base && request.ByteSizeLong() > tx::archive_request_bytes)
+                        throw std::invalid_argument("Archive request too large");
+                    if (task_ || base)
+                        co_await checkCapabilities(*stub, x, request.ByteSizeLong());
                     pb::DownloadArchiveResponse message;
                     auto ex = asio::make_strand(co_await cobalt::this_coro::executor);
                     auto op =
@@ -96,6 +110,8 @@ namespace netdisk::service::grpc
                             if (message.has_header())
                             {
                                 const auto& header = message.header();
+                                if (header.relative_paths() != base.has_value())
+                                    throw std::runtime_error("Unexpected archive layout");
                                 if (header.extension() != x.plan_.profile_->extension_)
                                     throw std::runtime_error("Unexpected archive extension");
                                 x.accept(header.method(), header.codec(), header.level());

@@ -13,7 +13,7 @@ import {useBrowserDownload} from './files/browserDownload'
 import {useFilePreview} from './files/filePreview'
 import {explain,FileError} from './files/fileApi'
 import {getFileInfo} from './files/fileList'
-import {archiveConflict,containing,useFileSearch} from './files/fileSearch'
+import {archiveConflict,archivePreview,containing,useFileSearch} from './files/fileSearch'
 import {date,drive,size,title,useFileTable} from './files/fileTable'
 
 const emit=defineEmits<{tasks:[supported:boolean]}>()
@@ -21,7 +21,7 @@ const profiles=ref<Profile[]>(legacy),batch=ref(true)
 const archive=ref<{method:string;level:number;codec?:string}>({method:'zip',level:9})
 const large=ref<HTMLDialogElement>(),input=ref<HTMLInputElement>(),grid=ref<HTMLElement>()
 const showLarge=ref(false),copyStatus=ref('')
-const searchEnabled=ref(false)
+const searchEnabled=ref(false),archiveTree=ref(false),keepTree=ref(true)
 const archives=ref(false),files=ref(false),previews=ref(false)
 const uploads=useUploads(dir=>directory.refresh(dir))
 const {error:uploadError,ready,step}=uploads
@@ -34,6 +34,8 @@ const directory=useDirectory(uploads.signal,caps=>{
   searchEnabled.value=search?.version===1&&search.maxResults>=1000&&search.maxDepth>=32&&search.maxScanned===1000000
   linksEnabled.value=caps?.batchDownloadLinks===true
   archives.value=caps?.browserArchiveDownload===true
+  const tree=caps?.archiveTree
+  archiveTree.value=archives.value&&tree?.version===1&&tree.maxSelections>=1000&&tree.maxRequestBytes>=1024*1024
   files.value=caps?.browserFileDownload===true
   previews.value=caps?.browserFilePreview===true
   if(caps){profiles.value=caps.download;batch.value=caps.batchDownloadArchive}
@@ -44,7 +46,12 @@ const {path,target,requested,entries,preview,loading,loaded,received,error,cance
 const {name,kind,sensitive,recursive,searching,message,warning,results,available,filtering,shown,search,stop,clear,update}=
   useFileSearch(path,entries,loading,searchEnabled,uploads.signal)
 const {sort,desc,checks,selected,first,page,pages,visible,allChecked,choose,togglePage,locate}=useFileTable(shown,entries)
-const conflict=computed(()=>results.value?archiveConflict(selected):'')
+const canKeepTree=computed(()=>archiveTree.value&&!!results.value&&!searching.value)
+watch(canKeepTree,()=>{keepTree.value=true})
+const archiveBase=computed(()=>canKeepTree.value&&keepTree.value?path.value:undefined)
+const previewNames=computed(()=>archiveBase.value?archivePreview(selected,archiveBase.value):[])
+const hasDirectory=computed(()=>[...selected.values()].some(item=>item.isDirectory))
+const conflict=computed(()=>results.value?archiveConflict(selected,!!archiveBase.value):'')
 const busy=computed(()=>loading.value||searching.value)
 const missing=ref(false)
 watch(loading,()=>{missing.value=false})
@@ -122,9 +129,9 @@ async function exportLinks(path:string){
 }
 function downloadSelection(){
   if(!busy.value&&!stale.value&&selected.size&&!conflict.value)
-    void download(archiveDownload([...selected.keys()],!!first.value?.isDirectory,archive.value,archives.value))
+    void download(archiveDownload([...selected.keys()],!!first.value?.isDirectory,archive.value,archives.value,archiveBase.value))
 }
-watch([()=>[...selected.keys()],archive,loading,stale],()=>{
+watch([()=>[...selected.keys()],archive,archiveBase,loading,stale],()=>{
   copyStatus.value=''
   links.cancel()
   reset()
@@ -260,6 +267,17 @@ function upload(event:Event){
       <span v-else>{{ icon.loading.value?'正在加载预览…':icon.error.value }}</span>
     </button>
   </template>
+  <div v-if="canKeepTree&&!stale" class="archive-layout">
+    <label><input v-model="keepTree" type="checkbox">保留目录结构</label>
+    <p v-if="keepTree">归档内的路径从 {{ path }} 开始计算。</p>
+    <p v-else>已选项目将直接放在压缩包顶层。</p>
+    <p v-if="hasDirectory">选中的目录会包含其全部可归档内容，包括未匹配搜索条件的文件。</p>
+    <div v-if="previewNames.length">
+      <strong>归档路径预览</strong>
+      <ul><li v-for="item in previewNames" :key="item">{{ item }}</li></ul>
+      <span v-if="selected.size>previewNames.length">另有 {{ selected.size-previewNames.length }} 项</span>
+    </div>
+  </div>
   <div v-if="stale" class="notice">
     <span>所选项目已不可用，请刷新目录或取消选择。</span>
     <button @click="list(path)">刷新目录</button>
@@ -301,6 +319,12 @@ function upload(event:Event){
 .notice {background:#eff6ff;padding:8px 12px;border-radius:8px;color:#155c99}
 .notice span,.selection h2,.toolbar>div {overflow-wrap:anywhere;min-width:0}
 .notice[role=alert] {background:#fff2ec;color:#8f370d}
+.archive-layout {margin:12px 0;padding:10px 14px;border-radius:8px;background:#eff6ff;color:#155c99;font-size:14px;overflow-wrap:anywhere}
+.archive-layout label {display:inline-flex;align-items:center;gap:6px;min-height:32px;cursor:pointer;font-weight:600}
+.archive-layout label:hover {color:#083e79}
+.archive-layout input:focus-visible {outline:2px solid #1267b3;outline-offset:3px}
+.archive-layout p,.archive-layout ul {margin:6px 0}
+.archive-layout ul {padding-left:20px;max-height:12em;overflow:auto}
 .selection .heading button {flex-shrink:0}
 .selection .group {margin-bottom:12px;font-size:14px;color:#155c99}
 .list-controls button,.list-controls input {padding:6px 10px}

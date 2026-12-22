@@ -68,6 +68,7 @@ message GetCapabilitiesResponse {
   TaskManagementCapabilities task_management = 22;
   TaskNamingCapabilities task_naming = 23;
   FileSearchCapabilities file_search = 24;
+  ArchiveTreeCapabilities archive_tree = 25;
 }
 
 message ArchiveReceiptCapabilities {
@@ -453,12 +454,26 @@ message DownloadFileResponse {
   }
 }
 
+message ArchiveTreeCapabilities {
+  uint32 version = 1;
+  uint32 max_selections = 2;
+  uint32 max_request_bytes = 3;
+}
+
+message ArchiveTreeSelection {
+  // Absolute paths below base_path. The server computes entry names.
+  string base_path = 1;
+  repeated string paths = 2;
+}
+
 message DownloadArchiveRequest {
   // Absolute UTF-8 paths. Files and directories retain their top-level names.
   repeated string paths = 1;
   string method = 2; // Defaults to zip.
   string codec = 3;
   optional int32 level = 4;
+  // Mutually exclusive with paths. Old peers see an empty selection.
+  ArchiveTreeSelection tree = 5;
 }
 
 message ArchiveHeader {
@@ -466,6 +481,7 @@ message ArchiveHeader {
   string codec = 2;
   int32 level = 3;
   string extension = 4;
+  bool relative_paths = 5;
 }
 
 message DownloadArchiveResponse {

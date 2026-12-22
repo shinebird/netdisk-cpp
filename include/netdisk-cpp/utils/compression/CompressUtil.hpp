@@ -6,6 +6,7 @@
 #include <span>
 #include <stdexcept>
 #include <stop_token>
+#include <string>
 #include <string_view>
 
 namespace netdisk::utils::compression
@@ -47,13 +48,22 @@ namespace netdisk::utils::compression
             std::function<void()> completed_;
     };
 
+    enum class ArchiveLayout : std::uint8_t
+    {
+        top_level,
+        relative
+    };
+
     struct ArchiveInput
     {
             std::filesystem::path source_;
             // An empty name expands a directory's contents at the archive root.
             std::filesystem::path entry_name_;
+            ArchiveLayout layout_ = ArchiveLayout::top_level;
+            std::string version_;
     };
 
+    auto archiveSourceVersion(const std::filesystem::path& source) -> std::string;
     auto archiveTemporaryRoot() -> const std::filesystem::path&;
     auto archiveProfiles() -> std::span<const ArchiveProfile>;
     auto findProfile(std::string_view method, std::string_view codec) -> const ArchiveProfile*;

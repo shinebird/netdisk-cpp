@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import {openBrowser} from './edge.mjs'
 
-const [origin,username,dir,large]=process.argv.slice(2)
+const [origin,username,dir,large,output]=process.argv.slice(2)
 const {browser,close}=await openBrowser()
 try{
   const ctx=await browser.newContext({ignoreHTTPSErrors:true,hasTouch:true})
@@ -53,13 +53,36 @@ try{
   await page.getByLabel('选择 Report A',{exact:true}).check()
   await page.getByLabel('选择 Report.txt',{exact:true}).first().check()
   await page.getByText(/同时选择目录/).waitFor()
+  await page.getByText(/全部可归档内容/).waitFor()
+  assert.ok(await button('下载压缩包').isDisabled())
   await button('清除全部').click()
   await page.getByLabel('搜索类型').selectOption('file')
   await button('搜索').click()
   await page.getByText(/搜索完成.*找到 2 项/).waitFor()
   await button('全选本页').click()
+  const layout=page.getByLabel('保留目录结构')
+  assert.ok(await layout.isChecked())
+  assert.deepEqual((await page.locator('.archive-layout li').allTextContents()).sort(),
+    ['Report A/Report.txt','Report B/Report.txt'])
+  await layout.tap()
   await page.getByText(/多个项目同名/).waitFor()
   assert.ok(await button('下载压缩包').isDisabled())
+  await layout.focus()
+  await layout.press('Space')
+  assert.ok(await layout.isChecked())
+  const save=page.waitForEvent('download',{timeout:60000}).catch(error=>error)
+  const [prepared]=await Promise.all([
+    page.waitForResponse(r=>r.url().endsWith('/service/file/download/archive/prepare')),
+    button('下载压缩包').click()])
+  const data=prepared.request().postDataJSON()
+  assert.equal(prepared.status(),200,JSON.stringify(data))
+  assert.ok(!('paths' in data))
+  assert.equal(data.tree.basePath,dir)
+  assert.equal(data.tree.paths.length,2)
+  const zip=await save
+  if(zip instanceof Error)throw zip
+  await zip.saveAs(output)
+  assert.equal(await zip.failure(),null)
   await button('清除全部').click()
   await button('Report.txt').first().click()
   await button('刷新属性').click()
@@ -76,6 +99,10 @@ try{
   await button('搜索').click()
   await page.getByText(/达到结果上限.*找到 1000 项/).waitFor()
   assert.equal(await rows.count(),100)
+  await button('全选本页').click()
+  assert.equal(await page.locator('.archive-layout li').count(),20)
+  await page.getByText('另有 80 项').waitFor()
+  await button('清除全部').click()
   console.log('PASS local filtering, page restore, explicit recursion, conflicts, reveal, touch and limit')
 
   await page.evaluate(()=>{
@@ -111,7 +138,26 @@ try{
   assert.equal(await rows.count(),2)
   console.log('PASS stopped, incomplete, duplicate and stale search streams')
 
-  await page.route('**/service/capabilities',route=>route.fulfill({status:404}))
+  const caps='**/service/capabilities'
+  await page.route(caps,async route=>{
+    const response=await route.fetch()
+    const data=await response.json()
+    delete data.archiveTree
+    await route.fulfill({response,json:data})
+  })
+  await page.goto(url)
+  await enter(dir)
+  await text.fill('report')
+  await recursive.check()
+  await page.getByLabel('搜索类型').selectOption('file')
+  await button('搜索').click()
+  await page.getByText(/搜索完成.*找到 2 项/).waitFor()
+  await button('全选本页').click()
+  await page.getByText(/多个项目同名/).waitFor()
+  assert.equal(await layout.count(),0)
+  assert.ok(await button('下载压缩包').isDisabled())
+  await page.unroute(caps)
+  await page.route(caps,route=>route.fulfill({status:404}))
   await page.goto(url)
   await enter(dir)
   const seen=queries.length

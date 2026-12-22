@@ -64,6 +64,36 @@ auto main() -> int
         }
         std::ofstream(source / name, std::ios::binary).write(expected.data(), expected.size());
         std::ofstream(source / "empty.bin", std::ios::binary).close();
+        const auto& zip = compression::archiveProfiles().front();
+        auto rejected = [&](const compression::ArchiveInput& input)
+        {
+            try
+            {
+                compression::writeArchive(std::span(&input, 1), zip, zip.default_level_,
+                                          [](std::span<const char>) {});
+            }
+            catch (const std::exception&)
+            {
+                return;
+            }
+            throw std::runtime_error("Unsafe or stale archive input accepted");
+        };
+        const auto changed = temporary.location() / "changed";
+        std::ofstream(changed) << "first";
+        compression::ArchiveInput selected{changed, "folder/file",
+                                           compression::ArchiveLayout::relative,
+                                           compression::archiveSourceVersion(changed)};
+        rejected({changed, "folder/file"});
+        for (const auto* bad : {"", "../escape", "folder/../file", "folder/./file", "/file", "a:b"})
+        {
+            auto input = selected;
+            input.entry_name_ = bad;
+            rejected(input);
+        }
+        std::ofstream(changed) << "replacement";
+        rejected(selected);
+        fs::remove(changed);
+        rejected(selected);
         int index = 0;
         for (const auto& profile : compression::archiveProfiles())
         {

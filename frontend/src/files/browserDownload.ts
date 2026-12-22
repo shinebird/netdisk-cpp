@@ -28,7 +28,7 @@ async function prepare({kind,body}:BrowserDownload,signal:AbortSignal){
   if(!response.ok){
     const errors:Record<number,string>={
       400:'请检查所选路径和下载设置',403:'没有权限下载所选项目',
-      404:'所选项目已不存在，请刷新目录',409:'所选项目包含同名项，请分批下载',
+      404:'所选项目已不存在，请刷新目录',409:'归档路径冲突，请检查同名项和重复选择的子项',
       413:tooLong,429:'等待下载的项目过多，请稍后重试',503:'服务器繁忙，请稍后重试'
     }
     throw new FileError(response.status,errors[response.status]||'准备下载失败（HTTP '+response.status+'）')

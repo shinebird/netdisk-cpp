@@ -30,7 +30,7 @@ def run(root, exe, grpc):
     for name in ("Report A", "Report B"):
         nested = tree / name
         nested.mkdir(parents=True)
-        (nested / "Report.txt").write_bytes(b"377")
+        (nested / "Report.txt").write_bytes(name.encode() + b"x" * 377)
     for i in range(215):
         (tree / "Report A" / f"Doc{i}.TXT").touch()
     with process(f.base, root):
@@ -44,10 +44,15 @@ def run(root, exe, grpc):
         expected = root / "expected.json"
         expected.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
         scripts = Path(__file__).resolve().parents[1] / "frontend" / "tests"
-        for script, args in [("file-search.mjs", [tree, folder]),
+        for script, args in [("file-search.mjs", [tree, folder, root / "tree.zip"]),
                              ("file-list.mjs", [folder, small, expected]), ("entry-pages.mjs", [])]:
             subprocess.run(["node", scripts / script, f.origin, "user", *args],
                            env={**f.env, "NETDISK_TEST_PASSWORD": f.secret}, check=True, timeout=240)
+        with zipfile.ZipFile(root / "tree.zip") as archive:
+            assert sorted(archive.namelist()) == ["Report A/Report.txt", "Report B/Report.txt"]
+            for name in archive.namelist():
+                assert archive.read(name) == (tree / name).read_bytes()
+        print("PASS recursive search ZIP, distinct contents and relative paths")
         for count in (1, 2, 100, 1000, 10000):
             names = (["空目录/"] if count == 1 else ["文档0.txt", "文档9999.txt"] if count == 2
                      else [f"文档{i}.txt" for i in range(count)])

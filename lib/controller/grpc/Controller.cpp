@@ -13,6 +13,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <expected>
 #include <iterator>
 #include <memory>
 #include <optional>
@@ -296,7 +297,9 @@ namespace netdisk::controller::grpc
             case denied:
                 return {PERMISSION_DENIED, "Permission denied"};
             case conflict:
-                return {ALREADY_EXISTS, "Conflicting top-level names"};
+                return {ALREADY_EXISTS, "Conflicting archive entries"};
+            case too_large:
+                return {RESOURCE_EXHAUSTED, "Archive request too large"};
             default:
                 return {INTERNAL, "Cannot prepare archive"};
             }
@@ -309,11 +312,22 @@ namespace netdisk::controller::grpc
                 throw work::WorkException(work::WorkError::busy);
             boost::scope::scope_exit release([&] { downloads.release(); });
             const auto active = call.workers_.trackTransfer();
-            auto prepare = [&]
+            auto prepare = [&]() -> std::expected<tx::ArchivePlan, tx::ArchiveError>
             {
                 call.check(stop);
                 tx::ArchiveRequest options;
-                options.paths_.assign(request.paths().begin(), request.paths().end());
+                if (request.has_tree())
+                {
+                    if (request.paths_size() != 0)
+                        return std::unexpected(tx::ArchiveError::invalid);
+                    if (request.ByteSizeLong() > tx::archive_request_bytes ||
+                        request.tree().paths().size() >
+                            static_cast<int>(tx::archive_tree_selections))
+                        return std::unexpected(tx::ArchiveError::too_large);
+                    options.base_path_ = request.tree().base_path();
+                }
+                const auto& paths = request.has_tree() ? request.tree().paths() : request.paths();
+                options.paths_.assign(paths.begin(), paths.end());
                 options.method_ = request.method();
                 options.codec_ = request.codec();
                 if (request.has_level())
@@ -327,6 +341,7 @@ namespace netdisk::controller::grpc
             call.check(stop);
             v1::DownloadArchiveResponse message;
             auto* header = message.mutable_header();
+            header->set_relative_paths(request.has_tree());
             header->set_method(plan->profile_->method_);
             header->set_codec(plan->profile_->codec_);
             header->set_extension(plan->profile_->extension_);
