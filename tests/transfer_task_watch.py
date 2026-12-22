@@ -64,6 +64,11 @@ def run(f):
                 self.reply(dict(loginStatus="success", Token=token))
                 return
             self.check()
+            if self.path == "/service/transfer/list":
+                assert mode == "list-gap" and data == {}
+                calls.append("list")
+                self.reply(dict(tasks=[]))
+                return
             if self.path == "/service/transfer/extract":
                 calls.append("start")
                 ident = data["taskId"]
@@ -99,9 +104,11 @@ def run(f):
         def do_GET(self):
             self.check()
             if self.path == "/service/capabilities":
-                self.reply(dict(version=1, transferTasks=True, backgroundExtraction=True))
+                self.reply(dict(version=1, transferTasks=True, backgroundExtraction=True,
+                                taskListWebSocket=dict(version=1, sampleIntervalMs=500)))
                 return
-            assert self.path == "/webSocket/downloadAndExtract/websocket"
+            path = "transferTasks" if mode == "list-gap" else "downloadAndExtract"
+            assert self.path == f"/webSocket/{path}/websocket"
             calls.append("upgrade")
             if mode in ("blocked", "denied"):
                 self.reply({}, 404 if mode == "blocked" else 403)
@@ -115,6 +122,15 @@ def run(f):
             self.send_header("Connection", "Upgrade")
             self.send_header("Sec-WebSocket-Accept", base64.b64encode(hashlib.sha1(key.encode()).digest()).decode())
             self.end_headers()
+            if mode == "list-gap":
+                assert json.loads(self.receive(1)) == dict(action="subscribe", version=1)
+                calls.append("subscribe")
+                self.send(dict(type="snapshot", version=1, sequence="1", tasks=[]))
+                if calls.count("subscribe") == 1:
+                    self.send(dict(type="delta", sequence="3", upsert=[], removed=[]))
+                else:
+                    self.send(dict(type="delta", sequence="2", upsert=[], removed=[ident]))
+                return
             self.send(dict(currentId=7))
             assert json.loads(self.receive(1)) == dict(taskId=ident)
             calls.append("subscribe")
@@ -187,6 +203,17 @@ def run(f):
                 assert reports[2]["bytesPerSecond"] == 0
             if mode in ("normal", "lost"):
                 assert closed.wait(3), errors
+
+        mode = "list-gap"
+        result = subprocess.run(f.command("list", "--watch", "--watch-mode", "wss", origin=origin),
+                                cwd=f.root, env=f.env, text=True, encoding="utf8", capture_output=True,
+                                timeout=20, input=f.secret + "\n")
+        assert not errors, errors
+        assert result.returncode == 1 and calls == ["upgrade", "subscribe", "list", "upgrade", "subscribe"], calls
+        assert [json.loads(row) for row in result.stdout.splitlines()] == [
+            dict(type="snapshot", version=1, sequence="1", tasks=[])] * 3
+        assert f.secret not in result.stderr and token not in result.stderr
+        print("PASS sequence gap, control resync, fresh snapshot and rejection of invalid removal")
 
         invoke("normal")
         assert calls == ["status", "upgrade", "subscribe"], calls

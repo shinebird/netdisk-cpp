@@ -121,7 +121,8 @@ namespace netdisk::controller::http::security
     }
     auto sessionSignal(const service::http::BrowserDownloadIdentity& ticket,
                        core::http::Config& config, boost::beast::http::verb method,
-                       std::string_view target) -> std::stop_token
+                       std::string_view target, core::websocket::Identity* session)
+        -> std::stop_token
     {
         auto& users = *config.getUserAuthenticator();
         if (const auto tokens = users.getTokens(ticket.username_))
@@ -133,7 +134,15 @@ namespace netdisk::controller::http::security
                 const auto principal = users.authenticate(token, ticket.username_);
                 if (principal && principal->id_ == ticket.owner_ &&
                     config.getAuthorizationManager()->authorize(method, target, *principal))
+                {
+                    if (session)
+                    {
+                        session->browser_user_ = ticket.username_;
+                        if (target == "/webSocket/transferTasks/websocket")
+                            session->expires_ = ::jwt::decode(token).get_expires_at();
+                    }
                     return users.logoutSignal(ticket.username_, token);
+                }
                 return {};
             }
         }
@@ -195,7 +204,7 @@ namespace netdisk::controller::http::security
     }
 
     auto verifyUserToken(core::http::RequestView& request, core::http::Config& config,
-                         std::int64_t& owner, std::stop_token* logout) -> bool
+                         std::int64_t& owner, core::websocket::Identity* session) -> bool
     {
         auto target = request->target();
         if (target.starts_with("/service/session/logout") && target.contains('?'))
@@ -262,7 +271,7 @@ namespace netdisk::controller::http::security
         // Server-to-server receipts belong to the already admitted upload.
         if (websocket &&
             boost::urls::url_view(target).path() == "/webSocket/batchUploadFiles/receivedFiles")
-            logout = nullptr;
+            session = nullptr;
         if (websocket)
         {
             const auto host = request->operator[]("Host");
@@ -273,11 +282,12 @@ namespace netdisk::controller::http::security
             if (!origin.empty() && ticketOwner(config, request->operator[]("Cookie"), host,
                                                "netdisk_ws=", "netdisk-websocket", &identity))
             {
-                const auto signal = sessionSignal(identity, config, request->method(), target);
+                const auto signal =
+                    sessionSignal(identity, config, request->method(), target, session);
                 if (!signal.stop_possible() || signal.stop_requested())
                     return false;
-                if (logout)
-                    *logout = signal;
+                if (session)
+                    session->logout_ = signal;
                 owner = identity.owner_;
                 return true;
             }
@@ -297,11 +307,13 @@ namespace netdisk::controller::http::security
         if (!authenticated ||
             !config.getAuthorizationManager()->authorize(request->method(), target, *authenticated))
             return false;
-        if (websocket && logout)
+        if (websocket && session)
         {
-            *logout = config.getUserAuthenticator()->logoutSignal(authenticated->username_,
-                                                                  std::string(token));
-            if (!logout->stop_possible() || logout->stop_requested())
+            if (target == "/webSocket/transferTasks/websocket")
+                session->expires_ = ::jwt::decode(std::string(token)).get_expires_at();
+            session->logout_ = config.getUserAuthenticator()->logoutSignal(authenticated->username_,
+                                                                           std::string(token));
+            if (!session->logout_.stop_possible() || session->logout_.stop_requested())
                 return false;
         }
         owner = authenticated->id_;

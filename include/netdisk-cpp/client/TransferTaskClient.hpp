@@ -1,7 +1,7 @@
 #pragma once
 
 #include "netdisk-cpp/client/ClientOptions.hpp"
-#include "netdisk-cpp/service/generic/transfer/TransferTask.hpp"
+#include "netdisk-cpp/service/generic/transfer/TaskListUpdate.hpp"
 
 #include <functional>
 #include <memory>
@@ -11,6 +11,8 @@
 
 namespace netdisk::client
 {
+    using TaskListUpdate = service::transfer::TaskListUpdate;
+    using TaskListConsumer = std::function<void(const TaskListUpdate&)>;
     using TaskSnapshot = service::transfer::TaskSnapshot;
     enum class WatchMode
     {
@@ -73,6 +75,8 @@ namespace netdisk::client
                 -> boost::cobalt::task<TaskSnapshot>;
             auto startUpload(BatchUploadOptions request) -> boost::cobalt::task<TaskSnapshot>;
             auto list() -> boost::cobalt::task<std::vector<TaskSnapshot>>;
+            auto watchList(TaskListConsumer consume, WatchMode mode = WatchMode::automatic)
+                -> boost::cobalt::task<void>;
             auto status(std::string id) -> boost::cobalt::task<TaskSnapshot>;
             auto watch(TaskSnapshot initial, TaskConsumer consume,
                        WatchMode mode = WatchMode::automatic) -> boost::cobalt::task<TaskSnapshot>;

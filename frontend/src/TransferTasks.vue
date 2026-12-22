@@ -1,25 +1,18 @@
 <script setup lang="ts">
-import {computed,onMounted,ref} from 'vue'
+import {computed,ref} from 'vue'
 import ReceiptCheck from './transfer/ReceiptCheck.vue'
-import {bytes,capabilities} from './toolApi'
+import {bytes} from './toolApi'
 import {useTasks} from './transfer/taskManager'
 import {states,kinds,active,explanation,type Kind,type State} from './transfer/taskTypes'
 
 const props=defineProps<{kind?:Kind}>()
-const {rows,selected,focused,loading,live,error,refresh,requestStop,follow}=useTasks(props.kind)
+const {rows,multi,expired,persistent,selected,focused,loading,live,error,refresh,requestStop,follow}=useTasks(props.kind)
 const filter=ref<State|''>(''),direction=ref<Kind|''>('')
 const visible=computed(()=>rows.value.filter(t=>(!filter.value||filter.value===t.state)&&
   (!direction.value||direction.value===t.kind)))
 const display=computed(()=>(props.kind?visible.value.slice(0,5):visible.value)
   .map(t=>({...t,receipt:t.verifiedHttpsUpload?.receipt??t.archiveReceipt})))
 const date=(ms:number)=>new Date(ms).toLocaleString('zh-CN',{hour12:false})
-const persistent=ref<boolean>()
-onMounted(async()=>{
-  if(!props.kind){
-    const caps=await capabilities()
-    if(caps)persistent.value=caps.taskHistory?.persistent??false
-  }
-})
 defineExpose({follow})
 </script>
 
@@ -27,6 +20,7 @@ defineExpose({follow})
 <section class="tasks" :class="{compact:kind}" aria-label="后台传输任务">
   <div class="heading">
     <h2 v-if="kind">近期任务</h2><h1 v-else>后台任务</h1>
+    <small v-if="multi&&!expired" role="status">{{ live?'实时同步中':'定时刷新任务列表' }}</small>
     <button type="button" @click="refresh" :disabled="loading">刷新任务</button>
   </div>
   <div class="filters" v-if="!kind">
@@ -42,7 +36,7 @@ defineExpose({follow})
   </p>
   <p v-if="error" role="alert">{{ error }}</p>
   <p v-else-if="!display.length" class="empty">{{ loading?'正在查询…':'暂无匹配的任务' }}</p>
-  <article v-for="t in display" :key="t.taskId" class="card" :class="{watching:t.taskId===focused?.taskId}" :aria-label="kinds[t.kind]+' '+t.taskId">
+  <article v-for="t in display" :key="t.taskId+'-'+t.createdAtMs" class="card" :class="{watching:multi?live&&active(t):t.taskId===focused?.taskId}" :aria-label="kinds[t.kind]+' '+t.taskId">
     <div class="line"><strong>{{ kinds[t.kind] }}</strong><span class="badge" :class="t.state">{{ states[t.state] }}</span></div>
     <small><template v-if="t.restored">重启后恢复的记录 · </template>{{ date(t.createdAtMs) }} · {{ t.taskId.slice(0,8) }}<template v-if="t.peerProtocol"> · {{ t.peerProtocol==='grpc'?'gRPC':t.verifiedHttpsUpload?'HTTPS 校验上传':'HTTPS 兼容上传' }}</template><template v-if="t.archivePull"> · 远端拉取 · {{ t.archivePull.protocol==='grpc'?'gRPC':'HTTPS' }}</template></small>
     <p v-if="t.progress.currentFile" class="filename">{{ t.progress.currentFile }}</p>
@@ -91,8 +85,8 @@ defineExpose({follow})
       <ReceiptCheck v-if="t.receiptId" :key="t.receiptId" :task="t" @update="follow"/>
     </details>
     <div class="line actions" v-if="active(t)">
-      <small v-if="t.taskId===focused?.taskId">{{ live?'实时更新':'定时刷新' }}</small>
-      <button v-else @click="selected=t.taskId">查看实时进度</button>
+      <small v-if="!expired&&(multi||t.taskId===focused?.taskId)">{{ live?'实时更新':'定时刷新' }}</small>
+      <button v-else-if="!expired" @click="selected=t.taskId">查看实时进度</button>
       <button @click="requestStop(t)" :disabled="t.state==='STOPPING'">停止传输</button>
     </div>
   </article>

@@ -82,7 +82,7 @@ HTTPS `POST /service/session/logout` 和 gRPC `Transfer.Logout` 共用会话。�
 
 HTTPS 与 gRPC 可交叉启动、查询和停止任务。任务结束后保留至多 24 小时，每用户最多 100 条、每实例最多 1,000 条。默认历史随实例退出而清空。在执行端启用 [`--task-history sqlite`](docs/transfer-tasks.md#任务历史与重启恢复) 可恢复记录，重启不会自动重发归档或继续解包。接收端可单独配置[回执持久化](docs/native-archive-upload.md#接收端持久化)。若校验上传显示「结果待核实」且支持核实，可在网页任务详情或用 [`netdisk task verify`](docs/transfer-tasks.md#核实上传结果) 查询原接收端。没有可靠回执时，请先检查目标文件。详见[后台任务接口与恢复说明](docs/transfer-tasks.md)。
 
-原生命令 `netdisk task` 可以管理同一批服务器任务。例如从网页启动后，在命令行执行 `netdisk task list --server https://localhost:8443 --username user` 查看任务编号，再用 `netdisk task watch --server https://localhost:8443 --username user --task <编号>` 持续观察。`watch` 和 `--wait` 默认通过 [WSS 接收进度](docs/transfer-tasks.md#实时观察与断线恢复)，HTTPS 和 gRPC 控制命令共用同一条通知通道。网络环境不支持 WebSocket 时可指定 `--watch-mode poll`。
+原生命令 `netdisk task` 可以管理同一批服务器任务。例如从网页启动后，在命令行执行 `netdisk task list --server https://localhost:8443 --username user` 查看任务编号，再用 `netdisk task watch --server https://localhost:8443 --username user --task <编号>` 持续观察。在 `task list` 后加 `--watch` 可持续接收当前账号的[完整列表和变更](docs/transfer-tasks.md#持续观察任务列表)，包括其他设备新建的任务。`watch` 和 `--wait` 默认通过 [WSS 接收进度](docs/transfer-tasks.md#实时观察与断线恢复)，HTTPS 和 gRPC 控制命令共用同一条通知通道。网络环境不支持 WebSocket 时可指定 `--watch-mode poll`。
 
 使用 [服务器后台任务命令](docs/transfer-tasks.md#原生客户端)从一台网盘向另一台网盘发送目录时，数据直接在两台服务器之间传输。网页在发送端支持时优先选择 [HTTPS 校验上传](docs/transfer-tasks.md#服务器间-https-校验上传)。命令行使用 `netdisk task upload --https-mode verified`，也可选择 [gRPC 直连](docs/transfer-tasks.md#服务器间-grpc-批量上传) `--peer-protocol grpc --peer-grpc-port <接收端端口>`。两者默认不覆盖，成功后可核对归档 SHA-256 和文件数量。**命令行省略传输选项时仍使用 [HTTPS 兼容上传](docs/transfer-tasks.md#服务器间-https-校验上传)，可能覆盖同名文件。** 向原 Java 版网盘发送时，请显式选择 [HTTPS（原 Java 版）](docs/transfer-tasks.md#向原-java-版上传) 或使用 `--https-mode java`，跳过接收端不支持的能力查询。
 

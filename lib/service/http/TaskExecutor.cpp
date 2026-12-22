@@ -10,6 +10,7 @@
 #include <utility>
 
 #include <boost/algorithm/string/predicate.hpp>
+#include <boost/json.hpp>
 #include <boost/url.hpp>
 
 namespace netdisk::service::http
@@ -137,6 +138,27 @@ namespace netdisk::service::http
         if (!item.error_.empty())
             out["errorCode"] = item.error_;
         return out;
+    }
+    auto taskListMessage(const transfer::TaskListUpdate& update, std::uint64_t sequence)
+        -> boost::json::object
+    {
+        namespace json = boost::json;
+        json::object message{
+            {    "type", update.snapshot_ ? "snapshot" : "delta"},
+            {"sequence",                std::to_string(sequence)}
+        };
+        auto& tasks = message[update.snapshot_ ? "tasks" : "upsert"].emplace_array();
+        for (const auto& item : update.upsert_)
+            tasks.emplace_back(taskMessage(item));
+        if (update.snapshot_)
+            message["version"] = 1;
+        else
+        {
+            message["removed"] = json::value_from(update.removed_);
+            if (update.order_)
+                message["order"] = json::value_from(*update.order_);
+        }
+        return message;
     }
     auto taskUpdate(transfer::TransferTaskService& tasks, std::int64_t owner, std::string id,
                     transfer::TaskKind kind) -> boost::cobalt::task<boost::json::object>

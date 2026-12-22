@@ -81,6 +81,8 @@ namespace netdisk::service::websocket
         if (ec == ws::error::closed)
         {
             const auto code = socket.reason().code;
+            if (code == ws::close_code::try_again_later)
+                throw UpgradeUnavailable("WebSocket subscription limit reached");
             if (code != ws::close_code::normal && code != ws::close_code::going_away &&
                 code != ws::close_code::none)
                 throw std::runtime_error("WebSocket peer closed with an error");

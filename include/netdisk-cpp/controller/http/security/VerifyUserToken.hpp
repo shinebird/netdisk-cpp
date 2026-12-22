@@ -2,6 +2,7 @@
 
 #include "netdisk-cpp/core/http/Config.hpp"
 #include "netdisk-cpp/core/http/Request.hpp"
+#include "netdisk-cpp/core/websocket/Session.hpp"
 
 #include <stop_token>
 
@@ -28,7 +29,8 @@ namespace netdisk::controller::http::security
         -> service::http::BrowserDownloadIdentity;
     auto sessionSignal(const service::http::BrowserDownloadIdentity& identity,
                        core::http::Config& config, boost::beast::http::verb method,
-                       std::string_view target) -> std::stop_token;
+                       std::string_view target, core::websocket::Identity* session = nullptr)
+        -> std::stop_token;
     auto activeSession(const service::http::BrowserDownloadIdentity& identity,
                        core::http::Config& config, boost::beast::http::verb method,
                        std::string_view target) -> bool;
@@ -38,5 +40,5 @@ namespace netdisk::controller::http::security
     auto issueWebsocketTicket(core::http::Config& config, core::http::Connection& connection)
         -> std::string;
     auto verifyUserToken(core::http::RequestView& request, core::http::Config& config,
-                         std::int64_t& owner, std::stop_token* logout = nullptr) -> bool;
+                         std::int64_t& owner, core::websocket::Identity* session = nullptr) -> bool;
 } // namespace netdisk::controller::http::security

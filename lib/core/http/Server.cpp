@@ -19,6 +19,7 @@
 #include <boost/asio/ssl.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/strand.hpp>
+#include <boost/asio/system_timer.hpp>
 #include <boost/beast/http/read.hpp>
 #include <boost/beast/http/write.hpp>
 #include <boost/beast/websocket/ssl.hpp>
@@ -436,9 +437,9 @@ namespace netdisk::core::http
                                        target.substr(0, target.find('?')));
                 }();
                 const bool upgrade = boost::beast::websocket::is_upgrade(header_parser.get());
-                std::stop_token logout;
+                core::websocket::Identity identity;
                 if (!authorization_handler_(request_view, config_, connection.user_id_,
-                                            upgrade ? &logout : nullptr) ||
+                                            upgrade ? &identity : nullptr) ||
                     (upgrade && connection.user_id_ == std::numeric_limits<std::int64_t>::max()))
                 {
                     header_parser.get().keep_alive(false);
@@ -464,8 +465,9 @@ namespace netdisk::core::http
                         upgrading = true;
                         session->websocket_.emplace(std::move(stream));
                         session->phase_ = Phase::websocket;
+                        identity.owner_ = connection.user_id_;
                         std::stop_callback revoke(
-                            logout,
+                            identity.logout_,
                             [weak = session->weak_from_this(),
                              executor = session->deadline_.get_executor()]
                             {
@@ -478,8 +480,21 @@ namespace netdisk::core::http
                                                               std::chrono::seconds(2));
                                                   });
                             });
+                        std::optional<boost::asio::system_timer> expiry;
+                        if (identity.expires_ != std::chrono::system_clock::time_point{})
+                        {
+                            expiry.emplace(session->deadline_.get_executor(), identity.expires_);
+                            expiry->async_wait(
+                                [weak = session->weak_from_this()](boost::system::error_code ec)
+                                {
+                                    if (!ec)
+                                        if (auto current = weak.lock())
+                                            current->drain(std::chrono::steady_clock::now() +
+                                                           std::chrono::seconds(2));
+                                });
+                        }
                         co_await core::websocket::accept(*session->websocket_, header_parser.get(),
-                                                         *handler, connection.user_id_);
+                                                         *handler, identity);
                         co_return;
                     }
                 }

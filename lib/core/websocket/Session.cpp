@@ -7,7 +7,7 @@ namespace netdisk::core::websocket
 {
     auto accept(Socket& socket,
                 const boost::beast::http::request<boost::beast::http::empty_body>& request,
-                const Handler& handler, std::int64_t owner) -> boost::cobalt::task<void>
+                const Handler& handler, const Identity& identity) -> boost::cobalt::task<void>
     {
         socket.set_option(boost::beast::websocket::stream_base::timeout::suggested(
             boost::beast::role_type::server));
@@ -15,6 +15,6 @@ namespace netdisk::core::websocket
         co_await socket.async_accept(request,
                                      boost::asio::redirect_error(boost::cobalt::use_op, error));
         if (!error)
-            co_await handler(socket, owner);
+            co_await handler(socket, identity);
     }
 } // namespace netdisk::core::websocket

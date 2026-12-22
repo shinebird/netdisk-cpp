@@ -315,6 +315,9 @@ namespace netdisk::service::http
                         doc.at("transferTasks") != true)
                         throw TaskRefused("Server does not support background tasks");
                     tx::TaskCapabilities result;
+                    if (auto ws = doc.try_at("taskListWebSocket"); ws && ws->is_object())
+                        result.task_list_websocket_ =
+                            ws->try_at("version") && ws->at("version") == 1;
                     result.upload_ = doc.try_at("backgroundBatchUpload") &&
                                      doc.at("backgroundBatchUpload") == true;
                     result.extract_ = doc.try_at("backgroundExtraction") &&

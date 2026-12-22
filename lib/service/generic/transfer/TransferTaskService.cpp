@@ -46,7 +46,9 @@ namespace netdisk::service::transfer
           workers_(workers), upload_limit_(options.upload_threads_ + 4),
           extraction_limit_(options.extraction_threads_ + 4), prepare_(std::move(prepare)),
           grpc_upload_(std::move(grpc_upload)), pull_(std::move(pull)),
-          grpc_pull_(std::move(grpc_pull)), verified_https_upload_(std::move(verified_https_upload))
+          grpc_pull_(std::move(grpc_pull)),
+          verified_https_upload_(std::move(verified_https_upload)),
+          observer_(registry_, [this](std::int64_t owner) { return readList(owner); })
     {
     }
 
@@ -58,7 +60,11 @@ namespace netdisk::service::transfer
         lookups_ = std::move(lookups);
     }
 
-    void TransferTaskService::cleanup() { store_->purge(timestamp()); }
+    void TransferTaskService::cleanup()
+    {
+        store_->purge(timestamp());
+        observer_.changed();
+    }
 
     auto TransferTaskService::save(Row& row) -> cobalt::task<void>
     {
@@ -263,6 +269,7 @@ namespace netdisk::service::transfer
             co_await asio::post(std::move(release), registry_, cobalt::use_op);
             co_return result;
         }
+        observer_.changed(owner);
         auto strand = asio::make_strand(executor_);
         asio::post(strand,
                    [this, strand, row = std::move(row), session, op = std::move(op)]() mutable
@@ -304,6 +311,7 @@ namespace netdisk::service::transfer
                 auto& info = entries_.at(key).info_;
                 info.started_ = row.info_.started_;
                 info.state_ = running;
+                observer_.changed(row.owner_);
                 return true;
             };
             if (co_await asio::post(std::move(begin), registry_, cobalt::use_op))
@@ -404,6 +412,8 @@ namespace netdisk::service::transfer
         {
             if (!saved)
                 storage_failed_ = true;
+            // A commit can also evict a different owner's oldest history item.
+            observer_.changed();
             return entries_.erase(key);
         };
         co_await asio::post(std::move(release), registry_, cobalt::use_op);
@@ -455,21 +465,26 @@ namespace netdisk::service::transfer
                 return std::unexpected(TaskError::missing);
             if (stop && row->phase_ != repository::TaskPhase::finished)
                 if (auto it = entries_.find({owner, id}); it != entries_.end())
+                {
                     cancel(it->second);
+                    observer_.changed(owner);
+                }
             return snapshot(*row);
         };
         co_return co_await asio::post(std::move(lookup), registry_, cobalt::use_op);
     }
 
+    auto TransferTaskService::readList(std::int64_t owner) -> TaskView
+    {
+        TaskView out;
+        for (const auto& row : store_->list(owner, timestamp()))
+            out.push_back(snapshot(row));
+        return out;
+    }
+
     auto TransferTaskService::list(std::int64_t owner) -> cobalt::task<std::vector<TaskSnapshot>>
     {
-        auto read = [&]
-        {
-            std::vector<TaskSnapshot> out;
-            for (const auto& row : store_->list(owner, timestamp()))
-                out.push_back(snapshot(row));
-            return out;
-        };
+        auto read = [&] { return readList(owner); };
         co_return co_await asio::post(std::move(read), registry_, cobalt::use_op);
     }
 
@@ -578,6 +593,7 @@ namespace netdisk::service::transfer
         auto finish = [&]() -> TaskResult
         {
             checking_.erase(key);
+            observer_.changed();
             auto current = store_->find(owner, request.id_, timestamp());
             if (!current || current->sequence_ != row->sequence_)
                 return std::unexpected(TaskError::missing);

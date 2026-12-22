@@ -5,7 +5,6 @@
 #include <charconv>
 #include <cstdint>
 #include <stdexcept>
-#include <stop_token>
 #include <string_view>
 #include <utility>
 
@@ -99,7 +98,8 @@ auto main(int argc, char** argv) -> int
     spdlog::register_logger(logger);
     server.setLogger(logger);
     server.setAuthorizationHandler(
-        [](core::RequestView& request, core::Config&, std::int64_t&, std::stop_token*)
+        [](core::RequestView& request, core::Config&, std::int64_t&,
+           netdisk::core::websocket::Identity*)
         {
             if (request->target() == "/auth")
             {

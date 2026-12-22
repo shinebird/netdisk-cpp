@@ -5,7 +5,7 @@ target_include_directories(NetdiskServiceWebSocket PUBLIC "${CMAKE_SOURCE_DIR}/i
 target_link_libraries(NetdiskServiceWebSocket PUBLIC Netdisk::Utils Boost::cobalt Boost::json)
 
 # The observer consumes the HTTP task codec. HTTP receipts use only the wire client above.
-add_library(NetdiskServiceTaskObserver STATIC TaskObserver.cpp)
+add_library(NetdiskServiceTaskObserver STATIC TaskObserver.cpp TaskListObserver.cpp)
 add_library(Netdisk::Service::TaskObserver ALIAS NetdiskServiceTaskObserver)
 target_include_directories(NetdiskServiceTaskObserver PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../http")
 target_link_libraries(NetdiskServiceTaskObserver PUBLIC Netdisk::Service::WebSocket

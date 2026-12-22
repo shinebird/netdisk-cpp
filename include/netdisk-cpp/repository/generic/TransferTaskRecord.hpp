@@ -45,6 +45,7 @@ namespace netdisk::repository
             std::optional<std::uint64_t> published_;
             bool restored_{}, progress_incomplete_{};
             std::optional<bool> can_verify_;
+            auto operator==(const TaskSnapshot&) const -> bool = default;
     };
 
     enum class TaskPhase : std::uint8_t

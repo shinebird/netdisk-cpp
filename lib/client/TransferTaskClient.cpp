@@ -4,6 +4,7 @@
 #include "netdisk-cpp/service/http/TaskClient.hpp"
 #include "netdisk-cpp/service/http/UploadClient.hpp"
 #include "netdisk-cpp/service/websocket/Client.hpp"
+#include "netdisk-cpp/service/websocket/TaskListObserver.hpp"
 #include "netdisk-cpp/service/websocket/TaskObserver.hpp"
 #include "netdisk-cpp/utils/compression/CompressUtil.hpp"
 #ifdef NETDISK_ENABLE_GRPC
@@ -13,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <map>
 #include <set>
 #include <stop_token>
 #include <utility>
@@ -120,6 +122,7 @@ namespace netdisk::client
                 checkReceipt(items.front());
                 co_return std::move(items.front());
             }
+            auto list() -> cobalt::task<tx::TaskList>;
             auto start(tx::TaskRequest& request) -> cobalt::task<TaskSnapshot>;
     };
 
@@ -155,8 +158,13 @@ namespace netdisk::client
         auto& x = *impl_;
         x.begin();
         boost::scope::scope_exit release([&] { x.busy_ = false; });
+        co_return co_await x.list();
+    }
+
+    auto TransferTaskClient::Impl::list() -> cobalt::task<tx::TaskList>
+    {
         tx::TaskRequest request;
-        auto items = co_await x.channel_->call(TaskAction::list, request);
+        auto items = co_await channel_->call(TaskAction::list, request);
         std::set<std::string_view> seen;
         for (const auto& item : items)
         {
@@ -165,6 +173,143 @@ namespace netdisk::client
             checkReceipt(item);
         }
         co_return items;
+    }
+
+    auto TransferTaskClient::watchList(TaskListConsumer consume, WatchMode mode)
+        -> cobalt::task<void>
+    {
+        auto& x = *impl_;
+        x.begin();
+        boost::scope::scope_exit release([&] { x.busy_ = false; });
+        if (mode != WatchMode::poll)
+        {
+            bool supported = x.features_.task_list_websocket_;
+            if (x.options_.protocol_ == Protocol::grpc)
+            {
+                auto http = service::http::taskChannel(x.options_, x.token_);
+                auto features = co_await http->features();
+                supported = features.task_list_websocket_;
+            }
+            if (!supported)
+            {
+                if (mode == WatchMode::wss)
+                    throw std::runtime_error("Server does not support task list subscriptions");
+                mode = WatchMode::poll;
+            }
+        }
+
+        const auto stop = x.options_.stop_;
+        auto ex = co_await cobalt::this_coro::executor;
+        auto timer = std::make_shared<asio::steady_timer>(ex);
+        std::stop_callback cancel(stop,
+                                  [timer, ex] { asio::post(ex, [timer] { timer->cancel(); }); });
+        auto pause = [&](unsigned seconds) -> cobalt::task<void>
+        {
+            if (stop.stop_requested())
+                throw std::runtime_error("Task observation cancelled");
+            timer->expires_after(std::chrono::seconds(seconds));
+            co_await timer->async_wait(cobalt::use_op);
+        };
+        auto query = [&]() -> cobalt::task<tx::TaskList>
+        {
+            for (unsigned i = 0;; ++i)
+            {
+                try
+                {
+                    co_return co_await x.list();
+                }
+                catch (const tx::TaskUnavailable&)
+                {
+                    if (i >= 3)
+                        throw;
+                }
+                catch (const boost::system::system_error& e)
+                {
+                    if (i >= 3 || !ws::interrupted(e.code()))
+                        throw;
+                }
+                co_await pause(1U << i);
+            }
+        };
+
+        unsigned retries{};
+        std::unique_ptr<ws::TaskListObserver> observer;
+        std::map<std::string, TaskSnapshot> known;
+        std::optional<tx::TaskList> previous;
+        while (!stop.stop_requested())
+        {
+            if (mode == WatchMode::poll)
+            {
+                auto current = co_await query();
+                if (!previous || *previous != current)
+                    consume(tx::taskChanges(previous ? &*previous : nullptr, current));
+                previous = std::move(current);
+                co_await pause(1);
+                continue;
+            }
+            const bool connecting = !observer;
+            std::optional<TaskListUpdate> update;
+            try
+            {
+                if (connecting)
+                {
+                    observer = std::make_unique<ws::TaskListObserver>(ex, x.options_);
+                    co_await observer->subscribe(x.token_);
+                }
+                update = co_await observer->next();
+            }
+            catch (const ws::TaskSequenceGap&)
+            {
+                // Discard the old baseline and recover from a complete list.
+            }
+            catch (const ws::UpgradeUnavailable&)
+            {
+                if (mode == WatchMode::wss)
+                    throw;
+                mode = WatchMode::poll;
+            }
+            catch (const boost::system::system_error& e)
+            {
+                if (stop.stop_requested() || !ws::interrupted(e.code()))
+                    throw;
+            }
+            if (update)
+            {
+                if (update->snapshot_)
+                    known.clear();
+                for (const auto& item : update->upsert_)
+                {
+                    auto old = known.find(item.id_);
+                    if (old != known.end() && old->second.created_ == item.created_)
+                        checkUpdate(old->second, item);
+                    else
+                        checkReceipt(item);
+                    known[item.id_] = item;
+                }
+                for (const auto& id : update->removed_)
+                    known.erase(id);
+                consume(*update);
+                if (!connecting)
+                    retries = 0;
+                continue;
+            }
+            observer.reset();
+            known.clear();
+            // Only retry read-only operations. A fresh snapshot supersedes the previous stream.
+            if (mode == WatchMode::poll)
+                continue;
+            if (retries >= 3)
+            {
+                if (mode == WatchMode::wss)
+                    throw std::runtime_error("Cannot restore WSS task list observation");
+                mode = WatchMode::poll;
+                continue;
+            }
+            auto current = co_await query();
+            consume(tx::taskChanges(nullptr, current));
+            co_await pause(1U << retries);
+            ++retries;
+        }
     }
 
     auto TransferTaskClient::status(std::string id) -> cobalt::task<TaskSnapshot>

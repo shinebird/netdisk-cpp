@@ -32,7 +32,7 @@ namespace netdisk::service::websocket
                ec == boost::beast::websocket::error::closed;
     }
 
-    struct TaskObserver::Impl
+    struct TaskConnection::Impl
     {
             const client::ClientOptions& options_;
             utils::ssl::ClientTLS tls_;
@@ -42,13 +42,14 @@ namespace netdisk::service::websocket
             http::TransferConnection peer_;
             Client client_;
 
-            Impl(const cobalt::executor& ex, const client::ClientOptions& options)
+            Impl(const cobalt::executor& ex, const client::ClientOptions& options,
+                 std::size_t limit)
                 : options_(options), tls_(true, options.trust_),
                   cancel_(options.stop_, [stop = stop_]() mutable { stop.request_stop(); }),
                   deadline_(ex),
                   peer_(ex, tls_, boost::urls::parse_uri(options.server_).value().authority(),
                         stop_.get_token()),
-                  client_(peer_.stream(), 256U * 1024U)
+                  client_(peer_.stream(), limit)
             {
             }
 
@@ -64,20 +65,18 @@ namespace netdisk::service::websocket
             }
     };
 
-    TaskObserver::TaskObserver(const cobalt::executor& ex, const client::ClientOptions& options)
-        : impl_(std::make_unique<Impl>(ex, options))
+    TaskConnection::TaskConnection(const cobalt::executor& ex, const client::ClientOptions& options,
+                                   std::size_t limit)
+        : impl_(std::make_unique<Impl>(ex, options, limit))
     {
     }
 
-    TaskObserver::~TaskObserver() = default;
+    TaskConnection::~TaskConnection() = default;
 
-    auto TaskObserver::subscribe(const std::string& token, const transfer::TaskSnapshot& task)
+    auto TaskConnection::open(const std::string& token, std::string_view target)
         -> cobalt::task<void>
     {
         auto& x = *impl_;
-        const auto target = task.kind_ == transfer::TaskKind::batch_upload
-                                ? "/webSocket/batchUploadFiles/websocket"
-                                : "/webSocket/downloadAndExtract/websocket";
         const auto authority = boost::urls::parse_uri(x.options_.server_).value().authority();
         x.arm(std::chrono::seconds(15));
         try
@@ -92,28 +91,49 @@ namespace netdisk::service::websocket
             throw;
         }
         co_await x.client_.open(authority.buffer(), target, x.options_.username_, token);
-        auto greeting = co_await x.client_.receive();
+    }
+
+    auto TaskConnection::send(const json::value& message) -> cobalt::task<void>
+    {
+        co_await impl_->client_.send(message);
+    }
+
+    auto TaskConnection::receive(std::chrono::seconds timeout) -> cobalt::task<json::value>
+    {
+        if (timeout.count())
+            impl_->arm(timeout);
+        auto message = co_await impl_->client_.receive();
+        if (timeout.count())
+            impl_->deadline_.cancel();
+        co_return message;
+    }
+
+    auto TaskObserver::subscribe(const std::string& token, const transfer::TaskSnapshot& task)
+        -> cobalt::task<void>
+    {
+        const auto target = task.kind_ == transfer::TaskKind::batch_upload
+                                ? "/webSocket/batchUploadFiles/websocket"
+                                : "/webSocket/downloadAndExtract/websocket";
+        co_await open(token, target);
+        auto greeting = co_await receive(std::chrono::seconds::zero());
         if (!greeting.is_object() || greeting.as_object().size() != 1 ||
             greeting.at("currentId").as_int64() <= 0)
             throw std::runtime_error("Invalid WebSocket greeting");
         json::value command = json::object{
             {"taskId", task.id_}
         };
-        co_await x.client_.send(command);
+        co_await send(command);
     }
 
     auto TaskObserver::next() -> cobalt::task<transfer::TaskSnapshot>
     {
-        auto& x = *impl_;
-        x.arm(std::chrono::seconds(10));
-        auto message = co_await x.client_.receive();
-        x.deadline_.cancel();
+        auto message = co_await receive(std::chrono::seconds(10));
         if (auto error = message.try_at("errorCode"); error && *error == "NOT_FOUND")
             throw transfer::TaskRefused("Task not found");
         co_return http::decodeTask(message);
     }
 
-    auto TaskObserver::close() -> cobalt::task<void>
+    auto TaskConnection::close() -> cobalt::task<void>
     {
         impl_->arm(std::chrono::seconds(2));
         co_await impl_->client_.close();

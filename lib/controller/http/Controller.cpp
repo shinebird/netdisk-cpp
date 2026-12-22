@@ -171,11 +171,12 @@ namespace netdisk::controller::http
                                                        security::authorization_rules::serviceGet);
         authorization_manager->addAuthorizationHandler(post, "/service/{path+}",
                                                        security::authorization_rules::servicePost);
-        for (const auto pattern : {"/webSocket/downloadAndExtract/websocket",
-                                   "/webSocket/downloadAndExtract/{server}/{session}/websocket",
-                                   "/webSocket/batchUploadFiles/websocket",
-                                   "/webSocket/batchUploadFiles/{server}/{session}/websocket",
-                                   "/webSocket/batchUploadFiles/receivedFiles"})
+        for (const auto pattern :
+             {"/webSocket/transferTasks/websocket", "/webSocket/downloadAndExtract/websocket",
+              "/webSocket/downloadAndExtract/{server}/{session}/websocket",
+              "/webSocket/batchUploadFiles/websocket",
+              "/webSocket/batchUploadFiles/{server}/{session}/websocket",
+              "/webSocket/batchUploadFiles/receivedFiles"})
             authorization_manager->addAuthorizationHandler(
                 get, pattern, security::authorization_rules::serviceGet);
         server.setAuthorizationHandler(security::verifyUserToken);

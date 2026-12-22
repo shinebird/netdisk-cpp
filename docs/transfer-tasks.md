@@ -4,7 +4,7 @@
 
 1. 在「批量上传」输入目标服务器、目标账号、源路径和保存路径，或在「下载并解压」选择 HTTP(S) 直链、本机归档或远端网盘，填写来源和保存目录。源文件必须能由读取它的服务器访问。上传目录时由服务器负责遍历、压缩和发送。
 2. 等网页显示「服务器已受理」后即可关闭页面。受理只代表任务已登记。首页或工作区的「后台任务」可以查看排队、运行和结束状态。上传及解包页也显示最近五条同类任务。
-3. 可以按类型、状态筛选，展开「任务详情」查看完整编号、时间和处理量。点击「查看实时进度」可切换当前关注的任务。WebSocket 暂不可用时网页会定期查询 HTTPS 列表。
+3. 可以按类型、状态筛选，展开「任务详情」查看完整编号、时间和处理量。显示「实时同步中」时，同一页面用一条 WSS 连接接收所有任务的变化，包括在其他设备启动的任务。连接中断时网页会定期查询 HTTPS 列表并尝试重连。连接仅支持单任务进度的旧服务器时，点击「查看实时进度」切换关注的任务。
 4. 需要中止时点击「停止传输」并确认，等待最终状态。停止不会回滚已写入的文件。下载中断、解包失败或上传失败后，先检查目标目录中的完整及部分文件，再决定是否重新发起。
 
 **只有同一账号可管理任务。** 普通用户和管理员均遵循此规则。[退出登录](session-management.md)会关闭关联进度连接，已受理的任务继续执行。在其他标签页或设备上登录同一账号即可重新查看。目标服务器仍然独立校验它收到的请求。
@@ -196,12 +196,13 @@ netdisk task stop @server --task $id
 | --- | --- |
 | `upload`、`extract` | 受理快照。按原编号恢复时可能已经进入后续状态 |
 | `list` | 每行一个任务，空列表不输出 |
+| `list --watch` | 每行一条完整列表或增量更新，空列表也输出首条快照 |
 | `status` | 指定任务的快照 |
 | `watch` 或创建时加 `--wait` | 到达终态时输出最后快照 |
 | `verify` | 使用原任务核实接收端回执，返回最新快照 |
 | `stop` | 请求停止后的快照，可能仍在收尾。可用 `status` 确认最终状态 |
 
-标准输出为 UTF-8 JSON，字段见下文。观察期间，进度快照写入标准错误流，另含按相邻采样计算的 `bytesPerSecond`。首次采样和断线恢复后重新计速时，该值为零。标准输出只写一次最终快照，方便脚本读取。登录和每次控制操作有独立的 60 秒上限，观察和后台传输没有固定总时限。
+标准输出为 UTF-8 JSON，字段见下文。观察单项任务时，进度快照写入标准错误流，另含按相邻采样计算的 `bytesPerSecond`。首次采样和断线恢复后重新计速时，该值为零。单任务观察的标准输出只写一次最终快照，方便脚本读取。登录和每次控制操作有独立的 60 秒上限，观察和后台传输没有固定总时限。
 
 | 退出码 | 含义 |
 | --- | --- |
@@ -209,6 +210,20 @@ netdisk task stop @server --task $id
 | 1 | 参数、登录或操作失败，或等待的任务失败、已停止 |
 | 2 | 启动结果仍无法确认，或等待时收到 `UNCERTAIN`。重试前检查目标 |
 | 130 | 本地命令被中断 |
+
+### 持续观察任务列表
+
+```powershell
+netdisk task list @server --watch
+netdisk task list @server --watch --protocol grpc --grpc-port 8444 --watch-mode wss
+netdisk task list @server --watch --watch-mode poll
+```
+
+即使列表为空或所有任务已结束，命令也会等待新任务。用 Ctrl+C 退出，退出码为 130。退出、网络断开或账号到期都不会停止后台传输。要停止某一项，请执行 `task stop`。
+
+默认 `auto` 通过执行端的 HTTPS 能力查询发现 `taskListWebSocket.version` 为 1 后，使用该端口的 WSS。控制协议为 gRPC 时也沿用这条通知通道。服务端缺少该能力、无法升级或重连次数用尽时，自动改用原控制协议轮询。`wss` 允许断线补查，无法恢复订阅时报告失败。`poll` 每秒左右查询一次，只输出有变化的列表。旧版本仍需支持后台任务列表查询。
+
+标准输出采用 UTF-8 JSON Lines。首行可能是 `{"type":"snapshot","version":1,"sequence":"1","tasks":[]}`。每逢 `snapshot` 都应整体替换本地列表，序号从 1 重新开始。后续 `delta` 的合并规则见[列表消息](#列表消息)。心跳不输出。连续 30 秒未收到消息、连接中断或序号跳跃时，客户端丢弃旧基准，按原控制协议补查完整列表，按 1、2、4 秒间隔最多重连三次。恢复观察只会查询和订阅。鉴权、证书或数据校验失败时应处理错误。
 
 ### 实时观察与断线恢复
 
@@ -390,7 +405,28 @@ gRPC 控制请求对应 `StartBatchUploadRequest.grpc_target`。目标主机不�
 
 网络速度由相邻快照的传输字节增量和经过时间估算。进度条表示当前文件，大小未知时不估计完成百分比。
 
-使用原有的 `/webSocket/downloadAndExtract` 或 `/webSocket/batchUploadFiles` SockJS 通道。浏览器先用 `POST /service/websocket/ticket` 获取票据，连接后发送只含 `taskId` 的 JSON 指令。每个连接可独立关注一项任务。重连后需重新关联。不存在、类型不符或不属于当前账号的任务均返回 `NOT_FOUND`。原生客户端在相应路径后追加 `/websocket`，用 `username` 和 `Token` 请求头鉴权。收到 `currentId` 后发送 `{"taskId":"<任务编号>"}`，每条后续文本消息都是指定任务的完整快照或错误。`currentId` 仅标识本次连接。
+### 列表消息
+
+登录后从 `GET /service/capabilities` 读取 `taskListWebSocket`，当前返回 `{"version":1,"sampleIntervalMs":500}`。使用原生 WSS 路径 `/webSocket/transferTasks/websocket`。每条连接只接受一条订阅指令，首条指令限 8 KiB，等待时间为 10 秒。
+
+- 原生客户端通过握手请求头 `username` 和 `Token` 鉴权，发送 `{"action":"subscribe","version":1}`。
+- 网页通过 `POST /service/websocket/ticket` 取得同源票据，发送 `{"action":"subscribe","version":1,"username":"user"}`。用户名必须匹配票据，以免其他标签页切换登录后显示错误账号。消息和 URL 都不携带令牌。
+
+服务端按已认证账号返回列表。每条消息为一个 JSON 文本，最多 4 MiB。若底层分帧，先重组消息再解析。
+
+| 类型 | 处理方式 |
+| --- | --- |
+| `snapshot` | `version` 为 1，`tasks` 与同账号 HTTPS 列表使用相同的任务字段和顺序 |
+| `delta` | `upsert` 包含新增或变化任务的完整快照，`removed` 包含移出列表的编号。成员或顺序变化时按 `order` 给出的全部编号重新排序 |
+| `heartbeat` | 列表约 10 秒无变化时发送，仅表示连接存活，不占序号 |
+
+快照及增量的 `sequence` 是从 `"1"` 开始连续递增的十进制字符串，作用域为当前连接。遇到缺号应重新取得完整列表。收到重复编号、未知移除项或不完整排序时不要应用该增量。历史淘汰导致的移除不表示任务已取消。
+
+任务状态变化触发刷新，活动任务的进度约每 500 毫秒采样一次。每个账号共享一份采样，各订阅只等待最新列表，相对上次成功发送的列表生成增量。慢客户端可能略过中间状态。此通道用于观察当前状态，不保存事件日志。每个账号最多 16 条列表订阅，每个服务实例最多 128 条。达到上限时返回关闭码 1013。收到客户端关闭帧即释放订阅名额。退出登录或原登录到期会关闭列表连接，重新登录后可以继续观察。
+
+### 单任务进度
+
+单任务观察使用原有的 `/webSocket/downloadAndExtract` 或 `/webSocket/batchUploadFiles` SockJS 通道。浏览器先用 `POST /service/websocket/ticket` 获取票据，连接后发送只含 `taskId` 的 JSON 指令。每个连接可独立关注一项任务。重连后需重新关联。不存在、类型不符或不属于当前账号的任务均返回 `NOT_FOUND`。原生客户端在相应路径后追加 `/websocket`，用 `username` 和 `Token` 请求头鉴权。收到 `currentId` 后发送 `{"taskId":"<任务编号>"}`，每条后续文本消息都是指定任务的完整快照或错误。`currentId` 仅标识本次连接。
 
 | 控制请求异常 | HTTPS | gRPC |
 | --- | --- | --- |
@@ -441,6 +477,12 @@ python -B tests/server_archive_grpc.py build/grpc-functional/tools/netdisk/netdi
 
 ```sh
 python -B tests/native_transfer_tasks.py build/grpc-functional/tools/netdisk/netdisk --grpc --browser --signals --profiles
+```
+
+[列表订阅测试](../tests/transfer_task_list_watch.py)覆盖网页、原生客户端、账号隔离和重连。`--trim` 验证历史淘汰，`--limits` 验证单账号和全局上限。关闭 gRPC 时去掉 `--grpc`，可另选 `--history memory`。
+
+```powershell
+python -B tests/transfer_task_list_watch.py build/grpc-functional/tools/netdisk/netdisk --grpc --history sqlite --browser --signals --limits --trim
 ```
 
 [观察测试](../tests/transfer_task_watch.py)分别用真实服务器和可控 TLS 对端核对订阅次数、终态、断线重连、轮询回退、登录撤销和消息校验。可加 `--previous <旧版程序>`，交叉验证新客户端连接旧服务器及旧客户端连接新服务器。

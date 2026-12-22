@@ -475,6 +475,10 @@ namespace netdisk::controller::http
                 };
                 if (config.tasks_)
                 {
+                    result["taskListWebSocket"] = boost::json::object{
+                        {         "version",   1},
+                        {"sampleIntervalMs", 500}
+                    };
                     result["taskHistory"] = boost::json::object{
                         {      "persistent",        config.tasks_->persistent()},
                         {"retentionSeconds", repository::task_retention_seconds},

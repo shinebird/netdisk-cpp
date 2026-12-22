@@ -74,7 +74,7 @@ namespace
             client::ExtractionOptions extraction_;
             client::PeerArchiveOptions peer_;
             std::string expected_;
-            bool wait_{};
+            bool wait_{}, watch_list_{};
             client::WatchMode watch_mode_{client::WatchMode::automatic};
     };
 
@@ -83,6 +83,19 @@ namespace
         co_await api.login(std::move(cmd.password_));
         if (cmd.action_ == "list")
         {
+            if (cmd.watch_list_)
+            {
+                std::uint64_t sequence{};
+                auto report = [&](const client::TaskListUpdate& update)
+                {
+                    if (update.snapshot_)
+                        sequence = 0;
+                    auto message = netdisk::service::http::taskListMessage(update, ++sequence);
+                    if (!(std::cout << json::serialize(message) << std::endl))
+                        throw std::runtime_error("Cannot write task list update");
+                };
+                co_return co_await api.watchList(report, cmd.watch_mode_);
+            }
             const auto tasks = co_await api.list();
             for (const auto& task : tasks)
                 output(task);
@@ -148,9 +161,13 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
         "protocol", po::value(&protocol), "Control protocol: http (default) or grpc")(
         "grpc-port", po::value(&port), "gRPC TLS port on --server")(
         "work-mode", po::value(&mode), "auto, compact, dedicated or shared");
-    if (create || cmd.action_ == "watch")
-        desc.add_options()("watch-mode", po::value<std::string>(),
-                           "Progress with watch or --wait: auto (default), wss or poll");
+    if (cmd.action_ == "list")
+        desc.add_options()("watch", po::bool_switch(&cmd.watch_list_),
+                           "Stream task list changes as JSON Lines until interrupted");
+    if (create || cmd.action_ == "watch" || cmd.action_ == "list")
+        desc.add_options()(
+            "watch-mode", po::value<std::string>(),
+            "Progress with watch, list --watch or --wait: auto (default), wss or poll");
     if (reference)
         desc.add_options()("task", po::value(&cmd.id_), "32 lowercase hex digits");
     if (cmd.action_ == "verify")
@@ -213,6 +230,8 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
     }
     if (vm.count("watch-mode"))
     {
+        if (cmd.action_ == "list" && !cmd.watch_list_)
+            throw std::invalid_argument("--watch-mode requires list --watch");
         if (create && !vm.count("wait"))
             throw std::invalid_argument("--watch-mode requires watch or --wait");
         const auto& value = vm.at("watch-mode").as<std::string>();

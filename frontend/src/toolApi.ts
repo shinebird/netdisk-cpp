@@ -30,6 +30,7 @@ export interface ResumableUpload {
 }
 export interface Capabilities {
   transferTasks?:boolean
+  taskListWebSocket?:{version:number;sampleIntervalMs:number}
   taskHistory?:{persistent:boolean;retentionSeconds:number;maxPerUser:number;maxTotal:number}
   backgroundBatchUpload?:boolean
   backgroundGrpcUpload?:boolean
