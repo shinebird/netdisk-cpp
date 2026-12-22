@@ -38,6 +38,7 @@ set(Boost_LIBRARY_DIR "${Boost_ROOT}/lib" CACHE PATH "${Boost_ROOT}/lib")
 
 add_library(NetdiskUtils STATIC ssl/SSL.cpp ssl/ClientTLS.cpp url/MatchesImpl.cpp url/RouterImpl.cpp log/Logger.cpp
     exception/SignalHandler.cpp
+    log/ExceptionReporter.cpp
     log/RelativePathFormatter.cpp
     jwt/JWT.cpp
     filesystem/ListRoots.cpp

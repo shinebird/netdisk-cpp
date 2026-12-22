@@ -3,13 +3,21 @@
 
 #include <array>
 #include <charconv>
+#include <chrono>
 #include <cstdint>
+#include <iostream>
+#include <latch>
+#include <memory>
 #include <stdexcept>
+#include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
+#include <vector>
 
 #include <oneapi/tbb/parallel_for.h>
 
+#include <spdlog/sinks/sink.h>
 #include <spdlog/spdlog.h>
 
 namespace
@@ -17,6 +25,41 @@ namespace
     namespace core = netdisk::core::http;
     namespace http = boost::beast::http;
     namespace cobalt = boost::cobalt;
+
+    // Only the exception consumer enters this sink. The test controls it independently of io.
+    class GatedSink final : public spdlog::sinks::sink
+    {
+        public:
+            std::latch release_{1};
+
+            void log(const spdlog::details::log_msg& message) override
+            {
+                const std::string_view text(message.payload.data(), message.payload.size());
+                if (message.level == spdlog::level::warn)
+                {
+                    if (text.starts_with("Dropped "))
+                        std::cout << text << std::endl;
+                    return;
+                }
+                if (!text.starts_with("HTTP request: "))
+                    return;
+                if (++reports_ == 1)
+                {
+                    std::cout << "blocked " << text.substr(0, text.find('\n')) << std::endl;
+                    release_.wait();
+                    throw std::runtime_error("test log sink failure");
+                }
+                if (reports_ == 2)
+                    std::cout << "recovered" << std::endl;
+            }
+
+            void flush() override {}
+            void set_pattern(const std::string&) override {}
+            void set_formatter(std::unique_ptr<spdlog::formatter>) override {}
+
+        private:
+            unsigned reports_{};
+    };
 
     auto failRequest(http::request_parser<http::empty_body>& parser, core::SSLSocketType& stream,
                      boost::beast::flat_buffer& buffer, const boost::urls::matches&, core::Config&,
@@ -77,7 +120,8 @@ namespace
 
 auto main(int argc, char** argv) -> int
 {
-    if (argc != 2)
+    const bool gated = argc == 3 && std::string_view(argv[2]) == "--slow-log";
+    if (argc != 2 && !gated)
     {
         return 1;
     }
@@ -92,28 +136,57 @@ auto main(int argc, char** argv) -> int
 
     boost::asio::io_context io;
     netdisk::core::work::WorkManager workers(io.get_executor());
-    core::Config config(port, 3, nullptr, nullptr, nullptr, workers);
+    const unsigned threads = gated ? 1 : 3;
+    core::Config config(port, threads, nullptr, nullptr, nullptr, workers);
     core::Server server(io.get_executor(), config);
     const auto logger = spdlog::default_logger()->clone("multi_logger");
+    std::shared_ptr<GatedSink> sink;
+    if (gated)
+    {
+        sink = std::make_shared<GatedSink>();
+        logger->sinks() = {sink};
+        logger->set_level(spdlog::level::warn);
+        logger->set_error_handler([](const std::string&)
+                                  { std::cout << "sink failed" << std::endl; });
+    }
     spdlog::register_logger(logger);
     server.setLogger(logger);
     server.setAuthorizationHandler(
-        [](core::RequestView& request, core::Config&, std::int64_t&,
+        [](core::RequestView& request, core::Config&, std::int64_t& user,
            netdisk::core::websocket::Identity*)
         {
             if (request->target() == "/auth")
             {
                 throw std::runtime_error("test authorization failure");
             }
-            return true;
+            user = 1;
+            return request->target() != "/denied";
         });
+    server.addWebsocketHandler("/upgrade",
+                               [](netdisk::core::websocket::Socket&,
+                                  const netdisk::core::websocket::Identity&) -> cobalt::task<void>
+                               { throw std::runtime_error("test failure after upgrade"); });
     server.addRequestHandler(http::verb::post, "/request", failRequest);
     server.addResponseHandler(http::verb::get, "/{path}", reply);
     server.addResponseHandler(http::verb::head, "/parallel", reply);
     server.initSSL();
     server.prepare({boost::asio::ip::address_v6::loopback(), port});
     server.start([&io](std::exception_ptr) { io.stop(); });
-    std::jthread first([&io] { io.run(); }), second([&io] { io.run(); });
+    std::jthread control;
+    if (gated)
+        control = std::jthread(
+            [&]
+            {
+                std::string command;
+                std::cin >> command;
+                sink->release_.count_down();
+                if (command == "release")
+                    std::cin >> command;
+                server.requestStop(std::chrono::steady_clock::now() + std::chrono::seconds(1));
+            });
+    std::vector<std::jthread> group;
+    for (unsigned i = 1; i < threads; ++i)
+        group.emplace_back([&io] { io.run(); });
     io.run();
     return 0;
 }

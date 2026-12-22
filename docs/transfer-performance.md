@@ -122,9 +122,12 @@ BB 共校验 1,440 路正文和 3,840 个解包文件，24 次故障后的重传
 & .\build\netdisk-batch-receipts-test.exe
 python -X utf8 tests/client_tls.py build/netdisk-client-tls-test.exe (Get-Command openssl.exe).Source
 python -X utf8 tests/http_errors.py build/netdisk-http-error-test.exe
+python -X utf8 tests/http_error_reporting.py build/netdisk-http-error-test.exe
 python -X utf8 tests/http_workers.py build/netdisk-http-workers-test.exe
 python -X utf8 tests/download_http.py build/tools/netdisk/netdisk.exe (Get-Command bsdtar.exe).Source 2
 ~~~
+
+[异常响应测试](../tests/http_errors.py) 保留 5 秒套接字超时，读取至 EOF 以检查 HEAD 正文和重复响应。定位超时时要分别记录首字节、正文收齐和 EOF。Windows 上首次将栈帧转换为符号可能耗时数秒，异步日志器也可能在调用线程先格式化消息。[慢日志测试](../tests/http_error_reporting.py) 在单网络线程下阻塞异常日志输出，验证正常响应、过载丢弃计数、日志失败恢复、WebSocket 升级和停机。
 
 [Download.cpp 测试](../tests/Download.cpp) 覆盖分块头尾、原位载荷、完整写入条件、13 字节部分写、空响应、跨块尾部、来源越界及提前 EOF。[端到端测试](../tests/download_http.py) 覆盖真实 HTTPS、Range、单项与批量归档、上传、回执恢复、代理和取消。调整参数时先确认协议与内容校验全部通过，再比较耗时。
 

@@ -4,16 +4,18 @@
 #include "netdisk-cpp/core/http/Connection.hpp"
 #include "netdisk-cpp/core/http/Request.hpp"
 #include "netdisk-cpp/core/http/Types.hpp"
-#include "netdisk-cpp/utils/log/Logger.hpp"
-#include "netdisk-cpp/utils/url/Matches.hpp"
+#include "netdisk-cpp/utils/log/ExceptionReporter.hpp"
 #include "netdisk-cpp/utils/url/Router.hpp"
 
 #include <any>
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
+#include <string_view>
 #include <unordered_set>
 #include <utility>
 
@@ -84,6 +86,7 @@ namespace netdisk::core::http
             AuthorizationHandler authorization_handler_;
             boost::asio::ssl::context ssl_context_;
             std::shared_ptr<spdlog::logger> logger_;
+            utils::log::ExceptionReporter exceptions_;
             std::atomic_uint64_t current_connection_id_ = 0;
 
             auto doListen() -> boost::cobalt::task<void>;

@@ -3,7 +3,6 @@
 #include "netdisk-cpp/core/http/Request.hpp"
 #include "netdisk-cpp/core/http/detail/ChunkBuffer.hpp"
 #include "netdisk-cpp/utils/Config.h"
-#include "netdisk-cpp/utils/log/formatter/boost/stacktrace/stacktrace.hpp" // IWYU pragma: keep
 #include "netdisk-cpp/utils/ssl/SSL.hpp"
 #include "netdisk-cpp/utils/url/Matches.hpp"
 
@@ -24,7 +23,6 @@
 #include <boost/beast/http/write.hpp>
 #include <boost/beast/websocket/ssl.hpp>
 #include <boost/cobalt.hpp>
-#include <boost/stacktrace/stacktrace.hpp>
 #include <boost/url.hpp>
 
 #include <openssl/ssl.h>
@@ -83,24 +81,6 @@ namespace netdisk::core::http
                                          static_cast<beast_http::error>(error_code.value()))
                        ? beast_http::status::bad_request
                        : beast_http::status::internal_server_error;
-        }
-
-        void logFailure(const std::shared_ptr<spdlog::logger>& logger, std::string_view stage,
-                        const std::exception_ptr& failure)
-        {
-            try
-            {
-                std::rethrow_exception(failure);
-            }
-            catch (const std::exception& error)
-            {
-                SPDLOG_LOGGER_ERROR(logger, "{}: {}\n{}", stage, error.what(),
-                                    boost::stacktrace::stacktrace::from_current_exception());
-            }
-            catch (...)
-            {
-                SPDLOG_LOGGER_ERROR(logger, "{}: unknown exception", stage);
-            }
         }
 
         // The request parser and its proxy may already have been moved when a handler fails.
@@ -355,7 +335,7 @@ namespace netdisk::core::http
                                                        { sessions_.erase(session); });
                                      if (failure && !draining_)
                                      {
-                                         logFailure(logger_, "HTTP session", failure);
+                                         exceptions_.trySubmit(logger_, "HTTP session", failure);
                                      }
                                  });
         }
@@ -538,7 +518,7 @@ namespace netdisk::core::http
                 }
                 if (status == http::status::internal_server_error)
                 {
-                    logFailure(logger_, "HTTP request", std::current_exception());
+                    exceptions_.trySubmit(logger_, "HTTP request", std::current_exception());
                 }
             }
             catch (...)
@@ -547,7 +527,7 @@ namespace netdisk::core::http
                 {
                     co_return;
                 }
-                logFailure(logger_, "HTTP request", std::current_exception());
+                exceptions_.trySubmit(logger_, "HTTP request", std::current_exception());
             }
             if (!upgrading && !connection.responseStarted() && stream.lowest_layer().is_open())
             {
