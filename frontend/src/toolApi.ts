@@ -31,6 +31,7 @@ export interface ResumableUpload {
 export interface Capabilities {
   transferTasks?:boolean
   backgroundBatchUpload?:boolean
+  backgroundGrpcUpload?:boolean
   backgroundExtraction?:boolean
   sessionLogout?:boolean
   logoutAllSessions?:boolean

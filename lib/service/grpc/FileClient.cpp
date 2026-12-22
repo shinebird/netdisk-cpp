@@ -30,7 +30,8 @@ namespace netdisk::service::grpc
             const auto url = boost::urls::parse_uri(options.server_).value();
             const auto target =
                 std::string(url.encoded_host()) + ":" + std::to_string(options.grpc_port_);
-            return pb::Transfer::NewStub(::grpc::CreateChannel(target, ::grpc::SslCredentials({})));
+            return pb::Transfer::NewStub(::grpc::CreateChannel(
+                target, ::grpc::SslCredentials({options.trust_.pem(), {}, {}})));
         }
 
         void checkStatus(const ::grpc::Status& status)

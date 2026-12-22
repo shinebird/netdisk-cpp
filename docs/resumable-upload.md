@@ -36,7 +36,7 @@ netdisk upload --server $server --username user --source "D:\照片\一.jpg" --s
 netdisk upload --server $server --username user --protocol grpc --grpc-port 8444 --source "D:\视频.mp4" --destination "E:\来件" --resume-mode required
 ```
 
-- `--server` 是登录用的 HTTPS 源地址，不带账号、查询或路径。`--protocol http`（默认）全程使用 HTTPS。`--protocol grpc` 通过同一主机上的 `--grpc-port` 调用 gRPC。两者均验证服务端证书和主机名。使用私有 CA 时，可在启动前将 `SSL_CERT_FILE` 和 `GRPC_DEFAULT_SSL_ROOTS_FILE_PATH` 分别指向 HTTPS 和 gRPC 信任的 PEM 根证书文件。
+- `--server` 是登录用的 HTTPS 源地址，不带账号、查询或路径。`--protocol http`（默认）全程使用 HTTPS。`--protocol grpc` 通过同一主机上的 `--grpc-port` 调用 gRPC。两者均验证服务端证书和主机名。自签名证书和私有 CA 可使用 [`--tls-ca-file`](local-tls.md) 同时配置两种连接。省略时仍可在启动前将 `SSL_CERT_FILE` 和 `GRPC_DEFAULT_SSL_ROOTS_FILE_PATH` 分别指向 HTTPS 和 gRPC 信任的 PEM 根证书文件。
 - 使用交互式无回显密码提示。自动化时用 `--password-stdin` 从标准输入读取一行。不要将密码写进命令行或任务文件。每次启动重新登录，单次执行中的多个文件复用登录结果。gRPC 还会复用同一登录会话的通道，每次 RPC 独立鉴权。HTTPS 在单文件内复用连接。
 - 网页和原生客户端对普通上传以及续传的每段正文均不设固定传输总时限。原生客户端的登录、查询、开始、提交和放弃等控制请求仍有超时。对端长期无响应时，可主动取消。
 - 登录令牌有效期为两小时，已通过鉴权的请求可在令牌到期后传完。续传的下一段、查询或提交是新请求，仍需有效令牌。登录过期后，网页使用原账号重新登录再继续，原生客户端重新调用 `resume`。

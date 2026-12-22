@@ -4,6 +4,7 @@
 #include "netdisk-cpp/service/generic/transfer/UploadTask.hpp"
 #include "netdisk/transfer/v1/transfer.grpc.pb.h"
 
+#include <charconv>
 #include <chrono>
 #include <exception>
 #include <limits>
@@ -97,6 +98,43 @@ namespace netdisk::service::grpc
             header.set_confirmed(t.confirmed_);
         }
 
+        void observeStatus(tx::TaskSession* task, const ::grpc::Status& status)
+        {
+            if (!task || status.ok())
+                return;
+            using enum ::grpc::StatusCode;
+            switch (status.error_code())
+            {
+            case INTERNAL:
+            {
+                constexpr std::string_view prefix = "Partial archive publication: ";
+                const auto message = status.error_message();
+                if (!task->sending_end_ || !message.starts_with(prefix))
+                    return;
+                std::uint64_t count{};
+                auto end = message.data() + message.size();
+                const auto [ptr, ec] = std::from_chars(message.data() + prefix.size(), end, count);
+                if (ec == std::errc{} && ptr == end && count <= task->completed_.load())
+                    task->published_ = count;
+                return;
+            }
+            case UNAUTHENTICATED:
+            case PERMISSION_DENIED:
+            case ALREADY_EXISTS:
+            case INVALID_ARGUMENT:
+            case NOT_FOUND:
+            case FAILED_PRECONDITION:
+            case DATA_LOSS:
+            case RESOURCE_EXHAUSTED:
+            case UNIMPLEMENTED:
+            case ABORTED:
+                task->rejected_ = true;
+                break;
+            default:
+                break;
+            }
+        }
+
         class Client
         {
                 std::unique_ptr<Stub> stub_;
@@ -109,7 +147,8 @@ namespace netdisk::service::grpc
                 template <class In, class Out>
                 auto unary(void (Stub::async::*method)(::grpc::ClientContext*, const In*, Out*,
                                                        ::grpc::ClientUnaryReactor*),
-                           const In& input, Out& output) -> cobalt::task<void>
+                           const In& input, Out& output, tx::TaskSession* task = nullptr)
+                    -> cobalt::task<void>
                 {
                     auto ex = asio::make_strand(co_await cobalt::this_coro::executor);
                     auto op = agrpc::make_reactor<agrpc::ClientUnaryReactor>(ex);
@@ -119,6 +158,7 @@ namespace netdisk::service::grpc
                     op->start(method, stub_->async(), input, output);
                     std::stop_callback cancel(stop_, [&] { op->context().TryCancel(); });
                     auto status = co_await op->wait_for_finish(cobalt::use_op);
+                    observeStatus(task, status);
                     checkStatus(status);
                 }
 
@@ -208,7 +248,8 @@ namespace netdisk::service::grpc
                 }
 
             public:
-                Client(const client::ClientOptions& options, const std::string& token)
+                Client(const client::ClientOptions& options, const std::string& token,
+                       bool direct = false)
                     : token_(token), stop_(options.stop_)
                 {
                     if (!options.grpc_port_)
@@ -216,14 +257,17 @@ namespace netdisk::service::grpc
                     const auto url = boost::urls::parse_uri(options.server_).value();
                     auto target =
                         std::string(url.encoded_host()) + ":" + std::to_string(options.grpc_port_);
-                    stub_ = pb::Transfer::NewStub(
-                        ::grpc::CreateChannel(target, ::grpc::SslCredentials({})));
+                    ::grpc::ChannelArguments args;
+                    if (direct)
+                        args.SetInt(GRPC_ARG_ENABLE_HTTP_PROXY, 0);
+                    stub_ = pb::Transfer::NewStub(::grpc::CreateCustomChannel(
+                        target, ::grpc::SslCredentials({options.trust_.pem(), {}, {}}), args));
                 }
                 auto send(tx::ArchiveUploadTransfer& x) -> cobalt::task<tx::ArchiveReceipt>
                 {
                     pb::GetCapabilitiesRequest query;
                     pb::GetCapabilitiesResponse caps;
-                    co_await unary(&Stub::async::GetCapabilities, query, caps);
+                    co_await unary(&Stub::async::GetCapabilities, query, caps, x.task_.get());
                     const auto& profile = *x.plan_.profile_;
                     bool match = false;
                     for (const auto& p : caps.download())
@@ -233,8 +277,12 @@ namespace netdisk::service::grpc
                             match = true;
                     }
                     if (caps.version() != 1 || !caps.upload_archive() || !match)
+                    {
+                        if (x.task_)
+                            x.task_->rejected_ = true;
                         throw std::runtime_error(
                             "Unsupported archive upload or compression profile");
+                    }
                     const auto executor = co_await cobalt::this_coro::executor;
                     auto op =
                         agrpc::make_reactor<agrpc::ClientWriteReactor<pb::UploadArchiveRequest>>(
@@ -281,6 +329,10 @@ namespace netdisk::service::grpc
                             auto* commit = message.mutable_commit();
                             commit->set_archive_size(x.sent());
                             commit->set_sha256(x.digest());
+                            if (stop_.stop_requested())
+                                throw std::runtime_error("Archive stopped");
+                            if (x.task_)
+                                x.task_->sending_end_ = true;
                             ok = co_await write();
                         }
                         if (ok)
@@ -297,6 +349,7 @@ namespace netdisk::service::grpc
                     if (!ok)
                         x.cancel();
                     const auto status = co_await op->wait_for_finish(cobalt::use_op);
+                    observeStatus(x.task_.get(), status);
                     if (failure)
                         std::rethrow_exception(failure);
                     if (!status.ok() &&
@@ -378,6 +431,16 @@ namespace netdisk::service::grpc
                 }
         };
     } // namespace
+    auto sendTaskArchive(const client::ClientOptions& options,
+                         const client::ArchiveUploadRequest& request, const std::string& token,
+                         const core::work::WorkPermit& permit,
+                         std::shared_ptr<tx::TaskSession> task) -> cobalt::task<void>
+    {
+        Client peer(options, token, true);
+        co_await tx::executeArchiveUpload(options, request, permit,
+                                          pro::make_proxy_view<tx::ArchiveUploadTransport>(peer),
+                                          std::move(task));
+    }
     struct UploadSession : Client
     {
             using Client::Client;

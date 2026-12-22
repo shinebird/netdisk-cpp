@@ -17,6 +17,7 @@
 
 #ifdef NETDISK_ENABLE_GRPC
     #include "netdisk-cpp/core/grpc/Server.hpp"
+    #include "netdisk-cpp/service/grpc/TaskExecutor.hpp"
 #endif
 
 #include <csignal>
@@ -87,6 +88,8 @@ namespace netdisk::server
     void ServerOptions::validate() const
     {
         work_.validate();
+        if (!tls_verify_peer_ && !trust_.pem().empty())
+            throw std::invalid_argument("--tls-ca-file requires TLS peer verification");
         if (http_port_ == 0 || grpc_port_ == 0)
         {
             throw std::invalid_argument("Invalid listening port");
@@ -210,7 +213,8 @@ namespace netdisk::server
         controller::security::UserAuthenticator users;
         controller::http::security::AuthorizationManager authorization;
         core::http::Config config(options_.http_port_, options_.threads_, &dependencies_.database_,
-                                  &users, &authorization, workers, options_.tls_verify_peer_);
+                                  &users, &authorization, workers, options_.tls_verify_peer_,
+                                  options_.trust_);
         std::unique_ptr<service::transfer::UploadService> uploads;
         const bool both = options_.resumable_upload_ == "both";
         if (options_.resumable_upload_ != "off")
@@ -234,8 +238,14 @@ namespace netdisk::server
             },
             workers.drainToken());
         config.batches_ = &batches;
+        service::transfer::TransferTaskService::Prepare grpc_upload;
+#ifdef NETDISK_ENABLE_GRPC
+        grpc_upload = [trust = options_.trust_](service::transfer::TaskRequest request)
+        { return service::grpc::prepareGrpcUpload(std::move(request), trust); };
+#endif
         service::transfer::TransferTaskService tasks(io.get_executor(), workers, options_.work_,
-                                                     service::http::taskExecutor(config));
+                                                     service::http::taskExecutor(config),
+                                                     std::move(grpc_upload));
         config.tasks_ = &tasks;
         service::session::SessionService sessions(
             workers, dependencies_.database_,

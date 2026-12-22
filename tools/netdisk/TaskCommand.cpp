@@ -41,11 +41,14 @@ namespace
                                   [timer, ex] { asio::post(ex, [timer] { timer->cancel(); }); });
         const auto kind = item.kind_;
         const auto created = item.created_;
+        const auto protocol = item.peer_protocol_;
+        const bool confirmed = item.confirmed_;
         auto last = Clock::now();
         auto previous = item.transferred_;
         for (;;)
         {
-            if (item.kind_ != kind || item.created_ != created || item.transferred_ < previous)
+            if (item.kind_ != kind || item.created_ != created || item.transferred_ < previous ||
+                item.peer_protocol_ != protocol || item.confirmed_ != confirmed)
                 throw std::runtime_error("Inconsistent task update");
             const auto now = Clock::now();
             auto report = taskMessage(item);
@@ -130,7 +133,8 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
     auto& peer = cmd.upload_;
     auto& proxy = upload ? peer.proxy_ : cmd.extraction_.proxy_;
     std::string protocol = "http", mode = "auto";
-    unsigned port{}, proxy_port{};
+    std::string peer_protocol = "http";
+    unsigned port{}, proxy_port{}, peer_port{};
     int level{};
     po::options_description desc("netdisk task " + cmd.action_ + " [options]");
     desc.add_options()("help,h", "Show usage")("server", po::value(&options.server_),
@@ -138,6 +142,7 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
         "username", po::value(&options.username_), "Executing server account")(
         "password-stdin",
         "Read passwords in order: server, upload peer, authenticated SOCKS5 proxy")(
+        "tls-ca-file", po::value<std::string>(), "Trusted PEM certificates for HTTPS and gRPC")(
         "protocol", po::value(&protocol), "Control protocol: http (default) or grpc")(
         "grpc-port", po::value(&port), "gRPC TLS port on --server")(
         "work-mode", po::value(&mode), "auto, compact, dedicated or shared");
@@ -159,6 +164,11 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
                                "File or directory on --server (repeatable)")(
                 "peer", po::value(&peer.peer_), "Receiving server HTTPS origin")(
                 "peer-username", po::value(&peer.username_), "Receiving account")(
+                "peer-protocol", po::value(&peer_protocol),
+                "Server-to-server data protocol: http (HTTPS, default) or grpc")(
+                "peer-grpc-port", po::value(&peer_port),
+                "Receiving server gRPC TLS port (direct only)")(
+                "confirmed", "Allow replacement of existing files on the gRPC peer")(
                 "method", po::value(&peer.method_), "Archive method (default zip)")(
                 "codec", po::value(&peer.codec_), "Archive codec")("level", po::value(&level),
                                                                    "Compression level");
@@ -220,6 +230,15 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
                 throw std::invalid_argument("Check proxy options");
             proxy.port_ = static_cast<std::uint16_t>(proxy_port);
         }
+        if (peer_protocol == "grpc" && peer_port && peer_port <= 65535 && proxy.type_.empty())
+        {
+            peer.peer_protocol_ = tx::PeerProtocol::grpc;
+            peer.peer_grpc_port_ = static_cast<std::uint16_t>(peer_port);
+            peer.confirmed_ = vm.count("confirmed") != 0;
+        }
+        else if (peer_protocol != "http" || vm.count("peer-grpc-port") || vm.count("confirmed"))
+            throw std::invalid_argument(
+                "Check --peer-protocol, --peer-grpc-port, --confirmed and proxy options");
         cmd.wait_ = vm.count("wait") != 0;
     }
     options.progress_ = [](const client::Progress& p)
@@ -230,6 +249,8 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
         })
                   << std::endl;
     };
+    if (vm.count("tls-ca-file"))
+        options.trust_ = netdisk::utils::ssl::TrustStore(vm.at("tls-ca-file").as<std::string>());
     TransferRuntime runtime(options, mode);
     client::TransferTaskClient api(options);
     const bool pipe = vm.count("password-stdin") != 0;

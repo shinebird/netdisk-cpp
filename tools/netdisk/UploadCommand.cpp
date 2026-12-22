@@ -95,6 +95,7 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
         "server", po::value(&server), "HTTPS origin for login, e.g. https://localhost:8443")(
         "username", po::value(&username), "Account")("password-stdin",
                                                      "Read one password line from stdin")(
+        "tls-ca-file", po::value<std::string>(), "Trusted PEM certificates for HTTPS and gRPC")(
         "protocol", po::value(&protocol),
         "http (default) or grpc")("grpc-port", po::value(&port), "gRPC TLS port on the same host")(
         "source", po::value(&sources)->composing(),
@@ -234,6 +235,8 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
     options.grpc_port_ = static_cast<std::uint16_t>(port);
     Display display;
     options.progress_ = std::ref(display);
+    if (vm.count("tls-ca-file"))
+        options.trust_ = netdisk::utils::ssl::TrustStore(vm.at("tls-ca-file").as<std::string>());
     TransferRuntime runtime(options, mode);
     client::UploadClient api(options, runtime.workers_);
     std::cerr << "Signing in to " << server << " as " << username << '\n';

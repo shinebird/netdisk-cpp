@@ -27,6 +27,9 @@ namespace netdisk::client
             std::vector<std::string> sources_;
             std::string method_{"zip"}, codec_;
             std::optional<int> level_;
+            service::transfer::PeerProtocol peer_protocol_{service::transfer::PeerProtocol::https};
+            std::uint16_t peer_grpc_port_{};
+            bool confirmed_{};
             TaskProxy proxy_;
     };
     struct UnconfirmedTask : std::runtime_error

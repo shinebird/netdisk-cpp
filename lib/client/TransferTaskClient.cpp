@@ -23,6 +23,27 @@ namespace netdisk::client
     namespace cobalt = boost::cobalt;
     using tx::TaskAction;
 
+    namespace
+    {
+        void checkReceipt(const TaskSnapshot& item)
+        {
+            const bool grpc = item.peer_protocol_ == tx::PeerProtocol::grpc;
+            const bool success = item.state_ == tx::TaskState::succeeded;
+            if ((item.peer_protocol_ && item.kind_ != tx::TaskKind::batch_upload) ||
+                (grpc && success) != item.receipt_.has_value() ||
+                (item.published_ &&
+                 (!grpc || item.state_ != tx::TaskState::failed ||
+                  item.error_ != "PARTIAL_PUBLICATION" || *item.published_ > item.files_)))
+                throw std::runtime_error("Invalid task receipt");
+            if (const auto& r = item.receipt_;
+                r &&
+                (r->digest_.size() != 32 || !r->archive_size_ ||
+                 r->archive_size_ != item.transferred_ || r->extracted_size_ != item.processed_ ||
+                 r->files_ != item.files_ || item.received_ != r->files_))
+                throw std::runtime_error("Inconsistent task receipt");
+        }
+    } // namespace
+
     struct TransferTaskClient::Impl
     {
             ClientOptions options_;
@@ -49,6 +70,7 @@ namespace netdisk::client
                 if (items.size() != 1 || items.front().id_ != request.id_ ||
                     items.front().created_ <= 0)
                     throw std::runtime_error("Invalid task response");
+                checkReceipt(items.front());
                 co_return std::move(items.front());
             }
             auto start(tx::TaskRequest& request) -> cobalt::task<TaskSnapshot>;
@@ -90,8 +112,11 @@ namespace netdisk::client
         auto items = co_await x.channel_->call(TaskAction::list, request);
         std::set<std::string_view> seen;
         for (const auto& item : items)
+        {
             if (!tx::validTaskId(item.id_) || item.created_ <= 0 || !seen.emplace(item.id_).second)
                 throw std::runtime_error("Invalid task list");
+            checkReceipt(item);
+        }
         co_return items;
     }
 
@@ -147,12 +172,19 @@ namespace netdisk::client
     auto TransferTaskClient::Impl::start(tx::TaskRequest& request) -> cobalt::task<TaskSnapshot>
     {
         request.id_ = identifier();
+        auto matches = [&](const TaskSnapshot& item)
+        {
+            return item.kind_ == request.kind_ &&
+                   item.peer_protocol_.value_or(tx::PeerProtocol::https) ==
+                       request.peer_protocol_ &&
+                   item.confirmed_ == request.confirmed_;
+        };
         if (options_.progress_)
             options_.progress_(Progress{.phase_ = "submitting", .task_ = request.id_});
         try
         {
             auto item = co_await single(TaskAction::start, request);
-            if (item.kind_ == request.kind_ && item.state_ == tx::TaskState::queued)
+            if (matches(item) && item.state_ == tx::TaskState::queued)
                 co_return item;
         }
         catch (const tx::TaskRefused&)
@@ -170,7 +202,7 @@ namespace netdisk::client
                 tx::TaskRequest ref;
                 ref.id_ = request.id_;
                 auto item = co_await single(TaskAction::status, ref);
-                if (item.kind_ == request.kind_)
+                if (matches(item))
                     co_return item;
             }
             catch (const std::exception&)
@@ -219,6 +251,18 @@ namespace netdisk::client
         in.host_ = boost::urls::parse_uri(peer.server_).value().encoded_authority();
         in.username_ = std::move(request.username_);
         setProxy(in, std::move(request.proxy_));
+        if (request.peer_protocol_ == tx::PeerProtocol::grpc)
+        {
+            if (!x.features_.grpc_upload_)
+                throw std::runtime_error("Server does not support background gRPC upload");
+            if (!request.peer_grpc_port_ || !in.proxy_type_.empty())
+                throw std::invalid_argument("Expected direct gRPC peer with a port");
+            in.peer_protocol_ = request.peer_protocol_;
+            in.peer_grpc_port_ = request.peer_grpc_port_;
+            in.confirmed_ = request.confirmed_;
+        }
+        else if (request.peer_grpc_port_ || request.confirmed_)
+            throw std::invalid_argument("Invalid HTTPS peer options");
         const auto* profile = utils::compression::findProfile(request.method_, request.codec_);
         if (!profile)
             throw std::invalid_argument("Unknown archive format");
@@ -235,6 +279,8 @@ namespace netdisk::client
         in.token_ =
             co_await service::http::loginTaskPeer(x.options_, x.token_, in, request.password_);
         request.password_.clear();
+        if (in.peer_protocol_ == tx::PeerProtocol::grpc)
+            in.host_ = boost::urls::parse_uri(peer.server_).value().encoded_host();
         co_return co_await x.start(in);
     }
 } // namespace netdisk::client

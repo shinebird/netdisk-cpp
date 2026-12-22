@@ -54,6 +54,7 @@ message GetCapabilitiesResponse {
   bool transfer_tasks = 13;
   bool background_batch_upload = 14;
   bool background_extraction = 15;
+  bool background_grpc_upload = 16;
 }
 
 // The caller supplies a random 16-byte task_id. IDs are scoped to this user and server.
@@ -72,6 +73,12 @@ message StartDownloadAndExtractRequest {
   TransferProxy proxy = 4;
 }
 
+message GrpcBatchUploadTarget {
+  string host = 1; // Host only, without scheme or port.
+  uint32 port = 2;
+  bool confirmed = 3;
+}
+
 message StartBatchUploadRequest {
   bytes task_id = 1;
   string host = 2;
@@ -83,6 +90,8 @@ message StartBatchUploadRequest {
   string codec = 8;
   optional int32 level = 9;
   TransferProxy proxy = 10;
+  // Set grpc_target instead of host. Old senders must reject a missing HTTPS host.
+  GrpcBatchUploadTarget grpc_target = 11;
 }
 
 message TransferTaskReference { bytes task_id = 1; }
@@ -117,6 +126,12 @@ message TransferProgress {
   optional uint64 received_files = 8;
 }
 
+enum PeerProtocol {
+  PEER_PROTOCOL_UNSPECIFIED = 0;
+  PEER_HTTPS = 1;
+  PEER_GRPC = 2;
+}
+
 message TransferTask {
   bytes task_id = 1;
   TransferTaskKind kind = 2;
@@ -126,6 +141,10 @@ message TransferTask {
   optional uint64 finished_at_ms = 6;
   TransferProgress progress = 7;
   optional string error_code = 8;
+  PeerProtocol peer_protocol = 9;
+  optional bool confirmed = 10;
+  UploadArchiveResponse archive_receipt = 11;
+  optional uint64 published_files = 12;
 }
 
 enum LogoutScope {

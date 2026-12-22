@@ -32,8 +32,8 @@ namespace netdisk::service::grpc
                     const auto url = boost::urls::parse_uri(x.options_.server_).value();
                     const auto target = std::string(url.encoded_host()) + ":" +
                                         std::to_string(x.options_.grpc_port_);
-                    auto stub = pb::Transfer::NewStub(
-                        ::grpc::CreateChannel(target, ::grpc::SslCredentials({})));
+                    auto stub = pb::Transfer::NewStub(::grpc::CreateChannel(
+                        target, ::grpc::SslCredentials({x.options_.trust_.pem(), {}, {}})));
                     pb::DownloadArchiveRequest request;
                     for (const auto& path : x.request_.paths_)
                         request.add_paths(path);

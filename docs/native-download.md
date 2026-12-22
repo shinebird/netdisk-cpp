@@ -9,7 +9,7 @@ netdisk download --server https://localhost:8443 --username user --source "D:\�
 netdisk download --server https://localhost:8443 --username user --protocol grpc --grpc-port 8444 --resume-mode required --source "D:\资料\图一.png" --source "D:\资料\图二.png" --destination "E:\收件"
 ```
 
-- `--server` 始终指定登录用的 HTTPS 地址。默认 `--protocol http`。选择 `grpc` 时使用相同主机的 `--grpc-port`，需要启用 gRPC 构建和服务端监听。两种连接均校验证书。使用私有 CA 时，按[原生上传客户端说明](resumable-upload.md#原生客户端)配置信任。
+- `--server` 始终指定登录用的 HTTPS 地址。默认 `--protocol http`。选择 `grpc` 时使用相同主机的 `--grpc-port`，需要启用 gRPC 构建和服务端监听。两种连接均校验证书。使用自签名证书或私有 CA 时，按[本地证书说明](local-tls.md)通过 `--tls-ca-file` 配置信任。
 - 默认交互输入密码。脚本可用 `--password-stdin` 从标准输入读一行。请勿把密码放入命令行。恢复任务时重新登录，任务库不保存密码或令牌。
 - HTTPS 与 gRPC 对普通下载和按偏移恢复的正文均不设固定传输总时限。令牌在请求入口校验，传输期间令牌到期或[主动退出](session-management.md)时，服务器允许当前请求传完。后续文件、断线重试或恢复会发起新请求，需要有效登录。
 - `--source` 是远端文件的绝对路径。可以重复指定，按给定顺序下载，遇到首个错误即停止。之前成功的文件保留，尚未开始的文件需重新指定。目录或多项打包请使用[批量压缩下载](native-archive-download.md)的 `--archive` 模式。

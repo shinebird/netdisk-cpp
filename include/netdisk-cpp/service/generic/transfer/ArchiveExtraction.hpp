@@ -1,6 +1,7 @@
 #pragma once
 
 #include "netdisk-cpp/core/work/WorkManager.hpp"
+#include "netdisk-cpp/service/generic/transfer/ArchiveReceipt.hpp"
 
 #include <cstdint>
 #include <filesystem>
@@ -22,11 +23,6 @@ namespace netdisk::client
 
 namespace netdisk::service::transfer
 {
-    struct ArchiveReceipt
-    {
-            std::uint64_t archive_size_{}, extracted_size_{}, files_{}, directories_{};
-            std::string digest_;
-    };
     struct PartialPublication : std::runtime_error
     {
             explicit PartialPublication(std::uint64_t count)

@@ -56,7 +56,7 @@ namespace netdisk::service::http
         struct ArchivePeer
         {
                 const std::string& token_;
-                utils::ssl::ClientTLS tls_{true};
+                utils::ssl::ClientTLS tls_;
                 auto receive(tx::ArchiveTransfer& x) -> cobalt::task<void>
                 {
                     const auto ex = co_await cobalt::this_coro::executor;
@@ -102,7 +102,7 @@ namespace netdisk::service::http
         struct DirectSource
         {
                 const std::string& url_;
-                utils::ssl::ClientTLS tls_{true};
+                utils::ssl::ClientTLS tls_;
                 auto receive(tx::ArchiveReceiver& receiver) -> cobalt::task<void>
                 {
                     auto consume = [&](core::http::StreamSource source) -> cobalt::task<void>
@@ -125,7 +125,7 @@ namespace netdisk::service::http
                     const client::DownloadRequest& request)
         -> cobalt::task<client::ExtractionResult>
     {
-        DirectSource source{request.source_};
+        DirectSource source{request.source_, utils::ssl::ClientTLS(true, options.trust_)};
         co_return co_await tx::extractDownload(
             options, workers, request, {}, pro::make_proxy_view<tx::ArchiveDownloadSource>(source));
     }
@@ -133,14 +133,14 @@ namespace netdisk::service::http
     auto extractArchive(tx::ArchiveTransfer& x, const std::string& token)
         -> cobalt::task<client::ExtractionResult>
     {
-        ArchivePeer peer{token};
+        ArchivePeer peer{token, utils::ssl::ClientTLS(true, x.options_.trust_)};
         co_return co_await tx::runExtraction(pro::make_proxy_view<tx::ArchiveTransport>(peer), x);
     }
 
     auto downloadArchive(tx::ArchiveTransfer& x, const std::string& token)
         -> cobalt::task<client::DownloadResult>
     {
-        ArchivePeer peer{token};
+        ArchivePeer peer{token, utils::ssl::ClientTLS(true, x.options_.trust_)};
         co_return co_await tx::runArchive(pro::make_proxy_view<tx::ArchiveTransport>(peer), x);
     }
 } // namespace netdisk::service::http

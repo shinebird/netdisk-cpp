@@ -90,6 +90,23 @@ namespace netdisk::service::grpc
             default:
                 throw std::runtime_error("Unknown task state");
             }
+            if (item.peer_protocol() == pb::PEER_GRPC && item.has_confirmed())
+            {
+                out.peer_protocol_ = tx::PeerProtocol::grpc;
+                out.confirmed_ = item.confirmed();
+            }
+            else if (item.peer_protocol() == pb::PEER_HTTPS)
+                out.peer_protocol_ = tx::PeerProtocol::https;
+            else if (item.peer_protocol() != pb::PEER_PROTOCOL_UNSPECIFIED)
+                throw std::runtime_error("Invalid peer protocol");
+            if (item.has_archive_receipt())
+            {
+                const auto& r = item.archive_receipt();
+                out.receipt_ = tx::ArchiveReceipt{r.archive_size(), r.extracted_size(),
+                                                  r.file_count(), r.directory_count(), r.sha256()};
+            }
+            if (item.has_published_files())
+                out.published_ = item.published_files();
             out.created_ = item.created_at_ms();
             out.started_ = item.started_at_ms();
             out.finished_ = item.finished_at_ms();
@@ -150,8 +167,8 @@ namespace netdisk::service::grpc
                     const auto url = boost::urls::parse_uri(options.server_).value();
                     auto target =
                         std::string(url.encoded_host()) + ":" + std::to_string(options.grpc_port_);
-                    stub_ = pb::Transfer::NewStub(
-                        ::grpc::CreateChannel(target, ::grpc::SslCredentials({})));
+                    stub_ = pb::Transfer::NewStub(::grpc::CreateChannel(
+                        target, ::grpc::SslCredentials({options.trust_.pem(), {}, {}})));
                 }
 
                 auto features() -> cobalt::task<tx::TaskCapabilities>
@@ -163,6 +180,7 @@ namespace netdisk::service::grpc
                         throw TaskRefused("Server does not support background tasks");
                     tx::TaskCapabilities caps;
                     caps.upload_ = res.background_batch_upload();
+                    caps.grpc_upload_ = res.background_grpc_upload();
                     caps.extract_ = res.background_extraction();
                     for (const auto& p : res.download())
                         caps.profiles_.push_back(
@@ -198,7 +216,15 @@ namespace netdisk::service::grpc
                     {
                         pb::StartBatchUploadRequest req;
                         req.set_task_id(id);
-                        req.set_host(in.host_);
+                        if (in.peer_protocol_ == tx::PeerProtocol::grpc)
+                        {
+                            auto* target = req.mutable_grpc_target();
+                            target->set_host(in.host_);
+                            target->set_port(in.peer_grpc_port_);
+                            target->set_confirmed(in.confirmed_);
+                        }
+                        else
+                            req.set_host(in.host_);
                         req.set_username(in.username_);
                         req.set_token(in.token_);
                         for (const auto& path : in.paths_)

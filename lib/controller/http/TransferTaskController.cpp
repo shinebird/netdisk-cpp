@@ -22,7 +22,20 @@ namespace netdisk::controller::http::response
             if (upload)
             {
                 in.kind_ = tx::TaskKind::batch_upload;
-                in.host_ = obj.at("host").as_string();
+                if (auto* target = obj.if_contains("grpcTarget"))
+                {
+                    const auto& peer = target->as_object();
+                    if (obj.contains("host") || obj.contains("proxy") ||
+                        peer.size() != (peer.contains("confirmed") ? 3U : 2U))
+                        throw std::invalid_argument("Invalid gRPC target");
+                    in.peer_protocol_ = tx::PeerProtocol::grpc;
+                    in.host_ = peer.at("host").as_string();
+                    in.peer_grpc_port_ = peer.at("port").to_number<std::uint32_t>();
+                    if (auto* confirmed = peer.if_contains("confirmed"))
+                        in.confirmed_ = confirmed->as_bool();
+                }
+                else
+                    in.host_ = obj.at("host").as_string();
                 in.username_ = obj.at("username").as_string();
                 in.token_ = obj.at("token").as_string();
                 for (const auto& item : obj.at("paths").as_array())

@@ -361,7 +361,7 @@ def shutdown(f, lifecycle):
             print("PASS active HTTPS and gRPC archive shutdown, cleanup and release", action)
 
 
-def grpc_peer(f, mode, received):
+def grpc_peer(f, mode, received, pause=None):
     import grpc
     from concurrent.futures import ThreadPoolExecutor
     from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
@@ -380,6 +380,8 @@ def grpc_peer(f, mode, received):
         deadline = context.time_remaining()
         assert deadline is None or deadline > 7200
         assert next(requests).header.method == "tar"
+        if mode[0] == "slow":
+            pause(context)
         data = bytearray()
         commit = None
         for request in requests:
@@ -392,6 +394,8 @@ def grpc_peer(f, mode, received):
         digest = hashlib.sha256(data).digest()
         assert commit.archive_size == len(data) and commit.sha256 == digest
         received.append(digest)
+        if mode[0] == "committing":
+            pause(context)
         if mode[0] == "lost":
             context.abort(grpc.StatusCode.UNAVAILABLE, "receipt lost")
         if mode[0] == "partial":

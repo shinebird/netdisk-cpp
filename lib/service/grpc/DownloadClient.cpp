@@ -61,8 +61,8 @@ namespace netdisk::service::grpc
                 const auto url = boost::urls::parse_uri(options.server_).value();
                 const auto target =
                     std::string(url.encoded_host()) + ":" + std::to_string(options.grpc_port_);
-                stub_ = pb::Transfer::NewStub(
-                    ::grpc::CreateChannel(target, ::grpc::SslCredentials({})));
+                stub_ = pb::Transfer::NewStub(::grpc::CreateChannel(
+                    target, ::grpc::SslCredentials({options.trust_.pem(), {}, {}})));
             }
 
             auto receive(tx::DownloadTransfer& x) -> cobalt::task<void>

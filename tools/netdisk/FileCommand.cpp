@@ -68,6 +68,7 @@ auto netdisk::tools::runFileCommand(std::vector<std::string> args) -> int
                                      "HTTPS origin for login, e.g. https://localhost:8443")(
         "username", po::value(&options.username_), "Account")("password-stdin",
                                                               "Read one password line from stdin")(
+        "tls-ca-file", po::value<std::string>(), "Trusted PEM certificates for HTTPS and gRPC")(
         "protocol", po::value(&protocol),
         "http (default) or grpc")("grpc-port", po::value(&port), "gRPC TLS port on the same host")(
         "path", po::value(&path),
@@ -100,6 +101,8 @@ auto netdisk::tools::runFileCommand(std::vector<std::string> args) -> int
     else if (protocol != "http" || vm.count("grpc-port"))
         throw std::invalid_argument("Check --protocol and --grpc-port");
 
+    if (vm.count("tls-ca-file"))
+        options.trust_ = netdisk::utils::ssl::TrustStore(vm.at("tls-ca-file").as<std::string>());
     TransferRuntime runtime(options, mode);
     client::FileClient api(options);
     std::cerr << "Signing in to " << options.server_ << " as " << options.username_ << '\n';

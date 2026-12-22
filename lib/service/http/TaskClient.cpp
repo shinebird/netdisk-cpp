@@ -1,5 +1,6 @@
 #include "netdisk-cpp/service/http/TaskClient.hpp"
 #include "TransferConnection.hpp"
+#include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/http/UploadClient.hpp"
 
 #include <charconv>
@@ -62,6 +63,25 @@ namespace netdisk::service::http
                 out.state_ = uncertain;
             else
                 throw std::runtime_error("Unknown task state");
+            if (auto p = doc.if_contains("peerProtocol"))
+            {
+                if (*p == "grpc")
+                {
+                    out.peer_protocol_ = tx::PeerProtocol::grpc;
+                    out.confirmed_ = doc.at("confirmed").as_bool();
+                }
+                else if (*p == "http")
+                    out.peer_protocol_ = tx::PeerProtocol::https;
+                else
+                    throw std::runtime_error("Unknown task peer protocol");
+            }
+            if (auto p = doc.if_contains("archiveReceipt"))
+                out.receipt_ =
+                    tx::ArchiveReceipt{bytes(p->at("archiveSize")), bytes(p->at("extractedSize")),
+                                       bytes(p->at("fileCount")), bytes(p->at("directoryCount")),
+                                       tx::binary(p->at("sha256").as_string(), 32)};
+            if (auto p = doc.if_contains("publishedFiles"))
+                out.published_ = bytes(*p);
             out.created_ = doc.at("createdAtMs").to_number<std::int64_t>();
             if (auto p = doc.if_contains("startedAtMs"))
                 out.started_ = p->to_number<std::int64_t>();
@@ -92,7 +112,14 @@ namespace netdisk::service::http
             };
             if (in.kind_ == tx::TaskKind::batch_upload)
             {
-                doc["host"] = in.host_;
+                if (in.peer_protocol_ == tx::PeerProtocol::grpc)
+                    doc["grpcTarget"] = json::object{
+                        {     "host",           in.host_},
+                        {     "port", in.peer_grpc_port_},
+                        {"confirmed",      in.confirmed_}
+                    };
+                else
+                    doc["host"] = in.host_;
                 doc["username"] = in.username_;
                 doc["token"] = in.token_;
                 doc["paths"] = json::value_from(in.paths_);
@@ -147,14 +174,14 @@ namespace netdisk::service::http
         {
                 const client::ClientOptions& options_;
                 const std::string& token_;
-                utils::ssl::ClientTLS tls_{true};
+                utils::ssl::ClientTLS tls_;
                 std::stop_source stop_;
                 std::unique_ptr<TransferConnection> connection_;
                 boost::beast::flat_buffer buffer_;
 
             public:
                 Channel(const client::ClientOptions& options, const std::string& token)
-                    : options_(options), token_(token)
+                    : options_(options), token_(token), tls_(true, options.trust_)
                 {
                 }
 
@@ -235,6 +262,8 @@ namespace netdisk::service::http
                                      doc.at("backgroundBatchUpload") == true;
                     result.extract_ = doc.try_at("backgroundExtraction") &&
                                       doc.at("backgroundExtraction") == true;
+                    result.grpc_upload_ = doc.try_at("backgroundGrpcUpload") &&
+                                          doc.at("backgroundGrpcUpload") == true;
                     if (result.upload_)
                         for (const auto& p : doc.at("download").as_array())
                             result.profiles_.push_back({std::string(p.at("method").as_string()),
@@ -319,7 +348,10 @@ namespace netdisk::service::http
             peer.server_ = "https://" + in.host_;
             peer.username_ = in.username_;
             peer.stop_ = options.stop_;
+            peer.trust_ = options.trust_;
             peer_token = co_await login(peer, password);
+            if (in.peer_protocol_ == tx::PeerProtocol::grpc)
+                co_return peer_token;
             Channel remote(peer, peer_token);
             capabilities = co_await remote.request("/service/capabilities", {}, 200, true);
         }

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "netdisk-cpp/service/generic/transfer/ArchiveReceipt.hpp"
+
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -13,6 +15,11 @@
 
 namespace netdisk::service::transfer
 {
+    enum class PeerProtocol : std::uint8_t
+    {
+        https,
+        grpc
+    };
     enum class TaskKind : std::uint8_t
     {
         download_and_extract,
@@ -40,6 +47,9 @@ namespace netdisk::service::transfer
             std::vector<std::string> paths_;
             std::string host_, username_, token_, method_, codec_;
             int level_{};
+            PeerProtocol peer_protocol_{PeerProtocol::https};
+            std::uint32_t peer_grpc_port_{};
+            bool confirmed_{};
             std::string proxy_type_, proxy_host_, proxy_username_, proxy_password_;
             std::uint32_t proxy_port_{};
     };
@@ -65,6 +75,8 @@ namespace netdisk::service::transfer
             std::atomic_int64_t received_{};
             // Accessed by the task's execution strand, including the final response reader.
             bool sending_end_{}, confirmed_{}, rejected_{};
+            std::optional<ArchiveReceipt> receipt_;
+            std::optional<std::uint64_t> published_;
     };
 
     struct TaskSnapshot
@@ -76,5 +88,9 @@ namespace netdisk::service::transfer
             std::string error_, file_;
             std::uint64_t written_{}, files_{}, transferred_{}, processed_{};
             std::optional<std::uint64_t> size_, count_, received_;
+            std::optional<PeerProtocol> peer_protocol_;
+            bool confirmed_{};
+            std::optional<ArchiveReceipt> receipt_;
+            std::optional<std::uint64_t> published_;
     };
 } // namespace netdisk::service::transfer

@@ -19,7 +19,8 @@ netdisk --database-path users.db --listen-address 127.0.0.1 --http-port 8443 --g
 | `--resumable-upload` | 普通文件断点续传与回执。默认 `off`，可选 `http`、`grpc`、`both`。选择 `grpc` 或 `both` 时还需 `--grpc-port` |
 | `--upload-verification` | 续传文件校验默认 `stream`。选 `readback` 会在发布前额外重读临时文件 |
 | `--tls-cert-chain`、`--tls-private-key` | 两项成对提供，两个入站监听共用。启用 gRPC 时必填。仅 HTTPS/WSS 可沿用内置测试证书 |
-| `--tls-verify-peer` | 仅控制出站 TLS 校验，默认开启 |
+| `--tls-ca-file` | 指定出站 HTTPS 和 gRPC 唯一信任的 PEM 证书集，支持多张[本地自签名证书和私有 CA](docs/local-tls.md)。服务端和原生命令均可使用 |
+| `--tls-verify-peer` | 服务端出站 HTTPS 证书和主机名校验，默认开启。关闭时不得指定信任文件，gRPC 始终验证证书 |
 | `--threads` | 共享应用层网络线程数，默认为硬件并发数，探测不到时为 1。必须为正数 |
 | `--work-mode` | 通用任务的调度模式，可选 `auto`、`dedicated`、`compact` 或 `shared`。默认为 `auto` |
 | `--shutdown-timeout` | 网络收尾时限，单位为秒，默认 30，必须为正数 |
@@ -75,7 +76,7 @@ HTTPS `POST /service/session/logout` 和 gRPC `Transfer.Logout` 共用会话。�
 
 HTTPS 与 gRPC 可交叉启动、查询和停止任务。任务保存在当前 Server 实例内，结束后保留至多 24 小时，每用户最多 100 条、每实例最多 1,000 条。服务重启会清空记录。若显示「结果待核实」，请先检查目标文件。详见[后台任务接口与恢复说明](docs/transfer-tasks.md)。
 
-原生命令 `netdisk task` 可以管理同一批服务器任务。例如从网页启动后，在命令行执行 `netdisk task list --server https://localhost:8443 --username user` 查看任务编号，再用 `netdisk task watch --server https://localhost:8443 --username user --task <编号>` 持续观察。使用 [服务器后台任务命令](docs/transfer-tasks.md#原生客户端)从一台网盘向另一台网盘发送目录时，数据直接在两台服务器之间传输。
+原生命令 `netdisk task` 可以管理同一批服务器任务。例如从网页启动后，在命令行执行 `netdisk task list --server https://localhost:8443 --username user` 查看任务编号，再用 `netdisk task watch --server https://localhost:8443 --username user --task <编号>` 持续观察。使用 [服务器后台任务命令](docs/transfer-tasks.md#原生客户端)从一台网盘向另一台网盘发送目录时，数据直接在两台服务器之间传输。默认使用兼容 Java 版的 HTTPS，可能覆盖同名文件。网页也可选择 [gRPC 直连](docs/transfer-tasks.md#服务器间-grpc-批量上传)，CLI 使用 `--peer-protocol grpc --peer-grpc-port <接收端端口>`。该模式默认不覆盖，成功后可核对归档 SHA-256 和文件数量。
 
 ### 文件列表与属性
 

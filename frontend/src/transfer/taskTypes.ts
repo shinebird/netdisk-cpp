@@ -13,6 +13,10 @@ export interface Task {
   startedAtMs?:number
   finishedAtMs?:number
   errorCode?:string
+  peerProtocol?:'http'|'grpc'
+  confirmed?:boolean
+  archiveReceipt?:{archiveSize:string;extractedSize:string;fileCount:string;directoryCount:string;sha256:string}
+  publishedFiles?:string
   progress:{
     currentFile:string
     currentFileBytes:string
@@ -31,6 +35,16 @@ export function checkTask(value:any,id?:string):Task{
      !Number.isSafeInteger(value.createdAtMs)||!Number.isSafeInteger(value.progress?.processedFiles)||
      ![value.progress.transferredBytes,value.progress.processedBytes,value.progress.currentFileBytes]
        .every(n=>typeof n==='string'&&/^\d+$/.test(n)))throw new Error('任务响应不完整，请刷新任务列表。')
+  const r=value.archiveReceipt, grpc=value.peerProtocol==='grpc'
+  const decimal=(v:unknown)=>typeof v==='string'&&/^\d+$/.test(v)
+  if(value.peerProtocol!==undefined&&(value.kind!=='BATCH_UPLOAD'||(!grpc&&value.peerProtocol!=='http'))||
+    grpc&&typeof value.confirmed!=='boolean'||(grpc&&value.state==='SUCCEEDED')!==(r!==undefined)||
+    r!==undefined&&(!r||typeof r.sha256!=='string'||!/^[a-f0-9]{64}$/.test(r.sha256)||
+      !decimal(r.directoryCount)||r.archiveSize!==value.progress.transferredBytes||r.archiveSize==='0'||
+      r.extractedSize!==value.progress.processedBytes||r.fileCount!==String(value.progress.processedFiles)||
+      value.progress.processedFiles!==value.progress.receivedFiles)||
+    value.publishedFiles!==undefined&&(!grpc||!decimal(value.publishedFiles)||value.errorCode!=='PARTIAL_PUBLICATION'))
+    throw new Error('任务回执不完整，请检查目标文件。')
   return value
 }
 export function explanation(task:Task){
@@ -39,7 +53,8 @@ export function explanation(task:Task){
   if(task.state!=='FAILED')return ''
   switch(task.errorCode){
     case 'BUSY':return '服务器繁忙，请稍后再试。'
-    case 'PEER_REJECTED':return '目标服务器拒绝了上传，请检查权限和目标路径。'
+    case 'PARTIAL_PUBLICATION':return '目标服务器已发布 '+task.publishedFiles+' 个文件。请核对目录后再重试。'
+    case 'PEER_REJECTED':return '目标服务器拒绝了上传，请检查权限、同名文件和压缩格式。'
     case 'EXTRACTION_FAILED':return '下载或解包失败，请检查来源、压缩格式和保存目录。'
     case 'UPLOAD_FAILED':return '上传失败，请检查源文件和目标服务器。'
     default:return '任务失败，请检查服务器和目标文件。'

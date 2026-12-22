@@ -63,7 +63,7 @@ namespace netdisk::service::http
         struct DownloadPeer
         {
                 const std::string& token_;
-                utils::ssl::ClientTLS tls_{true};
+                utils::ssl::ClientTLS tls_;
                 auto receive(tx::DownloadTransfer& x) -> cobalt::task<void>
                 {
                     const auto& record = x.sink_.record();
@@ -135,7 +135,7 @@ namespace netdisk::service::http
     auto download(tx::DownloadTransfer& x, const std::string& token)
         -> cobalt::task<client::DownloadResult>
     {
-        DownloadPeer peer{token};
+        DownloadPeer peer{token, utils::ssl::ClientTLS(true, x.options_.trust_)};
         co_return co_await tx::runDownload(pro::make_proxy_view<tx::DownloadTransport>(peer), x);
     }
 } // namespace netdisk::service::http

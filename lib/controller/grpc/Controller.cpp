@@ -576,6 +576,24 @@ namespace netdisk::controller::grpc
         void writeTask(const tx::TaskSnapshot& in, v1::TransferTask& out)
         {
             out.set_task_id(tx::binary(in.id_, 16));
+            if (in.peer_protocol_)
+            {
+                const bool grpc = *in.peer_protocol_ == tx::PeerProtocol::grpc;
+                out.set_peer_protocol(grpc ? v1::PEER_GRPC : v1::PEER_HTTPS);
+                if (grpc)
+                    out.set_confirmed(in.confirmed_);
+            }
+            if (in.receipt_)
+            {
+                auto* r = out.mutable_archive_receipt();
+                r->set_archive_size(in.receipt_->archive_size_);
+                r->set_extracted_size(in.receipt_->extracted_size_);
+                r->set_file_count(in.receipt_->files_);
+                r->set_directory_count(in.receipt_->directories_);
+                r->set_sha256(in.receipt_->digest_);
+            }
+            if (in.published_)
+                out.set_published_files(*in.published_);
             out.set_kind(in.kind_ == tx::TaskKind::batch_upload ? v1::BATCH_UPLOAD
                                                                 : v1::DOWNLOAD_AND_EXTRACT);
             switch (in.state_)
@@ -813,8 +831,8 @@ namespace netdisk::controller::grpc
         auto respond(agrpc::ReactorPtr<agrpc::ServerUnaryReactor> reactor,
                      transfer::v1::GetCapabilitiesResponse* response,
                      security::Authentication& authentication, std::string token, bool ready,
-                     tx::UploadService* uploads, bool batches, bool sessions, bool tasks)
-            -> cobalt::task<void>
+                     tx::UploadService* uploads, bool batches, bool sessions, bool tasks,
+                     bool grpc_upload) -> cobalt::task<void>
         {
             ::grpc::Status status;
             try
@@ -827,6 +845,7 @@ namespace netdisk::controller::grpc
                     response->set_transfer_tasks(tasks);
                     response->set_background_extraction(tasks);
                     response->set_background_batch_upload(tasks);
+                    response->set_background_grpc_upload(grpc_upload);
                     response->set_session_logout(sessions);
                     response->set_logout_all_sessions(sessions);
                     if (uploads)
@@ -876,12 +895,13 @@ namespace netdisk::controller::grpc
                    [strand, operation = std::move(reactor), response, auth = &authentication_,
                     token = bearer(*context), ready = ready_.load(), uploads = resumable_,
                     batches = batches_ != nullptr, sessions = sessions_ != nullptr,
-                    tasks = tasks_ != nullptr]() mutable -> void
+                    tasks = tasks_ != nullptr,
+                    grpc_upload = tasks_ && tasks_->supportsGrpcUpload()]() mutable -> void
                    {
                        cobalt::spawn(strand,
                                      respond(std::move(operation), response, *auth,
                                              std::move(token), ready, uploads, batches, sessions,
-                                             tasks),
+                                             tasks, grpc_upload),
                                      asio::detached);
                    });
         return result;
@@ -941,7 +961,18 @@ namespace netdisk::controller::grpc
                 in.destination_ = request->destination();
                 setProxy(in, request->proxy());
                 in.kind_ = tx::TaskKind::batch_upload;
-                in.host_ = request->host();
+                if (request->has_grpc_target())
+                {
+                    if (!request->host().empty() || request->has_proxy())
+                        co_return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Invalid gRPC target");
+                    const auto& target = request->grpc_target();
+                    in.peer_protocol_ = tx::PeerProtocol::grpc;
+                    in.host_ = target.host();
+                    in.peer_grpc_port_ = target.port();
+                    in.confirmed_ = target.confirmed();
+                }
+                else
+                    in.host_ = request->host();
                 in.username_ = request->username();
                 in.token_ = request->token();
                 in.paths_.assign(request->paths().begin(), request->paths().end());

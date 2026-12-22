@@ -1,5 +1,7 @@
 #pragma once
 
+#include "netdisk-cpp/utils/ssl/TrustStore.hpp"
+
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -46,6 +48,7 @@ namespace netdisk::client
             std::filesystem::path state_dir_;
             std::stop_token stop_;
             std::function<void(const Progress&)> progress_;
+            utils::ssl::TrustStore trust_;
     };
     struct ArchiveUploadRequest
     {

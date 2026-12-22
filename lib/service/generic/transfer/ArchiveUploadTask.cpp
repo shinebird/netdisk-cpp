@@ -1,5 +1,6 @@
 #include "netdisk-cpp/service/generic/transfer/ArchiveUploadTask.hpp"
 #include "netdisk-cpp/core/work/Worker.hpp"
+#include "netdisk-cpp/service/generic/transfer/TransferTask.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadSource.hpp"
 #include "netdisk-cpp/utils/Sha256.hpp"
@@ -41,14 +42,28 @@ namespace netdisk::service::transfer
         auto state = stats_;
         compression::ExtractionProgress callbacks{
             .stop_ = producer_.get_token(),
-            .update_ = [state, last = std::uint64_t{}](const fs::path& path, std::int64_t length,
-                                                       std::uint64_t done) mutable
+            .update_ = [state, task = task_, file = std::shared_ptr<TransferFile>{},
+                        last = std::uint64_t{}](const fs::path& path, std::int64_t length,
+                                                std::uint64_t done) mutable
             {
                 std::lock_guard lock(state->mutex_);
                 if (!done)
                 {
                     state->name_ = pathText(path);
                     last = 0;
+                }
+                if (task)
+                {
+                    if (!done)
+                    {
+                        file = std::make_shared<TransferFile>();
+                        file->name_ = state->name_;
+                        file->size_ = length;
+                        file->id_ = state->files_;
+                        task->file_.write(file);
+                    }
+                    file->written_ = done;
+                    task->extra_bytes_ += done - last;
                 }
                 state->source_ += done - last;
                 last = done;
@@ -61,6 +76,8 @@ namespace netdisk::service::transfer
                 state->digest_.add({bytes.data(), bytes.size()});
                 state->encoded_ += bytes.size();
             }};
+        if (task_)
+            callbacks.completed_ = [task = task_] { ++task->completed_; };
         stream_ = std::make_shared<compression::ArchiveStream>(
             std::move(plan_.inputs_), *plan_.profile_, plan_.level_, permit_, executor,
             std::move(callbacks), block);
@@ -93,6 +110,8 @@ namespace netdisk::service::transfer
     void ArchiveUploadTransfer::advance(std::size_t count)
     {
         sent_ += count;
+        if (task_)
+            task_->total_ = sent_;
         progress("transferring");
     }
     void ArchiveUploadTransfer::progress(const std::string& phase) const
@@ -136,13 +155,23 @@ namespace netdisk::service::transfer
                           pro::proxy_view<ArchiveUploadTransport> transport)
         -> cobalt::task<client::ArchiveUploadResult>
     {
+        const auto active = workers.trackTransfer();
+        auto permit = co_await workers.acquire(work::WorkKind::upload, options.stop_);
+        co_return co_await executeArchiveUpload(options, request, permit, transport);
+    }
+    auto executeArchiveUpload(const client::ClientOptions& options,
+                              const client::ArchiveUploadRequest& request,
+                              const work::WorkPermit& permit,
+                              pro::proxy_view<ArchiveUploadTransport> transport,
+                              std::shared_ptr<TaskSession> task)
+        -> cobalt::task<client::ArchiveUploadResult>
+    {
         if (options.mode_ == client::ResumeMode::required)
             throw std::invalid_argument("Generated archives cannot be resumed");
         if (!localPath(request.directory_).is_absolute())
             throw std::invalid_argument("Expected absolute destination");
-        const auto active = workers.trackTransfer();
-        auto permit = co_await workers.acquire(work::WorkKind::upload, options.stop_);
         ArchiveUploadTransfer transfer(options, request, permit);
+        transfer.task_ = std::move(task);
         auto prepare = [&]
         {
             ArchiveRequest selection{{}, request.method_, request.codec_, request.level_};
@@ -161,6 +190,12 @@ namespace netdisk::service::transfer
         };
         transfer.plan_ = co_await work::run(permit, prepare);
         auto receipt = co_await transport->send(transfer);
-        co_return transfer.verify(receipt);
+        auto result = transfer.verify(receipt);
+        if (transfer.task_)
+        {
+            transfer.task_->receipt_ = std::move(receipt);
+            transfer.task_->confirmed_ = true;
+        }
+        co_return result;
     }
 } // namespace netdisk::service::transfer

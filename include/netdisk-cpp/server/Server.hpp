@@ -1,6 +1,7 @@
 #pragma once
 
 #include "netdisk-cpp/core/work/WorkManager.hpp"
+#include "netdisk-cpp/utils/ssl/TrustStore.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -41,6 +42,7 @@ namespace netdisk::server
             std::filesystem::path tls_private_key_;
             std::string resumable_upload_{"off"};
             std::string upload_verification_{"stream"};
+            utils::ssl::TrustStore trust_;
             void validate() const;
     };
 

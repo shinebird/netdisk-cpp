@@ -1,5 +1,7 @@
 #pragma once
 
+#include "netdisk-cpp/utils/ssl/TrustStore.hpp"
+
 #include <cstddef>
 #include <string>
 
@@ -12,7 +14,7 @@ namespace netdisk::utils::ssl
     class ClientTLS
     {
         public:
-            explicit ClientTLS(bool verify_peer);
+            explicit ClientTLS(bool verify_peer, const TrustStore& trust = {});
             using Stream = boost::asio::ssl::stream<boost::asio::ip::tcp::socket>;
             // Supply the destination's DNS name or IP literal, independently of its resolved
             // address.

@@ -2,6 +2,7 @@
 #include "netdisk-cpp/controller/http/Common.hpp"
 #include "netdisk-cpp/core/work/Worker.hpp"
 #include "netdisk-cpp/mime_types/MimeTypes.hpp"
+#include "netdisk-cpp/service/generic/transfer/TransferTaskService.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/http/FileService.hpp"
 #include "netdisk-cpp/utils/Config.h"
@@ -445,27 +446,28 @@ namespace netdisk::controller::http
                     });
                 }
                 boost::json::object result{
-                    {               "version",                           1},
-                    {              "download",         std::move(profiles)},
-                    {           "socks5Proxy",                        true},
-                    {         "websocketAuth",                        true},
-                    {             "listFiles",                        true},
-                    {           "getFileInfo",                        true},
-                    {  "batchDownloadArchive",                        true},
-                    {    "batchDownloadLinks",  config.batches_ != nullptr},
-                    {         "transferTasks",    config.tasks_ != nullptr},
-                    { "backgroundBatchUpload",    config.tasks_ != nullptr},
-                    {  "backgroundExtraction",    config.tasks_ != nullptr},
-                    {         "sessionLogout", config.sessions_ != nullptr},
-                    {     "logoutAllSessions", config.sessions_ != nullptr},
-                    {          "downloadFile",                        true},
-                    {     "versionedDownload",                        true},
-                    {       "downloadArchive",                        true},
-                    {"browserArchiveDownload",                        true},
-                    {   "browserFileDownload",                        true},
-                    {    "browserFilePreview",                        true},
-                    {         "uploadArchive",                        true},
-                    {    "batchUploadArchive",                        true},
+                    {               "version",                                                    1},
+                    {              "download",                                  std::move(profiles)},
+                    {           "socks5Proxy",                                                 true},
+                    {         "websocketAuth",                                                 true},
+                    {             "listFiles",                                                 true},
+                    {           "getFileInfo",                                                 true},
+                    {  "batchDownloadArchive",                                                 true},
+                    {    "batchDownloadLinks",                           config.batches_ != nullptr},
+                    {         "transferTasks",                             config.tasks_ != nullptr},
+                    { "backgroundBatchUpload",                             config.tasks_ != nullptr},
+                    {  "backgroundGrpcUpload", config.tasks_ && config.tasks_->supportsGrpcUpload()},
+                    {  "backgroundExtraction",                             config.tasks_ != nullptr},
+                    {         "sessionLogout",                          config.sessions_ != nullptr},
+                    {     "logoutAllSessions",                          config.sessions_ != nullptr},
+                    {          "downloadFile",                                                 true},
+                    {     "versionedDownload",                                                 true},
+                    {       "downloadArchive",                                                 true},
+                    {"browserArchiveDownload",                                                 true},
+                    {   "browserFileDownload",                                                 true},
+                    {    "browserFilePreview",                                                 true},
+                    {         "uploadArchive",                                                 true},
+                    {    "batchUploadArchive",                                                 true},
                 };
                 if (config.uploads_)
                 {

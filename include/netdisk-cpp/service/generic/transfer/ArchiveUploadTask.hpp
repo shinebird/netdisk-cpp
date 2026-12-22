@@ -2,14 +2,17 @@
 
 #include "netdisk-cpp/client/ClientOptions.hpp"
 #include "netdisk-cpp/service/generic/transfer/ArchiveDownload.hpp"
-#include "netdisk-cpp/service/generic/transfer/ArchiveUpload.hpp"
+#include "netdisk-cpp/service/generic/transfer/ArchiveReceipt.hpp"
 #include "netdisk-cpp/utils/compression/ArchiveStream.hpp"
 
 #include <memory>
 #include <stop_token>
 
+#include <proxy/proxy.h>
+
 namespace netdisk::service::transfer
 {
+    struct TaskSession;
     class ArchiveUploadTransfer
     {
             struct Stats;
@@ -26,6 +29,7 @@ namespace netdisk::service::transfer
             const client::ClientOptions& options_;
             const client::ArchiveUploadRequest& request_;
             ArchivePlan plan_;
+            std::shared_ptr<TaskSession> task_;
             ArchiveUploadTransfer(const client::ClientOptions& options,
                                   const client::ArchiveUploadRequest& request,
                                   const core::work::WorkPermit& permit);
@@ -45,6 +49,12 @@ namespace netdisk::service::transfer
                                                                    ArchiveUploadTransfer&)>::build
     {
     };
+    auto executeArchiveUpload(const client::ClientOptions& options,
+                              const client::ArchiveUploadRequest& request,
+                              const core::work::WorkPermit& permit,
+                              pro::proxy_view<ArchiveUploadTransport> transport,
+                              std::shared_ptr<TaskSession> task = {})
+        -> boost::cobalt::task<client::ArchiveUploadResult>;
     auto runArchiveUpload(const client::ClientOptions& options, core::work::WorkManager& workers,
                           const client::ArchiveUploadRequest& request,
                           pro::proxy_view<ArchiveUploadTransport> transport)

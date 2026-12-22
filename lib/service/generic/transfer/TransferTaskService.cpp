@@ -23,11 +23,12 @@ namespace netdisk::service::transfer
 
     TransferTaskService::TransferTaskService(asio::any_io_executor executor,
                                              work::WorkManager& workers,
-                                             const work::WorkOptions& options, Prepare prepare)
+                                             const work::WorkOptions& options, Prepare prepare,
+                                             Prepare grpc_upload)
         : executor_(std::move(executor)), registry_(asio::make_strand(executor_)),
           workers_(workers), upload_limit_(options.upload_threads_ + 4),
           extraction_limit_(options.extraction_threads_ + 4), expiry_(registry_),
-          prepare_(std::move(prepare))
+          prepare_(std::move(prepare)), grpc_upload_(std::move(grpc_upload))
     {
     }
 
@@ -119,10 +120,20 @@ namespace netdisk::service::transfer
             co_return std::unexpected(TaskError::invalid);
         const Key key{owner, request.id_};
         const auto kind = request.kind_;
+        const auto protocol = request.peer_protocol_;
+        const bool confirmed = request.confirmed_;
+        const bool grpc = protocol == PeerProtocol::grpc;
+        if (grpc &&
+            (!grpc_upload_ || kind != TaskKind::batch_upload || !request.proxy_type_.empty() ||
+             !request.proxy_host_.empty() || request.proxy_port_ ||
+             !request.proxy_username_.empty() || !request.proxy_password_.empty()))
+            co_return std::unexpected(TaskError::invalid);
+        if (!grpc && (confirmed || request.peer_grpc_port_))
+            co_return std::unexpected(TaskError::invalid);
         Operation op;
         try
         {
-            op = prepare_(std::move(request));
+            op = (grpc ? grpc_upload_ : prepare_)(std::move(request));
         }
         catch (const std::exception&)
         {
@@ -149,6 +160,9 @@ namespace netdisk::service::transfer
             record.sequence_ = ++sequence_;
             record.info_.id_ = key.second;
             record.info_.kind_ = kind;
+            if (kind == TaskKind::batch_upload)
+                record.info_.peer_protocol_ = protocol;
+            record.info_.confirmed_ = confirmed;
             record.info_.created_ = timestamp();
             auto strand = asio::make_strand(executor_);
             asio::post(strand,
@@ -202,7 +216,9 @@ namespace netdisk::service::transfer
         }
         catch (const std::exception&)
         {
-            if (session->rejected_)
+            if (session->published_)
+                error = "PARTIAL_PUBLICATION";
+            else if (session->rejected_)
                 error = "PEER_REJECTED";
             else if (session->sending_end_ && !session->confirmed_)
             {
@@ -224,6 +240,12 @@ namespace netdisk::service::transfer
         {
             auto& record = entries_.at(key);
             sample(record);
+            if (session->receipt_)
+            {
+                record.info_.received_ = session->receipt_->files_;
+                record.info_.receipt_ = std::move(session->receipt_);
+            }
+            record.info_.published_ = session->published_;
             record.info_.finished_ = timestamp();
             record.info_.state_ = result;
             record.info_.error_ = std::move(error);

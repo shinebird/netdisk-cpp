@@ -2,6 +2,7 @@
 
 #include "netdisk-cpp/core/http/config/CORS.hpp"
 #include "netdisk-cpp/core/work/WorkManager.hpp"
+#include "netdisk-cpp/utils/ssl/TrustStore.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -58,7 +59,8 @@ namespace netdisk
 #endif
                        controller::security::UserAuthenticator* user_authenticator,
                        controller::http::security::AuthorizationManager* authorization_manager,
-                       work::WorkManager& workers, bool tls_verify_peer = true);
+                       work::WorkManager& workers, bool tls_verify_peer = true,
+                       const utils::ssl::TrustStore& trust = {});
                 ~Config();
                 service::transfer::TransferTaskService* tasks_{};
                 service::transfer::UploadService* uploads_{};

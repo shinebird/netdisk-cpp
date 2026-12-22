@@ -98,7 +98,7 @@ namespace netdisk::service::http
         {
                 cobalt::executor executor_;
                 std::string authority_;
-                utils::ssl::ClientTLS tls_{true};
+                utils::ssl::ClientTLS tls_;
                 std::unique_ptr<TransferConnection> connection_;
                 std::stop_source stop_;
                 std::stop_token user_stop_;
@@ -106,7 +106,8 @@ namespace netdisk::service::http
 
             public:
                 Peer(cobalt::executor ex, const client::ClientOptions& options)
-                    : executor_(std::move(ex)), user_stop_(options.stop_)
+                    : executor_(std::move(ex)), tls_(true, options.trust_),
+                      user_stop_(options.stop_)
                 {
                     auto url = boost::urls::parse_uri(options.server_).value();
                     if (url.scheme_id() != boost::urls::scheme::https || url.has_userinfo() ||

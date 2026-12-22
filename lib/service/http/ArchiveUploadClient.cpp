@@ -57,7 +57,7 @@ namespace netdisk::service::http
         struct ArchivePeer
         {
                 const std::string& token_;
-                utils::ssl::ClientTLS tls_{true};
+                utils::ssl::ClientTLS tls_;
                 auto send(tx::ArchiveUploadTransfer& x) -> cobalt::task<tx::ArchiveReceipt>
                 {
                     co_await checkArchivePeer(x, token_);
@@ -155,7 +155,7 @@ namespace netdisk::service::http
                        const client::ArchiveUploadRequest& request, const std::string& token)
         -> cobalt::task<client::ArchiveUploadResult>
     {
-        ArchivePeer peer{token};
+        ArchivePeer peer{token, utils::ssl::ClientTLS(true, options.trust_)};
         co_return co_await tx::runArchiveUpload(
             options, workers, request, pro::make_proxy_view<tx::ArchiveUploadTransport>(peer));
     }

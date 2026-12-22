@@ -28,17 +28,23 @@ export async function stop(taskId:string,signal:AbortSignal){
   return checkTask(await request('stop',{taskId},signal),taskId)
 }
 export async function startTask(kind:Kind,input:Record<string,unknown>,signal:AbortSignal){
+  const target=input.grpcTarget as {confirmed:boolean}|undefined
+  function accepted(value:unknown){
+    const task=checkTask(value,taskId)
+    if(task.kind!==kind||(task.peerProtocol??'http')!==(target?'grpc':'http')||
+      target&&task.confirmed!==target.confirmed)throw new Error('受理任务与请求不一致。')
+    return task
+  }
   const taskId=crypto.randomUUID().replaceAll('-','')
   try{
     const result=await request(kind==='BATCH_UPLOAD'?'upload':'extract',{...input,taskId},signal)
-    return checkTask(result,taskId)
+    return accepted(result)
   }catch(e){
     if(signal.aborted)throw e
     if(e instanceof RequestError&&e.status<500&&e.status!==409)throw e
     // The original call may already be running. Never submit it a second time.
     try{
-      const task=checkTask(await request('status',{taskId},signal),taskId)
-      if(task.kind===kind)return task
+      return accepted(await request('status',{taskId},signal))
     }catch{}
     throw new Error('未能确认是否已受理，请检查后台任务及目标文件。任务编号 '+taskId)
   }

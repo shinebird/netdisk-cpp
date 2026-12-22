@@ -1,4 +1,5 @@
 #include "netdisk-cpp/service/http/TaskExecutor.hpp"
+#include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/http/DownloadAndExtract.hpp"
 #include "netdisk-cpp/service/http/SendBatchUpload.hpp"
 #include "netdisk-cpp/service/http/TaskMessage.hpp"
@@ -83,6 +84,26 @@ namespace netdisk::service::http
             {"createdAtMs",          item.created_},
             {   "progress",    std::move(progress)}
         };
+        if (item.peer_protocol_)
+        {
+            const bool grpc = *item.peer_protocol_ == transfer::PeerProtocol::grpc;
+            out["peerProtocol"] = grpc ? "grpc" : "http";
+            if (grpc)
+                out["confirmed"] = item.confirmed_;
+        }
+        if (item.receipt_)
+        {
+            const auto& r = *item.receipt_;
+            out["archiveReceipt"] = boost::json::object{
+                {   "archiveSize",   std::to_string(r.archive_size_)},
+                { "extractedSize", std::to_string(r.extracted_size_)},
+                {     "fileCount",          std::to_string(r.files_)},
+                {"directoryCount",    std::to_string(r.directories_)},
+                {        "sha256",          transfer::hex(r.digest_)}
+            };
+        }
+        if (item.published_)
+            out["publishedFiles"] = std::to_string(*item.published_);
         if (item.started_)
             out["startedAtMs"] = item.started_;
         if (item.finished_)

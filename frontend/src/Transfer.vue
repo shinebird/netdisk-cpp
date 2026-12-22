@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import {onMounted,onBeforeUnmount,reactive,ref,watch} from 'vue'
+import {nextTick,onMounted,onBeforeUnmount,reactive,ref,watch} from 'vue'
 import TransferTasks from './TransferTasks.vue'
 import {startTask} from './transfer/taskApi'
 import ArchiveOptions from './ArchiveOptions.vue'
@@ -8,6 +8,8 @@ const props=defineProps<{upload:boolean}>()
 const emit=defineEmits<{tasks:[supported:boolean]}>()
 const tasks=ref<InstanceType<typeof TransferTasks>>()
 const background=ref(false),checking=ref(true)
+const grpcSupported=ref(false), peerProtocol=ref<'http'|'grpc'>('http')
+const grpcPort=ref<number>(), confirmed=ref(false)
 const kind=props.upload?'BATCH_UPLOAD':'DOWNLOAD_AND_EXTRACT'
 const page=new AbortController()
 const tool=props.upload?'batchUploadFiles':'downloadAndExtract'
@@ -49,7 +51,8 @@ async function credentials(queryCapabilities=false){
   const remote=queryCapabilities?(socks?parseCapabilities(data.capabilities):await capabilities(url,headers)):undefined
   return {headers,remote}
 }
-watch(()=>[fields.host,fields.username,fields.password,proxy.useProxy,proxyType.value,proxy.proxy.hostname,proxy.proxy.port,proxyUsername.value,proxyPassword.value],()=>{profiles.value=legacy;probeVersion++;probing.value=false;notice.value=''})
+watch(()=>[peerProtocol.value,grpcPort.value,fields.host,fields.dest,fields.username],()=>{confirmed.value=false})
+watch(()=>[peerProtocol.value,fields.host,fields.username,fields.password,proxy.useProxy,proxyType.value,proxy.proxy.hostname,proxy.proxy.port,proxyUsername.value,proxyPassword.value],()=>{profiles.value=peerProtocol.value==='grpc'?local.value:legacy;probeVersion++;probing.value=false;notice.value=''})
 async function probe(){
   const version=++probeVersion
   probing.value=true;error.value=''
@@ -81,16 +84,20 @@ async function submitBackground(){
     if(proxy.useProxy)input.proxy={type:proxyType.value,host:proxy.proxy.hostname,port:Number(proxy.proxy.port),
       ...(proxyType.value==='socks5'&&proxyUsername.value?{username:proxyUsername.value,password:proxyPassword.value}:{})}
     if(props.upload){
+      const target=peerProtocol.value==='grpc'
+        ?{grpcTarget:{host:new URL(origin()).hostname,port:grpcPort.value,confirmed:confirmed.value}}
+        :{host:fields.host.trim()}
       const {headers}=await credentials()
       if(page.signal.aborted)return
-      Object.assign(input,{host:fields.host.trim(),username:headers.username,token:headers.Token,
-        paths:sources(),...archive.value})
+      Object.assign(input,target,{username:headers.username,token:headers.Token,paths:sources(),...archive.value})
     }else input.source=fields.source.trim()
     const task=await startTask(kind,input,page.signal)
     if(page.signal.aborted)return
     tasks.value?.follow(task)
-    notice.value='服务器已受理，可离开页面并在后台任务中查看进度。'
     fields.password=proxyPassword.value=''
+    // Credential changes clear earlier capability messages.
+    await nextTick()
+    notice.value='服务器已受理，可离开页面并在后台任务中查看进度。'
   }catch(e){if(!page.signal.aborted)error.value=message(e)}
   finally{busy.value=false}
 }
@@ -139,6 +146,12 @@ async function connect(run:number){
 function start(){
   if(busy.value)return
   error.value='';notice.value=''
+  if(peerProtocol.value==='grpc'){
+    if(!background.value||!grpcSupported.value||proxy.useProxy){error.value='gRPC 上传需要发送端支持，并且只能直连。';return}
+    const port=grpcPort.value
+    if(!port||!Number.isInteger(port)||port<1||port>65535){error.value='请填写有效的目标 gRPC 端口。';return}
+    if(confirmed.value&&!window.confirm('允许覆盖 '+fields.host+' 的 '+fields.dest+' 下的同名文件？'))return
+  }
   if(proxy.useProxy&&(!proxy.proxy.hostname.trim()||!Number.isInteger(proxy.proxy.port)||proxy.proxy.port<1||proxy.proxy.port>65535)){
     error.value='请在传输设置中填写代理地址和有效端口';return
   }
@@ -160,7 +173,8 @@ onMounted(async()=>{
   const info=await capabilities()
   if(page.signal.aborted)return
   socksSupported.value=info?.socks5Proxy===true
-  if(props.upload&&info?.batchUploadArchive)local.value=info.download
+  grpcSupported.value=props.upload&&info?.backgroundGrpcUpload===true
+  if(props.upload&&info&&(info.batchUploadArchive||grpcSupported.value))local.value=info.download
   background.value=info?.transferTasks===true&&
     (props.upload?info.backgroundBatchUpload:info.backgroundExtraction)===true
   emit('tasks',info?.transferTasks===true)
@@ -175,12 +189,28 @@ onBeforeUnmount(()=>{page.abort();generation++;probeVersion++;busy.value=false;d
 <label class="float"><input v-model="fields.host" placeholder="请输入主机地址和端口" required><span>主机地址</span></label>
 <div class="pair"><label class="float"><input v-model="fields.username" autocomplete="username" placeholder="请输入用户名" required><span>用户名</span></label>
 <label class="float"><input v-model="fields.password" type="password" autocomplete="current-password" placeholder="请输入密码" required><span>密码</span></label></div></template>
+<div v-if="upload&&background" class="options peer">
+  <label>服务器间传输协议<select v-model="peerProtocol">
+    <option value="http">HTTPS（兼容 Java 版）</option>
+    <option value="grpc" :disabled="!grpcSupported||proxy.useProxy">gRPC（TLS 直连）</option>
+  </select></label>
+  <template v-if="peerProtocol==='grpc'">
+    <label class="float"><input v-model.number="grpcPort" type="number" min="1" max="65535" required placeholder="请输入目标 gRPC 端口"><span>目标 gRPC 端口</span></label>
+    <p>上方主机地址用于 HTTPS 登录。发送服务器会在传输前通过 gRPC 核对压缩格式和级别。</p>
+    <label><input type="checkbox" v-model="confirmed"> 允许覆盖目标目录中的同名文件</label>
+  </template>
+  <template v-else>
+    <p>HTTPS 上传可能覆盖目标目录中的同名文件。</p>
+    <p v-if="!grpcSupported">当前发送服务器不支持 gRPC 后台上传。</p>
+    <p v-else-if="proxy.useProxy">如需使用 gRPC，请先在传输设置中关闭代理。</p>
+  </template>
+</div>
 <h2>{{ upload?'文件路径':'下载来源' }}</h2>
 <label class="float"><input v-model="fields.source" :placeholder="upload?'输入源路径，多个路径用分号分隔':'输入下载链接或本地压缩包路径'" required><span>{{ upload?'上传路径':'下载链接' }}</span></label>
 <label class="float"><input v-model="fields.dest" placeholder="输入服务器上的保存路径" required><span>保存路径</span></label>
 <details><summary>传输设置</summary><div class="options">
-<template v-if="upload"><button v-if="local.length" type="button" :disabled="probing" @click="probe">{{ probing?'正在检测…':'检测双方支持的压缩格式' }}</button><ArchiveOptions :profiles="profiles" storage-key="uploadProfile" @change="archive=$event"/></template>
-<label><input v-model="proxy.useProxy" type="checkbox"> 使用代理</label><template v-if="proxy.useProxy"><label>代理协议<select v-model="proxyType"><option value="http">HTTP</option><option value="socks5" :disabled="!socksSupported">SOCKS5</option></select></label><div class="pair"><label>代理主机<input v-model.trim="proxy.proxy.hostname" required></label><label>端口<input type="number" v-model.number="proxy.proxy.port" min="1" max="65535" required></label></div><div v-if="proxyType==='socks5'" class="pair"><label>代理用户名（可选）<input v-model="proxyUsername" autocomplete="off" :required="!!proxyPassword"></label><label>代理密码<input type="password" v-model="proxyPassword" autocomplete="off" :required="!!proxyUsername"></label></div></template></div></details>
+<template v-if="upload"><button v-if="local.length&&peerProtocol==='http'" type="button" :disabled="probing" @click="probe">{{ probing?'正在检测…':'检测双方支持的压缩格式' }}</button><ArchiveOptions :profiles="profiles" storage-key="uploadProfile" @change="archive=$event"/></template>
+<label><input v-model="proxy.useProxy" type="checkbox" :disabled="peerProtocol==='grpc'"> 使用代理</label><template v-if="proxy.useProxy"><label>代理协议<select v-model="proxyType"><option value="http">HTTP</option><option value="socks5" :disabled="!socksSupported">SOCKS5</option></select></label><div class="pair"><label>代理主机<input v-model.trim="proxy.proxy.hostname" required></label><label>端口<input type="number" v-model.number="proxy.proxy.port" min="1" max="65535" required></label></div><div v-if="proxyType==='socks5'" class="pair"><label>代理用户名（可选）<input v-model="proxyUsername" autocomplete="off" :required="!!proxyPassword"></label><label>代理密码<input type="password" v-model="proxyPassword" autocomplete="off" :required="!!proxyUsername"></label></div></template></div></details>
 <p v-if="notice" role="status">{{ notice }}</p><button class="primary start" :disabled="probing||checking">{{ upload?'开始上传':'开始下载' }}</button></fieldset></form>
 <p v-if="background&&error" role="alert">{{ error }}</p>
 </div>
@@ -191,3 +221,8 @@ onBeforeUnmount(()=>{page.abort();generation++;probeVersion++;busy.value=false;d
 <template v-if="upload && (stats.receivedId??stats.remoteId)!==undefined"><dt>已接收</dt><dd>{{ stats.receivedId??stats.remoteId }}</dd></template></dl>
 <button v-if="busy && started" :disabled="stopping" @click="stop">{{ stopping?'正在停止…':'停止传输' }}</button><p v-if="error" role="alert">{{ error }}</p></section></div>
 </template>
+
+<style scoped>
+.peer{padding:14px 16px;background:#f1f7ff;border-radius:10px;margin-top:16px}
+.peer p{color:#415f7c;font-size:14px;line-height:1.6;margin:4px 0}
+</style>

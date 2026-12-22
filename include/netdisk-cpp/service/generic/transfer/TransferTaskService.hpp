@@ -32,7 +32,9 @@ namespace netdisk::service::transfer
             using Prepare = std::function<Operation(TaskRequest)>;
             TransferTaskService(boost::asio::any_io_executor executor,
                                 core::work::WorkManager& workers,
-                                const core::work::WorkOptions& options, Prepare prepare);
+                                const core::work::WorkOptions& options, Prepare prepare,
+                                Prepare grpc_upload = {});
+            auto supportsGrpcUpload() const -> bool { return static_cast<bool>(grpc_upload_); }
             auto start(std::int64_t owner, TaskRequest request) -> boost::cobalt::task<TaskResult>;
             auto list(std::int64_t owner) -> boost::cobalt::task<std::vector<TaskSnapshot>>;
             auto status(std::int64_t owner, std::string id, bool stop = false)
@@ -56,7 +58,7 @@ namespace netdisk::service::transfer
             const unsigned upload_limit_, extraction_limit_;
             boost::asio::steady_timer expiry_;
             bool scheduled_{};
-            Prepare prepare_;
+            Prepare prepare_, grpc_upload_;
             Entries entries_;
             std::uint64_t sequence_{};
             std::atomic_bool draining_{};

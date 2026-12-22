@@ -79,7 +79,7 @@ namespace netdisk::service::http
 
         struct Peer
         {
-                utils::ssl::ClientTLS tls_{true};
+                utils::ssl::ClientTLS tls_;
                 boost::urls::authority_view origin_;
                 TransferConnection connection_;
                 boost::beast::flat_buffer input_;
@@ -87,7 +87,8 @@ namespace netdisk::service::http
 
                 Peer(const cobalt::executor& executor, const client::ClientOptions& options,
                      std::stop_token stop)
-                    : origin_(boost::urls::parse_uri(options.server_).value().authority()),
+                    : tls_(true, options.trust_),
+                      origin_(boost::urls::parse_uri(options.server_).value().authority()),
                       connection_(executor, tls_, origin_, stop)
                 {
                 }
