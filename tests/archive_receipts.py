@@ -66,7 +66,7 @@ def run(f, args):
         auth = f.login()
         code, caps = request(f.connect, auth["Token"])
         assert code == 200 and json.loads(caps)["archiveReceipts"] == dict(
-            retentionSeconds=86400, persistent=False, crossProtocol=args.grpc)
+            retentionSeconds=86400, persistent=args.sqlite, crossProtocol=args.grpc)
         admin = dict(username="admin", Token=json.loads(request(
             f.connect, username="admin", password=f.secret)[1])["Token"])
         lookup(f, {}, key, 401)
@@ -113,7 +113,7 @@ def run(f, args):
             with rpc(f.rpc, Path(f.env["SSL_CERT_FILE"]), auth["Token"]) as call:
                 method = "GetArchiveUploadReceipt"
                 caps = call("GetCapabilities", {}).archive_receipts
-                assert caps.cross_protocol and caps.retention_seconds == 86400 and not caps.persistent
+                assert caps.cross_protocol and caps.retention_seconds == 86400 and caps.persistent == args.sqlite
                 call(method, {}, grpc.StatusCode.INVALID_ARGUMENT)
                 call(method, dict(receipt_id=bytes(16)), grpc.StatusCode.NOT_FOUND)
                 assert call(method, dict(receipt_id=bytes.fromhex(key))).receipt.sha256 == digest
@@ -167,9 +167,22 @@ def run(f, args):
                 assert end(pinned, hashlib.sha256(last).digest())[0] == 200
             print("PASS per-owner eviction with an active upload")
     with process(f.base, f.root):
-        lookup(f, f.login(), row["receiptId"], 404)
+        auth = f.login()
+        if args.sqlite:
+            item = lookup(f, auth, row["receiptId"], 404 if args.history else 200)
+            if args.history:
+                assert lookup(f, auth, recent)["state"] == "FAILED"
+            else:
+                assert item["sha256"] == row["sha256"]
+                assert lookup(f, auth, key) == final
+                assert lookup(f, auth, abandoned)["state"] == "FAILED"
+                if os.name == "nt":
+                    assert lookup(f, auth, partial) == record
+            print("PASS persisted receipts after restart")
+        else:
+            lookup(f, auth, row["receiptId"], 404)
+            print("PASS process-local receipts and persistent output")
         assert (root / source.name).read_bytes() == payload
-        print("PASS process-local receipts and persistent output")
 
 
 def interop(home, exe, previous, grpc):
@@ -193,11 +206,14 @@ if __name__ == "__main__":
     parser.add_argument("exe", type=Path)
     parser.add_argument("--grpc", action="store_true")
     parser.add_argument("--previous", type=Path, help="P20 netdisk executable")
+    parser.add_argument("--sqlite", action="store_true")
     parser.add_argument("--history", action="store_true")
     args = parser.parse_args()
     binary = args.exe.resolve()
     with tempfile.TemporaryDirectory() as home:
         fixture = Fixture(Path(home), binary, binary, args.grpc)
+        if args.sqlite:
+            fixture.base += ["--archive-receipts", "sqlite"]
         with patch.dict(os.environ, fixture.env):
             run(fixture, args)
         if args.previous:

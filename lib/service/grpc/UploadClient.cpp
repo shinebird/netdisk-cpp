@@ -288,6 +288,9 @@ namespace netdisk::service::grpc
                     case pb::ARCHIVE_PARTIAL:
                         out.state_ = tx::ReceiptState::partial;
                         break;
+                    case pb::ARCHIVE_IN_DOUBT:
+                        out.state_ = tx::ReceiptState::in_doubt;
+                        break;
                     case pb::ARCHIVE_FAILED:
                         out.state_ = tx::ReceiptState::failed;
                         break;

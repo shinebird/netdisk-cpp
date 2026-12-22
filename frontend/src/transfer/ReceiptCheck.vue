@@ -41,7 +41,8 @@ async function submit(){
     const result=await verify(props.task,peer.host,account,data.Token,signal)
     if(signal.aborted)return
     emit('update',result)
-    message.value=result.state==='UNCERTAIN'?'接收端尚无可确认的回执，请稍后核实或检查目标文件。':'已核实，任务状态已更新。'
+    message.value=result.errorCode==='PUBLICATION_UNCERTAIN'?'核实结果仍不确定，请检查目标目录。':
+      result.state==='UNCERTAIN'?'接收端尚无可确认的回执，请稍后核实或检查目标文件。':'已核实，任务状态已更新。'
   }catch{
     message.value='核实未完成。请检查原目标网盘地址、账号和连接，或刷新任务列表。'
   }finally{password.value='';busy.value=false}
@@ -56,7 +57,7 @@ async function submit(){
     <label>目标网盘<input v-model="host" placeholder="主机名:HTTPS 端口" required :disabled="busy"></label>
     <label>目标用户名<input v-model="username" required :disabled="busy"></label>
     <label>目标密码<input type="password" v-model="password" required :disabled="busy"></label>
-    <button type="submit" :disabled="busy">{{ busy?'核实中…':'核实回执' }}</button>
+    <button type="submit" :disabled="busy">{{ busy?'核实中…':task.errorCode==='PUBLICATION_UNCERTAIN'?'再次核实':'核实回执' }}</button>
   </form>
   <p role="status" v-if="message">{{ message }}</p>
 </div>

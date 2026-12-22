@@ -14,7 +14,8 @@ export function useTasks(kind?:Kind){
   function merge(task:Task,prev?:Row):Row{
     const now=performance.now()
     if(prev&&prev.createdAtMs===task.createdAtMs){
-      if(prev.state==='UNCERTAIN'&&prev.receiptId&&task.receiptId===prev.receiptId&&task.receiptRecovered)
+      if(prev.state==='UNCERTAIN'&&prev.receiptId&&task.receiptId===prev.receiptId&&
+         (task.receiptRecovered||task.state==='UNCERTAIN'&&task.errorCode==='PUBLICATION_UNCERTAIN'))
         return {...task,sampled:now}
       if(!active(prev)||prev.state==='STOPPING'&&active(task)&&task.state!=='STOPPING'||
          prev.state==='RUNNING'&&task.state==='QUEUED')return prev

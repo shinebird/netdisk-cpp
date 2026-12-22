@@ -193,6 +193,12 @@ namespace netdisk::service::transfer
                 });
             auto extract = [&]
             {
+                boost::scope::scope_exit finish(
+                    [&]
+                    {
+                        if (job.target_.claim_)
+                            job.target_.claim_->failReceiving();
+                    });
                 try
                 {
                     return job.unpack();
@@ -244,6 +250,8 @@ namespace netdisk::service::transfer
                     throw UploadError(Issue::denied, "Reserved destination");
             if (utils::filesystem::reservedUploadPath(root))
                 throw UploadError(Issue::denied, "Reserved destination");
+            if (target.claim_)
+                target.claim_->beginReceiving();
         };
         co_await work::run(permit, validate);
         const auto ex = co_await cobalt::this_coro::executor;

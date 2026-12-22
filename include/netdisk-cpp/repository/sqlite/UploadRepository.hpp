@@ -2,18 +2,16 @@
 
 #include "netdisk-cpp/repository/generic/UploadRepository.hpp"
 
-#include <filesystem>
-#include <optional>
+#include "netdisk-cpp/repository/sqlite/UploadDatabase.hpp"
 
-#include <SQLiteCpp/SQLiteCpp.h>
+#include <optional>
 
 namespace netdisk::repository::sqlite
 {
-    // The session manager serializes operations. One exclusive connection per executable.
     class UploadRepository
     {
         public:
-            UploadRepository(const std::filesystem::path& path, const std::string& users);
+            explicit UploadRepository(UploadDatabase& database) : database_(database) {}
             auto find(std::int64_t owner, const std::string& id, bool request = false)
                 -> std::optional<UploadRecord>;
             auto page(std::int64_t owner, const std::string& state, const std::string& after,
@@ -25,6 +23,6 @@ namespace netdisk::repository::sqlite
             void purge(std::int64_t now);
 
         private:
-            SQLite::Database db_;
+            UploadDatabase& database_;
     };
 } // namespace netdisk::repository::sqlite

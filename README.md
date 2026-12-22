@@ -17,6 +17,7 @@ netdisk --database-path users.db --listen-address 127.0.0.1 --http-port 8443 --g
 | `--listen-address`、`--http-port` | HTTPS/WSS 默认监听 `::`，必须指定端口 |
 | `--grpc-listen-address`、`--grpc-port` | gRPC 默认地址为 `127.0.0.1`，启用后端口必须与 HTTPS 不同 |
 | `--resumable-upload` | 普通文件断点续传与回执。默认 `off`，可选 `http`、`grpc`、`both`。选择 `grpc` 或 `both` 时还需 `--grpc-port` |
+| `--archive-receipts` | 接收端归档回执默认保存在 `memory`。选择 `sqlite` 可在重启后查询，两个协议共用可执行文件同目录的 `uploads.db`，独立于普通文件续传 |
 | `--upload-verification` | 续传文件校验默认 `stream`。选 `readback` 会在发布前额外重读临时文件 |
 | `--tls-cert-chain`、`--tls-private-key` | 两项成对提供，两个入站监听共用。启用 gRPC 时必填。仅 HTTPS/WSS 可沿用内置测试证书 |
 | `--tls-ca-file` | 指定出站 HTTPS 和 gRPC 唯一信任的 PEM 证书集，支持多张[本地自签名证书和私有 CA](docs/local-tls.md)。服务端和原生命令均可使用 |
@@ -76,7 +77,7 @@ HTTPS `POST /service/session/logout` 和 gRPC `Transfer.Logout` 共用会话。�
 
 登录后在「批量上传」或「下载并解压」发起任务。服务器受理后可以关闭页面。在首页或工作区打开「后台任务」，可查看当前账号的进度和近期结果，或停止任务。刷新、断线和退出登录都不会主动停止已受理的后台任务。换设备后用同一账号登录即可重新查看。
 
-HTTPS 与 gRPC 可交叉启动、查询和停止任务。任务保存在当前 Server 实例内，结束后保留至多 24 小时，每用户最多 100 条、每实例最多 1,000 条。服务重启会清空记录。若校验上传显示「结果待核实」且有回执编号，可在网页任务详情或用 [`netdisk task verify`](docs/transfer-tasks.md#核实上传结果) 查询原接收端。没有可靠回执时，请先检查目标文件。详见[后台任务接口与恢复说明](docs/transfer-tasks.md)。
+HTTPS 与 gRPC 可交叉启动、查询和停止任务。任务保存在当前 Server 实例内，结束后保留至多 24 小时，每用户最多 100 条、每实例最多 1,000 条。发送端重启会清空任务记录，接收端可单独配置[回执持久化](docs/native-archive-upload.md#接收端持久化)。若校验上传显示「结果待核实」且有回执编号，可在网页任务详情或用 [`netdisk task verify`](docs/transfer-tasks.md#核实上传结果) 查询原接收端。没有可靠回执时，请先检查目标文件。详见[后台任务接口与恢复说明](docs/transfer-tasks.md)。
 
 原生命令 `netdisk task` 可以管理同一批服务器任务。例如从网页启动后，在命令行执行 `netdisk task list --server https://localhost:8443 --username user` 查看任务编号，再用 `netdisk task watch --server https://localhost:8443 --username user --task <编号>` 持续观察。使用 [服务器后台任务命令](docs/transfer-tasks.md#原生客户端)从一台网盘向另一台网盘发送目录时，数据直接在两台服务器之间传输。网页在发送端支持时优先选择 [HTTPS 校验上传](docs/transfer-tasks.md#服务器间-https-校验上传)。命令行使用 `netdisk task upload --https-mode verified`，也可选择 [gRPC 直连](docs/transfer-tasks.md#服务器间-grpc-批量上传) `--peer-protocol grpc --peer-grpc-port <接收端端口>`。两者默认不覆盖，成功后可核对归档 SHA-256 和文件数量。**命令行省略传输选项时仍使用 [HTTPS 兼容上传](docs/transfer-tasks.md#服务器间-https-校验上传)，可能覆盖同名文件。** 向原 Java 版网盘发送时，请显式选择 [HTTPS（原 Java 版）](docs/transfer-tasks.md#向原-java-版上传) 或使用 `--https-mode java`，跳过接收端不支持的能力查询。
 
@@ -138,7 +139,7 @@ netdisk stat --server https://localhost:8443 --username user --protocol grpc --g
 
 ### 普通文件上传
 
-启用 gRPC 监听后，`GetCapabilities` 返回 `upload_file = true`。已通过 Bearer 鉴权的普通用户和管理员均可上传到服务账号有写权限的目录。普通上传无需启用断点续传，也不会创建 `uploads.db`。
+启用 gRPC 监听后，`GetCapabilities` 返回 `upload_file = true`。已通过 Bearer 鉴权的普通用户和管理员均可上传到服务账号有写权限的目录。普通上传无需启用断点续传。仅开启普通上传不会创建 `uploads.db`。
 
 **升级提示**　请从旧启动命令中移除 `--grpc-allow-upload`。该参数已删除，继续传入会导致启动失败。原先只读的 gRPC 部署升级后也将允许普通文件上传。请核对服务账号的目录写权限和监听范围。
 
@@ -193,7 +194,7 @@ netdisk download resume --task TASK --protocol grpc --grpc-port 8444
 netdisk upload --server https://localhost:8443 --username user --archive --method zstd --source "D:\资料\项目" --source "D:\资料\说明.txt" --destination "E:\收件"
 ```
 
-已有目录会合并，默认拒绝覆盖同名文件。`--confirmed` 允许替换同名普通文件。客户端收到并核对完整回执后才报告成功。双方支持[归档回执查询](docs/native-archive-upload.md#查询归档回执)时，最终响应丢失会触发有限次查询，不自动重传。多个文件逐个发布，中途失败可能已发布部分文件。请先检查目标再决定是否重试。实时归档不支持续传。详见[批量压缩上传及双协议接口](docs/native-archive-upload.md)。
+已有目录会合并，默认拒绝覆盖同名文件。`--confirmed` 允许替换同名普通文件。客户端收到并核对完整回执后才报告成功。双方支持[归档回执查询](docs/native-archive-upload.md#查询归档回执)时，最终响应丢失会触发有限次查询，不自动重传。多个文件逐个发布，中途失败可能已发布部分文件。请先检查目标再决定是否重试。实时归档不支持续传。接收端启动时添加 `--archive-receipts sqlite` 可保留回执。若查询返回 `IN_DOUBT`，请按原文件清单逐项核对目标，避免直接重传覆盖。详见[批量压缩上传及双协议接口](docs/native-archive-upload.md)。
 
 ### 批量压缩下载
 
@@ -256,8 +257,12 @@ python -B tests/native_archive_extract.py build/grpc-functional/tools/netdisk/ne
 ```sh
 python -B tests/native_archive_upload.py build/grpc-functional/tools/netdisk/netdisk --grpc --signals --lifecycle build/grpc-functional/netdisk-server-test
 python -B tests/archive_receipts.py build/grpc-functional/tools/netdisk/netdisk --grpc --history
+python -B tests/archive_receipts.py build/grpc-functional/tools/netdisk/netdisk --grpc --sqlite --history
+python -B tests/archive_receipt_persistence.py build/grpc-functional/tools/netdisk/netdisk --grpc --lifecycle build/grpc-functional/netdisk-server-test
 python -B tests/archive_receipt_recovery.py build/grpc-functional/tools/netdisk/netdisk --grpc --browser --deadline
 ```
+
+持久化测试可附加 `--previous <P21 可执行文件>` 检查普通续传库升级和回退。独立故障版的构建与恢复验证见[归档回执故障测试](docs/native-archive-upload.md#故障测试)。
 
 ### 工作池回归
 

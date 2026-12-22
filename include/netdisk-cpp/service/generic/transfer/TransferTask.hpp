@@ -99,7 +99,7 @@ namespace netdisk::service::transfer
             // Accessed by the task's execution strand, including the final response reader.
             std::shared_ptr<ArchiveCheck> check_;
             bool recovered_{};
-            bool sending_end_{}, confirmed_{}, rejected_{};
+            bool sending_end_{}, confirmed_{}, rejected_{}, publication_uncertain_{};
             bool digest_verified_{}, digest_mismatch_{};
             std::optional<ArchiveReceipt> receipt_;
             std::optional<std::uint64_t> published_;

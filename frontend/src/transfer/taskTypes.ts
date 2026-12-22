@@ -73,6 +73,8 @@ export function checkTask(value:any,id?:string):Task{
   return value
 }
 export function explanation(task:Task){
+  if(task.state==='UNCERTAIN'&&task.errorCode==='PUBLICATION_UNCERTAIN')
+    return '接收端无法确认文件是否已全部发布。请检查目标目录，避免重复上传或覆盖已有文件。'
   if(task.state==='UNCERTAIN'&&task.receiptId)return '未确认接收结果。可在任务详情中核实回执，核实前请勿重复上传。'
   if(task.state==='UNCERTAIN')return '未收到可靠的上传回执。请核对目标文件后再决定是否重新上传。'
   if(task.state==='STOPPED')return '已停止。请检查保存目录，已写入的内容可能保留。'

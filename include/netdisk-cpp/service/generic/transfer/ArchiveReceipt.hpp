@@ -19,7 +19,8 @@ namespace netdisk::service::transfer
         publishing,
         committed,
         partial,
-        failed
+        failed,
+        in_doubt
     };
     auto receiptName(ReceiptState state) -> std::string_view;
     auto receiptError(ReceiptState state) -> std::string_view;

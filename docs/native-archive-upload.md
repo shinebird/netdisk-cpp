@@ -51,7 +51,7 @@ netdisk upload --server https://localhost:8443 --username user --protocol grpc -
 2. 拒绝归档内的绝对路径、父目录跳转、链接、特殊文件、重复条目和保留名称。检查解包目录路径，避免经符号链接或 Windows 重解析点写入。单次归档正文与解出文件总量各上限 1 TiB，条目上限 100 万，条目相对路径按本机编码合计上限 64 MiB，单条上限 32,767 个本机路径字符单元。文件系统和磁盘空间仍可能施加更低限制。
 3. 即使解包器提前读到归档结尾，仍等待完整正文和协议结束标志。确认所有文件关闭成功、归档摘要匹配后，先预检整批暂存文件和目标身份，再逐个复查并在同目录发布。尽量保留普通文件的修改时间。
 4. **整批发布不具备事务原子性。** 发布前失败会清理本次暂存文件，保留原文件。已创建的目录可能留下。发布中途失败时，已经发布的文件保留，能返回错误时附带已发布文件数。强制终止服务进程或外部改动目录可能导致暂存文件残留。
-5. Ctrl+C、断连或停机会中止传输。正文没有固定总时限，令牌过期不会打断已经通过鉴权的请求。后续新请求仍需有效令牌。此功能不依赖 `--resumable-upload`，不登记续传任务，不写入持久化幂等回执。若丢失回执、校验失败或收到部分发布错误，请先核对目标内容，再决定是否从头上传。客户端不会自动重传或开启覆盖。
+5. Ctrl+C、断连或停机会中止传输。正文没有固定总时限，令牌过期不会打断已经通过鉴权的请求。后续新请求仍需有效令牌。归档回执独立于 `--resumable-upload`，不登记普通文件续传任务。若丢失回执、校验失败或收到部分发布错误，请先核对目标内容，再决定是否从头上传。客户端不会自动重传或开启覆盖。
 
 ## 查询归档回执
 
@@ -77,12 +77,30 @@ netdisk upload receipt @peer --receipt-id $receipt --protocol grpc --grpc-port 8
 | `COMMITTED` | 发布成功，返回完整回执 |
 | `PARTIAL` | 只发布了部分文件。返回 `publishedFiles` 和 `PARTIAL_PUBLICATION`，请核对目标目录 |
 | `FAILED` | 未发布文件。返回 `UPLOAD_FAILED`，可能已创建目录 |
+| `IN_DOUBT` | 发布结果无法确认。返回 `PUBLICATION_UNCERTAIN`，不返回成功摘要或推测的已发布数量。请人工核对目标 |
 
-接收端按账号和编号隔离记录，包含管理员在内的其他账号查不到本账号的回执。每个实例仅在内存中保存记录，结束后最多 24 小时，每账号最多 100 条、每实例最多 1,000 条，超限淘汰最早结束的记录。进行中的记录不占历史配额。**服务重启、记录过期或被淘汰后，查不到记录并不能证明文件没有发布。** 回执只描述当时的结果，不保证目标文件后来没有变动。请核对目录再决定是否重新上传。
+接收端按账号和编号隔离记录，其他账号（包括管理员）查不到本账号的回执。两种存储方式均在结束后保留最多 24 小时，每账号最多 100 条、每实例最多 1,000 条。超限时淘汰最早结束的记录。进行中的记录不占历史配额。查询不会延长保留期。**查不到记录不能证明文件没有发布。** 回执描述发布当时的结果，目标文件此后可能被改动。
+
+### 接收端持久化
+
+在**接收端**启动命令中选择 `--archive-receipts sqlite`。HTTPS 和 gRPC 共用记录，启用任一协议即可使用。发送端无需改变上传命令。默认值 `memory` 延续原行为，重启后失去回执。
+
+```powershell
+netdisk serve --database-path users.db --http-port 8443 --grpc-port 8444 `
+    --tls-cert-chain server-chain.pem --tls-private-key server-key.pem `
+    --archive-receipts sqlite
+```
+
+- 服务账号需要对可执行文件所在目录有写权限。归档回执与普通文件续传共用 `uploads.db`、一个 SQLite 连接和同一用户库绑定。每份数据库只允许一个运行实例使用。数据库不可用、用户库不匹配或版本不支持时启动失败。普通文件续传仍由 `--resumable-upload` 单独控制。
+- 新增的 `archive_meta` 和 `archive_receipts` 独立管理版本，保留原普通上传 v1 表。归档表只保存账号编号、回执编号、参数指纹、状态、时间、计数、摘要和错误码。归档正文、目录和文件名、密码及令牌均不写入归档表。未提供回执编号的上传沿用旧流程。
+- 在开始接收前登记 `RECEIVING`。归档校验通过后，先持久化 `PUBLISHING` 和预期回执，再逐文件发布。全部发布并提交 `COMMITTED` 后才回复成功。正常上传只在这三个边界记录状态，文件内容不经过数据库。
+- SQLite 事务无法与多个文件的发布同时提交。下次以 `sqlite` 启动时，在监听前将中断的 `RECEIVING` 记为 `FAILED`，将中断的 `PUBLISHING` 记为 `IN_DOUBT`。后者可能已发布零个、部分或全部文件。若发布后的最终事务失败，服务尝试立即登记 `IN_DOUBT`。数据库仍不可写时，原 `PUBLISHING` 留待恢复。已确认的终态保留原到期时间。
+- 恢复不会重新解包、覆盖、回滚或扫描目标树推断成功。进程异常退出可能留下暂存文件或空目录。请核对原文件清单和目标内容后再处理。切换到 `memory` 后当前实例看不到库中的归档记录，切回 `sqlite` 也不会导入内存记录。切换期间请避免复用旧编号。
+- 接收端回执持久化不恢复发送端的后台任务。请保留编号和发送时的五项校验值。发送端重启后仍可用 `netdisk upload receipt` 单独查询并核对。
 
 ### 接口约定
 
-- HTTPS 能力 `archiveReceipts` 给出 `retentionSeconds`（86400）、`persistent`（false）和 `crossProtocol`（能否跨协议查询）。gRPC 使用 `archive_receipts` 和对应的下划线字段。未声明能力时沿用原归档上传流程。HTTPS 兼容上传和显式 Java 模式均不登记该回执。
+- HTTPS 能力 `archiveReceipts` 给出 `retentionSeconds`（86400）、`persistent`（使用 SQLite 时为真）和 `crossProtocol`（能否跨协议查询）。gRPC 使用 `archive_receipts` 和对应的下划线字段。未声明能力时沿用原归档上传流程。HTTPS 兼容上传和显式 Java 模式均不登记该回执。
 - HTTPS 上传附带 `Netdisk-Archive-Receipt-Id` 请求头，值为 32 位小写十六进制。成功时响应回显 `receiptId`。用同一账号发送 `POST /service/file/upload/archive/receipt`，JSON 正文仅包含 `{"receiptId":"841b615ce37b4c4886d2f3e69a468008"}`，上限 4096 字节。响应含编号、状态、`createdAtMs`，终态另含 `finishedAtMs`，错误码使用 `errorCode`。成功回执的五个值位于顶层。
 - gRPC 的 `UploadArchiveHeader.receipt_id` 及 `UploadArchiveResponse.receipt_id` 为原始 16 字节。`GetArchiveUploadReceipt` 接收 `ArchiveReceiptRequest`，返回 `ArchiveReceiptStatus`。状态使用 `ARCHIVE_` 前缀，成功时 `receipt` 为原上传响应。查询与上传使用相同鉴权。
 - 已登记的编号不能再次写入。同一账号重复使用编号返回 HTTP 409 或 gRPC `ALREADY_EXISTS`，参数冲突返回 HTTP 409 或 `FAILED_PRECONDITION`。无效编号返回 400 或 `INVALID_ARGUMENT`。记录缺失返回 404 或 `NOT_FOUND`。去重仅在记录保留期间有效。
@@ -125,3 +143,14 @@ HTTPS `GET /service/capabilities` 的 `uploadArchive` 与 gRPC `GetCapabilities`
 网络收发沿用 Asio、Cobalt 与每连接或 RPC 的串行调度，gRPC 使用 Reactor。主动归档使用上传工作池，服务端流式解包使用归档池。默认最多同时执行 4 个归档任务并额外等待 8 个，与其他归档业务共享。每路接收管道为 256 KiB。HTTPS 纯 tar 发送复用 1 MiB 正文块与 1,028 KiB TLS 输出容量，其他方法使用 64 KiB 正文块。
 
 按 [README 的构建和测试步骤](../README.md#本机功能测试) 运行 [原生归档上传测试](../tests/native_archive_upload.py)。用 `--grpc` 验证两种协议和同目标并发竞争，`--signals` 验证主动取消，`--lifecycle` 配合 gRPC 验证两路在途上传同时停机。Windows 额外通过占用第二个目的文件验证部分发布。
+
+## 故障测试
+
+在仓库根目录执行以下命令生成三份带暂停点的源码。输出目录必须是新目录。将生成的 `lib` 子树按相对路径覆盖到同一版本的独立源码副本，按原配置构建诊断版。恢复时使用无暂停点的正常版本。勿部署诊断可执行文件。
+
+```sh
+python -B tests/archive_receipt_crash.py --prepare build/receipt-overlay
+python -B tests/archive_receipt_crash.py <正常版路径> --diagnostic <诊断版路径> --grpc
+```
+
+脚本只终止自己启动的临时接收进程。它在登记事务提交前后、正文读取、校验完成、记录发布意图、发布第一和第二个文件、全部发布、最终事务提交前后分别中断传输。正常版重新打开同一私有数据库，检查回执、目标文件数量和内容。开启 `--grpc` 时两种上传路径都由两个协议复核。此测试覆盖进程退出，未模拟整机掉电。

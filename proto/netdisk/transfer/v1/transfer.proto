@@ -78,6 +78,7 @@ enum ArchiveReceiptState {
   ARCHIVE_COMMITTED = 3;
   ARCHIVE_PARTIAL = 4;
   ARCHIVE_FAILED = 5;
+  ARCHIVE_IN_DOUBT = 6; // Publication interrupted. Neither success nor rollback is known.
 }
 
 message ArchiveReceiptStatus {

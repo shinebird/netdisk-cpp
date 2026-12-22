@@ -476,7 +476,7 @@ namespace netdisk::controller::http
                 if (config.tasks_)
                     result["archiveReceipts"] = boost::json::object{
                         {"retentionSeconds", service::transfer::archive_retention_seconds},
-                        {      "persistent",                                        false},
+                        {      "persistent",        config.tasks_->receipts_.persistent()},
                         {   "crossProtocol",              config.tasks_->receipts_.cross_}
                     };
                 if (config.uploads_)

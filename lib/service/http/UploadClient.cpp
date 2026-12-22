@@ -343,6 +343,8 @@ namespace netdisk::service::http
             out.state_ = publishing;
         else if (state == "FAILED")
             out.state_ = failed;
+        else if (state == "IN_DOUBT")
+            out.state_ = in_doubt;
         else if (state == "PARTIAL")
             out.state_ = partial;
         else if (state == "COMMITTED")

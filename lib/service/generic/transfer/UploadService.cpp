@@ -189,10 +189,8 @@ namespace netdisk::service::transfer
             std::unordered_set<std::string> active_;
             std::unordered_map<std::string, Hash> hashes_;
             bool readback_;
-            Sessions(const fs::path& users, bool readback)
-                : db_(files::uploadDatabasePath(),
-                      utf8(users) + "|" + snapshot(users, false).identity_),
-                  readback_(readback)
+            Sessions(repository::sqlite::UploadDatabase& database, bool readback)
+                : db_(database), readback_(readback)
             {
             }
 
@@ -274,8 +272,15 @@ namespace netdisk::service::transfer
             }
     };
 
-    UploadService::UploadService(const std::string& users, bool readback, bool cross)
-        : sessions_(std::make_unique<Sessions>(fs::canonical(path(users)), readback)), cross_(cross)
+    auto uploadDatabaseIdentity(const std::string& users) -> std::string
+    {
+        const auto file = fs::canonical(path(users));
+        return utf8(file) + "|" + snapshot(file, false).identity_;
+    }
+
+    UploadService::UploadService(repository::sqlite::UploadDatabase& database, bool readback,
+                                 bool cross)
+        : sessions_(std::make_unique<Sessions>(database, readback)), cross_(cross)
     {
         for (auto& r : sessions_->db_.pending(true, now()))
             sessions_->recover(r);

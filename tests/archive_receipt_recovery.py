@@ -49,6 +49,8 @@ class Record:
         if self.mode == "pending" or self.mode == "delayed" and self.queries.count(key) == 1:
             return dict(doc, state="PUBLISHING")
         doc["finishedAtMs"] = 2
+        if self.mode == "doubt":
+            return dict(doc, state="IN_DOUBT", errorCode="PUBLICATION_UNCERTAIN")
         if self.mode == "partial":
             return dict(doc, state="PARTIAL", publishedFiles="1", errorCode="PARTIAL_PUBLICATION")
         if self.mode == "failed":
@@ -244,6 +246,14 @@ def exercise(f, args):
                     assert receipt == record.sent[rid]
                 return task
 
+            doubt = submit("doubt", "UNCERTAIN", 1)
+            assert doubt["errorCode"] == "PUBLICATION_UNCERTAIN"
+            checked, = f.invoke("verify", "--task", doubt["taskId"], "--peer", "https://"+host,
+                                "--peer-username", "user", lines=(password,), code=2,
+                                protocol="grpc" if args.grpc else "http")
+            assert checked["state"] == "UNCERTAIN" and checked["errorCode"] == "PUBLICATION_UNCERTAIN"
+            assert not checked["receiptRecovered"] and record.queries.count(doubt["receiptId"]) == 2
+            print("PASS automatic and manual IN_DOUBT remains uncertain", wire)
             submit("ok", "SUCCEEDED", 1)
             submit("delayed", "SUCCEEDED", 2)
             assert submit("partial", "FAILED", 1)["errorCode"] == "PARTIAL_PUBLICATION"
@@ -293,7 +303,7 @@ def exercise(f, args):
                 record.mode = "ok"
                 old = len(record.sent)
                 script = Path(__file__).resolve().parents[1] / "frontend/tests/archive-receipts.mjs"
-                subprocess.run(["node", script, f.origin, host, task["taskId"], task["receiptId"]],
+                subprocess.run(["node", script, f.origin, host, task["taskId"], task["receiptId"], doubt["taskId"]],
                                env={**f.env, "NETDISK_TEST_PASSWORD": f.secret, "NETDISK_PEER_PASSWORD": password},
                                check=True, timeout=60)
                 assert len(record.sent) == old

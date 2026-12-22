@@ -5,7 +5,9 @@
 #include "netdisk-cpp/controller/websocket/Controller.hpp"
 #include "netdisk-cpp/core/http/Server.hpp"
 #include "netdisk-cpp/core/work/Worker.hpp"
+#include "netdisk-cpp/repository/sqlite/ArchiveReceiptRepository.hpp"
 #include "netdisk-cpp/repository/sqlite/DataBaseConnection.hpp"
+#include "netdisk-cpp/repository/sqlite/UploadDatabase.hpp"
 #include "netdisk-cpp/server/Runtime.hpp"
 #include "netdisk-cpp/service/generic/session/SessionService.hpp"
 #include "netdisk-cpp/service/generic/transfer/ArchivePull.hpp"
@@ -18,6 +20,7 @@
 #include "netdisk-cpp/service/http/TransferSession.hpp"
 #include "netdisk-cpp/service/http/UploadClient.hpp"
 #include "netdisk-cpp/utils/Sha256.hpp"
+#include "netdisk-cpp/utils/filesystem/UploadPath.hpp"
 
 #ifdef NETDISK_ENABLE_GRPC
     #include "netdisk-cpp/core/grpc/Server.hpp"
@@ -46,7 +49,8 @@ namespace netdisk::server
     namespace
     {
         auto expireUploads(core::work::WorkManager& workers,
-                           service::transfer::UploadService& uploads,
+                           service::transfer::UploadService* uploads,
+                           service::transfer::ArchiveReceiptService& receipts,
                            std::shared_ptr<spdlog::logger> logger) -> boost::cobalt::task<void>
         {
             namespace asio = boost::asio;
@@ -63,7 +67,12 @@ namespace netdisk::server
                     co_await timer->async_wait(boost::cobalt::use_op);
                     if (stop.stop_requested())
                         break;
-                    auto clean = [&] { uploads.cleanup(); };
+                    auto clean = [&]
+                    {
+                        if (uploads)
+                            uploads->cleanup();
+                        receipts.cleanup();
+                    };
                     co_await core::work::run(workers, core::work::WorkKind::file, clean, stop);
                 }
                 catch (...)
@@ -116,6 +125,8 @@ namespace netdisk::server
             throw std::invalid_argument("Invalid --resumable-upload");
         if ((resumable_upload_ == "grpc" || resumable_upload_ == "both") && !grpc_port_)
             throw std::invalid_argument("Resumable gRPC uploads require --grpc-port");
+        if (archive_receipts_ != "memory" && archive_receipts_ != "sqlite")
+            throw std::invalid_argument("Invalid --archive-receipts");
         if (upload_verification_ != "stream" && upload_verification_ != "readback")
             throw std::invalid_argument("Invalid --upload-verification");
         if (!grpc_port_)
@@ -220,12 +231,17 @@ namespace netdisk::server
         core::http::Config config(options_.http_port_, options_.threads_, &dependencies_.database_,
                                   &users, &authorization, workers, options_.tls_verify_peer_,
                                   options_.trust_);
+        const bool persistent = options_.archive_receipts_ == "sqlite";
+        std::unique_ptr<repository::sqlite::UploadDatabase> database;
+        if (persistent || options_.resumable_upload_ != "off")
+            database = std::make_unique<repository::sqlite::UploadDatabase>(
+                utils::filesystem::uploadDatabasePath(),
+                service::transfer::uploadDatabaseIdentity(dependencies_.database_.filename()));
         std::unique_ptr<service::transfer::UploadService> uploads;
         const bool both = options_.resumable_upload_ == "both";
         if (options_.resumable_upload_ != "off")
             uploads = std::make_unique<service::transfer::UploadService>(
-                dependencies_.database_.filename(), options_.upload_verification_ == "readback",
-                both);
+                *database, options_.upload_verification_ == "readback", both);
         if (both || options_.resumable_upload_ == "http")
             config.uploads_ = uploads.get();
         service::transfer::BatchDownloadService batches(
@@ -263,6 +279,10 @@ namespace netdisk::server
             io.get_executor(), workers, options_.work_, service::http::taskExecutor(config),
             std::move(grpc_upload), std::move(pull), std::move(grpc_pull),
             std::move(verified_upload));
+        if (persistent)
+            tasks.receipts_.initialize(
+                pro::make_proxy<repository::ArchiveReceiptRepository,
+                                repository::sqlite::ArchiveReceiptRepository>(*database));
         tasks.receipts_.cross_ = options_.grpc_port_.has_value();
         config.tasks_ = &tasks;
         service::session::SessionService sessions(
@@ -339,9 +359,10 @@ namespace netdisk::server
                     std::lock_guard lock(mutex_);
                     workers_ = &workers;
                 }
-                if (uploads)
+                if (uploads || persistent)
                     boost::cobalt::spawn(boost::asio::make_strand(io),
-                                         expireUploads(workers, *uploads, dependencies_.logger_),
+                                         expireUploads(workers, uploads.get(), tasks.receipts_,
+                                                       dependencies_.logger_),
                                          boost::asio::detached);
                 http.start(report);
 #ifdef NETDISK_ENABLE_GRPC

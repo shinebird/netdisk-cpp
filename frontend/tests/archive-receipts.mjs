@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import {openBrowser} from './edge.mjs'
 
-const [origin,host,id,receipt]=process.argv.slice(2)
+const [origin,host,id,receipt,doubt]=process.argv.slice(2)
 const {browser,close}=await openBrowser()
 try{
   const page=await browser.newPage({ignoreHTTPSErrors:true,hasTouch:true,viewport:{width:390,height:844}})
@@ -16,6 +16,11 @@ try{
   await page.getByLabel('密码').fill(process.env.NETDISK_TEST_PASSWORD)
   await Promise.all([page.waitForURL('**/user/files'),page.getByRole('button',{name:'登录'}).click()])
   await page.goto(origin+'/user/transferTasks')
+  const interrupted=page.getByRole('article',{name:'批量上传 '+doubt})
+  await interrupted.locator('summary').tap()
+  await interrupted.getByText('接收端发布结果不明',{exact:true}).waitFor()
+  assert(await interrupted.getByRole('button',{name:'再次核实'}).isVisible())
+  await interrupted.locator('summary').tap()
   const card=page.getByRole('article',{name:'批量上传 '+id})
   await card.getByText('结果待核实',{exact:true}).waitFor()
   await card.locator('summary').tap()

@@ -21,6 +21,8 @@ auto main(int argc, char* argv[]) -> int
     options.shutdown_timeout_ = 1s;
     if (argc == 2 && std::string_view(argv[1]) == "--resumable-upload")
         options.resumable_upload_ = "http";
+    if (argc == 2 && std::string_view(argv[1]) == "--archive-receipts")
+        options.archive_receipts_ = "sqlite";
     std::uint16_t rpc{};
     if (!(std::cin >> options.http_port_ >> rpc >> options.threads_))
     {

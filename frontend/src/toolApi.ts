@@ -34,6 +34,7 @@ export interface Capabilities {
   backgroundGrpcUpload?:boolean
   backgroundVerifiedHttpsUpload?:boolean
   uploadArchive?:boolean
+  archiveReceipts?:{retentionSeconds:number;persistent:boolean;crossProtocol:boolean}
   backgroundExtraction?:boolean
   backgroundArchivePull?:boolean
   backgroundGrpcPull?:boolean

@@ -123,7 +123,8 @@ netdisk task verify --server https://source.example.com:8443 --username user `
 - 每次手动核实只查一次。只有归档 SHA-256、归档和解包字节数、文件和目录数与发送时保存的五个值全部匹配，才转为 `SUCCEEDED`。命令退出码 0 表示已确认成功，1 表示已确认失败或命令失败，2 表示仍待核实。无法确认时请检查目标文件。
 - HTTP 请求携带 `taskId`、`receiptId`、`host`、`username`、`token`。`host` 为接收端 HTTPS 登录地址的主机与端口，不含协议名和路径。gRPC 对应 `VerifyTransferTaskRequest`，两个编号为原始 16 字节。执行端校验原任务、回执编号、目标主机及账号，HTTPS 数据连接还核对端口。gRPC 数据连接固定使用原 gRPC 端口。核实不能更换目标或打开覆盖。
 - 同一任务只允许一次在途核实。已核实的任务可通过 `status` 再次读取。查询不延长历史保留时间。发送端对可核实的任务另在内部保留原连接参数、账号和五项校验值，不留密码或令牌。任务快照只增加 `receiptId` 和 `receiptRecovered`，gRPC 为 `receipt_id` 和 `receipt_recovered`。后者为真表示最终结论来自后续查询。
-- 两台服务器分别管理历史。发送端任务已过期但仍有回执编号时，可以直接在接收端执行 `netdisk upload receipt`。接收端重启或回执已淘汰时，请核对目标内容后再决定是否重传。
+- 两台服务器分别管理历史。接收端启用 [`--archive-receipts sqlite`](native-archive-upload.md#接收端持久化) 后，重启仍能查询保留期内的归档回执。发送端任务已过期或因重启丢失时，可用 `netdisk upload receipt` 向接收端单独查询。请保留回执编号和原始校验值。
+- 如果接收端返回 `IN_DOUBT`，任务保持 `UNCERTAIN`，错误码为 `PUBLICATION_UNCERTAIN`。网页提示检查目标目录，手动核实只查询原回执。此时或回执缺失时，请逐项核对目标内容，避免自动重传。
 
 ### 从远端网盘主动拉取
 

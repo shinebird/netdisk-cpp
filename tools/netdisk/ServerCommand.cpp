@@ -45,6 +45,8 @@ auto netdisk::tools::runServer(const std::string& program, const std::vector<std
         "grpc-port", boost::program_options::value<int>(), "Enable gRPC over TLS on this port")(
         "resumable-upload", boost::program_options::value<std::string>()->default_value("off"),
         "Persistent ordinary file uploads (off, http, grpc, both)")(
+        "archive-receipts", boost::program_options::value<std::string>()->default_value("memory"),
+        "Archive upload receipt storage (memory, sqlite)")(
         "upload-verification",
         boost::program_options::value<std::string>()->default_value("stream"),
         "Verify uploads by streaming hash or additional readback (stream, readback)")(
@@ -139,6 +141,7 @@ auto netdisk::tools::runServer(const std::string& program, const std::vector<std
         };
         options.http_port_ = port("http-port");
         options.resumable_upload_ = vm["resumable-upload"].as<std::string>();
+        options.archive_receipts_ = vm["archive-receipts"].as<std::string>();
         options.upload_verification_ = vm["upload-verification"].as<std::string>();
         if (vm.contains("grpc-port"))
         {

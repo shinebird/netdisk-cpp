@@ -41,6 +41,7 @@ namespace netdisk::server
             std::filesystem::path tls_cert_chain_;
             std::filesystem::path tls_private_key_;
             std::string resumable_upload_{"off"};
+            std::string archive_receipts_{"memory"};
             std::string upload_verification_{"stream"};
             utils::ssl::TrustStore trust_;
             void validate() const;

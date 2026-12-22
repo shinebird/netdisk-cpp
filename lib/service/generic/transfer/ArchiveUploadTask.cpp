@@ -154,7 +154,8 @@ namespace netdisk::service::transfer
     {
         const bool done = r.state_ == ReceiptState::committed;
         const bool partial = r.state_ == ReceiptState::partial;
-        const bool ended = done || partial || r.state_ == ReceiptState::failed;
+        const bool ended = done || partial || r.state_ == ReceiptState::failed ||
+                           r.state_ == ReceiptState::in_doubt;
         if (r.id_ != id || id.size() != 16 || r.created_ <= 0 || (r.finished_ > 0) != ended ||
             done != r.receipt_.has_value() || partial != (r.published_ != 0) ||
             (r.receipt_ && (r.receipt_->digest_.size() != 32 || !r.receipt_->archive_size_)))
@@ -251,6 +252,13 @@ namespace netdisk::service::transfer
         auto status = co_await check_->query(token, options_.stop_, true);
         if (!status)
             co_return std::nullopt;
+        if (status->state_ == ReceiptState::in_doubt)
+        {
+            if (task_)
+                task_->publication_uncertain_ = true;
+            throw std::runtime_error(
+                "Archive publication uncertain; check the destination before retrying");
+        }
         recovered_ = true;
         if (task_)
             task_->recovered_ = true;

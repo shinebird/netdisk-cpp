@@ -262,7 +262,8 @@ namespace netdisk::service::transfer
             else if (session->sending_end_ && !session->confirmed_)
             {
                 result = uncertain;
-                error = "RECEIPT_UNKNOWN";
+                error =
+                    session->publication_uncertain_ ? "PUBLICATION_UNCERTAIN" : "RECEIPT_UNKNOWN";
             }
             else if (session->stop_.stop_requested())
                 result = stopped;
@@ -421,6 +422,11 @@ namespace netdisk::service::transfer
             auto& info = record.info_;
             if (!response)
                 return info;
+            if (response->state_ == ReceiptState::in_doubt)
+            {
+                info.error_ = "PUBLICATION_UNCERTAIN";
+                return info;
+            }
             if (response->receipt_)
             {
                 info.received_ = response->receipt_->files_;

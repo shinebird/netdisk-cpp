@@ -65,6 +65,7 @@ defineExpose({follow})
         </template>
         <template v-if="t.receiptId">
           <dt>回执编号</dt><dd>{{ t.receiptId }}</dd>
+          <template v-if="t.errorCode==='PUBLICATION_UNCERTAIN'"><dt>核实结果</dt><dd>接收端发布结果不明</dd></template>
           <template v-if="t.receiptRecovered||t.receipt"><dt>回执来源</dt><dd>{{ t.receiptRecovered?'接收端查询核实':'上传响应' }}</dd></template>
         </template>
         <template v-if="t.receipt">

@@ -864,8 +864,8 @@ namespace netdisk::controller::grpc
                      transfer::v1::GetCapabilitiesResponse* response,
                      security::Authentication& authentication, std::string token, bool ready,
                      tx::UploadService* uploads, bool batches, bool sessions, bool tasks,
-                     bool grpc_upload, bool pull, bool grpc_pull, bool verified_upload)
-            -> cobalt::task<void>
+                     bool persistent, bool grpc_upload, bool pull, bool grpc_pull,
+                     bool verified_upload) -> cobalt::task<void>
         {
             ::grpc::Status status;
             try
@@ -881,6 +881,7 @@ namespace netdisk::controller::grpc
                         auto* caps = response->mutable_archive_receipts();
                         caps->set_retention_seconds(tx::archive_retention_seconds);
                         caps->set_cross_protocol(true);
+                        caps->set_persistent(persistent);
                     }
                     response->set_background_extraction(tasks);
                     response->set_background_batch_upload(tasks);
@@ -938,15 +939,16 @@ namespace netdisk::controller::grpc
             [strand, operation = std::move(reactor), response, auth = &authentication_,
              token = bearer(*context), ready = ready_.load(), uploads = resumable_,
              batches = batches_ != nullptr, sessions = sessions_ != nullptr,
-             tasks = tasks_ != nullptr, grpc_upload = tasks_ && tasks_->supportsGrpcUpload(),
+             tasks = tasks_ != nullptr, persistent = tasks_ && tasks_->receipts_.persistent(),
+             grpc_upload = tasks_ && tasks_->supportsGrpcUpload(),
              pull = tasks_ && tasks_->supportsPull(),
              grpc_pull = tasks_ && tasks_->supportsGrpcPull(),
              verified_upload = tasks_ && tasks_->supportsVerifiedHttpsUpload()]() mutable -> void
             {
                 cobalt::spawn(strand,
                               respond(std::move(operation), response, *auth, std::move(token),
-                                      ready, uploads, batches, sessions, tasks, grpc_upload, pull,
-                                      grpc_pull, verified_upload),
+                                      ready, uploads, batches, sessions, tasks, persistent,
+                                      grpc_upload, pull, grpc_pull, verified_upload),
                               asio::detached);
             });
         return result;
@@ -1291,7 +1293,8 @@ namespace netdisk::controller::grpc
                 call.check(stop);
                 if (!tasks)
                     co_return ::grpc::Status(::grpc::UNAVAILABLE, "Receipt service unavailable");
-                const auto r = tasks->receipts_.get(call.owner_, request->receipt_id());
+                const auto r = co_await tasks->receipts_.query(call.workers_, call.owner_,
+                                                               request->receipt_id(), stop);
                 response->set_receipt_id(r.id_);
                 response->set_created_at_ms(r.created_);
                 if (r.finished_)
@@ -1314,6 +1317,9 @@ namespace netdisk::controller::grpc
                 case tx::ReceiptState::partial:
                     response->set_state(v1::ARCHIVE_PARTIAL);
                     response->set_published_files(r.published_);
+                    break;
+                case tx::ReceiptState::in_doubt:
+                    response->set_state(v1::ARCHIVE_IN_DOUBT);
                     break;
                 case tx::ReceiptState::failed:
                     response->set_state(v1::ARCHIVE_FAILED);

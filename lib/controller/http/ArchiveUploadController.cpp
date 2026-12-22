@@ -237,8 +237,10 @@ namespace netdisk::controller::http
                 auto* field = obj->if_contains("receiptId");
                 require(field && field->is_string());
                 auto id = tx::binary(field->as_string(), 16);
-                reply = {Status::ok, json::serialize(describe(
-                                         config.tasks_->receipts_.get(connection.user_id_, id)))};
+                auto result = co_await config.tasks_->receipts_.query(
+                    config.workers(), connection.user_id_, std::move(id),
+                    config.workers().stopToken());
+                reply = {Status::ok, json::serialize(describe(result))};
             }
             catch (...)
             {
