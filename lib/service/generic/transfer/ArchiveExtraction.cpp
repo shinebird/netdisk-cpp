@@ -158,6 +158,10 @@ namespace netdisk::service::transfer
                         throw UploadError(Issue::invalid, "Incomplete archive transfer");
                     if ((!target_.client_ || !expected_->empty()) && *expected_ != digest)
                         throw UploadError(Issue::digest, "Archive digest mismatch");
+                    ArchiveReceipt result{bytes, stage.bytes(), stage.files(), stage.directories(),
+                                          std::move(digest)};
+                    if (target_.claim_)
+                        target_.claim_->publishing(result);
                     try
                     {
                         report("publishing", bytes, stage, true);
@@ -165,12 +169,15 @@ namespace netdisk::service::transfer
                     }
                     catch (...)
                     {
+                        if (target_.claim_)
+                            target_.claim_->fail(stage.published());
                         if (stage.published())
                             throw PartialPublication(stage.published());
                         throw;
                     }
-                    return {bytes, stage.bytes(), stage.files(), stage.directories(),
-                            std::move(digest)};
+                    if (target_.claim_)
+                        target_.claim_->commit();
+                    return result;
                 }
         };
         auto start(asio::executor_arg_t, cobalt::executor, const work::WorkPermit& permit,

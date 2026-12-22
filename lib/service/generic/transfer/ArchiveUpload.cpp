@@ -1,6 +1,7 @@
 #include "netdisk-cpp/service/generic/transfer/ArchiveUpload.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadSource.hpp"
+#include "netdisk-cpp/utils/Sha256.hpp"
 #include "netdisk-cpp/utils/compression/CompressUtil.hpp"
 
 namespace netdisk::service::transfer
@@ -19,6 +20,24 @@ namespace netdisk::service::transfer
              (*header.level_ < profile->min_level_ || *header.level_ > profile->max_level_)))
             throw UploadError(Issue::invalid, "Invalid archive options");
         detail::ExtractionTarget target{std::move(root), header.method_, header.confirmed_};
+        std::optional<ArchiveReceiptService::Claim> claim;
+        if (header.receipt_id_)
+        {
+            if (!header.receipts_)
+                throw UploadError(Issue::invalid, "Archive receipt service unavailable");
+            utils::Sha256 hash;
+            for (std::string_view field :
+                 {std::string_view(header.directory_), std::string_view(profile->method_),
+                  std::string_view(profile->codec_)})
+            {
+                hash.add(field);
+                hash.add(std::string_view("\0", 1));
+            }
+            hash.add(std::to_string(header.level_.value_or(profile->default_level_)));
+            hash.add(header.confirmed_ ? "Y" : "N");
+            claim.emplace(*header.receipts_, header.owner_, *header.receipt_id_, hash.digest());
+            target.claim_ = &*claim;
+        }
         co_return co_await detail::receiveStaged(workers, target, source, stop);
     }
 } // namespace netdisk::service::transfer

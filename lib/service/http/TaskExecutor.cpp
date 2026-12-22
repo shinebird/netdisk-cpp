@@ -84,6 +84,11 @@ namespace netdisk::service::http
             {"createdAtMs",          item.created_},
             {   "progress",    std::move(progress)}
         };
+        if (!item.receipt_id_.empty())
+        {
+            out["receiptId"] = transfer::hex(item.receipt_id_);
+            out["receiptRecovered"] = item.recovered_;
+        }
         if (item.peer_protocol_)
         {
             const bool grpc = *item.peer_protocol_ == transfer::PeerProtocol::grpc;

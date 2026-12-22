@@ -1,4 +1,5 @@
 #include "netdisk-cpp/service/generic/transfer/TransferTaskService.hpp"
+#include "netdisk-cpp/service/generic/transfer/ArchiveUploadTask.hpp"
 
 #include <algorithm>
 #include <exception>
@@ -6,6 +7,7 @@
 #include <boost/asio/detached.hpp>
 #include <boost/asio/post.hpp>
 #include <boost/cobalt.hpp>
+#include <boost/url.hpp>
 
 namespace netdisk::service::transfer
 {
@@ -290,6 +292,13 @@ namespace netdisk::service::transfer
                     record.info_.received_ = session->receipt_->files_;
                 record.info_.receipt_ = std::move(session->receipt_);
             }
+            if (session->check_)
+            {
+                record.info_.receipt_id_ = session->check_->id_;
+                record.info_.recovered_ = session->recovered_;
+                if (result == uncertain && session->check_->expected_)
+                    record.check_ = std::move(session->check_);
+            }
             record.info_.published_ = session->published_;
             record.info_.finished_ = timestamp();
             record.info_.state_ = result;
@@ -348,6 +357,89 @@ namespace netdisk::service::transfer
             return out;
         };
         co_return co_await asio::post(std::move(read), registry_, cobalt::use_op);
+    }
+
+    auto TransferTaskService::verify(std::int64_t owner, TaskRequest request, std::stop_token stop)
+        -> cobalt::task<TaskResult>
+    {
+        if (!validTaskId(request.id_) || request.receipt_id_.size() != 16 ||
+            request.token_.empty() ||
+            !std::ranges::all_of(request.token_, [](unsigned char c) { return c > 32 && c < 127; }))
+            co_return std::unexpected(TaskError::invalid);
+        const Key key{owner, request.id_};
+        std::shared_ptr<ArchiveCheck> check;
+        auto begin = [&]() -> std::optional<TaskError>
+        {
+            prune(owner);
+            auto it = entries_.find(key);
+            if (it == entries_.end())
+                return TaskError::missing;
+            auto& record = it->second;
+            if (draining_)
+                return TaskError::draining;
+            if (record.checking_)
+                return TaskError::busy;
+            if (!record.check_ || request.receipt_id_ != record.info_.receipt_id_)
+                return TaskError::invalid;
+            const auto& options = record.check_->peer_;
+            const auto original = boost::urls::parse_uri(options.server_).value();
+            const auto host = boost::urls::parse_authority(request.host_);
+            if (!host || host->has_userinfo() || host->encoded_host() != original.encoded_host() ||
+                (host->has_port() && !host->port_number()) ||
+                (options.protocol_ == client::Protocol::http &&
+                 (host->has_port() ? host->port_number() : 443) !=
+                     (original.has_port() ? original.port_number() : 443)) ||
+                request.username_ != options.username_)
+                return TaskError::invalid;
+            check = record.check_;
+            record.checking_ = true;
+            return {};
+        };
+        auto error = co_await asio::post(std::move(begin), registry_, cobalt::use_op);
+        if (error)
+            co_return std::unexpected(*error);
+
+        // Never retain a login token. Only the original data endpoint can be queried.
+        std::optional<ArchiveStatus> response;
+        try
+        {
+            response = co_await check->query(request.token_, stop, false);
+        }
+        catch (const std::exception&)
+        {
+        }
+        request.token_.clear();
+        co_await cobalt::this_coro::reset_cancellation_state(asio::disable_cancellation());
+        auto finish = [&]() -> TaskResult
+        {
+            prune(owner);
+            auto it = entries_.find(key);
+            if (it == entries_.end() || it->second.check_ != check)
+                return std::unexpected(TaskError::missing);
+            auto& record = it->second;
+            record.checking_ = false;
+            auto& info = record.info_;
+            if (!response)
+                return info;
+            if (response->receipt_)
+            {
+                info.received_ = response->receipt_->files_;
+                info.receipt_ = std::move(response->receipt_);
+                info.error_.clear();
+                info.state_ = TaskState::succeeded;
+            }
+            else
+            {
+                info.error_ = response->published_ ? "PARTIAL_PUBLICATION" : "PEER_REJECTED";
+                if (response->published_)
+                    info.published_ = response->published_;
+                info.state_ = TaskState::failed;
+            }
+            info.recovered_ = true;
+            record.check_.reset();
+            return info;
+        };
+        co_return co_await asio::post(std::move(finish), registry_, cobalt::use_op);
     }
 
     void TransferTaskService::beginDrain()

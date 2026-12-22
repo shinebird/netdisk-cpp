@@ -31,6 +31,10 @@ namespace netdisk::client
                 item.peer_protocol_ == tx::PeerProtocol::grpc || item.verified_https_;
             const bool success = item.state_ == tx::TaskState::succeeded;
             const bool pull = item.pull_protocol_.has_value();
+            if ((!item.receipt_id_.empty() && (!verified || item.receipt_id_.size() != 16)) ||
+                (item.recovered_ &&
+                 (item.receipt_id_.empty() || (!success && item.state_ != tx::TaskState::failed))))
+                throw std::runtime_error("Invalid task verification");
             if ((pull && (item.kind_ != tx::TaskKind::download_and_extract || item.received_ ||
                           (item.digest_verified_ && !success))) ||
                 (item.peer_protocol_ && item.kind_ != tx::TaskKind::batch_upload) ||
@@ -239,6 +243,36 @@ namespace netdisk::client
         in.destination_ = std::move(request.directory_);
         setProxy(in, std::move(request.proxy_));
         co_return co_await x.start(in);
+    }
+
+    auto TransferTaskClient::verify(std::string id, PeerArchiveOptions peer)
+        -> cobalt::task<TaskSnapshot>
+    {
+        auto& x = *impl_;
+        x.begin();
+        boost::scope::scope_exit release([&] { x.busy_ = false; });
+        tx::TaskRequest in;
+        in.id_ = std::move(id);
+        auto item = co_await x.single(TaskAction::status, in);
+        if (item.state_ != tx::TaskState::uncertain || item.receipt_id_.empty())
+            throw std::invalid_argument("Expected an uncertain task with a receipt ID");
+        in.receipt_id_ = item.receipt_id_;
+        ClientOptions options;
+        options.server_ = std::move(peer.peer_);
+        options.username_ = std::move(peer.username_);
+        options.stop_ = x.options_.stop_;
+        options.trust_ = x.options_.trust_;
+        validateOptions(options);
+        in.host_ = boost::urls::parse_uri(options.server_).value().encoded_authority();
+        in.username_ = options.username_;
+        in.token_ = co_await service::http::login(options, peer.password_);
+        peer.password_.clear();
+        auto checked = co_await x.single(TaskAction::verify, in);
+        if (checked.receipt_id_ != item.receipt_id_ || checked.created_ != item.created_ ||
+            checked.peer_protocol_ != item.peer_protocol_ ||
+            checked.verified_https_ != item.verified_https_)
+            throw std::runtime_error("Unexpected verified task");
+        co_return checked;
     }
 
     auto TransferTaskClient::startUpload(BatchUploadOptions request) -> cobalt::task<TaskSnapshot>

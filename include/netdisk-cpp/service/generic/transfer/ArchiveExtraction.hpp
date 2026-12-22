@@ -1,7 +1,7 @@
 #pragma once
 
 #include "netdisk-cpp/core/work/WorkManager.hpp"
-#include "netdisk-cpp/service/generic/transfer/ArchiveReceipt.hpp"
+#include "netdisk-cpp/service/generic/transfer/ArchiveReceiptService.hpp"
 
 #include <cstdint>
 #include <filesystem>
@@ -68,6 +68,7 @@ namespace netdisk::service::transfer
                 const client::ClientOptions* client_{};
                 std::string format_, filter_;
                 TaskSession* task_{};
+                ArchiveReceiptService::Claim* claim_{};
         };
         auto receiveStaged(const core::work::WorkPermit& permit, ExtractionTarget& target,
                            pro::proxy_view<ArchiveBodySource> source, std::stop_token stop)

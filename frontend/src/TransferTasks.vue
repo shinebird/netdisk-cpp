@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import {computed,ref} from 'vue'
+import ReceiptCheck from './transfer/ReceiptCheck.vue'
 import {bytes} from './toolApi'
 import {useTasks} from './transfer/taskManager'
 import {states,kinds,active,explanation,type Kind,type State} from './transfer/taskTypes'
@@ -62,6 +63,10 @@ defineExpose({follow})
             <dt>摘要校验</dt><dd>{{ t.archivePull.digestVerified?'与预期一致':'仅计算，未提供预期值' }}</dd>
           </template>
         </template>
+        <template v-if="t.receiptId">
+          <dt>回执编号</dt><dd>{{ t.receiptId }}</dd>
+          <template v-if="t.receiptRecovered||t.receipt"><dt>回执来源</dt><dd>{{ t.receiptRecovered?'接收端查询核实':'上传响应' }}</dd></template>
+        </template>
         <template v-if="t.receipt">
           <dt>归档回执</dt><dd>{{ t.receipt.fileCount }} 个文件，{{ t.receipt.directoryCount }} 个目录</dd>
           <dt>归档字节</dt><dd>{{ t.receipt.archiveSize }}</dd>
@@ -71,6 +76,7 @@ defineExpose({follow})
         </template>
         <template v-if="t.errorCode"><dt>错误代码</dt><dd>{{ t.errorCode }}</dd></template>
       </dl>
+      <ReceiptCheck v-if="t.receiptId" :key="t.receiptId" :task="t" @update="follow"/>
     </details>
     <div class="line actions" v-if="active(t)">
       <small v-if="t.taskId===focused?.taskId">{{ live?'实时更新':'定时刷新' }}</small>

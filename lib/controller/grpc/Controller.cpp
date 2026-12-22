@@ -422,8 +422,17 @@ namespace netdisk::controller::grpc
                     co_return digest;
                 }
         };
+        void describeArchive(const tx::ArchiveReceipt& r, v1::UploadArchiveResponse& out)
+        {
+            out.set_archive_size(r.archive_size_);
+            out.set_extracted_size(r.extracted_size_);
+            out.set_file_count(r.files_);
+            out.set_directory_count(r.directories_);
+            out.set_sha256(r.digest_);
+        }
         auto uploadArchive(ArchiveUploadReader& reactor, Request& call, std::stop_token stop,
-                           v1::UploadArchiveResponse& response) -> cobalt::task<::grpc::Status>
+                           tx::TransferTaskService* tasks, v1::UploadArchiveResponse& response)
+            -> cobalt::task<::grpc::Status>
         {
             v1::UploadArchiveRequest first;
             reactor.initiate_read(first);
@@ -436,14 +445,19 @@ namespace netdisk::controller::grpc
                 in.directory(), in.method(), in.codec(), {}, in.confirmed()};
             if (in.has_level())
                 header.level_ = in.level();
+            if (in.has_receipt_id())
+            {
+                header.receipt_id_ = in.receipt_id();
+                header.owner_ = call.owner_;
+                if (tasks)
+                    header.receipts_ = &tasks->receipts_;
+            }
             ArchiveSource source{reactor, call, stop};
             auto receipt = co_await tx::receiveArchive(
                 call.workers_, header, pro::make_proxy_view<tx::ArchiveUploadSource>(source), stop);
-            response.set_archive_size(receipt.archive_size_);
-            response.set_extracted_size(receipt.extracted_size_);
-            response.set_file_count(receipt.files_);
-            response.set_directory_count(receipt.directories_);
-            response.set_sha256(std::move(receipt.digest_));
+            describeArchive(receipt, response);
+            if (header.receipt_id_)
+                response.set_receipt_id(*header.receipt_id_);
             co_return ::grpc::Status::OK;
         }
 
@@ -575,6 +589,8 @@ namespace netdisk::controller::grpc
 
         void writeTask(const tx::TaskSnapshot& in, v1::TransferTask& out)
         {
+            out.set_receipt_id(in.receipt_id_);
+            out.set_receipt_recovered(in.recovered_);
             out.set_task_id(tx::binary(in.id_, 16));
             if (in.peer_protocol_)
             {
@@ -599,11 +615,7 @@ namespace netdisk::controller::grpc
                 auto* r = pull       ? pull->mutable_receipt()
                           : verified ? verified->mutable_receipt()
                                      : out.mutable_archive_receipt();
-                r->set_archive_size(in.receipt_->archive_size_);
-                r->set_extracted_size(in.receipt_->extracted_size_);
-                r->set_file_count(in.receipt_->files_);
-                r->set_directory_count(in.receipt_->directories_);
-                r->set_sha256(in.receipt_->digest_);
+                describeArchive(*in.receipt_, *r);
             }
             if (in.published_)
             {
@@ -864,6 +876,12 @@ namespace netdisk::controller::grpc
                     service::grpc::getCapabilities(*response);
                     response->set_batch_download_links(batches);
                     response->set_transfer_tasks(tasks);
+                    if (tasks)
+                    {
+                        auto* caps = response->mutable_archive_receipts();
+                        caps->set_retention_seconds(tx::archive_retention_seconds);
+                        caps->set_cross_protocol(true);
+                    }
                     response->set_background_extraction(tasks);
                     response->set_background_batch_upload(tasks);
                     response->set_background_grpc_upload(grpc_upload);
@@ -1089,6 +1107,36 @@ namespace netdisk::controller::grpc
             });
     }
 
+    auto
+    TransferController::VerifyTransferTask(::grpc::CallbackServerContext* context,
+                                           const transfer::v1::VerifyTransferTaskRequest* request,
+                                           transfer::v1::TransferTask* response)
+        -> ::grpc::ServerUnaryReactor*
+    {
+        return startCall<agrpc::ServerUnaryReactor>(
+            executor_,
+            {*context, authentication_, workers_, ready_.load(), bearer(*context),
+             Permission::upload_file},
+            [tasks = tasks_, request,
+             response](agrpc::ServerUnaryReactor&, Request& call,
+                       std::stop_token stop) -> cobalt::task<::grpc::Status>
+            {
+                if (!tasks)
+                    co_return ::grpc::Status(::grpc::UNAVAILABLE, "Task service unavailable");
+                call.check(stop);
+                if (request->task_id().size() != 16 || request->ByteSizeLong() > 1024U * 1024U)
+                    co_return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Invalid task request");
+                tx::TaskRequest in;
+                in.id_ = tx::hex(request->task_id());
+                in.receipt_id_ = request->receipt_id();
+                in.host_ = request->host();
+                in.username_ = request->username();
+                in.token_ = request->token();
+                auto result = co_await tasks->verify(call.owner_, std::move(in), stop);
+                co_return taskReply(std::move(result), *response);
+            });
+    }
+
     auto TransferController::StopTransferTask(::grpc::CallbackServerContext* context,
                                               const transfer::v1::TransferTaskReference* request,
                                               transfer::v1::TransferTask* response)
@@ -1223,8 +1271,56 @@ namespace netdisk::controller::grpc
             executor_,
             {*context, authentication_, workers_, ready_.load(), bearer(*context),
              Permission::upload_file},
-            [response](ArchiveUploadReader& reactor, Request& call, std::stop_token stop)
-            { return uploadArchive(reactor, call, stop, *response); });
+            [response, tasks = tasks_](ArchiveUploadReader& reactor, Request& call,
+                                       std::stop_token stop)
+            { return uploadArchive(reactor, call, stop, tasks, *response); });
+    }
+
+    auto TransferController::GetArchiveUploadReceipt(
+        ::grpc::CallbackServerContext* context, const transfer::v1::ArchiveReceiptRequest* request,
+        transfer::v1::ArchiveReceiptStatus* response) -> ::grpc::ServerUnaryReactor*
+    {
+        return startCall<agrpc::ServerUnaryReactor>(
+            executor_,
+            {*context, authentication_, workers_, ready_.load(), bearer(*context),
+             Permission::upload_file},
+            [tasks = tasks_, request,
+             response](agrpc::ServerUnaryReactor&, Request& call,
+                       std::stop_token stop) -> cobalt::task<::grpc::Status>
+            {
+                call.check(stop);
+                if (!tasks)
+                    co_return ::grpc::Status(::grpc::UNAVAILABLE, "Receipt service unavailable");
+                const auto r = tasks->receipts_.get(call.owner_, request->receipt_id());
+                response->set_receipt_id(r.id_);
+                response->set_created_at_ms(r.created_);
+                if (r.finished_)
+                    response->set_finished_at_ms(r.finished_);
+                if (auto code = tx::receiptError(r.state_); !code.empty())
+                    response->set_error_code(std::string(code));
+                switch (r.state_)
+                {
+                case tx::ReceiptState::receiving:
+                    response->set_state(v1::ARCHIVE_RECEIVING);
+                    break;
+                case tx::ReceiptState::publishing:
+                    response->set_state(v1::ARCHIVE_PUBLISHING);
+                    break;
+                case tx::ReceiptState::committed:
+                    response->set_state(v1::ARCHIVE_COMMITTED);
+                    describeArchive(*r.receipt_, *response->mutable_receipt());
+                    response->mutable_receipt()->set_receipt_id(r.id_);
+                    break;
+                case tx::ReceiptState::partial:
+                    response->set_state(v1::ARCHIVE_PARTIAL);
+                    response->set_published_files(r.published_);
+                    break;
+                case tx::ReceiptState::failed:
+                    response->set_state(v1::ARCHIVE_FAILED);
+                    break;
+                }
+                co_return ::grpc::Status::OK;
+            });
     }
 
     auto TransferController::BeginUpload(::grpc::CallbackServerContext* context,

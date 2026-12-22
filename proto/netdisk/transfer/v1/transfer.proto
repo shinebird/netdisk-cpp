@@ -17,6 +17,8 @@ service Transfer {
   rpc UploadFile(stream UploadFileRequest) returns (UploadFileResponse);
   // One header, contiguous archive chunks, one commit, then a clean half-close.
   rpc UploadArchive(stream UploadArchiveRequest) returns (UploadArchiveResponse);
+  rpc GetArchiveUploadReceipt(ArchiveReceiptRequest) returns (ArchiveReceiptStatus);
+  rpc VerifyTransferTask(VerifyTransferTaskRequest) returns (TransferTask);
 
   rpc CreateBatchDownloadLinks(CreateBatchDownloadLinksRequest) returns (CreateBatchDownloadLinksResponse);
   rpc ListBatchDownloadLinks(ListBatchDownloadLinksRequest) returns (ListBatchDownloadLinksResponse);
@@ -58,6 +60,42 @@ message GetCapabilitiesResponse {
   bool background_archive_pull = 17;
   bool background_grpc_pull = 18;
   bool background_verified_https_upload = 19;
+  ArchiveReceiptCapabilities archive_receipts = 20;
+}
+
+message ArchiveReceiptCapabilities {
+  uint64 retention_seconds = 1;
+  bool persistent = 2;
+  bool cross_protocol = 3;
+}
+
+message ArchiveReceiptRequest { bytes receipt_id = 1; }
+
+enum ArchiveReceiptState {
+  ARCHIVE_RECEIPT_UNSPECIFIED = 0;
+  ARCHIVE_RECEIVING = 1;
+  ARCHIVE_PUBLISHING = 2;
+  ARCHIVE_COMMITTED = 3;
+  ARCHIVE_PARTIAL = 4;
+  ARCHIVE_FAILED = 5;
+}
+
+message ArchiveReceiptStatus {
+  bytes receipt_id = 1;
+  ArchiveReceiptState state = 2;
+  UploadArchiveResponse receipt = 3;
+  optional uint64 published_files = 4;
+  optional string error_code = 5;
+  int64 created_at_ms = 6;
+  optional int64 finished_at_ms = 7;
+}
+
+message VerifyTransferTaskRequest {
+  bytes task_id = 1;
+  bytes receipt_id = 2;
+  string host = 3;
+  string username = 4;
+  string token = 5;
 }
 
 // The caller supplies a random 16-byte task_id. IDs are scoped to this user and server.
@@ -190,6 +228,8 @@ message TransferTask {
   optional uint64 published_files = 12;
   ArchivePullInfo archive_pull = 13;
   VerifiedHttpsUploadInfo verified_https_upload = 14;
+  bytes receipt_id = 15;
+  bool receipt_recovered = 16;
 }
 
 enum LogoutScope {
@@ -344,6 +384,7 @@ message UploadArchiveHeader {
   string codec = 3;
   optional int32 level = 4;
   bool confirmed = 5;
+  optional bytes receipt_id = 6; // Exactly 16 random bytes when negotiated.
 }
 
 message UploadArchiveCommit {
@@ -365,6 +406,7 @@ message UploadArchiveResponse {
   uint64 file_count = 3;
   uint64 directory_count = 4;
   bytes sha256 = 5;
+  bytes receipt_id = 6;
 }
 
 message ResumableUploadCapabilities {

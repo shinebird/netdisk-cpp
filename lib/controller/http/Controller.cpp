@@ -121,7 +121,11 @@ namespace netdisk::controller::http
         server.addRequestHandler(post, "/service/file/upload", request::upload, std::nullopt);
         server.addResponseHandler(post, "/service/file/upload", response::upload);
         server.addRequestHandler(post, "/service/file/upload/archive", request::uploadArchive,
-                                 std::nullopt);
+                                 std::nullopt, true);
+        server.addRequestHandler(post, "/service/file/upload/archive/receipt",
+                                 request::transferJson, 4096);
+        server.addResponseHandler(post, "/service/file/upload/archive/receipt",
+                                  response::archiveReceipt);
         server.addResponseHandler(post, "/service/file/upload/archive", response::uploadArchive);
         server.addRequestHandler(post, "/service/file/batchUploadFiles",
                                  std::bind_front(request::batchUploadFiles, receipts),
@@ -130,7 +134,7 @@ namespace netdisk::controller::http
                                   response::batchUploadFiles);
         for (const auto route :
              {"/service/transfer/extract", "/service/transfer/upload", "/service/transfer/list",
-              "/service/transfer/status", "/service/transfer/stop"})
+              "/service/transfer/status", "/service/transfer/stop", "/service/transfer/verify"})
         {
             server.addRequestHandler(post, route, request::transferJson, 1024U * 1024U);
             server.addResponseHandler(post, route, response::transferTask);

@@ -1,6 +1,7 @@
 #include "netdisk-cpp/controller/http/FileController.hpp"
 #include "netdisk-cpp/core/http/StreamSource.hpp"
 #include "netdisk-cpp/service/generic/transfer/ArchiveUpload.hpp"
+#include "netdisk-cpp/service/generic/transfer/TransferTaskService.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/http/ArchiveDigest.hpp"
 #include "netdisk-cpp/utils/url/HTTPParamEncodings.hpp"
@@ -68,6 +69,8 @@ namespace netdisk::controller::http
                 require(flag == "true" || flag == "false");
                 h.confirmed_ = flag == "true";
             }
+            if (req.count("Netdisk-Archive-Receipt-Id"))
+                h.receipt_id_ = tx::binary(one("Netdisk-Archive-Receipt-Id"), 16);
             return h;
         }
 
@@ -96,18 +99,30 @@ namespace netdisk::controller::http
                     co_return service::http::parseDigest(body_.get()[Field::content_digest]);
                 }
         };
-        auto success(const tx::ArchiveReceipt& receipt) -> Reply
+        auto describe(const tx::ArchiveReceipt& r) -> json::object
         {
             return {
-                Status::ok, json::serialize(json::object{
-                                                         {"state", "COMMITTED"},
-                                                         {"archiveSize", std::to_string(receipt.archive_size_)},
-                                                         {"extractedSize", std::to_string(receipt.extracted_size_)},
-                                                         {"fileCount", std::to_string(receipt.files_)},
-                                                         {"directoryCount", std::to_string(receipt.directories_)},
-                                                         {"sha256", tx::hex(receipt.digest_)}}
-                 )
+                {         "state",                       "COMMITTED"},
+                {   "archiveSize",   std::to_string(r.archive_size_)},
+                { "extractedSize", std::to_string(r.extracted_size_)},
+                {     "fileCount",          std::to_string(r.files_)},
+                {"directoryCount",    std::to_string(r.directories_)},
+                {        "sha256",                tx::hex(r.digest_)}
             };
+        }
+        auto describe(const tx::ArchiveStatus& status) -> json::object
+        {
+            auto out = status.receipt_ ? describe(*status.receipt_) : json::object{};
+            out["receiptId"] = tx::hex(status.id_);
+            out["state"] = tx::receiptName(status.state_);
+            out["createdAtMs"] = status.created_;
+            if (status.finished_)
+                out["finishedAtMs"] = status.finished_;
+            if (status.published_)
+                out["publishedFiles"] = std::to_string(status.published_);
+            if (auto code = tx::receiptError(status.state_); !code.empty())
+                out["errorCode"] = code;
+            return out;
         }
         auto failure() -> Reply
         {
@@ -136,6 +151,8 @@ namespace netdisk::controller::http
                 using enum tx::Issue;
                 switch (e.issue_)
                 {
+                case missing:
+                    return error(Status::not_found, e.what());
                 case invalid:
                     return error(Status::bad_request, e.what());
                 case exists:
@@ -185,11 +202,17 @@ namespace netdisk::controller::http
             try
             {
                 auto header = fields(body);
+                header.owner_ = std::any_cast<std::int64_t>(extra_data);
+                if (config.tasks_)
+                    header.receipts_ = &config.tasks_->receipts_;
                 Source source{stream, buffer, body};
                 const auto result = co_await tx::receiveArchive(
                     config.workers(), header, pro::make_proxy_view<tx::ArchiveUploadSource>(source),
                     config.workers().stopToken());
-                extra_data = success(result);
+                auto doc = describe(result);
+                if (header.receipt_id_)
+                    doc["receiptId"] = tx::hex(*header.receipt_id_);
+                extra_data = Reply{Status::ok, json::serialize(doc)};
             }
             catch (...)
             {
@@ -203,6 +226,29 @@ namespace netdisk::controller::http
     } // namespace request
     namespace response
     {
+        NETDISK_CONTROLLER_RESPONSE(archiveReceipt)
+        {
+            Reply reply;
+            try
+            {
+                auto* obj = std::any_cast<const json::value&>(extra_data).if_object();
+                require(config.tasks_ && obj && obj->size() == 1 &&
+                        !connection.getRequestProxy()->target().contains('?'));
+                auto* field = obj->if_contains("receiptId");
+                require(field && field->is_string());
+                auto id = tx::binary(field->as_string(), 16);
+                reply = {Status::ok, json::serialize(describe(
+                                         config.tasks_->receipts_.get(connection.user_id_, id)))};
+            }
+            catch (...)
+            {
+                reply = failure();
+            }
+            http::fields headers;
+            headers.set(Field::cache_control, "private, no-store");
+            co_await connection.staticBodyReply(reply.status_, reply.body_, reply.body_.size(),
+                                                "application/json", config, headers);
+        }
         NETDISK_CONTROLLER_RESPONSE(uploadArchive)
         {
             const auto& reply = std::any_cast<const Reply&>(extra_data);

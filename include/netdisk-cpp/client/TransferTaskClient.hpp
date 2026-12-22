@@ -58,6 +58,8 @@ namespace netdisk::client
             auto startExtraction(ExtractionOptions request) -> boost::cobalt::task<TaskSnapshot>;
             auto startPull(PeerArchiveOptions request, std::string expected = {})
                 -> boost::cobalt::task<TaskSnapshot>;
+            auto verify(std::string id, PeerArchiveOptions peer)
+                -> boost::cobalt::task<TaskSnapshot>;
             auto startUpload(BatchUploadOptions request) -> boost::cobalt::task<TaskSnapshot>;
             auto list() -> boost::cobalt::task<std::vector<TaskSnapshot>>;
             auto status(std::string id) -> boost::cobalt::task<TaskSnapshot>;

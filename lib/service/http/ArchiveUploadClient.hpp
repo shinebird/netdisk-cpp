@@ -9,7 +9,7 @@
 
 namespace netdisk::service::http
 {
-    auto checkArchivePeer(const transfer::ArchiveUploadTransfer& x, const std::string& token)
+    auto checkArchivePeer(transfer::ArchiveUploadTransfer& x, const std::string& token)
         -> boost::cobalt::task<void>;
 
     inline auto writeArchiveFrame(utils::ssl::ClientTLS::Stream& stream,

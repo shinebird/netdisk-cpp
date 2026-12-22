@@ -172,6 +172,26 @@ namespace netdisk::controller::http::response
                     if (input)
                         task = co_await tasks->start(owner, std::move(*input));
                 }
+                else if (target == "/service/transfer/verify" && obj->size() == 5)
+                {
+                    std::optional<tx::TaskRequest> input;
+                    try
+                    {
+                        tx::TaskRequest in;
+                        in.id_ = obj->at("taskId").as_string();
+                        in.receipt_id_ = tx::binary(obj->at("receiptId").as_string(), 16);
+                        in.host_ = obj->at("host").as_string();
+                        in.username_ = obj->at("username").as_string();
+                        in.token_ = obj->at("token").as_string();
+                        input = std::move(in);
+                    }
+                    catch (const std::exception&)
+                    {
+                    }
+                    if (input)
+                        task = co_await tasks->verify(owner, std::move(*input),
+                                                      config.workers().stopToken());
+                }
                 else if (auto* id = obj->if_contains("taskId");
                          obj->size() == 1 && id && id->is_string() &&
                          (target == "/service/transfer/status" ||

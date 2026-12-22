@@ -311,7 +311,64 @@ namespace netdisk::service::http
                 }
         };
     } // namespace
-    auto checkArchivePeer(const tx::ArchiveUploadTransfer& x, const std::string& token)
+    auto lookupArchive(const client::ClientOptions& options, const std::string& token,
+                       const std::string& id) -> cobalt::task<tx::ArchiveStatus>
+    {
+        Peer peer(co_await cobalt::this_coro::executor, options);
+        Header header(wire::verb::post, "/service/file/upload/archive/receipt", 11);
+        header.set("username", options.username_);
+        header.set("Token", token);
+        header.set(wire::field::content_type, "application/json");
+        auto body = json::serialize(json::object{
+            {"receiptId", tx::hex(id)}
+        });
+        header.content_length(body.size());
+        auto response = co_await peer.request(header, body);
+        auto code = response.result_int();
+        if (code == 503 || code == 502 || code == 504 || code == 429)
+            throw tx::Retryable("Archive receipt temporarily unavailable");
+        if (code != 200)
+            throw std::runtime_error("Archive receipt HTTP " + std::to_string(code));
+        auto doc = json::parse(response.body());
+        tx::ArchiveStatus out;
+        out.id_ = tx::binary(doc.at("receiptId").as_string(), 16);
+        out.created_ = doc.at("createdAtMs").to_number<std::int64_t>();
+        if (auto* p = doc.as_object().if_contains("finishedAtMs"))
+            out.finished_ = p->to_number<std::int64_t>();
+        const auto& state = doc.at("state").as_string();
+        using enum tx::ReceiptState;
+        if (state == "RECEIVING")
+            out.state_ = receiving;
+        else if (state == "PUBLISHING")
+            out.state_ = publishing;
+        else if (state == "FAILED")
+            out.state_ = failed;
+        else if (state == "PARTIAL")
+            out.state_ = partial;
+        else if (state == "COMMITTED")
+            out.state_ = committed;
+        else
+            throw std::runtime_error("Unknown receipt state");
+        if (auto* p = doc.as_object().if_contains("publishedFiles"))
+            out.published_ = number(*p);
+        const auto& fields = doc.as_object();
+        const auto error = tx::receiptError(out.state_);
+        if (fields.contains("errorCode") != !error.empty() ||
+            (!error.empty() && std::string_view(fields.at("errorCode").as_string()) != error) ||
+            fields.contains("publishedFiles") != (out.state_ == partial) ||
+            fields.contains("finishedAtMs") != (out.finished_ > 0))
+            throw std::runtime_error("Invalid archive receipt fields");
+        if (out.state_ == committed || fields.contains("sha256") || fields.contains("fileCount") ||
+            fields.contains("archiveSize") || fields.contains("extractedSize") ||
+            fields.contains("directoryCount"))
+            out.receipt_ =
+                tx::ArchiveReceipt{number(doc.at("archiveSize")), number(doc.at("extractedSize")),
+                                   number(doc.at("fileCount")), number(doc.at("directoryCount")),
+                                   tx::binary(doc.at("sha256").as_string(), 32)};
+        tx::validateStatus(out, id);
+        co_return out;
+    }
+    auto checkArchivePeer(tx::ArchiveUploadTransfer& x, const std::string& token)
         -> cobalt::task<void>
     {
         Peer peer(co_await cobalt::this_coro::executor, x.options_);
@@ -335,7 +392,14 @@ namespace netdisk::service::http
                     std::string_view(p.at("codec").as_string()) == x.plan_.profile_->codec_ &&
                     p.at("minLevel").as_int64() <= x.plan_.level_ &&
                     p.at("maxLevel").as_int64() >= x.plan_.level_)
+                {
+                    if (auto* caps = doc.as_object().if_contains("archiveReceipts");
+                        caps && caps->is_object() &&
+                        caps->as_object().contains("retentionSeconds") &&
+                        caps->at("retentionSeconds").to_number<std::uint64_t>())
+                        x.enableReceipts(lookupArchive);
                     co_return;
+                }
             }
         }
         if (x.task_)

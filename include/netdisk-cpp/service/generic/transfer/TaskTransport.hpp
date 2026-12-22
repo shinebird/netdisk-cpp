@@ -15,6 +15,7 @@ namespace netdisk::service::transfer
         start,
         list,
         status,
+        verify,
         stop
     };
     struct TaskCapabilities

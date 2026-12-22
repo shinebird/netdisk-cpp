@@ -31,21 +31,54 @@ namespace
     void outputArchive(const client::ArchiveUploadResult& r,
                        const client::ArchiveUploadRequest& req, Protocol protocol)
     {
-        std::cout << json::serialize(json::object{
-                         {         "state",                                  "COMMITTED"},
-                         {      "protocol", protocol == Protocol::grpc ? "grpc" : "http"},
-                         {     "directory",                               req.directory_},
-                         {        "method",                                    r.method_},
-                         {         "codec",                                     r.codec_},
-                         {         "level",                                     r.level_},
-                         {   "archiveSize",              std::to_string(r.archive_size_)},
-                         { "extractedSize",            std::to_string(r.extracted_size_)},
-                         {     "fileCount",                     std::to_string(r.files_)},
-                         {"directoryCount",               std::to_string(r.directories_)},
-                         {        "sha256",                                    r.sha256_}
-        })
-                  << std::endl;
+        json::object doc{
+            {         "state",                                  "COMMITTED"},
+            {      "protocol", protocol == Protocol::grpc ? "grpc" : "http"},
+            {     "directory",                               req.directory_},
+            {        "method",                                    r.method_},
+            {         "codec",                                     r.codec_},
+            {         "level",                                     r.level_},
+            {   "archiveSize",              std::to_string(r.archive_size_)},
+            { "extractedSize",            std::to_string(r.extracted_size_)},
+            {     "fileCount",                     std::to_string(r.files_)},
+            {"directoryCount",               std::to_string(r.directories_)},
+            {        "sha256",                                    r.sha256_}
+        };
+        if (!r.receipt_id_.empty())
+        {
+            doc["receiptId"] = r.receipt_id_;
+            doc["receiptRecovered"] = r.recovered_;
+        }
+        std::cout << json::serialize(doc) << std::endl;
     }
+
+    auto queryReceipt(client::UploadClient& api, std::string secret, std::string id)
+        -> cobalt::task<void>
+    {
+        co_await api.login(std::move(secret));
+        auto status = co_await api.receipt(std::move(id));
+        json::object doc{
+            {  "receiptId",            tx::hex(status.id_)},
+            {      "state", tx::receiptName(status.state_)},
+            {"createdAtMs",                status.created_}
+        };
+        if (status.finished_)
+            doc["finishedAtMs"] = status.finished_;
+        if (auto code = tx::receiptError(status.state_); !code.empty())
+            doc["errorCode"] = code;
+        if (status.published_)
+            doc["publishedFiles"] = std::to_string(status.published_);
+        if (auto& r = status.receipt_)
+        {
+            doc["archiveSize"] = std::to_string(r->archive_size_);
+            doc["extractedSize"] = std::to_string(r->extracted_size_);
+            doc["fileCount"] = std::to_string(r->files_);
+            doc["directoryCount"] = std::to_string(r->directories_);
+            doc["sha256"] = tx::hex(r->digest_);
+        }
+        std::cout << json::serialize(doc) << std::endl;
+    }
+
     auto processArchive(client::UploadClient& api, std::string secret,
                         const client::ArchiveUploadRequest& request, Protocol protocol)
         -> cobalt::task<void>
@@ -85,12 +118,14 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
 {
     std::string command, server, username, protocol, mode = "auto", resume = "auto", task, id,
                                                      directory, state;
+    std::string receipt_id;
     client::ArchiveUploadRequest archive;
     int level{};
     unsigned port = 0;
     std::vector<std::string> sources;
-    po::options_description desc(legacy ? "netdisk-upload upload|resume|status|abort|list [options]"
-                                        : "netdisk upload [resume|status|abort|list] [options]");
+    po::options_description desc(
+        legacy ? "netdisk-upload upload|resume|status|abort|list|receipt [options]"
+               : "netdisk upload [resume|status|abort|list|receipt] [options]");
     desc.add_options()("help,h", "Show usage")("command", po::value(&command), "Operation")(
         "server", po::value(&server), "HTTPS origin for login, e.g. https://localhost:8443")(
         "username", po::value(&username), "Account")("password-stdin",
@@ -106,8 +141,9 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
         "task", po::value(&task), "Local task ID")("upload-id", po::value(&id), "Remote upload ID")(
         "state-dir", po::value(&state), "Local client task directory")(
         "work-mode", po::value(&mode), "auto, compact, dedicated or shared");
-    desc.add_options()("archive",
-                       "Send files and directories as one archive for remote extraction")(
+    desc.add_options()("receipt-id", po::value(&receipt_id),
+                       "Archive receipt ID for receipt query")(
+        "archive", "Send files and directories as one archive for remote extraction")(
         "method", po::value(&archive.method_), "Archive method (default zip)")(
         "codec", po::value(&archive.codec_), "Archive codec")("level", po::value(&level),
                                                               "Compression level");
@@ -129,6 +165,17 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
         std::cout << desc << '\n';
         return command.empty() && !vm.count("help") ? 1 : 0;
     }
+    const bool query = command == "receipt";
+    if (query)
+    {
+        if (vm.count("task") || vm.count("upload-id") || vm.count("resume-mode") ||
+            vm.count("confirmed") || vm.count("archive") || vm.count("source") ||
+            vm.count("destination") || vm.count("state-dir") || receipt_id.size() != 32)
+            throw std::invalid_argument("Specify --receipt-id without upload options");
+        receipt_id = tx::binary(receipt_id, 16);
+    }
+    else if (vm.count("receipt-id"))
+        throw std::invalid_argument("--receipt-id requires receipt");
     const bool batch = vm.count("archive") != 0;
     if (batch)
     {
@@ -184,7 +231,7 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
                                  {},
                                  vm.count("confirmed") != 0});
     }
-    else
+    else if (!query)
     {
         if (command != "resume" && command != "status" && command != "abort")
             throw std::invalid_argument("Unknown operation");
@@ -241,6 +288,8 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
     client::UploadClient api(options, runtime.workers_);
     std::cerr << "Signing in to " << server << " as " << username << '\n';
     auto secret = password(vm.count("password-stdin") != 0);
+    if (query)
+        return runtime.run(queryReceipt(api, std::move(secret), std::move(receipt_id)));
     if (batch)
         return runtime.run(processArchive(api, std::move(secret), archive, options.protocol_));
     return runtime.run(process(api, std::move(secret), queue, display));

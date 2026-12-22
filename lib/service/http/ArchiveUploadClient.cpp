@@ -53,10 +53,13 @@ namespace netdisk::service::http
             throw std::runtime_error("Archive upload HTTP " +
                                      std::to_string(response.result_int()));
         }
-        auto receipt(const Response& response) -> tx::ArchiveReceipt
+        auto receipt(const Response& response, const tx::ArchiveUploadTransfer& x)
+            -> tx::ArchiveReceipt
         {
             auto doc = json::parse(response.body());
-            if (doc.at("state") != "COMMITTED")
+            if (doc.at("state") != "COMMITTED" ||
+                (x.check_ &&
+                 std::string_view(doc.at("receiptId").as_string()) != tx::hex(x.check_->id_)))
                 throw std::runtime_error("Archive upload not confirmed");
             return {number(doc.at("archiveSize")), number(doc.at("extractedSize")),
                     number(doc.at("fileCount")), number(doc.at("directoryCount")),
@@ -94,6 +97,8 @@ namespace netdisk::service::http
                     request.set("Netdisk-Archive-Level", std::to_string(x.plan_.level_));
                     request.set("Netdisk-Archive-Confirmed",
                                 x.request_.confirmed_ ? "true" : "false");
+                    if (x.check_)
+                        request.set("Netdisk-Archive-Receipt-Id", tx::hex(x.check_->id_));
                     request.set(wire::field::expect, "100-continue");
                     request.set(wire::field::trailer, "Content-Digest");
                     request.chunked(true);
@@ -132,16 +137,18 @@ namespace netdisk::service::http
                         }
                         co_await asio::async_write(stream, end, cobalt::use_op);
                     };
+                    bool response_complete = false;
                     auto receive = [&]() -> cobalt::task<void>
                     {
                         wire::response_parser<wire::string_body> parser;
                         parser.body_limit(65536);
                         co_await wire::async_read(stream, input, parser, cobalt::use_op);
+                        response_complete = true;
                         if (parser.get().result_int() != 200)
                             reject(parser.get(), x.task_.get());
                         if (!terminating)
                             throw std::runtime_error("Premature archive response");
-                        result = receipt(parser.get());
+                        result = receipt(parser.get(), x);
                     };
                     std::exception_ptr failure;
                     auto guard = [&](cobalt::task<void> op) -> cobalt::task<void>
@@ -163,7 +170,24 @@ namespace netdisk::service::http
                     };
                     co_await cobalt::join(guard(transmit()), guard(receive()));
                     if (failure)
+                    {
+                        bool lost = false;
+                        try
+                        {
+                            std::rethrow_exception(failure);
+                        }
+                        catch (const boost::system::system_error&)
+                        {
+                            lost = true;
+                        }
+                        catch (...)
+                        {
+                        }
+                        if (lost && terminating && !response_complete)
+                            if (auto restored = co_await x.recover(token_))
+                                co_return *restored;
                         std::rethrow_exception(failure);
+                    }
                     co_return result;
                 }
         };

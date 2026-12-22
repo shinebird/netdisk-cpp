@@ -7,6 +7,8 @@
 namespace netdisk::service::grpc
 {
     struct UploadSession;
+    auto lookupArchive(const client::ClientOptions& options, const std::string& token,
+                       const std::string& id) -> boost::cobalt::task<transfer::ArchiveStatus>;
     auto sendTaskArchive(const client::ClientOptions& options,
                          const client::ArchiveUploadRequest& request, const std::string& token,
                          const core::work::WorkPermit& permit,

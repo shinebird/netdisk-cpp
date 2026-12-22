@@ -118,6 +118,13 @@ namespace netdisk::tools
         if (p.archive_upload_)
         {
             info["currentFile"] = p.name_;
+            if (!p.receipt_id_.empty())
+                info["receiptId"] = p.receipt_id_;
+            if (!p.archive_digest_.empty())
+            {
+                info["sha256"] = p.archive_digest_;
+                info["directoryCount"] = p.directories_;
+            }
             info["filesProcessed"] = p.files_;
             info["archiveBytes"] = p.sent_;
             info["sourceBytes"] = p.source_bytes_;

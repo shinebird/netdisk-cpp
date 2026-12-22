@@ -38,6 +38,8 @@ namespace netdisk::client
             bool archive_upload_{};
             std::uint64_t files_{}, source_bytes_{};
             bool extracting_{};
+            std::string receipt_id_, archive_digest_;
+            std::uint64_t directories_{};
     };
     struct ClientOptions
     {
@@ -62,6 +64,8 @@ namespace netdisk::client
             std::string method_, codec_, sha256_;
             int level_{};
             std::uint64_t archive_size_{}, extracted_size_{}, files_{}, directories_{};
+            std::string receipt_id_;
+            bool recovered_{};
     };
     struct Request
     {

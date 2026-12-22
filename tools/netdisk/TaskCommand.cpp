@@ -100,7 +100,14 @@ namespace
             co_return;
         }
         client::TaskSnapshot item;
-        if (cmd.action_ == "upload")
+        if (cmd.action_ == "verify")
+        {
+            item = co_await api.verify(cmd.id_, std::move(cmd.peer_));
+            code = item.state_ == tx::TaskState::succeeded   ? 0
+                   : item.state_ == tx::TaskState::uncertain ? 2
+                                                             : 1;
+        }
+        else if (cmd.action_ == "upload")
             item = co_await api.startUpload(std::move(cmd.peer_));
         else if (cmd.action_ == "extract" && !cmd.peer_.peer_.empty())
             item = co_await api.startPull(std::move(cmd.peer_), std::move(cmd.expected_));
@@ -122,7 +129,7 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
     namespace po = boost::program_options;
     if (args.empty() || args.front() == "--help" || args.front() == "-h")
     {
-        std::cout << "Usage: netdisk task upload|extract|list|status|watch|stop [options]\n"
+        std::cout << "Usage: netdisk task upload|extract|list|status|watch|stop|verify [options]\n"
                      "Use netdisk task COMMAND --help for details. Paths belong to the servers.\n"
                      "Ctrl+C exits the local command only. Use stop to cancel a remote task.\n";
         return args.empty() ? 1 : 0;
@@ -132,8 +139,8 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
     args.erase(args.begin());
     const bool upload = cmd.action_ == "upload";
     const bool create = upload || cmd.action_ == "extract";
-    const bool reference =
-        cmd.action_ == "watch" || cmd.action_ == "status" || cmd.action_ == "stop";
+    const bool reference = cmd.action_ == "verify" || cmd.action_ == "watch" ||
+                           cmd.action_ == "status" || cmd.action_ == "stop";
     if (!create && !reference && cmd.action_ != "list")
         throw std::invalid_argument("Unknown task command");
     client::ClientOptions options;
@@ -154,6 +161,10 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
         "work-mode", po::value(&mode), "auto, compact, dedicated or shared");
     if (reference)
         desc.add_options()("task", po::value(&cmd.id_), "32 lowercase hex digits");
+    if (cmd.action_ == "verify")
+        desc.add_options()("peer", po::value(&peer.peer_),
+                           "Original receiving server HTTPS origin")(
+            "peer-username", po::value(&peer.username_), "Original peer account");
     if (create)
     {
         desc.add_options()("directory",
@@ -217,6 +228,8 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
     }
     else if (protocol != "http" || vm.count("grpc-port"))
         throw std::invalid_argument("Check --protocol and --grpc-port");
+    if (cmd.action_ == "verify" && (peer.peer_.empty() || peer.username_.empty()))
+        throw std::invalid_argument("Specify --peer and --peer-username");
     if (reference && !tx::validTaskId(cmd.id_))
         throw std::invalid_argument("Specify a valid --task");
     if (create)
@@ -309,7 +322,8 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
     if (upload || !peer.peer_.empty())
     {
         if (!pipe)
-            std::cerr << (upload ? "Receiving server " : "Source server ");
+            std::cerr << (upload || cmd.action_ == "verify" ? "Receiving server "
+                                                            : "Source server ");
         peer.password_ = password(pipe);
     }
     if (!proxy.username_.empty())

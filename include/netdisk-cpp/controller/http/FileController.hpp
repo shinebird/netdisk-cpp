@@ -50,6 +50,7 @@ namespace netdisk::controller::http
             -> core::http::ResponseHandler;
         NETDISK_CONTROLLER_RESPONSE(upload);
         NETDISK_CONTROLLER_RESPONSE(uploadArchive);
+        NETDISK_CONTROLLER_RESPONSE(archiveReceipt);
         NETDISK_CONTROLLER_RESPONSE(resumableUpload);
         NETDISK_CONTROLLER_RESPONSE(batchUploadFiles);
         NETDISK_CONTROLLER_RESPONSE(downloadAndExtract);

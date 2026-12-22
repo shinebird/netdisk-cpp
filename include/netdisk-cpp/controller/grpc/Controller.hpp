@@ -48,6 +48,14 @@ namespace netdisk::controller::grpc
                                   const transfer::v1::StartBatchUploadRequest* request,
                                   transfer::v1::TransferTask* response)
                 -> ::grpc::ServerUnaryReactor* override;
+            auto GetArchiveUploadReceipt(::grpc::CallbackServerContext* context,
+                                         const transfer::v1::ArchiveReceiptRequest* request,
+                                         transfer::v1::ArchiveReceiptStatus* response)
+                -> ::grpc::ServerUnaryReactor* override;
+            auto VerifyTransferTask(::grpc::CallbackServerContext* context,
+                                    const transfer::v1::VerifyTransferTaskRequest* request,
+                                    transfer::v1::TransferTask* response)
+                -> ::grpc::ServerUnaryReactor* override;
             auto ListTransferTasks(::grpc::CallbackServerContext* context,
                                    const transfer::v1::ListTransferTasksRequest* request,
                                    transfer::v1::ListTransferTasksResponse* response)

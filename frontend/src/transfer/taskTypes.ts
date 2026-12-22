@@ -16,6 +16,8 @@ export interface Task {
   errorCode?:string
   peerProtocol?:'http'|'grpc'
   confirmed?:boolean
+  receiptId?:string
+  receiptRecovered?:boolean
   archiveReceipt?:Receipt
   verifiedHttpsUpload?:{confirmed:boolean;receipt?:Receipt;publishedFiles?:string}
   archivePull?:{protocol:'http'|'grpc';confirmed:boolean;digestVerified:boolean;receipt?:Receipt;publishedFiles?:string}
@@ -42,6 +44,10 @@ export function checkTask(value:any,id?:string):Task{
   const verified=value.verifiedHttpsUpload
   const r=pull?.receipt??verified?.receipt??value.archiveReceipt
   const decimal=(v:unknown)=>typeof v==='string'&&/^\d+$/.test(v)
+  if((value.receiptId!==undefined||value.receiptRecovered!==undefined)&&(
+      !grpc&&!verified||typeof value.receiptId!=='string'||!/^[a-f0-9]{32}$/.test(value.receiptId)||
+      typeof value.receiptRecovered!=='boolean'||value.receiptRecovered&&!['SUCCEEDED','FAILED'].includes(value.state)))
+    throw new Error('回执编号或核实状态无效，请刷新。')
   if(verified!==undefined&&(!verified||value.kind!=='BATCH_UPLOAD'||value.peerProtocol!=='http'||
       typeof verified.confirmed!=='boolean'||value.archiveReceipt!==undefined||value.confirmed!==undefined||
       value.publishedFiles!==undefined||pull!==undefined||
@@ -67,6 +73,7 @@ export function checkTask(value:any,id?:string):Task{
   return value
 }
 export function explanation(task:Task){
+  if(task.state==='UNCERTAIN'&&task.receiptId)return '未确认接收结果。可在任务详情中核实回执，核实前请勿重复上传。'
   if(task.state==='UNCERTAIN')return '未收到可靠的上传回执。请核对目标文件后再决定是否重新上传。'
   if(task.state==='STOPPED')return '已停止。请检查保存目录，已写入的内容可能保留。'
   if(task.state!=='FAILED')return ''

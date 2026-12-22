@@ -67,7 +67,7 @@ netdisk task upload --server https://source.example.com:8443 --username sender `
 - 自动检测模式仍会访问 `GET /service/capabilities`。原 Java 版可能对这个未实现的接口返回 `401`。自动检测和校验上传都保留权限错误，不会自动切换到 Java 模式。
 - `--https-mode` 只适用于 `task upload` 的 HTTPS 数据连接。可另加 `--protocol grpc --grpc-port 8444` 用 gRPC 管理任务。协议、能力或证书验证失败均不会自动更换传输方式。
 - 使用 HTTPS 校验上传时，发送端取得上传许可后再向接收端查询能力，收到 `100 Continue` 才开始发送归档。已鉴权的正文没有总时限，排队时令牌过期会导致新请求被拒绝。归档不支持断点续传。
-- HTTPS 校验上传的接收端先校验完整归档，再逐文件发布。发布前失败会清理暂存文件，可能留下新建目录。整批发布可能部分完成。发送端核对摘要、归档字节、解包字节、文件数和目录数，全部吻合才标记成功。回执丢失时请先检查目标目录。
+- HTTPS 校验上传的接收端先校验完整归档，再逐文件发布。发布前失败会清理暂存文件，可能留下新建目录。整批发布可能部分完成。发送端核对摘要、归档字节、解包字节、文件数和目录数，全部吻合才标记成功。回执丢失时按下文核实结果。
 
 ### 向原 Java 版上传
 
@@ -105,6 +105,26 @@ netdisk task upload @server --peer https://backup.example.com:8443 `
 
 gRPC 默认拒绝同名文件。明确允许覆盖时加 `--confirmed`，网页需勾选后再次确认。HTTPS 兼容上传不接受该选项。gRPC 接收端先暂存解包数据，校验和半关闭成功后逐个发布，整个目录没有原子替换保证。正在传输的正文没有总时限。排队到令牌过期时，新请求需要重新登录。生成的归档不支持断点续传。
 
+### 核实上传结果
+
+使用 HTTPS 校验上传或 gRPC 上传时，若接收端支持[归档回执查询](native-archive-upload.md#查询归档回执)，发送端会为归档单独生成回执编号。`taskId` 查发送端任务，`receiptId` 查接收端发布记录。两者均按各自服务器上的账号隔离。显式 Java 模式、HTTPS 兼容上传和不支持查询的旧接收端保留原行为。
+
+最终提交时发生通信中断，发送端会按原数据协议自动查询，最多三次，合计限时 10 秒。查询只传回执编号和鉴权信息，源目录不会被再次读取，归档也不会重发。自动查询沿用原目标令牌，令牌过期后需要重新登录。明确的失败或部分发布会更新为 `FAILED`。仍无法确认时保留 `UNCERTAIN`。
+
+**网页**中打开「后台任务」的「任务详情」。带回执编号的「结果待核实」任务可输入原目标网盘的 HTTPS 主机和端口、原目标用户名及密码，点击「核实回执」。网页向目标网盘登录，将本次令牌交给执行端，密码不会写入任务记录。核实完成后可刷新页面查看结果。
+
+**命令行**使用执行端账号和任务编号，再登录接收端。控制协议可与创建时不同。以下 `$id` 应替换为待核实的校验上传任务编号。
+
+```powershell
+netdisk task verify --server https://source.example.com:8443 --username user `
+    --task $id --peer https://backup.example.com:8443 --peer-username receiver
+```
+
+- 每次手动核实只查一次。只有归档 SHA-256、归档和解包字节数、文件和目录数与发送时保存的五个值全部匹配，才转为 `SUCCEEDED`。命令退出码 0 表示已确认成功，1 表示已确认失败或命令失败，2 表示仍待核实。无法确认时请检查目标文件。
+- HTTP 请求携带 `taskId`、`receiptId`、`host`、`username`、`token`。`host` 为接收端 HTTPS 登录地址的主机与端口，不含协议名和路径。gRPC 对应 `VerifyTransferTaskRequest`，两个编号为原始 16 字节。执行端校验原任务、回执编号、目标主机及账号，HTTPS 数据连接还核对端口。gRPC 数据连接固定使用原 gRPC 端口。核实不能更换目标或打开覆盖。
+- 同一任务只允许一次在途核实。已核实的任务可通过 `status` 再次读取。查询不延长历史保留时间。发送端对可核实的任务另在内部保留原连接参数、账号和五项校验值，不留密码或令牌。任务快照只增加 `receiptId` 和 `receiptRecovered`，gRPC 为 `receipt_id` 和 `receipt_recovered`。后者为真表示最终结论来自后续查询。
+- 两台服务器分别管理历史。发送端任务已过期但仍有回执编号时，可以直接在接收端执行 `netdisk upload receipt`。接收端重启或回执已淘汰时，请核对目标内容后再决定是否重传。
+
 ### 从远端网盘主动拉取
 
 要把源网盘的文件保存到接收网盘，可在接收端启动任务。尤其适合只有接收端能主动建立服务器间连接的场景。浏览器或 CLI 仍需能登录两台网盘。网页在「下载并解压」选择「远端网盘」，填写源网盘的主机名和 HTTPS 端口。每行输入一个文件或目录的绝对路径。分号可作为文件名的一部分。
@@ -140,6 +160,7 @@ netdisk task stop @server --task $id
 | `list` | 每行一个任务，空列表不输出 |
 | `status` | 指定任务的快照 |
 | `watch` 或创建时加 `--wait` | 到达终态时输出最后快照 |
+| `verify` | 使用原任务核实接收端回执，返回最新快照 |
 | `stop` | 请求停止后的快照，可能仍在收尾。可用 `status` 确认最终状态 |
 
 标准输出为 UTF-8 JSON，字段见下文。观察时每秒查询一次，在标准错误流报告快照和相邻两次采样的 `bytesPerSecond`。首次采样速率为零。登录和每次控制操作有独立的 60 秒上限，观察和后台传输没有固定总时限。按 Ctrl+C 只中断本地命令。网络断开或登录到期后，可重新执行 `watch`。观察复用同一登录，每次启动独立命令会重新登录，频繁启动可能触发[账号会话上限](session-management.md)。
@@ -170,6 +191,7 @@ netdisk task stop @server --task $id
 | 列出本账号的任务 | `/service/transfer/list` | `ListTransferTasks` |
 | 读取快照 | `/service/transfer/status` | `GetTransferTask` |
 | 请求停止 | `/service/transfer/stop` | `StopTransferTask` |
+| 核实上传结果 | `/service/transfer/verify` | `VerifyTransferTask` |
 
 - 通过能力查询检查 `transferTasks`、`backgroundExtraction`、`backgroundBatchUpload`。gRPC 分别对应 `transfer_tasks`、`background_extraction`、`background_batch_upload`。关闭 gRPC 时 HTTPS 仍可用。
 - 每次新建任务由调用方生成随机 16 字节编号。HTTPS 传 32 位小写十六进制 `taskId`，gRPC 传 16 字节原值 `task_id`。两种协议可交叉使用。启动请求上限为 1 MiB。
@@ -301,7 +323,7 @@ gRPC 控制请求对应 `StartBatchUploadRequest.grpc_target`。目标主机不�
 
 - 成功的 `receipt` 或 `archiveReceipt` 包含 `archiveSize`、`extractedSize`、`fileCount`、`directoryCount` 的十进制字符串和归档正文的 `sha256` 小写十六进制摘要。gRPC 的 `archive_receipt` 使用 `UploadArchiveResponse`，数字为 uint64，摘要为原始 32 字节。
 - 接收端明确拒绝时返回 `FAILED / PEER_REJECTED`。明确报告部分发布时返回 `FAILED / PARTIAL_PUBLICATION`，`publishedFiles` 为已发布文件数的十进制字符串，gRPC 为 `published_files`。
-- 已尝试提交后丢失回执、校验不符或取消而未取得可靠结果时返回 `UNCERTAIN / RECEIPT_UNKNOWN`。先核对目标目录，尤其不要自动开启覆盖重试。
+- 已尝试提交，经过适用的回执查询仍无法确认结果，或校验不符、取消而未取得可靠结果时返回 `UNCERTAIN / RECEIPT_UNKNOWN`。先核对目标目录，尤其不要自动开启覆盖重试。
 
 网络速度由相邻快照的传输字节增量和经过时间估算。进度条表示当前文件，大小未知时不估计完成百分比。
 

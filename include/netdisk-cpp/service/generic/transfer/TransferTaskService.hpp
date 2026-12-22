@@ -1,6 +1,7 @@
 #pragma once
 
 #include "netdisk-cpp/core/work/WorkManager.hpp"
+#include "netdisk-cpp/service/generic/transfer/ArchiveReceiptService.hpp"
 #include "netdisk-cpp/service/generic/transfer/TransferTask.hpp"
 
 #include <chrono>
@@ -27,6 +28,7 @@ namespace netdisk::service::transfer
     class TransferTaskService
     {
         public:
+            ArchiveReceiptService receipts_;
             using Operation = std::function<boost::cobalt::task<void>(std::shared_ptr<TaskSession>,
                                                                       core::work::WorkPermit&)>;
             using Prepare = std::function<Operation(TaskRequest)>;
@@ -46,6 +48,8 @@ namespace netdisk::service::transfer
             auto list(std::int64_t owner) -> boost::cobalt::task<std::vector<TaskSnapshot>>;
             auto status(std::int64_t owner, std::string id, bool stop = false)
                 -> boost::cobalt::task<TaskResult>;
+            auto verify(std::int64_t owner, TaskRequest request, std::stop_token stop)
+                -> boost::cobalt::task<TaskResult>;
             void beginDrain();
 
         private:
@@ -53,6 +57,8 @@ namespace netdisk::service::transfer
             struct Record
             {
                     TaskSnapshot info_;
+                    std::shared_ptr<ArchiveCheck> check_;
+                    bool checking_{};
                     std::shared_ptr<TaskSession> session_;
                     Clock::time_point ended_{};
                     std::uint64_t sequence_{};

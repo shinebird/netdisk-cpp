@@ -27,6 +27,13 @@ export async function list(signal:AbortSignal):Promise<Task[]>{
 export async function stop(taskId:string,signal:AbortSignal){
   return checkTask(await request('stop',{taskId},signal),taskId)
 }
+export async function verify(task:Task,host:string,username:string,token:string,signal:AbortSignal){
+  const {taskId,receiptId}=task
+  const result=checkTask(await request('verify',{taskId,receiptId,host,username,token},signal),taskId)
+  if(result.receiptId!==receiptId||result.peerProtocol!==task.peerProtocol||
+      result.state!=='UNCERTAIN'&&!result.receiptRecovered)throw new Error('核实响应与原任务不一致。')
+  return result
+}
 export async function startTask(kind:Kind,input:Record<string,unknown>,signal:AbortSignal){
   const target=input.grpcTarget as {confirmed:boolean}|undefined
   const verified=input.verifiedHttpsTarget as {confirmed:boolean}|undefined

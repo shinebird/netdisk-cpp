@@ -53,6 +53,40 @@ netdisk upload --server https://localhost:8443 --username user --protocol grpc -
 4. **整批发布不具备事务原子性。** 发布前失败会清理本次暂存文件，保留原文件。已创建的目录可能留下。发布中途失败时，已经发布的文件保留，能返回错误时附带已发布文件数。强制终止服务进程或外部改动目录可能导致暂存文件残留。
 5. Ctrl+C、断连或停机会中止传输。正文没有固定总时限，令牌过期不会打断已经通过鉴权的请求。后续新请求仍需有效令牌。此功能不依赖 `--resumable-upload`，不登记续传任务，不写入持久化幂等回执。若丢失回执、校验失败或收到部分发布错误，请先核对目标内容，再决定是否从头上传。客户端不会自动重传或开启覆盖。
 
+## 查询归档回执
+
+接收端声明归档回执能力后，原生客户端会为这次上传生成独立的随机 16 字节编号。请保留标准错误流中的 `receiptId`。进入 `verifying` 时，进度中还会给出 `sha256`、`archiveBytes`、`sourceBytes`、`filesProcessed` 和 `directoryCount`。最终回执中的 `receiptRecovered` 为真，表示发送端通过查询找回了结果。
+
+**最后一次提交已经开始、响应在传输中丢失时，客户端只查回执。** 第一次立即查询，随后最多再查两次，间隔为 0.5 秒和 2 秒，整轮查询限时 10 秒。只在接收或发布尚未完成、临时通信错误等情况下继续。编号和五个校验值全部符合才报告成功。明确拒绝、完整响应校验失败、用户取消或提交前中断均不会触发自动重传。正文仍没有固定总时限。
+
+若命令未能确认结果，请使用上传时的接收端和账号重新登录查询。以下两个命令任选一个，跨协议查询要求两个监听端口属于同一 Server 实例。
+
+```powershell
+$peer = @('--server', 'https://backup.example.com:8443', '--username', 'receiver')
+$receipt = '841b615ce37b4c4886d2f3e69a468008'  # 换成上传进度中的 receiptId
+netdisk upload receipt @peer --receipt-id $receipt
+netdisk upload receipt @peer --receipt-id $receipt --protocol grpc --grpc-port 8444
+```
+
+独立查询成功只表示取得记录。请检查 `state`，并将 `COMMITTED` 回执的 `sha256`、`archiveSize`、`extractedSize`、`fileCount`、`directoryCount` 分别与原进度比对。独立查询没有原始归档上下文，无法替你进行这次比对。服务器间任务可使用[任务核实](transfer-tasks.md#核实上传结果)自动比对。
+
+| 接收端状态 | 如何处理 |
+| --- | --- |
+| `RECEIVING` | 已登记本次上传，仍在等待或接收归档。稍后再查 |
+| `PUBLISHING` | 已完成归档校验，文件尚在发布。稍后再查 |
+| `COMMITTED` | 发布成功，返回完整回执 |
+| `PARTIAL` | 只发布了部分文件。返回 `publishedFiles` 和 `PARTIAL_PUBLICATION`，请核对目标目录 |
+| `FAILED` | 未发布文件。返回 `UPLOAD_FAILED`，可能已创建目录 |
+
+接收端按账号和编号隔离记录，包含管理员在内的其他账号查不到本账号的回执。每个实例仅在内存中保存记录，结束后最多 24 小时，每账号最多 100 条、每实例最多 1,000 条，超限淘汰最早结束的记录。进行中的记录不占历史配额。**服务重启、记录过期或被淘汰后，查不到记录并不能证明文件没有发布。** 回执只描述当时的结果，不保证目标文件后来没有变动。请核对目录再决定是否重新上传。
+
+### 接口约定
+
+- HTTPS 能力 `archiveReceipts` 给出 `retentionSeconds`（86400）、`persistent`（false）和 `crossProtocol`（能否跨协议查询）。gRPC 使用 `archive_receipts` 和对应的下划线字段。未声明能力时沿用原归档上传流程。HTTPS 兼容上传和显式 Java 模式均不登记该回执。
+- HTTPS 上传附带 `Netdisk-Archive-Receipt-Id` 请求头，值为 32 位小写十六进制。成功时响应回显 `receiptId`。用同一账号发送 `POST /service/file/upload/archive/receipt`，JSON 正文仅包含 `{"receiptId":"841b615ce37b4c4886d2f3e69a468008"}`，上限 4096 字节。响应含编号、状态、`createdAtMs`，终态另含 `finishedAtMs`，错误码使用 `errorCode`。成功回执的五个值位于顶层。
+- gRPC 的 `UploadArchiveHeader.receipt_id` 及 `UploadArchiveResponse.receipt_id` 为原始 16 字节。`GetArchiveUploadReceipt` 接收 `ArchiveReceiptRequest`，返回 `ArchiveReceiptStatus`。状态使用 `ARCHIVE_` 前缀，成功时 `receipt` 为原上传响应。查询与上传使用相同鉴权。
+- 已登记的编号不能再次写入。同一账号重复使用编号返回 HTTP 409 或 gRPC `ALREADY_EXISTS`，参数冲突返回 HTTP 409 或 `FAILED_PRECONDITION`。无效编号返回 400 或 `INVALID_ARGUMENT`。记录缺失返回 404 或 `NOT_FOUND`。去重仅在记录保留期间有效。
+
 ## 双协议接口
 
 HTTPS `GET /service/capabilities` 的 `uploadArchive` 与 gRPC `GetCapabilities` 的 `upload_archive` 分别表示该协议支持此功能。原生客户端要求版本 1，按 `download` 中的 23 种共用配置核对方法、编码器及等级。旧版 `batchUploadArchive` 仅表示原网页批量上传可用。所选协议不支持时终止，避免静默更换接口。

@@ -39,6 +39,11 @@ namespace netdisk::service::http
         {
             const auto& doc = value.as_object();
             tx::TaskSnapshot out;
+            if (auto* id = doc.if_contains("receiptId"))
+            {
+                out.receipt_id_ = tx::binary(id->as_string(), 16);
+                out.recovered_ = doc.at("receiptRecovered").as_bool();
+            }
             out.id_ = doc.at("taskId").as_string();
             const auto& kind = doc.at("kind").as_string();
             if (kind == "BATCH_UPLOAD")
@@ -328,6 +333,19 @@ namespace netdisk::service::http
                     -> cobalt::task<tx::TaskList>
                 {
                     tx::TaskList result;
+                    if (action == TaskAction::verify)
+                    {
+                        json::object body{
+                            {   "taskId",                  in.id_},
+                            {"receiptId", tx::hex(in.receipt_id_)},
+                            {     "host",                in.host_},
+                            { "username",            in.username_},
+                            {    "token",               in.token_}
+                        };
+                        auto doc = co_await request("/service/transfer/verify", body);
+                        result.push_back(decode(doc));
+                        co_return result;
+                    }
                     if (action == TaskAction::list)
                     {
                         auto doc = co_await request("/service/transfer/list", {});

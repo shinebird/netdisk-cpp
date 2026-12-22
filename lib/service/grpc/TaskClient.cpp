@@ -58,6 +58,8 @@ namespace netdisk::service::grpc
             if (!item.has_progress() || item.task_id().size() != 16)
                 throw std::runtime_error("Invalid task snapshot");
             tx::TaskSnapshot out;
+            out.receipt_id_ = item.receipt_id();
+            out.recovered_ = item.receipt_recovered();
             out.id_ = tx::hex(item.task_id());
             if (item.kind() == pb::BATCH_UPLOAD)
                 out.kind_ = tx::TaskKind::batch_upload;
@@ -233,7 +235,17 @@ namespace netdisk::service::grpc
                     }
                     const auto id = tx::binary(in.id_, 16);
                     pb::TransferTask res;
-                    if (action != TaskAction::start)
+                    if (action == TaskAction::verify)
+                    {
+                        pb::VerifyTransferTaskRequest req;
+                        req.set_task_id(id);
+                        req.set_receipt_id(in.receipt_id_);
+                        req.set_host(in.host_);
+                        req.set_username(in.username_);
+                        req.set_token(in.token_);
+                        co_await unary(&Stub::async::VerifyTransferTask, req, res);
+                    }
+                    else if (action != TaskAction::start)
                     {
                         pb::TransferTaskReference req;
                         req.set_task_id(id);

@@ -41,6 +41,20 @@ namespace netdisk::client
 #endif
         co_return co_await service::http::uploadArchive(options_, workers_, request, token_);
     }
+    auto UploadClient::receipt(std::string id)
+        -> boost::cobalt::task<service::transfer::ArchiveStatus>
+    {
+        if (std::exchange(busy_, true))
+            throw std::logic_error("Upload client busy");
+        boost::scope::scope_exit release([&] { busy_ = false; });
+        if (token_.empty() || id.size() != 16)
+            throw std::invalid_argument("Expected login and archive receipt ID");
+#ifdef NETDISK_ENABLE_GRPC
+        if (options_.protocol_ == Protocol::grpc)
+            co_return co_await service::grpc::lookupArchive(options_, token_, id);
+#endif
+        co_return co_await service::http::lookupArchive(options_, token_, id);
+    }
     auto UploadClient::execute(Request request) -> boost::cobalt::task<Result>
     {
         if (std::exchange(busy_, true))

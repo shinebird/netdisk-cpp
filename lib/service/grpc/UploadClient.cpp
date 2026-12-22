@@ -263,6 +263,56 @@ namespace netdisk::service::grpc
                     stub_ = pb::Transfer::NewStub(::grpc::CreateCustomChannel(
                         target, ::grpc::SslCredentials({options.trust_.pem(), {}, {}}), args));
                 }
+                auto lookup(const std::string& id) -> cobalt::task<tx::ArchiveStatus>
+                {
+                    pb::ArchiveReceiptRequest request;
+                    request.set_receipt_id(id);
+                    pb::ArchiveReceiptStatus response;
+                    co_await unary(&Stub::async::GetArchiveUploadReceipt, request, response);
+                    tx::ArchiveStatus out;
+                    out.id_ = response.receipt_id();
+                    out.created_ = response.created_at_ms();
+                    out.finished_ = response.finished_at_ms();
+                    out.published_ = response.published_files();
+                    switch (response.state())
+                    {
+                    case pb::ARCHIVE_RECEIVING:
+                        out.state_ = tx::ReceiptState::receiving;
+                        break;
+                    case pb::ARCHIVE_PUBLISHING:
+                        out.state_ = tx::ReceiptState::publishing;
+                        break;
+                    case pb::ARCHIVE_COMMITTED:
+                        out.state_ = tx::ReceiptState::committed;
+                        break;
+                    case pb::ARCHIVE_PARTIAL:
+                        out.state_ = tx::ReceiptState::partial;
+                        break;
+                    case pb::ARCHIVE_FAILED:
+                        out.state_ = tx::ReceiptState::failed;
+                        break;
+                    default:
+                        throw std::runtime_error("Unknown archive receipt state");
+                    }
+                    const auto error = tx::receiptError(out.state_);
+                    if (response.has_error_code() != !error.empty() ||
+                        response.error_code() != error ||
+                        response.has_published_files() !=
+                            (out.state_ == tx::ReceiptState::partial) ||
+                        response.has_finished_at_ms() != (out.finished_ > 0))
+                        throw std::runtime_error("Invalid archive receipt fields");
+                    if (response.has_receipt())
+                    {
+                        const auto& r = response.receipt();
+                        if (r.receipt_id() != id)
+                            throw std::runtime_error("Unexpected archive receipt");
+                        out.receipt_ =
+                            tx::ArchiveReceipt{r.archive_size(), r.extracted_size(), r.file_count(),
+                                               r.directory_count(), r.sha256()};
+                    }
+                    tx::validateStatus(out, id);
+                    co_return out;
+                }
                 auto send(tx::ArchiveUploadTransfer& x) -> cobalt::task<tx::ArchiveReceipt>
                 {
                     pb::GetCapabilitiesRequest query;
@@ -296,6 +346,12 @@ namespace netdisk::service::grpc
                     header->set_codec(std::string(profile.codec_));
                     header->set_level(x.plan_.level_);
                     header->set_confirmed(x.request_.confirmed_);
+                    if (caps.archive_receipts().retention_seconds())
+                    {
+                        x.enableReceipts(lookupArchive);
+                        header->set_receipt_id(x.check_->id_);
+                    }
+                    bool committing = false;
                     auto write = [&]() -> cobalt::task<bool>
                     {
                         op->initiate_write(message);
@@ -331,8 +387,12 @@ namespace netdisk::service::grpc
                             commit->set_sha256(x.digest());
                             if (stop_.stop_requested())
                                 throw std::runtime_error("Archive stopped");
+                            committing = true;
                             if (x.task_)
+                            {
+                                x.task_->count_ = x.task_->completed_.load();
                                 x.task_->sending_end_ = true;
+                            }
                             ok = co_await write();
                         }
                         if (ok)
@@ -350,13 +410,20 @@ namespace netdisk::service::grpc
                         x.cancel();
                     const auto status = co_await op->wait_for_finish(cobalt::use_op);
                     observeStatus(x.task_.get(), status);
+                    using enum ::grpc::StatusCode;
+                    if (committing &&
+                        (status.error_code() == UNAVAILABLE ||
+                         status.error_code() == DEADLINE_EXCEEDED ||
+                         status.error_code() == CANCELLED || status.error_code() == UNKNOWN))
+                        if (auto restored = co_await x.recover(token_))
+                            co_return *restored;
                     if (failure)
                         std::rethrow_exception(failure);
                     if (!status.ok() &&
                         status.error_message().starts_with("Partial archive publication: "))
                         throw std::runtime_error(status.error_message());
                     checkStatus(status);
-                    if (!ok)
+                    if (!ok || (x.check_ && response.receipt_id() != x.check_->id_))
                         throw std::runtime_error("Archive upload not confirmed");
                     co_return tx::ArchiveReceipt{response.archive_size(), response.extracted_size(),
                                                  response.file_count(), response.directory_count(),
@@ -431,6 +498,12 @@ namespace netdisk::service::grpc
                 }
         };
     } // namespace
+    auto lookupArchive(const client::ClientOptions& options, const std::string& token,
+                       const std::string& id) -> cobalt::task<tx::ArchiveStatus>
+    {
+        Client peer(options, token, true);
+        co_return co_await peer.lookup(id);
+    }
     auto sendTaskArchive(const client::ClientOptions& options,
                          const client::ArchiveUploadRequest& request, const std::string& token,
                          const core::work::WorkPermit& permit,

@@ -3,11 +3,18 @@
 #include "netdisk-cpp/service/generic/transfer/TransferTask.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadSource.hpp"
+#include "netdisk-cpp/service/generic/transfer/UploadTransport.hpp"
 #include "netdisk-cpp/utils/Sha256.hpp"
 
+#include <chrono>
 #include <mutex>
+#include <stdexcept>
 
 #include <boost/asio/post.hpp>
+#include <boost/asio/steady_timer.hpp>
+#include <boost/cobalt/op.hpp>
+
+#include <openssl/rand.h>
 
 namespace netdisk::service::transfer
 {
@@ -103,6 +110,7 @@ namespace netdisk::service::transfer
         {
             // ArchiveStream joins the producer's completion future before EOF.
             eof_ = true;
+            freeze();
             progress("verifying");
         }
         co_return n;
@@ -125,6 +133,15 @@ namespace netdisk::service::transfer
             p.files_ = stats_->files_;
             p.source_bytes_ = stats_->source_;
         }
+        if (check_)
+        {
+            p.receipt_id_ = hex(check_->id_);
+            if (check_->expected_)
+            {
+                p.archive_digest_ = hex(check_->expected_->digest_);
+                p.directories_ = check_->expected_->directories_;
+            }
+        }
         options_.progress_(p);
     }
     auto ArchiveUploadTransfer::digest() const -> std::string
@@ -133,11 +150,130 @@ namespace netdisk::service::transfer
             throw std::runtime_error("Incomplete archive");
         return stats_->digest_.digest();
     }
+    void validateStatus(const ArchiveStatus& r, const std::string& id)
+    {
+        const bool done = r.state_ == ReceiptState::committed;
+        const bool partial = r.state_ == ReceiptState::partial;
+        const bool ended = done || partial || r.state_ == ReceiptState::failed;
+        if (r.id_ != id || id.size() != 16 || r.created_ <= 0 || (r.finished_ > 0) != ended ||
+            done != r.receipt_.has_value() || partial != (r.published_ != 0) ||
+            (r.receipt_ && (r.receipt_->digest_.size() != 32 || !r.receipt_->archive_size_)))
+            throw std::runtime_error("Inconsistent archive receipt status");
+    }
+
+    void ArchiveUploadTransfer::enableReceipts(ReceiptLookup lookup)
+    {
+        check_ = std::make_shared<ArchiveCheck>();
+        check_->peer_ = options_;
+        check_->peer_.progress_ = {};
+        check_->peer_.stop_ = {};
+        check_->lookup_ = lookup;
+        check_->id_.resize(16);
+        if (RAND_bytes(reinterpret_cast<unsigned char*>(check_->id_.data()), 16) != 1)
+            throw std::runtime_error("Cannot generate archive receipt ID");
+        if (task_)
+            task_->check_ = check_;
+        progress("preparing");
+    }
+    void ArchiveUploadTransfer::freeze()
+    {
+        if (check_)
+            check_->expected_ = ArchiveReceipt{sent_, stats_->source_, stats_->files_,
+                                               stats_->directories_, digest()};
+    }
+    auto ArchiveCheck::query(const std::string& token, std::stop_token stop, bool retry) const
+        -> cobalt::task<std::optional<ArchiveStatus>>
+    {
+        using namespace std::chrono_literals;
+        auto ex = co_await cobalt::this_coro::executor;
+        std::stop_source cancel;
+        std::stop_callback parent(stop, [&] { cancel.request_stop(); });
+        boost::asio::steady_timer deadline(ex, 10s);
+        deadline.async_wait(
+            [cancel](boost::system::error_code ec) mutable
+            {
+                if (!ec)
+                    cancel.request_stop();
+            });
+        auto options = peer_;
+        options.stop_ = cancel.get_token();
+        for (auto delay : {0ms, 500ms, 2000ms})
+        {
+            if (delay.count())
+            {
+                if (!retry || cancel.stop_requested())
+                    break;
+                auto timer = std::make_shared<boost::asio::steady_timer>(ex, delay);
+                std::stop_callback wake(options.stop_, [ex, timer]
+                                        { boost::asio::post(ex, [timer] { timer->cancel(); }); });
+                try
+                {
+                    co_await timer->async_wait(cobalt::use_op);
+                }
+                catch (const boost::system::system_error&)
+                {
+                    break;
+                }
+            }
+            if (cancel.stop_requested())
+                break;
+            try
+            {
+                auto status = co_await lookup_(options, token, id_);
+                if (cancel.stop_requested())
+                    break;
+                if (!status.finished_)
+                    continue;
+                if (!expected_ || (status.receipt_ && status.receipt_ != expected_) ||
+                    status.published_ > expected_->files_)
+                    break;
+                co_return status;
+            }
+            catch (const Retryable&)
+            {
+                continue;
+            }
+            catch (const std::exception&)
+            {
+                break;
+            }
+        }
+        co_return std::nullopt;
+    }
+
+    auto ArchiveUploadTransfer::recover(const std::string& token)
+        -> cobalt::task<std::optional<ArchiveReceipt>>
+    {
+        if (!check_ || !check_->expected_ || options_.stop_.stop_requested() ||
+            (task_ && (task_->published_ || task_->rejected_)))
+            co_return std::nullopt;
+        progress("recovering");
+        auto status = co_await check_->query(token, options_.stop_, true);
+        if (!status)
+            co_return std::nullopt;
+        recovered_ = true;
+        if (task_)
+            task_->recovered_ = true;
+        if (status->receipt_)
+            co_return std::move(status->receipt_);
+        if (status->published_)
+        {
+            if (task_)
+                task_->published_ = status->published_;
+            throw std::runtime_error("Partial archive publication: " +
+                                     std::to_string(status->published_));
+        }
+        if (task_)
+            task_->rejected_ = true;
+        throw std::runtime_error("Receiver confirmed archive upload failure");
+    }
+
     auto ArchiveUploadTransfer::verify(const ArchiveReceipt& r) const -> client::ArchiveUploadResult
     {
-        if (r.digest_ != digest() || r.archive_size_ != sent_ ||
-            r.extracted_size_ != stats_->source_ || r.files_ != stats_->files_ ||
-            r.directories_ != stats_->directories_)
+        if (check_ ? check_->expected_ != r
+                   : (r.digest_ != digest() || r.archive_size_ != sent_ ||
+                      r.extracted_size_ != stats_->source_ || r.files_ != stats_->files_ ||
+                      r.directories_ != stats_->directories_))
             throw std::runtime_error(
                 "Archive receipt mismatch; check remote files before retrying");
         progress("committed");
@@ -148,7 +284,9 @@ namespace netdisk::service::transfer
                 sent_,
                 r.extracted_size_,
                 r.files_,
-                r.directories_};
+                r.directories_,
+                check_ ? hex(check_->id_) : std::string{},
+                recovered_};
     }
     auto runArchiveUpload(const client::ClientOptions& options, work::WorkManager& workers,
                           const client::ArchiveUploadRequest& request,

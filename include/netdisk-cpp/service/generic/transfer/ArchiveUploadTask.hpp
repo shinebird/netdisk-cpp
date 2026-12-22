@@ -13,6 +13,19 @@
 namespace netdisk::service::transfer
 {
     struct TaskSession;
+    using ReceiptLookup = boost::cobalt::task<ArchiveStatus> (*)(const client::ClientOptions&,
+                                                                 const std::string&,
+                                                                 const std::string&);
+    struct ArchiveCheck
+    {
+            client::ClientOptions peer_;
+            ReceiptLookup lookup_{};
+            std::string id_;
+            std::optional<ArchiveReceipt> expected_;
+            auto query(const std::string& token, std::stop_token stop, bool retry) const
+                -> boost::cobalt::task<std::optional<ArchiveStatus>>;
+    };
+    void validateStatus(const ArchiveStatus& status, const std::string& id);
     class ArchiveUploadTransfer
     {
             struct Stats;
@@ -29,6 +42,12 @@ namespace netdisk::service::transfer
             const client::ClientOptions& options_;
             const client::ArchiveUploadRequest& request_;
             ArchivePlan plan_;
+            std::shared_ptr<ArchiveCheck> check_;
+            bool recovered_{};
+            void enableReceipts(ReceiptLookup lookup);
+            void freeze();
+            auto recover(const std::string& token)
+                -> boost::cobalt::task<std::optional<ArchiveReceipt>>;
             std::shared_ptr<TaskSession> task_;
             ArchiveUploadTransfer(const client::ClientOptions& options,
                                   const client::ArchiveUploadRequest& request,

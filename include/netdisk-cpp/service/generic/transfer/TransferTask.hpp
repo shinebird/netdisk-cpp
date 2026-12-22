@@ -55,7 +55,7 @@ namespace netdisk::service::transfer
     struct TaskRequest
     {
             TaskKind kind_{};
-            std::string id_, destination_, source_;
+            std::string id_, destination_, source_, receipt_id_;
             std::vector<std::string> paths_;
             std::string host_, username_, token_, method_, codec_;
             int level_{};
@@ -84,6 +84,7 @@ namespace netdisk::service::transfer
             std::atomic_uint64_t written_{};
     };
 
+    struct ArchiveCheck;
     struct TaskSession
     {
             std::atomic_bool running_{};
@@ -96,6 +97,8 @@ namespace netdisk::service::transfer
             std::atomic_int64_t count_{-1};
             std::atomic_int64_t received_{};
             // Accessed by the task's execution strand, including the final response reader.
+            std::shared_ptr<ArchiveCheck> check_;
+            bool recovered_{};
             bool sending_end_{}, confirmed_{}, rejected_{};
             bool digest_verified_{}, digest_mismatch_{};
             std::optional<ArchiveReceipt> receipt_;
@@ -104,6 +107,8 @@ namespace netdisk::service::transfer
 
     struct TaskSnapshot
     {
+            std::string receipt_id_;
+            bool recovered_{};
             std::string id_;
             TaskKind kind_{};
             TaskState state_{};

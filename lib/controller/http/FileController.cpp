@@ -473,6 +473,12 @@ namespace netdisk::controller::http
                     {                "uploadArchive",                                                 true},
                     {           "batchUploadArchive",                                                 true},
                 };
+                if (config.tasks_)
+                    result["archiveReceipts"] = boost::json::object{
+                        {"retentionSeconds", service::transfer::archive_retention_seconds},
+                        {      "persistent",                                        false},
+                        {   "crossProtocol",              config.tasks_->receipts_.cross_}
+                    };
                 if (config.uploads_)
                 {
                     namespace tx = service::transfer;

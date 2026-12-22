@@ -263,6 +263,7 @@ namespace netdisk::server
             io.get_executor(), workers, options_.work_, service::http::taskExecutor(config),
             std::move(grpc_upload), std::move(pull), std::move(grpc_pull),
             std::move(verified_upload));
+        tasks.receipts_.cross_ = options_.grpc_port_.has_value();
         config.tasks_ = &tasks;
         service::session::SessionService sessions(
             workers, dependencies_.database_,

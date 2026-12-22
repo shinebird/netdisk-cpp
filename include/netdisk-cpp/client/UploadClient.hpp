@@ -1,6 +1,7 @@
 #pragma once
 #include "netdisk-cpp/client/ClientOptions.hpp"
 #include "netdisk-cpp/core/work/WorkManager.hpp"
+#include "netdisk-cpp/service/generic/transfer/ArchiveReceipt.hpp"
 
 #include <memory>
 
@@ -27,6 +28,7 @@ namespace netdisk::client
             auto login(std::string password) -> boost::cobalt::task<void>;
             auto uploadArchive(ArchiveUploadRequest request)
                 -> boost::cobalt::task<ArchiveUploadResult>;
+            auto receipt(std::string id) -> boost::cobalt::task<service::transfer::ArchiveStatus>;
             auto execute(Request request) -> boost::cobalt::task<Result>;
     };
 } // namespace netdisk::client
