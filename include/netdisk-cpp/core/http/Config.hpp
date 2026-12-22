@@ -10,6 +10,10 @@
 
 namespace netdisk
 {
+    namespace service::files
+    {
+        class SearchBudget;
+    }
     namespace service::session
     {
         class SessionService;
@@ -51,6 +55,7 @@ namespace netdisk
                        work::WorkManager& workers, bool tls_verify_peer = true,
                        const utils::ssl::TrustStore& trust = {});
                 ~Config();
+                std::shared_ptr<service::files::SearchBudget> searches_;
                 service::transfer::TransferTaskService* tasks_{};
                 service::transfer::UploadService* uploads_{};
                 service::transfer::BatchDownloadService* batches_{};

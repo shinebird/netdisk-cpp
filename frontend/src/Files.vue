@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import {computed,nextTick,ref,shallowReactive,triggerRef,watch} from 'vue'
+import {computed,nextTick,ref,shallowReactive,watch} from 'vue'
 import ArchiveOptions from './ArchiveOptions.vue'
 import {legacy,type Profile} from './toolApi'
 import {useUploads} from './upload/uploadManager'
@@ -13,6 +13,7 @@ import {useBrowserDownload} from './files/browserDownload'
 import {useFilePreview} from './files/filePreview'
 import {explain,FileError} from './files/fileApi'
 import {getFileInfo} from './files/fileList'
+import {archiveConflict,containing,useFileSearch} from './files/fileSearch'
 import {date,drive,size,title,useFileTable} from './files/fileTable'
 
 const emit=defineEmits<{tasks:[supported:boolean]}>()
@@ -20,6 +21,7 @@ const profiles=ref<Profile[]>(legacy),batch=ref(true)
 const archive=ref<{method:string;level:number;codec?:string}>({method:'zip',level:9})
 const large=ref<HTMLDialogElement>(),input=ref<HTMLInputElement>(),grid=ref<HTMLElement>()
 const showLarge=ref(false),copyStatus=ref('')
+const searchEnabled=ref(false)
 const archives=ref(false),files=ref(false),previews=ref(false)
 const uploads=useUploads(dir=>directory.refresh(dir))
 const {error:uploadError,ready,step}=uploads
@@ -28,6 +30,8 @@ const linksEnabled=ref(false),links=useBatchDownloads(uploads.signal)
 defineExpose({busy:computed(()=>uploads.busy.value||!!preparing.value||!!links.busy.value)})
 const directory=useDirectory(uploads.signal,caps=>{
   emit('tasks',caps?.transferTasks===true)
+  const search=caps?.fileSearch
+  searchEnabled.value=search?.version===1&&search.maxResults>=1000&&search.maxDepth>=32&&search.maxScanned===1000000
   linksEnabled.value=caps?.batchDownloadLinks===true
   archives.value=caps?.browserArchiveDownload===true
   files.value=caps?.browserFileDownload===true
@@ -37,7 +41,21 @@ const directory=useDirectory(uploads.signal,caps=>{
 })
 const {path,target,requested,entries,preview,loading,loaded,received,error,cancelled,
   list,cancel,parent,canInspect}=directory
-const {sort,desc,checks,selected,first,page,pages,visible,allChecked,choose,togglePage}=useFileTable(entries)
+const {name,kind,sensitive,recursive,searching,message,warning,results,available,filtering,shown,search,stop,clear,update}=
+  useFileSearch(path,entries,loading,searchEnabled,uploads.signal)
+const {sort,desc,checks,selected,first,page,pages,visible,allChecked,choose,togglePage,locate}=useFileTable(shown,entries)
+const conflict=computed(()=>results.value?archiveConflict(selected):'')
+const busy=computed(()=>loading.value||searching.value)
+const missing=ref(false)
+watch(loading,()=>{missing.value=false})
+async function reveal(file:string){
+  const dir=containing(file)
+  await list(dir)
+  if(loading.value||path.value!==dir||error.value||cancelled.value)return
+  missing.value=!locate(file)
+  await nextTick()
+  grid.value?.querySelector<HTMLElement>('.chosen .name button')?.focus()
+}
 const rows=computed(()=>loading.value?preview.value:visible.value)
 const inspecting=ref(false),infoError=ref(''),updated=ref(false)
 const unavailable=shallowReactive(new Set<string>())
@@ -66,10 +84,7 @@ async function inspect(){
   try{
     const info=await getFileInfo(entry.absolutePath,signal)
     if(signal.aborted)return
-    const index=entries.value.indexOf(entry)
-    if(index<0)return
-    entries.value[index]=info
-    triggerRef(entries)
+    if(!update(entry,info))return
     selected.set(info.absolutePath,info)
     unavailable.delete(info.absolutePath)
     updated.value=true
@@ -92,10 +107,12 @@ async function go(n:number){
   grid.value?.focus({preventScroll:true})
   grid.value?.scrollIntoView({block:'start'})
 }
-function jump(event:Event){
-  const field=event.target as HTMLInputElement
-  void go(field.valueAsNumber)
-  field.value=String(page.value)
+// Preview and progress updates must not overwrite an unsubmitted page number.
+const pageInput=ref<number|string>(page.value)
+watch(page,n=>{pageInput.value=n})
+function jump(){
+  void go(Number(pageInput.value))
+  pageInput.value=page.value
 }
 async function exportLinks(path:string){
   if(!linksEnabled.value)return download(batchLinks(path))
@@ -104,7 +121,7 @@ async function exportLinks(path:string){
   document.getElementById('batch-links')?.scrollIntoView({block:'nearest'})
 }
 function downloadSelection(){
-  if(!loading.value&&!stale.value&&selected.size)
+  if(!busy.value&&!stale.value&&selected.size&&!conflict.value)
     void download(archiveDownload([...selected.keys()],!!first.value?.isDirectory,archive.value,archives.value))
 }
 watch([()=>[...selected.keys()],archive,loading,stale],()=>{
@@ -150,6 +167,24 @@ function upload(event:Event){
       <ArchiveOptions :profiles="profiles" storage-key="downloadProfile" @change="archive=$event"/>
     </div></details>
   </div>
+  <form v-if="loaded&&!loading" class="searchbar" role="search" @submit.prevent="search" @keydown.esc.prevent="clear">
+    <label class="grow"><span class="sr">搜索名称</span>
+      <input v-model="name" type="search" placeholder="筛选当前目录的文件名和目录名" autocomplete="off">
+    </label>
+    <label><span class="sr">搜索类型</span><select v-model="kind">
+      <option value="all">全部类型</option><option value="file">文件</option><option value="directory">目录</option>
+    </select></label>
+    <label><input v-model="sensitive" type="checkbox"> 区分大小写</label>
+    <label v-if="available"><input v-model="recursive" type="checkbox"> 包含子目录</label>
+    <button v-if="searching" type="button" @click="stop">停止搜索</button>
+    <button v-else-if="available&&recursive" class="primary" :disabled="!name">搜索</button>
+    <button v-if="filtering||recursive||sensitive" type="button" @click="clear">清除筛选</button>
+  </form>
+  <div v-if="!loading&&(message||filtering||recursive)" class="notice" role="status">
+    <span>{{ message||(recursive?'当前仅筛选本目录，输入关键词后按回车或点击搜索以包含子目录。':'当前目录匹配 '+shown.length+' 项') }}</span>
+  </div>
+  <div v-if="warning" role="alert" class="notice">{{ warning }}</div>
+  <div v-if="missing" role="alert" class="notice">已打开所在目录，未找到该项目。</div>
   <div v-if="loading" class="notice">
     <span role="status">正在读取 {{ requested==='root'?'根目录':requested }} · 已读取 {{ received }} 项</span>
     <button @click="cancel">取消读取</button>
@@ -163,7 +198,7 @@ function upload(event:Event){
     <button @click="list(requested)">重新读取</button>
   </div>
   <p v-if="ready&&!loading&&path!=='root'" class="upload-tip">{{ step?'单个或多个文件可断点续传，刷新后需重新选择原文件。':'普通上传不支持断点续传。' }}文件夹请使用<a href="/user/batchUploadFiles">批量上传</a>。</p>
-  <div v-if="!loading&&loaded&&entries.length" class="list-controls">
+  <div v-if="!busy&&loaded&&shown.length" class="list-controls">
     <div class="group">
       <button @click="togglePage">{{ allChecked?'取消本页选择':'全选本页' }}</button>
       <a v-if="selected.size" href="#selection">已选 {{ selected.size }} 项</a>
@@ -171,31 +206,34 @@ function upload(event:Event){
     </div>
     <div v-if="pages>1" class="group">
       <button :disabled="page===1" @click="go(page-1)">上一页</button>
-      <label>第 <input type="number" aria-label="页码" :value="page" min="1" :max="pages"
+      <label>第 <input type="number" aria-label="页码" v-model.number="pageInput" min="1" :max="pages"
         @change="jump" @keydown.enter.prevent="jump"> / {{ pages }} 页</label>
       <button :disabled="page===pages" @click="go(page+1)">下一页</button>
     </div>
   </div>
-  <div ref="grid" tabindex="-1" class="filegrid" role="group" :aria-busy="loading"
-    :aria-label="loading?'目录预览':'文件列表，第 '+page+' 页'">
+  <div ref="grid" tabindex="-1" class="filegrid" role="group" :aria-busy="busy"
+    :aria-label="busy?'目录预览':'文件列表，第 '+page+' 页'">
     <div class="fileline columns"><span>名称</span><span>大小</span><span>修改时间</span></div>
-    <div v-for="e in rows" :key="e.absolutePath" class="fileline" :class="{chosen:!loading&&selected.has(e.absolutePath)}">
+    <div v-for="e in rows" :key="e.absolutePath" class="fileline" :class="{chosen:!busy&&selected.has(e.absolutePath)}">
       <div class="name">
-        <input v-if="checks" type="checkbox" :aria-label="'选择 '+title(e)" :disabled="loading"
-          :checked="!loading&&selected.has(e.absolutePath)" @change="choose(e,true)">
-        <button v-else-if="e.isDirectory||drive(e)" class="plain" :disabled="loading"
+        <input v-if="checks" type="checkbox" :aria-label="'选择 '+title(e)" :disabled="busy"
+          :checked="!busy&&selected.has(e.absolutePath)" @change="choose(e,true)">
+        <button v-else-if="e.isDirectory||drive(e)" class="plain" :disabled="busy"
           :aria-label="'选择 '+title(e)" @click="choose(e,true)">选择</button>
         <span class="fileglyph" :class="{folder:e.isDirectory||drive(e)}" aria-hidden="true"></span>
-        <button class="plain" :disabled="loading" @click="e.isDirectory||drive(e)?list(e.absolutePath):choose(e)"
+        <button class="plain" :disabled="busy" @click="e.isDirectory||drive(e)?list(e.absolutePath):choose(e)"
           :title="title(e)">{{ title(e) }}</button>
       </div>
       <span>{{ size(e) }}</span><time>{{ date(e) }}</time>
+      <button v-if="results" class="plain location" :disabled="busy" @click="reveal(e.absolutePath)">
+        打开所在目录 · {{ containing(e.absolutePath) }}
+      </button>
     </div>
   </div>
-  <template v-if="!loading&&loaded">
-    <p v-if="!entries.length&&!error&&!cancelled" role="status">目录为空</p>
+  <template v-if="!busy&&loaded">
+    <p v-if="!shown.length&&!error&&!cancelled" role="status">{{ filtering?'没有匹配的项目':'目录为空' }}</p>
     <footer class="list-controls">
-      <span role="status">{{ entries.length }} 个项目{{ pages>1?' · 第 '+page+' / '+pages+' 页':'' }}</span>
+      <span role="status">{{ shown.length }} 个项目{{ pages>1?' · 第 '+page+' / '+pages+' 页':'' }}</span>
       <div v-if="pages>1" class="group">
         <button :disabled="page===1" @click="go(page-1)">上一页</button>
         <button :disabled="page===pages" @click="go(page+1)">下一页</button>
@@ -232,11 +270,12 @@ function upload(event:Event){
       {{ preparing==='file'?'正在准备下载…':'下载' }}
     </button>
     <button v-if="first?.isDirectory" :disabled="!!preparing||!!links.busy.value" @click="exportLinks(first.absolutePath)">获取批量下载链接</button>
-    <button v-if="archives||batch||first?.isDirectory" :disabled="!!preparing" @click="downloadSelection">
+    <button v-if="archives||batch||first?.isDirectory" :disabled="!!preparing||!!conflict" @click="downloadSelection">
       {{ preparing==='archive'?'正在准备压缩包…':'下载压缩包' }}
     </button>
     <button v-if="preparing" @click="cancelPreparation">取消准备</button>
   </div>
+  <p v-if="conflict" role="alert">{{ conflict }}</p>
   <p v-if="first?.isDirectory&&!linksEnabled" class="upload-tip">旧版批量下载链接含登录信息，请勿分享。</p>
   <p v-if="status" role="status">{{ status }}</p>
   <p v-if="failure" role="alert">{{ failure }}</p>
@@ -251,6 +290,11 @@ function upload(event:Event){
 </template>
 
 <style scoped>
+.searchbar {display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:0 0 12px;font-size:14px}
+.searchbar .grow {flex:1 1 214px}
+.searchbar label {white-space:nowrap}
+.searchbar input[type=checkbox] {vertical-align:middle}
+.fileline .location {grid-column:1/-1;text-align:left;overflow-wrap:anywhere;min-height:30px;font-size:13px;justify-self:start}
 .upload-tip {color:#526f86;font-size:14px;margin:0 0 12px}
 .notice,.list-controls,.group {display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .notice,.list-controls {justify-content:space-between;margin-bottom:12px;font-size:14px}

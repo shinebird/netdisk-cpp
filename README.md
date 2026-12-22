@@ -92,19 +92,20 @@ HTTPS 与 gRPC 可交叉启动、查询和停止任务。任务结束后保留�
 
 使用 [服务器后台任务命令](docs/transfer-tasks.md#原生客户端)从一台网盘向另一台网盘发送目录时，数据直接在两台服务器之间传输。网页在发送端支持时优先选择 [HTTPS 校验上传](docs/transfer-tasks.md#服务器间-https-校验上传)。命令行使用 `netdisk task upload --https-mode verified`，也可选择 [gRPC 直连](docs/transfer-tasks.md#服务器间-grpc-批量上传) `--peer-protocol grpc --peer-grpc-port <接收端端口>`。两者默认不覆盖，成功后可核对归档 SHA-256 和文件数量。**命令行省略传输选项时仍使用 [HTTPS 兼容上传](docs/transfer-tasks.md#服务器间-https-校验上传)，可能覆盖同名文件。** 向原 Java 版网盘发送时，请显式选择 [HTTPS（原 Java 版）](docs/transfer-tasks.md#向原-java-版上传) 或使用 `--https-mode java`，跳过接收端不支持的能力查询。
 
-### 文件列表与属性
+### 文件列表、名称搜索与属性
 
-使用 `netdisk ls` 浏览远端目录，使用 `netdisk stat` 查询指定路径的属性。省略 `ls` 的 `--path` 时枚举远端根目录。命令默认使用 HTTPS，均可选择 gRPC。
+使用 `netdisk ls` 浏览远端目录，使用 `netdisk find` 按名称搜索，使用 `netdisk stat` 查询指定路径的属性。省略 `ls` 的 `--path` 时枚举远端根目录。命令默认使用 HTTPS，均可选择 gRPC。
 
 ```powershell
 netdisk ls --server https://localhost:8443 --username user
 netdisk ls --server https://localhost:8443 --username user --path "D:\资料"
+netdisk find --server https://localhost:8443 --username user --path "D:\资料" --name 报告 --type file --recursive
 netdisk stat --server https://localhost:8443 --username user --protocol grpc --grpc-port 8444 --path "D:\资料\报告.pdf"
 ```
 
-标准输出每项一行 JSON。目录按服务端枚举顺序逐批返回，仅退出码为 0 才表示完整成功。HTTPS 新接口为 `POST /service/file/list` 和 `POST /service/file/info`。`netdisk upload list`、`netdisk download list` 仍查询本机任务。
+标准输出每项一行 JSON。目录按服务端枚举顺序逐批返回，仅退出码为 0 才表示完整成功。`find` 只匹配文件名或目录名，默认查当前目录，最多返回 1,000 项。截断或跳过项目时退出码为 2，统计写入标准错误。HTTPS 接口为 `POST /service/file/list`、`POST /service/file/search` 和 `POST /service/file/info`。`netdisk upload list`、`netdisk download list` 仍查询本机任务。
 
-网页「文件管理」按服务端能力启用流式目录预览和按需刷新属性。读完并校验后全局排序，每页 100 项，可跨页选择。取消或出错时保留上次成功打开的目录。旧版服务端继续使用原列表接口。详见[远端文件查询与双协议接口](docs/native-files.md)。
+网页「文件管理」按服务端能力启用流式目录预览和按需刷新属性。读完并校验后全局排序，每页 100 项，可跨页选择。取消或出错时保留上次成功打开的目录。输入关键词可即时筛选整个已加载目录，旧版服务端也可用。服务器支持搜索时，勾选「包含子目录」并按回车即可递归查找。详见[远端文件查询与双协议接口](docs/native-files.md)。
 
 点击「下载」保存普通文件或目录的 `.7z`。支持[浏览器下载与预览](docs/native-download.md#浏览器下载与预览)的服务端通过 HTTPS 正文接收路径，下载和预览地址均不含用户名、登录令牌或源路径。浏览器可为同一版本的文件请求剩余字节，能否自动恢复取决于浏览器。旧版服务端仍使用含登录信息的旧接口，请勿分享这些地址。
 
@@ -112,11 +113,12 @@ netdisk stat --server https://localhost:8443 --username user --protocol grpc --g
 
 在「文件管理」跨页勾选文件和目录，点击「下载压缩包」。支持 [浏览器归档下载](docs/native-archive-download.md#浏览器归档下载) 的服务端通过 HTTPS 正文接收清单，下载地址只含一次下载的编号。清单上限为 1 MiB。准备阶段可在页面取消，开始下载后请在浏览器下载管理器中查看进度或取消。
 
-两个 RPC 均使用上述凭据，接受服务端的 UTF-8 绝对路径。Windows 也接受盘符形式（如 `D:`）。无需 URL 或 Base64 编码。普通用户和管理员均可查询服务进程有权读取的路径。请按部署需要限制服务账号的文件系统权限和监听地址。
+三个文件查询 RPC 均使用上述凭据，接受服务端的 UTF-8 绝对路径。Windows 也接受盘符形式（如 `D:`）。无需 URL 或 Base64 编码。普通用户和管理员均可查询服务进程有权读取的路径。请按部署需要限制服务账号的文件系统权限和监听地址。
 
 | RPC | 请求与结果 |
 | --- | --- |
 | `ListFiles` | 将 `path` 设为 `root` 可枚举根目录。传入目录时仅列出直接子项，顺序由文件系统决定。普通文件返回该文件一项。空目录直接以 `OK` 结束 |
+| `SearchFiles` | 按名称子串、类型和可选的递归深度搜索。流末尾返回扫描、命中、跳过计数与结束原因，详见[搜索范围与限制](docs/native-files.md#按名称搜索) |
 | `GetFileInfo` | 传入文件或目录，返回 `file` 及 `is_regular_file`。后者与 HTTPS `checkFileExists` 的普通文件判定对应。虚拟路径 `root` 仅用于列表 |
 
 `FileInfo` 提供 `file_name`、`absolute_path`、`is_directory`、`file_size` 和 `last_modified_ms`。修改时间沿用 HTTPS 的毫秒值。请用字段存在性区分零字节和大小未知。盘符根目录可报告卷容量。
@@ -231,6 +233,7 @@ netdisk download --archive --extract --source "https://example.org/download?id=4
 [远端文件查询测试](tests/native_files.py) 覆盖一万条中文记录、长路径、错误和取消。启用 `--grpc` 需要 `protoc`、Python 的 `grpcio` 和 `protobuf`。`--lifecycle` 额外验证 HTTPS 游标上限和活动停机。关闭 gRPC 构建时去掉 `--grpc` 和 `--lifecycle` 及其路径，无控制台时去掉 `--signals`。
 
 ```sh
+python -B tests/native_find.py build/grpc-functional/tools/netdisk/netdisk --grpc --large --signals
 python -B tests/native_files.py build/grpc-functional/tools/netdisk/netdisk --grpc --signals --lifecycle build/grpc-functional/netdisk-server-test
 ```
 

@@ -29,6 +29,7 @@ export interface ResumableUpload {
   crossProtocol:boolean
 }
 export interface Capabilities {
+  fileSearch?:{version:number;maxResults:number;maxDepth:number;maxScanned:number}
   transferTasks?:boolean
   taskNaming?:{version:number;maxCodePoints:number;maxBytes:number;rename:boolean}
   taskManagement?:{version:number;maxItems:number;batchStop:boolean;historyVisibility:boolean}

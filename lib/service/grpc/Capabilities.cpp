@@ -1,4 +1,5 @@
 #include "netdisk-cpp/service/grpc/Capabilities.hpp"
+#include "netdisk-cpp/service/generic/files/FileSearch.hpp"
 #include "netdisk-cpp/utils/compression/CompressUtil.hpp"
 
 namespace netdisk::service::grpc
@@ -8,6 +9,11 @@ namespace netdisk::service::grpc
         response.Clear();
         response.set_version(1);
         response.set_list_files(true);
+        auto& search = *response.mutable_file_search();
+        search.set_version(1);
+        search.set_max_results(files::max_results);
+        search.set_max_depth(files::max_depth);
+        search.set_max_scanned(files::max_scanned);
         response.set_get_file_info(true);
         response.set_download_file(true);
         response.set_download_archive(true);

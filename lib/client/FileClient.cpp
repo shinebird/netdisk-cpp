@@ -52,6 +52,23 @@ namespace netdisk::client
         co_await service::http::listFiles(options_, token_, path, consume);
     }
 
+    auto FileClient::search(service::files::SearchOptions query, FileConsumer consume,
+                            SearchObserver observe)
+        -> boost::cobalt::task<service::files::SearchProgress>
+    {
+        if (!consume)
+            throw std::invalid_argument("Missing file consumer");
+        service::files::validateSearch(query);
+        beginQuery(query.path_);
+        boost::scope::scope_exit release([&] { busy_ = false; });
+#ifdef NETDISK_ENABLE_GRPC
+        if (options_.protocol_ == Protocol::grpc)
+            co_return co_await service::grpc::searchFiles(options_, token_, query, consume,
+                                                          observe);
+#endif
+        co_return co_await service::http::searchFiles(options_, token_, query, consume, observe);
+    }
+
     auto FileClient::stat(std::string path) -> boost::cobalt::task<FileDetails>
     {
         beginQuery(path);

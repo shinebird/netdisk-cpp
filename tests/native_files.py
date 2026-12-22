@@ -140,8 +140,8 @@ def check_clients(f, grpc):
     return folder
 
 
-def interrupt(f, folder, protocol):
-    cmd = f.args("ls", "--path", folder, protocol=protocol)
+def interrupt(f, folder, protocol, op="ls", *args):
+    cmd = f.args(op, "--path", folder, *args, protocol=protocol)
     flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
     with subprocess.Popen(cmd, cwd=f.root, env=f.env, stdin=subprocess.PIPE,
                           stderr=subprocess.PIPE, stdout=subprocess.PIPE, creationflags=flags) as child:
@@ -213,15 +213,19 @@ def batch_limits(f, args, short):
     print("PASS HTTP batch caps by count and bytes, long path batch", size, count)
 
 
-def stalled(f, stack, auth, folder):
+def stalled(f, stack, auth, folder, op="list"):
     conn = stack.enter_context(closing(f.connect()))
     conn.connect()
     conn.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8192)
-    conn.request("POST", "/service/file/list", json.dumps({"path": str(folder)}),
+    data = {"path": str(folder)}
+    if op == "search":
+        data.update(name="目录", limit=10000)
+    conn.request("POST", "/service/file/" + op, json.dumps(data),
                  {"Content-Type": "application/json", **auth})
     response = stack.enter_context(closing(conn.getresponse()))
     assert response.status == 200, response.status
-    assert json.loads(response.readline())["fileSize"] == "0"
+    first = json.loads(response.readline())
+    assert (first["file"] if op == "search" else first)["fileSize"] == "0"
 
 
 def limits(f, lifecycle, folder):
@@ -250,23 +254,30 @@ def limits(f, lifecycle, folder):
                 time.sleep(.05)
         with ExitStack() as clients:
             stalled(f, clients, auth, folder)
+            stalled(f, clients, auth, folder, "search")
             server.stdin.write("stop\n")
             server.stdin.flush()
             assert server.wait(timeout=10) == 0
-    print("PASS 32 stalled HTTPS listings, overload, independent stat, recovery and active stop")
+    print("PASS 32 stalled HTTPS listings, overload, independent stat, recovery and active list/search stop")
 
 
-def grpc_faults(f):
-    import grpc
-    from concurrent.futures import ThreadPoolExecutor
-    from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
+def file_service(f):
+    from google.protobuf import descriptor_pb2, descriptor_pool
 
     descriptor = f.root / "files.pb"
     proto = Path(__file__).resolve().parents[1] / "proto"
     subprocess.run(["protoc", "-I", proto, "--descriptor_set_out=" + str(descriptor),
                     "netdisk/transfer/v1/transfer.proto"], check=True)
     schema = descriptor_pb2.FileDescriptorSet.FromString(descriptor.read_bytes())
-    service = descriptor_pool.DescriptorPool().Add(schema.file[0]).services_by_name["Transfer"]
+    return descriptor_pool.DescriptorPool().Add(schema.file[0]).services_by_name["Transfer"]
+
+
+def grpc_faults(f):
+    import grpc
+    from concurrent.futures import ThreadPoolExecutor
+    from google.protobuf import message_factory
+
+    service = file_service(f)
     response = message_factory.GetMessageClass(service.methods_by_name["ListFiles"].output_type)
     record = dict(file_name="sample", absolute_path="/sample", file_size=0)
     mode = "late-error"
@@ -283,10 +294,26 @@ def grpc_faults(f):
             if mode == "late-error":
                 context.abort(grpc.StatusCode.INTERNAL, "listing interrupted")
 
+    search = message_factory.GetMessageClass(service.methods_by_name["SearchFiles"].output_type)
+
+    def matches(request, context):
+        yield search(files=[record], scanned=3, matched=1)
+        if mode == "missing":
+            return
+        end = search(scanned=4, matched=1, summary=dict(reason=1))
+        if mode == "wrong-count":
+            end.matched = 2
+        yield end
+        if mode == "duplicate":
+            yield end
+        if mode == "late-error":
+            context.abort(grpc.StatusCode.INTERNAL, "search interrupted")
+
     rpc = grpc.server(ThreadPoolExecutor(max_workers=2))
     handler = grpc.unary_stream_rpc_method_handler(stream, response_serializer=response.SerializeToString)
     rpc.add_generic_rpc_handlers((grpc.method_handlers_generic_handler(
-        service.full_name, {"ListFiles": handler}),))
+        service.full_name, {"ListFiles": handler, "SearchFiles": grpc.unary_stream_rpc_method_handler(
+            matches, response_serializer=search.SerializeToString)}),))
     pair = ((f.root / "grpc-test-key.pem").read_bytes(), Path(f.env["SSL_CERT_FILE"]).read_bytes())
     f.rpc = rpc.add_secure_port("127.0.0.1:0", grpc.ssl_server_credentials((pair,)))
     rpc.start()
@@ -297,7 +324,10 @@ def grpc_faults(f):
             assert f.run("ls", protocol="grpc", expected=1) == []
         mode = "complete"
         assert f.run("ls", protocol="grpc") == rows
-        print("PASS gRPC final error after data, invalid batches and retry")
+        for mode in ("missing", "wrong-count", "duplicate", "late-error", "complete"):
+            assert f.run("find", "--path", str(f.root), "--name", "sample", protocol="grpc",
+                         expected=0 if mode == "complete" else 1) == rows
+        print("PASS gRPC final error after data, search summary checks, invalid batches and retry")
     finally:
         rpc.stop(0).wait()
 
@@ -359,6 +389,19 @@ def faults(f, grpc):
             finish = True
             assert f.run("ls") == [item]
             print("PASS HTTPS split UTF-8, uint64, count, truncation, trailing data, size cap and retry")
+            result = json.dumps(dict(type="file", file=item), ensure_ascii=False).encode() + b"\n"
+            end = b'{"type":"end","scanned":"2","matched":"1","skipped":"0","reason":"COMPLETED","truncated":false}\n'
+            args = ("find", "--path", str(f.root), "--name", "测")
+            for body in [result, result + end + end, result + end + result,
+                         result + end.replace(b'"matched":"1"', b'"matched":"2"'),
+                         result + end.replace(b"false", b"true")]:
+                f.run(*args, expected=1)
+            body = result + end
+            finish = False
+            f.run(*args, expected=1)
+            finish = True
+            assert f.run(*args) == [item]
+            print("PASS HTTPS search split UTF-8, summary checks, truncated chunks and retry")
             if grpc:
                 grpc_faults(f)
         finally:

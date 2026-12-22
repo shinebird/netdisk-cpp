@@ -7,6 +7,10 @@ namespace netdisk::service::http
     auto listFiles(const client::ClientOptions& options, const std::string& token,
                    const std::string& path, const client::FileConsumer& consume)
         -> boost::cobalt::task<void>;
+    auto searchFiles(const client::ClientOptions& options, const std::string& token,
+                     const files::SearchOptions& query, const client::FileConsumer& consume,
+                     const client::SearchObserver& observe)
+        -> boost::cobalt::task<files::SearchProgress>;
     auto fileInfo(const client::ClientOptions& options, const std::string& token,
                   const std::string& path) -> boost::cobalt::task<files::FileDetails>;
 } // namespace netdisk::service::http

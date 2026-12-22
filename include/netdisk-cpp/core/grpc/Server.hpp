@@ -22,7 +22,8 @@ namespace netdisk::core::grpc
                    service::transfer::UploadService* resumable = nullptr,
                    service::transfer::BatchDownloadService* batches = nullptr,
                    service::session::SessionService* sessions = nullptr,
-                   service::transfer::TransferTaskService* tasks = nullptr);
+                   service::transfer::TransferTaskService* tasks = nullptr,
+                   std::shared_ptr<service::files::SearchBudget> searches = {});
             void start(const boost::asio::ip::address& address, std::uint16_t port,
                        const std::string& chain, const std::string& key);
             void setReady(bool ready) noexcept { controller_.setReady(ready); }

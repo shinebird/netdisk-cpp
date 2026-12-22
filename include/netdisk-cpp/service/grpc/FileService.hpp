@@ -1,6 +1,7 @@
 #pragma once
 
 #include "netdisk-cpp/service/generic/files/FileQuery.hpp"
+#include "netdisk-cpp/service/generic/files/FileSearch.hpp"
 #include "netdisk/transfer/v1/transfer.pb.h"
 
 #include <optional>
@@ -9,6 +10,9 @@
 
 namespace netdisk::service::grpc
 {
+    auto searchOptions(const ::netdisk::transfer::v1::SearchFilesRequest& input)
+        -> files::SearchOptions;
+    auto searchResponse(files::SearchBatch batch) -> ::netdisk::transfer::v1::SearchFilesResponse;
     auto getFileInfo(std::string_view path) -> ::netdisk::transfer::v1::GetFileInfoResponse;
 
     // Construct and advance on a file worker. A single RPC owns the cursor.

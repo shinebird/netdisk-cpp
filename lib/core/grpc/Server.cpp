@@ -15,9 +15,10 @@ namespace netdisk::core::grpc
                    service::transfer::UploadService* resumable,
                    service::transfer::BatchDownloadService* batches,
                    service::session::SessionService* sessions,
-                   service::transfer::TransferTaskService* tasks)
+                   service::transfer::TransferTaskService* tasks,
+                   std::shared_ptr<service::files::SearchBudget> searches)
         : controller_(std::move(executor), authentication, workers, resumable, batches, sessions,
-                      tasks)
+                      tasks, std::move(searches))
     {
     }
 

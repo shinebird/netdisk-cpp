@@ -99,6 +99,94 @@ namespace netdisk::service::http
         return json::serialize(object);
     }
 
+    namespace
+    {
+        auto searchBlock(const files::SearchBatch& batch) -> std::string
+        {
+            std::string block;
+            for (const auto& file : batch.files_)
+            {
+                block += json::serialize(json::object{
+                    {"type",       "file"},
+                    {"file", fields(file)}
+                });
+                block += '\n';
+            }
+            if (batch.notify_)
+            {
+                const auto& p = batch.progress_;
+                json::object note{
+                    {   "type", p.end_ ? "end" : "progress"},
+                    {"scanned",  std::to_string(p.scanned_)},
+                    {"matched",  std::to_string(p.matched_)},
+                    {"skipped",  std::to_string(p.skipped_)}
+                };
+                if (p.end_)
+                {
+                    note["reason"] = files::searchReason(*p.end_);
+                    note["truncated"] = *p.end_ != files::SearchEnd::completed;
+                }
+                block += json::serialize(note);
+                block += '\n';
+            }
+            if (block.size() > files::max_bytes)
+                throw std::length_error("Search batch too large");
+            return block;
+        }
+    } // namespace
+
+    auto searchFiles(files::SearchOptions options, core::http::Connection& connection,
+                     core::http::Config& config) -> cobalt::task<void>
+    {
+        files::SearchPermit permit(*config.searches_, connection.user_id_);
+        auto& workers = config.workers();
+        const auto stop = workers.stopToken();
+        std::optional<files::FileSearch> cursor;
+        bool ended = false;
+        auto read = [&]
+        {
+            if (!cursor)
+                cursor.emplace(std::move(options));
+            auto batch = cursor->next(stop);
+            ended = batch.progress_.end_.has_value();
+            return searchBlock(batch);
+        };
+        std::string first;
+        auto status = Status::ok;
+        try
+        {
+            first = co_await work::run(workers, work::WorkKind::file, read, stop);
+        }
+        catch (const std::invalid_argument&)
+        {
+            status = Status::bad_request;
+        }
+        catch (const std::length_error&)
+        {
+            status = Status::payload_too_large;
+        }
+        catch (const std::system_error& error)
+        {
+            status = failure(error.code());
+        }
+        if (status != Status::ok)
+            co_return co_await connection.errorReply(status, "File search failed", config);
+        auto next = [&]() -> cobalt::task<std::optional<std::string>>
+        {
+            if (!first.empty())
+                co_return std::exchange(first, std::string{});
+            while (!ended)
+            {
+                auto block = co_await work::run(workers, work::WorkKind::file, read, stop);
+                if (!block.empty())
+                    co_return block;
+            }
+            co_return std::nullopt;
+        };
+        co_await connection.streamReply(status, core::http::fromChunks<std::string>(next),
+                                        std::nullopt, "application/x-ndjson", config);
+    }
+
     auto queryFiles(std::string_view path, core::http::Connection& connection,
                     core::http::Config& config, std::counting_semaphore<32>* listings)
         -> cobalt::task<void>

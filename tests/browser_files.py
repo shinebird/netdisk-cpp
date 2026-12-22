@@ -26,6 +26,13 @@ def run(root, exe, grpc):
         (thousand / f"条目{i}").touch()
     (small / "普通文件.txt").write_text("test", encoding="utf-8")
     (small / "另一个.txt").touch()
+    tree = root / "名称搜索"
+    for name in ("Report A", "Report B"):
+        nested = tree / name
+        nested.mkdir(parents=True)
+        (nested / "Report.txt").write_bytes(b"377")
+    for i in range(215):
+        (tree / "Report A" / f"Doc{i}.TXT").touch()
     with process(f.base, root):
         f.login()
         rows = f.run("ls", "--path", folder)
@@ -37,7 +44,8 @@ def run(root, exe, grpc):
         expected = root / "expected.json"
         expected.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
         scripts = Path(__file__).resolve().parents[1] / "frontend" / "tests"
-        for script, args in [("file-list.mjs", [folder, small, expected]), ("entry-pages.mjs", [])]:
+        for script, args in [("file-search.mjs", [tree, folder]),
+                             ("file-list.mjs", [folder, small, expected]), ("entry-pages.mjs", [])]:
             subprocess.run(["node", scripts / script, f.origin, "user", *args],
                            env={**f.env, "NETDISK_TEST_PASSWORD": f.secret}, check=True, timeout=240)
         for count in (1, 2, 100, 1000, 10000):

@@ -94,19 +94,33 @@ namespace netdisk::service::http
                 }
 
                 auto open(const client::ClientOptions& options, const std::string& token,
-                          const std::string& path, bool list)
+                          const std::string& path, bool list,
+                          const files::SearchOptions* search = nullptr)
                     -> cobalt::task<core::http::StreamSource>
                 {
-                    wire::request<wire::string_body> request(
-                        wire::verb::post, list ? "/service/file/list" : "/service/file/info", 11);
+                    wire::request<wire::string_body> request(wire::verb::post,
+                                                             search ? "/service/file/search"
+                                                             : list ? "/service/file/list"
+                                                                    : "/service/file/info",
+                                                             11);
                     request.set(wire::field::host, origin_.buffer());
                     request.set(wire::field::content_type, "application/json");
                     request.set("username", options.username_);
                     request.set("Token", token);
                     request.keep_alive(false);
-                    request.body() = json::serialize(json::object{
+                    json::object body{
                         {"path", path}
-                    });
+                    };
+                    if (search)
+                    {
+                        body["name"] = search->name_;
+                        body["type"] = files::searchType(search->type_);
+                        body["caseSensitive"] = search->case_sensitive_;
+                        body["recursive"] = search->recursive_;
+                        body["maxDepth"] = search->max_depth_;
+                        body["limit"] = search->limit_;
+                    }
+                    request.body() = json::serialize(body);
                     request.prepare_payload();
                     co_await connection_.connect(true, {});
                     auto& socket = connection_.stream();
@@ -131,12 +145,14 @@ namespace netdisk::service::http
         };
     } // namespace
 
-    auto listFiles(const client::ClientOptions& options, const std::string& token,
-                   const std::string& path, const client::FileConsumer& consume)
-        -> cobalt::task<void>
+    static auto readFiles(const client::ClientOptions& options, const std::string& token,
+                          const std::string& path, const client::FileConsumer& consume,
+                          const files::SearchOptions* search, const client::SearchObserver* observe)
+        -> cobalt::task<files::SearchProgress>
     {
         Peer peer(co_await cobalt::this_coro::executor, options, options.stop_);
-        auto source = co_await peer.open(options, token, path, true);
+        auto source = co_await peer.open(options, token, path, true, search);
+        files::SearchProgress progress;
         std::array<char, 64 * 1024> buffer;
         std::string line;
         std::vector<files::FileInfo> batch;
@@ -163,7 +179,32 @@ namespace netdisk::service::http
                 const auto record = json::parse(line);
                 const auto& object = record.as_object();
                 line.clear();
-                if (const auto* end = object.if_contains("end"))
+                if (search && object.at("type").as_string() != "file")
+                {
+                    files::SearchProgress next{number<std::uint64_t>(object.at("scanned")),
+                                               number<std::uint64_t>(object.at("matched")),
+                                               number<std::uint64_t>(object.at("skipped")),
+                                               {}};
+                    if (object.at("type").as_string() == "end")
+                    {
+                        using enum files::SearchEnd;
+                        for (auto reason : {completed, result_limit, scan_limit, depth_limit})
+                            if (object.at("reason").as_string() == files::searchReason(reason))
+                                next.end_ = reason;
+                        if (!next.end_ ||
+                            object.at("truncated").as_bool() != (*next.end_ != completed))
+                            throw std::runtime_error("Invalid search summary");
+                        ended = true;
+                    }
+                    else if (object.at("type").as_string() != "progress")
+                        throw std::runtime_error("Unknown search record");
+                    files::checkProgress(next, progress, count, search->limit_);
+                    progress = next;
+                    if (!ended && observe && *observe)
+                        (*observe)(progress);
+                    continue;
+                }
+                if (const auto* end = object.if_contains("end"); !search && end)
                 {
                     if (!end->as_bool() || object.size() != 2 ||
                         number<std::uint64_t>(object.at("count")) != count)
@@ -171,7 +212,9 @@ namespace netdisk::service::http
                     ended = true;
                     continue;
                 }
-                batch.push_back(decode(object));
+                if (search && count >= search->limit_)
+                    throw std::runtime_error("Too many search results");
+                batch.push_back(decode(search ? object.at("file").as_object() : object));
                 ++count;
                 if (batch.size() == files::max_files)
                 {
@@ -187,6 +230,21 @@ namespace netdisk::service::http
         }
         if (!ended || !peer.parser_.is_done())
             throw std::runtime_error("Incomplete file listing");
+        co_return progress;
+    }
+
+    auto listFiles(const client::ClientOptions& options, const std::string& token,
+                   const std::string& path, const client::FileConsumer& consume)
+        -> cobalt::task<void>
+    {
+        co_await readFiles(options, token, path, consume, nullptr, nullptr);
+    }
+
+    auto searchFiles(const client::ClientOptions& options, const std::string& token,
+                     const files::SearchOptions& query, const client::FileConsumer& consume,
+                     const client::SearchObserver& observe) -> cobalt::task<files::SearchProgress>
+    {
+        co_return co_await readFiles(options, token, query.path_, consume, &query, &observe);
     }
 
     auto fileInfo(const client::ClientOptions& options, const std::string& token,

@@ -202,6 +202,38 @@ namespace netdisk::controller::grpc
                 }
         };
 
+        using SearchWriter = agrpc::ServerWriteReactor<v1::SearchFilesResponse>;
+        auto searchFiles(SearchWriter& reactor, Request& call, std::stop_token stop,
+                         const v1::SearchFilesRequest& request,
+                         service::files::SearchBudget& budget) -> cobalt::task<::grpc::Status>
+        {
+            service::files::SearchPermit permit(budget, call.owner_);
+            std::optional<service::files::FileSearch> cursor;
+            auto read = [&]() -> std::optional<v1::SearchFilesResponse>
+            {
+                call.check(stop);
+                if (!cursor)
+                    cursor.emplace(service::grpc::searchOptions(request));
+                auto batch = cursor->next(stop);
+                if (batch.files_.empty() && !batch.notify_)
+                    return {};
+                return service::grpc::searchResponse(std::move(batch));
+            };
+            for (;;)
+            {
+                call.check(stop);
+                auto response = co_await work::run(call.workers_, work::WorkKind::file, read, stop);
+                call.check(stop);
+                if (!response)
+                    continue;
+                reactor.initiate_write(*response);
+                if (!(co_await reactor.wait_for_write(cobalt::use_op)))
+                    throw work::WorkException(work::WorkError::cancelled);
+                if (response->has_summary())
+                    co_return ::grpc::Status::OK;
+            }
+        }
+
         using Writer = agrpc::ServerWriteReactor<v1::ListFilesResponse>;
 
         auto listFiles(Writer& reactor, Request& call, std::stop_token stop, std::string_view path,
@@ -944,15 +976,15 @@ namespace netdisk::controller::grpc
         }
     } // namespace
 
-    TransferController::TransferController(boost::asio::any_io_executor executor,
-                                           security::Authentication& authentication,
-                                           netdisk::core::work::WorkManager& workers,
-                                           tx::UploadService* resumable,
-                                           tx::BatchDownloadService* batches,
-                                           service::session::SessionService* sessions,
-                                           tx::TransferTaskService* tasks)
+    TransferController::TransferController(
+        boost::asio::any_io_executor executor, security::Authentication& authentication,
+        netdisk::core::work::WorkManager& workers, tx::UploadService* resumable,
+        tx::BatchDownloadService* batches, service::session::SessionService* sessions,
+        tx::TransferTaskService* tasks, std::shared_ptr<service::files::SearchBudget> searches)
         : executor_(std::move(executor)), authentication_(authentication), workers_(workers),
-          resumable_(resumable), batches_(batches), sessions_(sessions), tasks_(tasks)
+          resumable_(resumable), batches_(batches), sessions_(sessions), tasks_(tasks),
+          searches_(searches ? std::move(searches)
+                             : std::make_shared<service::files::SearchBudget>())
     {
     }
 
@@ -1313,6 +1345,17 @@ namespace netdisk::controller::grpc
                 response->set_revoked_sessions(*result);
                 co_return ::grpc::Status::OK;
             });
+    }
+
+    auto TransferController::SearchFiles(::grpc::CallbackServerContext* context,
+                                         const transfer::v1::SearchFilesRequest* request)
+        -> ::grpc::ServerWriteReactor<transfer::v1::SearchFilesResponse>*
+    {
+        return startCall<SearchWriter>(
+            executor_, {*context, authentication_, workers_, ready_.load(), bearer(*context)},
+            [request, budget = searches_](SearchWriter& reactor, Request& call,
+                                          std::stop_token stop)
+            { return searchFiles(reactor, call, stop, *request, *budget); });
     }
 
     auto TransferController::ListFiles(::grpc::CallbackServerContext* context,

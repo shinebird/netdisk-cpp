@@ -1,5 +1,6 @@
 #include "netdisk-cpp/controller/http/FileQuery.hpp"
 #include "netdisk-cpp/core/http/Connection.hpp"
+#include "netdisk-cpp/service/generic/files/FileSearch.hpp"
 #include "netdisk-cpp/service/http/FileQuery.hpp"
 
 #include <memory>
@@ -32,6 +33,56 @@ namespace netdisk::controller::http::response
                    core::http::Connection& connection, const boost::urls::matches&,
                    core::http::Config& config, std::uint64_t, std::any& extra)
         { return query(slots, connection, config, extra); };
+    }
+
+    namespace
+    {
+        auto searchOptions(const boost::json::value& value)
+            -> std::optional<service::files::SearchOptions>
+        {
+            using namespace service::files;
+            SearchOptions options;
+            if (!value.is_object())
+                return {};
+            for (const auto& [key, item] : value.as_object())
+            {
+                if (key == "path" && item.is_string())
+                    options.path_ = item.as_string();
+                else if (key == "name" && item.is_string())
+                    options.name_ = item.as_string();
+                else if (key == "recursive" && item.is_bool())
+                    options.recursive_ = item.as_bool();
+                else if (key == "caseSensitive" && item.is_bool())
+                    options.case_sensitive_ = item.as_bool();
+                else if (key == "type" && item.is_string())
+                {
+                    if (item.as_string() == "file")
+                        options.type_ = SearchType::file;
+                    else if (item.as_string() == "directory")
+                        options.type_ = SearchType::directory;
+                    else if (item.as_string() != "all")
+                        return {};
+                }
+                else if (key == "limit" && item.is_int64() && item.as_int64() > 0 &&
+                         item.as_int64() <= max_results)
+                    options.limit_ = static_cast<std::uint32_t>(item.as_int64());
+                else if (key == "maxDepth" && item.is_int64() && item.as_int64() > 0 &&
+                         item.as_int64() <= max_depth)
+                    options.max_depth_ = static_cast<std::uint32_t>(item.as_int64());
+                else
+                    return {};
+            }
+            return options;
+        }
+    } // namespace
+
+    NETDISK_CONTROLLER_RESPONSE(fileSearch)
+    {
+        auto options = searchOptions(std::any_cast<const boost::json::value&>(extra_data));
+        if (!options)
+            co_return co_await connection.errorReply(boost::beast::http::status::bad_request,
+                                                     "Invalid search parameters", config);
+        co_await service::http::searchFiles(std::move(*options), connection, config);
     }
 
     NETDISK_CONTROLLER_RESPONSE(fileInfo) { return query(nullptr, connection, config, extra_data); }

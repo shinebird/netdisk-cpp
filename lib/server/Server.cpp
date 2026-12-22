@@ -340,7 +340,7 @@ namespace netdisk::server
                 rpc = std::make_unique<core::grpc::Server>(
                     io.get_executor(), users, workers,
                     (both || options_.resumable_upload_ == "grpc") ? uploads.get() : nullptr,
-                    &batches, &sessions, &tasks);
+                    &batches, &sessions, &tasks, config.searches_);
                 rpc->start(options_.grpc_listen_address_, *options_.grpc_port_, chain, key);
             }
 #endif

@@ -29,7 +29,7 @@ export function date(e:Entry){
   return ms&&Math.abs(ms)<=8640000000000000?dates.format(ms):'—'
 }
 
-export function useFileTable(entries:Ref<Entry[]>){
+export function useFileTable(entries:Ref<Entry[]>,directory:Ref<Entry[]>){
   const sort=ref(localStorage.getItem('sortMethod')||'byName')
   const desc=ref(localStorage.getItem('descending')==='true')
   const checks=ref(localStorage.getItem('showCheckbox')!=='false')
@@ -51,10 +51,23 @@ export function useFileTable(entries:Ref<Entry[]>){
   const visible=computed(()=>sorted.value.slice((page.value-1)*pageSize,page.value*pageSize))
   const allChecked=computed(()=>visible.value.length>0&&visible.value.every(e=>selected.has(e.absolutePath)))
 
-  watch(()=>entries.value,()=>{
+  let original:Entry[]|undefined,savedPage=1
+  watch(()=>entries.value,(rows,previous)=>{
+    if(previous===directory.value){
+      original=previous
+      savedPage=page.value
+    }
     selected.clear()
-    page.value=1
+    page.value=rows===original?savedPage:1
+    if(rows===directory.value)original=undefined
   },{flush:'sync'})
+  function locate(path:string){
+    const index=sorted.value.findIndex(e=>e.absolutePath===path)
+    if(index<0)return false
+    page.value=Math.floor(index/pageSize)+1
+    selected.set(path,sorted.value[index])
+    return true
+  }
   watch([sort,desc],()=>{
     page.value=1
     localStorage.setItem('sortMethod',sort.value)
@@ -75,5 +88,5 @@ export function useFileTable(entries:Ref<Entry[]>){
       else selected.set(e.absolutePath,e)
     }
   }
-  return {sort,desc,checks,selected,first,page,pages,visible,allChecked,choose,togglePage}
+  return {sort,desc,checks,selected,first,page,pages,visible,allChecked,choose,togglePage,locate}
 }

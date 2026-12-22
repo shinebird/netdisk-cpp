@@ -87,6 +87,10 @@ namespace
             return;
         }
         const auto profiles = netdisk::utils::compression::archiveProfiles();
+        const auto& search = response.file_search();
+        if (search.version() != 1 || search.max_results() != 10000 || search.max_depth() != 64 ||
+            search.max_scanned() != 1000000)
+            throw std::runtime_error("Unexpected file search limits");
         if (response.version() != 1 || !response.list_files() || !response.get_file_info() ||
             !response.download_file() || !response.download_archive() ||
             !response.upload_archive() || !response.upload_file() || profiles.empty() ||

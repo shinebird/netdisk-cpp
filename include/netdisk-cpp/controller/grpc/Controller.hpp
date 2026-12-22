@@ -5,12 +5,17 @@
 #include "netdisk/transfer/v1/transfer.grpc.pb.h"
 
 #include <atomic>
+#include <memory>
 #include <semaphore>
 
 #include <boost/asio/any_io_executor.hpp>
 
 #include <grpcpp/server_builder.h>
 
+namespace netdisk::service::files
+{
+    class SearchBudget;
+}
 namespace netdisk::service::session
 {
     class SessionService;
@@ -32,7 +37,8 @@ namespace netdisk::controller::grpc
                                service::transfer::UploadService* resumable = nullptr,
                                service::transfer::BatchDownloadService* batches = nullptr,
                                service::session::SessionService* sessions = nullptr,
-                               service::transfer::TransferTaskService* tasks = nullptr);
+                               service::transfer::TransferTaskService* tasks = nullptr,
+                               std::shared_ptr<service::files::SearchBudget> searches = {});
             void setReady(bool ready) noexcept { ready_ = ready; }
 
             auto GetCapabilities(::grpc::CallbackServerContext* context,
@@ -80,6 +86,9 @@ namespace netdisk::controller::grpc
                         const transfer::v1::LogoutRequest* request,
                         transfer::v1::LogoutResponse* response)
                 -> ::grpc::ServerUnaryReactor* override;
+            auto SearchFiles(::grpc::CallbackServerContext* context,
+                             const transfer::v1::SearchFilesRequest* request)
+                -> ::grpc::ServerWriteReactor<transfer::v1::SearchFilesResponse>* override;
             auto ListFiles(::grpc::CallbackServerContext* context,
                            const transfer::v1::ListFilesRequest* request)
                 -> ::grpc::ServerWriteReactor<transfer::v1::ListFilesResponse>* override;
@@ -154,6 +163,7 @@ namespace netdisk::controller::grpc
             service::transfer::BatchDownloadService* batches_;
             service::session::SessionService* sessions_;
             service::transfer::TransferTaskService* tasks_;
+            std::shared_ptr<service::files::SearchBudget> searches_;
             std::atomic_bool ready_{};
     };
 

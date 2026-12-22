@@ -30,16 +30,16 @@ export async function discoverFiles(signal:AbortSignal){
   return caps
 }
 
-export async function query(op:'list'|'listFiles'|'info',path:string,signal:AbortSignal){
+export async function query(op:'list'|'listFiles'|'info'|'search',path:string,signal:AbortSignal,options?:object){
   const response=await fetch('/service/file/'+op,{method:'POST',signal,cache:'no-store',
-    headers:{...auth(),'Content-Type':'application/json'},body:JSON.stringify({path}),redirect:'error'})
+    headers:{...auth(),'Content-Type':'application/json'},body:JSON.stringify({...options,path}),redirect:'error'})
   if(!response.ok){
     const errors:Record<number,string>={
-      400:'请输入有效的绝对路径',403:op==='info'?'没有权限读取属性':'没有权限读取此目录',
+      400:op==='search'?'请检查搜索目录和关键词':'请输入有效的绝对路径',403:op==='info'?'没有权限读取属性':'没有权限读取此目录',
       404:op==='info'?'文件或目录已不存在，请刷新目录':'找不到此目录',
       412:'不支持此文件类型',413:'文件记录过大',503:'服务器繁忙，请稍后重试'
     }
-    const action=op==='info'?'读取属性':'读取文件列表'
+    const action=op==='search'?'搜索文件':op==='info'?'读取属性':'读取文件列表'
     throw new FileError(response.status,errors[response.status]||action+'失败（HTTP '+response.status+'）')
   }
   return response

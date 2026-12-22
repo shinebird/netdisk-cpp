@@ -7,7 +7,7 @@
 
 namespace netdisk::service::grpc
 {
-    namespace v1 = transfer::v1;
+    namespace v1 = ::netdisk::transfer::v1;
 
     namespace
     {
@@ -31,6 +31,66 @@ namespace netdisk::service::grpc
             return 1 + google::protobuf::io::CodedOutputStream::VarintSize64(bytes) + bytes;
         }
     } // namespace
+
+    auto searchOptions(const v1::SearchFilesRequest& input) -> files::SearchOptions
+    {
+        files::SearchOptions options{input.path(), input.name()};
+        switch (input.type())
+        {
+        case v1::FILE_SEARCH_ALL:
+            break;
+        case v1::FILE_SEARCH_FILE:
+            options.type_ = files::SearchType::file;
+            break;
+        case v1::FILE_SEARCH_DIRECTORY:
+            options.type_ = files::SearchType::directory;
+            break;
+        default:
+            throw std::invalid_argument("Invalid search type");
+        }
+        options.recursive_ = input.recursive();
+        options.case_sensitive_ = input.case_sensitive();
+        if (input.has_limit())
+            options.limit_ = input.limit();
+        if (input.has_max_depth())
+            options.max_depth_ = input.max_depth();
+        return options;
+    }
+
+    auto searchResponse(files::SearchBatch batch) -> v1::SearchFilesResponse
+    {
+        v1::SearchFilesResponse response;
+        for (auto& file : batch.files_)
+            *response.add_files() = describe(std::move(file));
+        const auto& p = batch.progress_;
+        response.set_scanned(p.scanned_);
+        response.set_matched(p.matched_);
+        response.set_skipped(p.skipped_);
+        if (p.end_)
+        {
+            using Summary = v1::FileSearchSummary;
+            auto& summary = *response.mutable_summary();
+            summary.set_truncated(*p.end_ != files::SearchEnd::completed);
+            switch (*p.end_)
+            {
+            case files::SearchEnd::completed:
+                summary.set_reason(Summary::COMPLETED);
+                break;
+            case files::SearchEnd::result_limit:
+                summary.set_reason(Summary::RESULT_LIMIT);
+                break;
+            case files::SearchEnd::scan_limit:
+                summary.set_reason(Summary::SCAN_LIMIT);
+                break;
+            case files::SearchEnd::depth_limit:
+                summary.set_reason(Summary::DEPTH_LIMIT);
+                break;
+            }
+        }
+        if (response.ByteSizeLong() > files::max_bytes)
+            throw std::length_error("Search batch too large");
+        return response;
+    }
 
     auto getFileInfo(std::string_view path) -> transfer::v1::GetFileInfoResponse
     {

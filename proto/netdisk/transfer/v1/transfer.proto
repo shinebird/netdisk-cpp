@@ -8,6 +8,7 @@ service Transfer {
   rpc Logout(LogoutRequest) returns (LogoutResponse);
   // A listing is complete only if the stream ends with OK.
   rpc ListFiles(ListFilesRequest) returns (stream ListFilesResponse);
+  rpc SearchFiles(SearchFilesRequest) returns (stream SearchFilesResponse);
   rpc GetFileInfo(GetFileInfoRequest) returns (GetFileInfoResponse);
   // One header, then contiguous chunks. Only a final OK confirms completion.
   rpc DownloadFile(DownloadFileRequest) returns (stream DownloadFileResponse);
@@ -66,6 +67,7 @@ message GetCapabilitiesResponse {
   TaskHistoryCapabilities task_history = 21;
   TaskManagementCapabilities task_management = 22;
   TaskNamingCapabilities task_naming = 23;
+  FileSearchCapabilities file_search = 24;
 }
 
 message ArchiveReceiptCapabilities {
@@ -355,6 +357,51 @@ message ListFilesRequest {
 message ListFilesResponse {
   // Direct children in filesystem order, or the named file itself.
   repeated FileInfo files = 1;
+}
+
+message FileSearchCapabilities {
+  uint32 version = 1;
+  uint32 max_results = 2;
+  uint32 max_depth = 3;
+  uint64 max_scanned = 4;
+}
+
+enum FileSearchType {
+  FILE_SEARCH_ALL = 0;
+  FILE_SEARCH_FILE = 1;
+  FILE_SEARCH_DIRECTORY = 2;
+}
+
+message SearchFilesRequest {
+  string path = 1;
+  string name = 2;
+  bool recursive = 3;
+  FileSearchType type = 4;
+  bool case_sensitive = 5;
+  optional uint32 limit = 6;
+  optional uint32 max_depth = 7;
+}
+
+message FileSearchSummary {
+  enum Reason {
+    UNSPECIFIED = 0;
+    COMPLETED = 1;
+    RESULT_LIMIT = 2;
+    SCAN_LIMIT = 3;
+    DEPTH_LIMIT = 4;
+  }
+  bool truncated = 1;
+  Reason reason = 2;
+}
+
+message SearchFilesResponse {
+  repeated FileInfo files = 1;
+  // Cumulative counts. An empty batch can report progress during a sparse search.
+  uint64 scanned = 2;
+  uint64 matched = 3;
+  uint64 skipped = 4;
+  // Exactly once in the last message, followed by OK for a successful search.
+  FileSearchSummary summary = 5;
 }
 
 message GetFileInfoRequest {

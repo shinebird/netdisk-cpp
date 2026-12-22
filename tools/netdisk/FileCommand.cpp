@@ -4,6 +4,7 @@
 #include "netdisk-cpp/core/work/Worker.hpp"
 #include "netdisk-cpp/service/http/FileQuery.hpp"
 
+#include <chrono>
 #include <iostream>
 #include <stdexcept>
 #include <utility>
@@ -16,6 +17,7 @@ namespace
     namespace cobalt = boost::cobalt;
     namespace client = netdisk::client;
     namespace work = netdisk::core::work;
+    namespace files = netdisk::service::files;
     using netdisk::service::http::fileJson;
 
     void output(const std::string& data)
@@ -25,10 +27,11 @@ namespace
     }
 
     auto query(client::FileClient& api, work::WorkManager& workers, std::string secret,
-               const std::string& path, bool list, std::stop_token stop) -> cobalt::task<void>
+               const std::string& path, bool list, const files::SearchOptions* search, int& result,
+               std::stop_token stop) -> cobalt::task<void>
     {
         co_await api.login(std::move(secret));
-        if (!list)
+        if (!list && !search)
         {
             const auto info = co_await api.stat(path);
             output(fileJson(info) + "\n");
@@ -49,20 +52,40 @@ namespace
             };
             return work::run(workers, work::WorkKind::file, write, stop);
         };
-        co_await api.list(path, consume);
+        if (!search)
+            co_return co_await api.list(path, consume);
+        auto last = std::chrono::steady_clock::now();
+        auto report = [&](const files::SearchProgress& progress)
+        {
+            const auto now = std::chrono::steady_clock::now();
+            if (!progress.end_ && now - last < std::chrono::milliseconds(500))
+                return;
+            last = now;
+            std::cerr << (progress.end_ ? files::searchReason(*progress.end_) : "Searching")
+                      << " scanned=" << progress.scanned_ << " matched=" << progress.matched_
+                      << " skipped=" << progress.skipped_ << '\n';
+        };
+        const auto summary = co_await api.search(*search, consume, report);
+        report(summary);
+        if (summary.skipped_ || summary.end_ != files::SearchEnd::completed)
+            result = 2;
     }
 } // namespace
 
 auto netdisk::tools::runFileCommand(std::vector<std::string> args) -> int
 {
     namespace po = boost::program_options;
+    files::SearchOptions search;
+    std::string type = "all";
+    const bool find = args.front() == "find";
     const bool list = args.front() == "ls";
     args.erase(args.begin());
     client::ClientOptions options;
     std::string protocol = "http", path = "root", mode = "auto";
     unsigned port = 0;
-    po::options_description desc(list ? "netdisk ls [--path PATH] [options]"
-                                      : "netdisk stat --path PATH [options]");
+    po::options_description desc(find   ? "netdisk find --path PATH --name TEXT [options]"
+                                 : list ? "netdisk ls [--path PATH] [options]"
+                                        : "netdisk stat --path PATH [options]");
     desc.add_options()("help,h",
                        "Show usage")("server", po::value(&options.server_),
                                      "HTTPS origin for login, e.g. https://localhost:8443")(
@@ -74,6 +97,16 @@ auto netdisk::tools::runFileCommand(std::vector<std::string> args) -> int
         "path", po::value(&path),
         list ? "Remote absolute path or root (default)" : "Remote absolute path")(
         "work-mode", po::value(&mode), "auto, compact, dedicated or shared");
+    if (find)
+    {
+        desc.add_options()("name", po::value(&search.name_),
+                           "Literal substring of the file or directory name")(
+            "type", po::value(&type), "all (default), file or directory")(
+            "recursive", po::bool_switch(&search.recursive_), "Search subdirectories")(
+            "case-sensitive", po::bool_switch(&search.case_sensitive_), "Match ASCII letter case")(
+            "limit", po::value(&search.limit_), "Maximum results (default 1000, up to 10000)")(
+            "max-depth", po::value(&search.max_depth_), "Recursive depth (default 32, up to 64)");
+    }
     po::variables_map vm;
     po::store(
         po::command_line_parser(args)
@@ -89,6 +122,17 @@ auto netdisk::tools::runFileCommand(std::vector<std::string> args) -> int
     }
     if (path.empty() || (!list && path == "root"))
         throw std::invalid_argument("Specify a remote --path");
+    if (find)
+    {
+        search.path_ = path;
+        if (type == "file")
+            search.type_ = files::SearchType::file;
+        else if (type == "directory")
+            search.type_ = files::SearchType::directory;
+        else if (type != "all")
+            throw std::invalid_argument("Invalid --type");
+        files::validateSearch(search);
+    }
     if (options.server_.empty() || options.username_.empty())
         throw std::invalid_argument("Specify --server and --username");
     if (protocol == "grpc")
@@ -107,5 +151,8 @@ auto netdisk::tools::runFileCommand(std::vector<std::string> args) -> int
     client::FileClient api(options);
     std::cerr << "Signing in to " << options.server_ << " as " << options.username_ << '\n';
     auto secret = password(vm.count("password-stdin") != 0);
-    return runtime.run(query(api, runtime.workers_, std::move(secret), path, list, options.stop_));
+    int result = 0;
+    const auto status = runtime.run(query(api, runtime.workers_, std::move(secret), path, list,
+                                          find ? &search : nullptr, result, options.stop_));
+    return status ? status : result;
 }

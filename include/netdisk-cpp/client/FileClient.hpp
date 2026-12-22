@@ -2,6 +2,7 @@
 
 #include "netdisk-cpp/client/ClientOptions.hpp"
 #include "netdisk-cpp/service/generic/files/FileQuery.hpp"
+#include "netdisk-cpp/service/generic/files/FileSearch.hpp"
 
 #include <functional>
 #include <span>
@@ -16,6 +17,8 @@ namespace netdisk::client
     // Entries remain valid until the consumer returns. Only successful completion
     // of list() confirms that the entire listing was received.
     using FileConsumer = std::function<boost::cobalt::task<void>(std::span<const FileInfo>)>;
+
+    using SearchObserver = std::function<void(const service::files::SearchProgress&)>;
 
     class FileClient
     {
@@ -32,6 +35,9 @@ namespace netdisk::client
 
             auto login(std::string password) -> boost::cobalt::task<void>;
             auto list(std::string path, FileConsumer consume) -> boost::cobalt::task<void>;
+            auto search(service::files::SearchOptions query, FileConsumer consume,
+                        SearchObserver observe = {})
+                -> boost::cobalt::task<service::files::SearchProgress>;
             auto stat(std::string path) -> boost::cobalt::task<FileDetails>;
     };
 } // namespace netdisk::client

@@ -15,6 +15,7 @@ namespace
     {
         std::cout << "Usage: netdisk [serve] --http-port PORT --database-path PATH [options]\n"
                      "       netdisk ls [--path PATH] [options]\n"
+                     "       netdisk find --path PATH --name TEXT [options]\n"
                      "       netdisk stat --path PATH [options]\n"
                      "       netdisk upload [resume|status|abort|list] [options]\n"
                      "       netdisk download [resume|status|abort|list] [options]\n"
@@ -45,7 +46,7 @@ int main(int argc, char** argv)
             printUsage();
             return args.empty() ? 1 : 0;
         }
-        if (args.front() == "ls" || args.front() == "stat")
+        if (args.front() == "ls" || args.front() == "stat" || args.front() == "find")
             return netdisk::tools::runFileCommand(std::move(args));
         if (args.front() == "task")
         {

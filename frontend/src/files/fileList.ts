@@ -32,7 +32,8 @@ function integer(value:unknown,signed=false){
   return n
 }
 
-function entry(row:Record<string,unknown>):Entry {
+export function entry(value:unknown):Entry {
+  const row=record(value)
   return {...identity(row),fileSize:row.fileSize===null?null:integer(row.fileSize),
     lastModified:integer(row.lastModifiedMs,true)}
 }
@@ -60,7 +61,8 @@ export async function getFileInfo(path:string,signal:AbortSignal){
 // A transport chunk can contain many lines, or just part of one UTF-8 character.
 const limit=256*1024
 type Progress=(entries:readonly Entry[])=>void
-export async function readList(body:ReadableStream<Uint8Array>,signal:AbortSignal,progress:Progress){
+export async function readEntries(body:ReadableStream<Uint8Array>,signal:AbortSignal,progress:Progress,
+  decode:(row:Record<string,unknown>,count:number)=>Entry|'end'|undefined){
   const reader=body.getReader()
   const decoder=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true})
   const pending=new Uint8Array(limit)
@@ -72,13 +74,9 @@ export async function readList(body:ReadableStream<Uint8Array>,signal:AbortSigna
     let value:unknown
     try{value=JSON.parse(decoder.decode(bytes))}catch{invalid()}
     const row=record(value)
-    if('end' in row){
-      if(row.end!==true||Object.keys(row).length!==2||row.count!==String(entries.length))
-        throw new Error('目录列表结束记录或项目数不正确')
-      ended=true
-      return
-    }
-    const file=entry(row)
+    const file=decode(row,entries.length)
+    if(file==='end'){ended=true;return}
+    if(!file)return
     if(paths.has(file.absolutePath))invalid()
     paths.add(file.absolutePath)
     entries.push(file)
@@ -113,7 +111,7 @@ export async function readList(body:ReadableStream<Uint8Array>,signal:AbortSigna
         }
       }
     }
-    if(used||!ended)throw new Error('目录列表接收不完整')
+    if(used||!ended)throw new Error('文件列表接收不完整')
     return entries
   }catch(e){
     await reader.cancel().catch(()=>{})
@@ -128,9 +126,24 @@ export async function listFiles(path:string,stream:boolean,signal:AbortSignal,pr
     if(!Array.isArray(rows))invalid()
     return rows.map(legacyEntry)
   }
+  return readList(ndjson(response),signal,progress)
+}
+
+export function readList(body:ReadableStream<Uint8Array>,signal:AbortSignal,progress:Progress){
+  return readEntries(body,signal,progress,(row,count)=>{
+    if('end' in row){
+      if(row.end!==true||Object.keys(row).length!==2||row.count!==String(count))
+        throw new Error('目录列表结束记录或项目数不正确')
+      return 'end'
+    }
+    return entry(row)
+  })
+}
+
+export function ndjson(response:Response){
   if(!response.body||response.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase()!=='application/x-ndjson'){
-    await response.body?.cancel()
+    void response.body?.cancel().catch(()=>{})
     invalid()
   }
-  return readList(response.body,signal,progress)
+  return response.body
 }

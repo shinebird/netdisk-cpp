@@ -2,6 +2,7 @@
 #include "netdisk-cpp/controller/http/Common.hpp"
 #include "netdisk-cpp/core/work/Worker.hpp"
 #include "netdisk-cpp/mime_types/MimeTypes.hpp"
+#include "netdisk-cpp/service/generic/files/FileSearch.hpp"
 #include "netdisk-cpp/service/generic/transfer/TransferTaskService.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/http/FileService.hpp"
@@ -29,6 +30,14 @@ namespace netdisk::controller::http
 {
     namespace request
     {
+        namespace
+        {
+            auto utf8Path(std::string_view text) -> std::filesystem::path
+            {
+                return std::u8string(text.begin(), text.end());
+            }
+        } // namespace
+
         NETDISK_CONTROLLER_REQUEST(getShareableFiles)
         {
             boost::beast::http::request_parser<boost::beast::http::string_body> new_parser{
@@ -53,7 +62,7 @@ namespace netdisk::controller::http
                         new_path += "/";
                     }
 #endif
-                    std::filesystem::path fs_path(new_path);
+                    const auto fs_path = utf8Path(new_path);
                     if (fs_path.is_absolute())
                     {
                         result = fs_path;
@@ -152,11 +161,6 @@ namespace netdisk::controller::http
 
         namespace
         {
-            auto utf8Path(std::string_view text) -> std::filesystem::path
-            {
-                return std::u8string(text.begin(), text.end());
-            }
-
             auto parseBatchPaths(std::string_view text)
                 -> std::optional<std::vector<std::filesystem::path>>
             {
@@ -472,6 +476,12 @@ namespace netdisk::controller::http
                     {           "browserFilePreview",                                                 true},
                     {                "uploadArchive",                                                 true},
                     {           "batchUploadArchive",                                                 true},
+                };
+                result["fileSearch"] = boost::json::object{
+                    {   "version",                           1},
+                    {"maxResults", service::files::max_results},
+                    {  "maxDepth",   service::files::max_depth},
+                    {"maxScanned", service::files::max_scanned}
                 };
                 if (config.tasks_)
                 {

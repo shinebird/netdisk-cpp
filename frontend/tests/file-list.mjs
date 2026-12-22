@@ -89,6 +89,10 @@ try{
   await page.getByLabel('页码').press('Enter')
   await page.getByLabel('选择 文档0.txt').check()
   await page.getByLabel('页码').fill('100')
+  // An unrelated re-render must preserve the unsubmitted page number.
+  await page.getByLabel('选择 文档0.txt').evaluate(input=>input.dispatchEvent(new Event('change')))
+  await page.getByLabel('选择 文档0.txt').evaluate(input=>input.dispatchEvent(new Event('change')))
+  assert.equal(await page.getByLabel('页码').inputValue(),'100')
   await page.getByLabel('页码').press('Enter')
   await page.getByLabel('选择 文档9999.txt').check()
   await download([reference[0].absolutePath,reference.at(-1).absolutePath])

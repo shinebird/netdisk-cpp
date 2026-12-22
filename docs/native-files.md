@@ -1,6 +1,6 @@
 # 原生客户端远端文件查询
 
-`netdisk ls` 列出远端目录的直接子项，`netdisk stat` 查询单个文件或目录的属性。两条命令只读，不创建本地任务。查看本机未完成的传输仍使用 `netdisk upload list` 和 `netdisk download list`。
+`netdisk ls` 列出远端目录的直接子项，`netdisk find` 按名称查找，`netdisk stat` 查询单个文件或目录的属性。三条命令只读，不创建本地任务。查看本机未完成的传输仍使用 `netdisk upload list` 和 `netdisk download list`。
 
 ## 使用方法
 
@@ -20,9 +20,39 @@ netdisk stat --server https://localhost:8443 --username user --protocol grpc --g
 ```
 
 - `ls` 默认查询虚拟路径 `root`，枚举服务端根目录。传入普通文件时返回该文件一项。空目录成功时不输出记录。
-- `stat` 要求指定 `--path`，不接受虚拟路径 `root`。两条命令均使用服务端绝对路径。Windows 也接受 `D:` 这样的盘符。
+- `stat` 要求指定 `--path`，不接受虚拟路径 `root`。三条命令均使用服务端绝对路径。Windows 也接受 `D:` 这样的盘符。
 - 普通用户和管理员可以查询服务账号可访问的路径。暂存文件和上传任务数据库等保留路径不出现在列表中，直接查询这些路径会被拒绝。
-- 两条命令均可使用 [`--work-mode`](../README.md#工作调度)，默认 `auto`。按 Ctrl+C 取消。登录和单次属性查询有 60 秒超时，目录流没有固定的总时限。
+- 三条命令均可使用 [`--work-mode`](../README.md#工作调度)，默认 `auto`。按 Ctrl+C 取消。登录和单次属性查询有 60 秒超时，目录与搜索流没有固定的总时限。
+
+## 按名称搜索
+
+`find` 必须给出远端绝对目录和非空的名称子串。默认仅查直接子项。下面第一条命令查找当前目录中名称含「发票」的普通文件，第二条命令递归查找名称含 `Docs` 且大小写一致的目录。
+
+```powershell
+netdisk find --server https://localhost:8443 --username user --path "D:\资料" --name 发票 --type file
+netdisk find --server https://localhost:8443 --username user --protocol grpc --grpc-port 8444 --path "D:\资料" --name Docs --recursive --type directory --case-sensitive --max-depth 6 --limit 200
+```
+
+| 命令行 | HTTPS 请求字段 | 含义 |
+| --- | --- | --- |
+| `--path` | `path` | 搜索起点，拒绝虚拟路径 `root`、普通文件和链接路径 |
+| `--name` | `name` | 1～256 个 UTF-8 字节。只匹配末级名称，空格按原样保留，`*`、`?` 等均为普通字符 |
+| `--type` | `type` | `all`（默认）、`file` 或 `directory`。筛选文件时仍可递归进入目录 |
+| `--case-sensitive` | `caseSensitive` | 默认 `false`，仅忽略 ASCII 字母大小写。其他字符按原文匹配 |
+| `--recursive` | `recursive` | 默认 `false`。开启后按深度优先顺序搜索 |
+| `--max-depth` | `maxDepth` | 1～64，默认 32。直接子项深度为 1，边界目录自身仍可命中 |
+| `--limit` | `limit` | 1～10,000，默认 1,000。搜索结果按枚举顺序返回 |
+
+不读取文件正文，也不建立索引。每次最多扫描 1,000,000 项。遇到链接、Windows 重解析点、保留路径、无法读取或已消失的子项时，跳过该项并计数。跳过的目录只计一次。搜索起点不可用时直接报错。目录在搜索期间可能变化。中止或重试后从头扫描。
+
+`find` 的标准输出与 `ls` 一致。进度和结果摘要写到标准错误。脚本应检查退出码，空结果也可能是完整成功。
+
+| 退出码 | 含义 |
+| --- | --- |
+| 0 | 完整搜索，无跳过 |
+| 1 | 参数、鉴权、传输、解析或执行失败 |
+| 2 | 搜索流正常结束，但受到数量、深度、扫描上限限制，或有项目被跳过 |
+| 130 | 用户中断 |
 
 ## 读取结果
 
@@ -56,9 +86,10 @@ $rows | ConvertFrom-Json | Select-Object fileName, fileSize, absolutePath
 | 操作 | HTTPS | gRPC |
 | --- | --- | --- |
 | 枚举 | `POST /service/file/list` | `Transfer.ListFiles` |
+| 搜索 | `POST /service/file/search` | `Transfer.SearchFiles` |
 | 属性 | `POST /service/file/info` | `Transfer.GetFileInfo` |
 
-HTTPS 请求带 `username`、`Token` 和 `Content-Type: application/json`，JSON 请求体仅含字符串字段 `path`，上限 256 KiB。用 `GET /service/capabilities` 中的 `listFiles`、`getFileInfo` 判断新接口是否可用。gRPC 沿用 [v1](../proto/netdisk/transfer/v1/transfer.proto) 的 `list_files`、`get_file_info` 和 Bearer 鉴权。两种协议都在请求开始时鉴权。
+HTTPS 请求带 `username`、`Token` 和 `Content-Type: application/json`，请求体上限 256 KiB。列表及属性查询仅含字符串字段 `path`。用 `GET /service/capabilities` 中的 `listFiles`、`getFileInfo` 判断新接口是否可用。gRPC 沿用 [v1](../proto/netdisk/transfer/v1/transfer.proto) 的 `list_files`、`get_file_info` 和 Bearer 鉴权。两种协议都在请求开始时鉴权。
 
 ```json
 {"path":"D:\\资料"}
@@ -73,6 +104,26 @@ HTTPS 属性查询返回单个 JSON 对象。HTTP/1.1 列表使用 `application/
 `count` 是此前已发送的记录总数。客户端按换行解析，允许网络分段跨越 UTF-8 字符或记录边界。必须同时满足计数相符、结束记录唯一且在最后、HTTP 正常结束。CLI 不打印结束记录。gRPC 空目录可直接结束，客户端读取至流末尾后还须检查最终状态为 `OK`。
 
 服务端每批最多 128 项且编码后不超过 256 KiB。两种协议各自限制每个服务实例最多同时持有 32 个列表游标。等候网络写完成期间释放文件工作许可。首批读取失败时 HTTP 返回错误状态，已经开始发送后遇错则中断响应。
+
+### 搜索流
+
+`GET /service/capabilities` 的 `fileSearch` 和 gRPC 能力字段 `file_search` 声明版本 1 及三项上限。gRPC 使用 `SearchFilesRequest`，`case_sensitive` 和 `max_depth` 对应上表中的驼峰字段，`type` 对应 `FileSearchType` 枚举。下面是一次 HTTPS 搜索请求与可能的 NDJSON 响应。每条记录以换行结束。
+
+```json
+{"path":"D:/资料","name":"报告","type":"file","recursive":true}
+```
+
+```jsonl
+{"type":"progress","scanned":"512","matched":"0","skipped":"0"}
+{"type":"file","file":{"fileName":"报告.pdf","absolutePath":"D:/资料/报告.pdf","isDirectory":false,"fileSize":"377","lastModifiedMs":"1781234567000"}}
+{"type":"end","scanned":"753","matched":"1","skipped":"0","truncated":false,"reason":"COMPLETED"}
+```
+
+`scanned`、`matched`、`skipped` 为累计值，HTTPS 使用十进制字符串。`COMPLETED` 表示遍历结束，仍需单独检查 `skipped`。`RESULT_LIMIT`、`DEPTH_LIMIT`、`SCAN_LIMIT` 分别表示受结果数、深度或扫描量限制，此时 `truncated` 为真。HTTPS 必须有唯一的末尾 `end` 及正常结束的正文。gRPC 每批均携带累计值，最后一批有且仅有一个 `summary`，之后还需收到 `OK`。空结果也有摘要。
+
+两种协议共用搜索配额，每个服务实例最多 8 路、同一账号最多 2 路，列表配额单独计算。每次交给文件工作池最多检查 512 项，最多返回 128 项且编码后不超过 256 KiB。连续未命中时仍继续遍历，约每 500 ms 在批次边界报告进度。等待客户端接收时不占用文件工作许可。
+
+### 错误对照
 
 | 情况 | HTTPS | gRPC |
 | --- | --- | --- |
@@ -94,6 +145,14 @@ HTTPS 属性查询返回单个 JSON 对象。HTTP/1.1 列表使用 `application/
 - 服务端声明 `getFileInfo: true` 时，单选后可用「刷新属性」重新查询并更新列表。没有权限或项目已消失时，先刷新目录或取消选择。属性查询不会自动按行发送。
 - 新协议的大小和时间按十进制整数读取。列表按页渲染，完整元数据仍保留在浏览器内存中用于全局排序。分页没有减少服务端枚举量。
 
+### 筛选与递归搜索
+
+输入名称、切换类型或大小写选项，立即对已读完的整个目录筛选，再排序分页。改变筛选条件会清除旧选择。按 Esc 或「清除筛选」返回原目录和页码。路径栏仍用于直接转到目录。
+
+打开具体目录且服务端声明 `fileSearch` 后，可勾选「包含子目录」，按回车或点「搜索」。网页使用 1,000 项和 32 层的默认限制。搜索时只读预览首批结果，支持停止。切换目录、修改条件或取消时忽略旧请求的后续结果。收到完整结束记录后才能选中结果。服务端明确截断或跳过项目时，页面显示相应提示。
+
+递归结果列出所在目录。点击「打开所在目录」可跳到项目所在页并选中它。可继续使用属性、预览、复制路径和下载。多个同名项目或同时选择目录及其子项时，须调整选择后再打包。旧版服务器只在本地筛选当前目录，浏览器不会逐个请求子目录。
+
 ### 兼容性
 
 普通下载、图标预览、压缩下载和列表分别判断能力。`browserFileDownload` 和 `browserFilePreview` 启用[浏览器下载与预览](native-download.md#浏览器下载与预览)。普通下载与压缩下载共用准备提示和取消操作。切换选择、关闭大图或离开页面时，网页取消相应的预览请求并释放图片。
@@ -113,7 +172,14 @@ python -B tests/native_files.py build/p10/ON/tools/netdisk/netdisk.exe --grpc --
 python -B tests/native_files.py build/p10/OFF/tools/netdisk/netdisk.exe --signals
 ```
 
-没有控制台时去掉 `--signals`。`--lifecycle` 使用测试服务器验证 32 个慢列表、过载拒绝、断连恢复及活动停机。脚本同时核对旧网页接口、双协议记录、长路径换批、万项目录、截断响应、错误计数与 gRPC 最终错误。
+[搜索测试](../tests/native_find.py) 核对双协议结果、中文路径、链接与保留路径、权限、进度和截断。`--large` 在临时目录创建 10 万个文件，并测试慢客户端、跨协议配额、断连和恢复。
+
+```powershell
+python -B tests/native_find.py build/p30/ON/tools/netdisk/netdisk.exe --grpc --large --signals
+python -B tests/native_find.py build/p30/OFF/tools/netdisk/netdisk.exe
+```
+
+没有控制台时去掉 `--signals`。`--lifecycle` 使用测试服务器验证 32 个慢列表、过载拒绝、断连恢复及列表与搜索仍在传输时的停机。脚本同时核对旧网页接口、双协议记录、长路径换批、万项目录、截断响应、错误计数与 gRPC 最终错误。
 
 网页测试使用 Node.js 24 和 Edge。先在 `frontend` 目录执行 `npm ci` 和 `npm run publish`，然后重新构建程序。在仓库根目录运行以下命令。脚本在回环 TLS 上逐页比对万项目录与原生客户端结果，用受控响应模拟跨字符分片、迟到回调、异常结束和旧版 Java、C++ 字段。
 

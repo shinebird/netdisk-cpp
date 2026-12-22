@@ -9,6 +9,7 @@
 #include "netdisk-cpp/controller/http/security/LoginController.hpp"
 #include "netdisk-cpp/controller/http/security/VerifyUserToken.hpp"
 #include "netdisk-cpp/core/http/Server.hpp"
+#include "netdisk-cpp/service/generic/files/FileSearch.hpp"
 #include "netdisk-cpp/service/generic/session/SessionService.hpp"
 #include "netdisk-cpp/service/http/ArchiveTickets.hpp"
 #include "netdisk-cpp/service/http/BrowserDownload.hpp"
@@ -45,6 +46,9 @@ namespace netdisk::controller::http
         server.addRequestHandler(get, "/user/batchUploadFiles", request::batchUploadFilesPage);
         server.addResponseHandler(get, "/user/batchUploadFiles", response::batchUploadFilesPage);
 
+        server.getConfig().searches_ = std::make_shared<service::files::SearchBudget>();
+        server.addRequestHandler(post, "/service/file/search", request::transferJson, 256U * 1024U);
+        server.addResponseHandler(post, "/service/file/search", response::fileSearch);
         server.addRequestHandler(post, "/service/file/list", request::transferJson, 256U * 1024U);
         server.addResponseHandler(post, "/service/file/list", response::fileListing());
         server.addRequestHandler(post, "/service/file/info", request::transferJson, 256U * 1024U);
