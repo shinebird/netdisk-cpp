@@ -491,6 +491,8 @@ namespace netdisk::controller::http
                 };
                 if (config.tasks_)
                 {
+                    result.emplace("backgroundArchiveTree",
+                                   boost::json::value(result.at("archiveTree")));
                     result["taskListWebSocket"] = boost::json::object{
                         {         "version",   1},
                         {"sampleIntervalMs", 500}

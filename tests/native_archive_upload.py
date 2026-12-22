@@ -322,8 +322,16 @@ def exercise(f, args):
                 assert tree == expected, (row, tree)
                 shutil.rmtree(f.destination / docs.name)
                 dest.unlink()
+                # Preserve both identically named files without including their siblings.
+                row, = put("--relative-to", f.root, "--source", conflict, *options)
+                assert row["fileCount"] == "2" and row["directoryCount"] == "0", row
+                assert sha(dest) == sha(note)
+                assert sha(f.destination / "elsewhere" / note.name) == sha(conflict)
+                (f.destination / "elsewhere" / note.name).unlink()
+                (f.destination / "elsewhere").rmdir()
+                dest.unlink()
             assert not f.call("list") and not (f.root / "bin/uploads.db").exists()
-            print("PASS 23 profiles, tree hashes, empty entries, admin, overwrite, no tasks", transport)
+            print("PASS 23 profiles, relative same-name files, tree hashes, empty entries, admin, overwrite, no tasks", transport)
 
 
 def shutdown(f, lifecycle):

@@ -144,7 +144,9 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
     desc.add_options()("receipt-id", po::value(&receipt_id),
                        "Archive receipt ID for receipt query")(
         "archive", "Send files and directories as one archive for remote extraction")(
-        "method", po::value(&archive.method_), "Archive method (default zip)")(
+        "relative-to", po::value<std::string>(),
+        "Keep paths below this local directory in --archive")("method", po::value(&archive.method_),
+                                                              "Archive method (default zip)")(
         "codec", po::value(&archive.codec_), "Archive codec")("level", po::value(&level),
                                                               "Compression level");
     if (!legacy && (args.empty() || args.front().starts_with("-")))
@@ -177,6 +179,14 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
     else if (vm.count("receipt-id"))
         throw std::invalid_argument("--receipt-id requires receipt");
     const bool batch = vm.count("archive") != 0;
+    if (vm.count("relative-to"))
+    {
+        const auto& base = vm.at("relative-to").as<std::string>();
+        if (!batch || command != "upload" || base.empty())
+            throw std::invalid_argument(
+                "--relative-to requires upload --archive and a local directory");
+        archive.base_path_ = tx::localPath(base);
+    }
     if (batch)
     {
         if (command != "upload" || resume == "required" || !task.empty() || !id.empty())

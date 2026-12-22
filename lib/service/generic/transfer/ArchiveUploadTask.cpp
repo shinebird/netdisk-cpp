@@ -6,6 +6,7 @@
 #include "netdisk-cpp/service/generic/transfer/UploadTransport.hpp"
 #include "netdisk-cpp/utils/Sha256.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <mutex>
 #include <stdexcept>
@@ -330,13 +331,32 @@ namespace netdisk::service::transfer
         auto prepare = [&]
         {
             ArchiveRequest selection{{}, request.method_, request.codec_, request.level_};
+            const auto absolute = [&](const fs::path& path)
+            {
+                // Check before absolute() can normalize away parent components.
+                if (request.base_path_ &&
+                    (path.empty() || std::find(path.begin(), path.end(), "..") != path.end()))
+                    throw std::invalid_argument("Invalid relative archive source");
+                return pathText(fs::absolute(path));
+            };
+            if (request.base_path_)
+            {
+                if (request.sources_.size() > archive_tree_selections)
+                    throw std::invalid_argument("Too many archive sources");
+                selection.base_path_ = absolute(*request.base_path_);
+            }
             for (const auto& path : request.sources_)
-                selection.paths_.push_back(pathText(fs::absolute(path)));
+                selection.paths_.push_back(absolute(path));
             auto plan = prepareArchive(selection, options.stop_);
             if (!plan)
             {
                 if (plan.error() == ArchiveError::conflict)
-                    throw std::invalid_argument("Conflicting top-level archive names");
+                    throw std::invalid_argument(request.base_path_
+                                                    ? "Overlapping archive paths"
+                                                    : "Conflicting top-level archive names");
+                if (request.base_path_ && plan.error() == ArchiveError::denied)
+                    throw std::invalid_argument(
+                        "Archive path outside base directory or access denied");
                 if (plan.error() == ArchiveError::missing)
                     throw std::invalid_argument("Archive source not found");
                 throw std::invalid_argument("Invalid archive selection or compression settings");

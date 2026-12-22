@@ -69,6 +69,8 @@ message GetCapabilitiesResponse {
   TaskNamingCapabilities task_naming = 23;
   FileSearchCapabilities file_search = 24;
   ArchiveTreeCapabilities archive_tree = 25;
+  // Combine with the corresponding background upload or pull capability.
+  ArchiveTreeCapabilities background_archive_tree = 26;
 }
 
 message ArchiveReceiptCapabilities {
@@ -128,6 +130,8 @@ message PeerArchiveSource {
   optional int32 level = 9;
   bool confirmed = 10;
   optional bytes sha256 = 11;
+  // Only the remote source interprets these paths. Omit paths when using tree.
+  ArchiveTreeSelection tree = 12;
 }
 
 message StartDownloadAndExtractRequest {
@@ -170,6 +174,8 @@ message StartBatchUploadRequest {
   // Original Java receiver. Only valid with host, without capability discovery.
   bool java_compatible = 13;
   string display_name = 14;
+  // Verified HTTPS or gRPC uploads only. Mutually exclusive with paths.
+  ArchiveTreeSelection tree = 15;
 }
 
 message TaskNamingCapabilities {

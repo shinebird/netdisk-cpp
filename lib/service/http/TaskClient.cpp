@@ -153,6 +153,32 @@ namespace netdisk::service::http
             return out;
         }
 
+        auto supportsTree(const json::value* tree, std::size_t entries, std::size_t size) -> bool
+        {
+            if (!tree || !tree->is_object())
+                return false;
+            const auto& obj = tree->as_object();
+            const auto* version = obj.if_contains("version");
+            const auto* count = obj.if_contains("maxSelections");
+            const auto* limit = obj.if_contains("maxRequestBytes");
+            if (!version || *version != tx::archive_tree_version || !count || !limit)
+                return false;
+            const auto selections = count->try_to_number<std::size_t>();
+            const auto bytes = limit->try_to_number<std::size_t>();
+            return selections && *selections >= entries && bytes && *bytes >= size;
+        }
+
+        void writeSelection(json::object& obj, const tx::TaskRequest& in)
+        {
+            if (in.base_path_)
+                obj["tree"] = json::object{
+                    {"basePath",              *in.base_path_},
+                    {   "paths", json::value_from(in.paths_)}
+                };
+            else
+                obj["paths"] = json::value_from(in.paths_);
+        }
+
         auto encode(const tx::TaskRequest& in) -> json::object
         {
             json::object doc{
@@ -178,7 +204,7 @@ namespace netdisk::service::http
                 }
                 doc["username"] = in.username_;
                 doc["token"] = in.token_;
-                doc["paths"] = json::value_from(in.paths_);
+                writeSelection(doc, in);
                 doc["method"] = in.method_;
                 doc["codec"] = in.codec_;
                 doc["level"] = in.level_;
@@ -191,7 +217,7 @@ namespace netdisk::service::http
                 peer["port"] = *in.pull_port_;
                 peer["username"] = in.username_;
                 peer["token"] = in.token_;
-                peer["paths"] = json::value_from(in.paths_);
+                writeSelection(peer, in);
                 peer["method"] = in.method_;
                 peer["codec"] = in.codec_;
                 peer["level"] = in.level_;
@@ -333,6 +359,9 @@ namespace netdisk::service::http
                         doc.at("transferTasks") != true)
                         throw TaskRefused("Server does not support background tasks");
                     tx::TaskCapabilities result;
+                    result.archive_tree_ =
+                        supportsTree(doc.as_object().if_contains("backgroundArchiveTree"),
+                                     tx::archive_tree_selections, tx::archive_request_bytes);
                     if (auto n = doc.try_at("taskNaming"); n && n->is_object())
                         result.naming_ = n->at("version") == 1 && n->at("rename") == true &&
                                          n->at("maxBytes") == tx::task_name_bytes &&
@@ -478,14 +507,9 @@ namespace netdisk::service::http
         if (caps.at("version") != 1 || !caps.try_at("downloadArchive") ||
             caps.at("downloadArchive") != true)
             co_return false;
-        if (tree_entries)
-        {
-            const auto* tree = caps.as_object().if_contains("archiveTree");
-            if (!tree || !tree->is_object() || tree->at("version") != tx::archive_tree_version ||
-                tree->at("maxSelections").to_number<std::size_t>() < tree_entries ||
-                tree->at("maxRequestBytes").to_number<std::size_t>() < request_bytes)
-                co_return false;
-        }
+        if (tree_entries &&
+            !supportsTree(caps.as_object().if_contains("archiveTree"), tree_entries, request_bytes))
+            co_return false;
         for (const auto& p : caps.at("download").as_array())
             if (std::string_view(p.at("method").as_string()) == method &&
                 std::string_view(p.at("codec").as_string()) == codec &&

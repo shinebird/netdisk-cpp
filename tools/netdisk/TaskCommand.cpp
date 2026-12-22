@@ -385,7 +385,9 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
             "source", po::value(&peer.sources_)->composing(),
             upload ? "File or directory on --server (repeatable)"
                    : "Local archive, HTTP(S) URL or path on --peer (repeatable with --peer)")(
-            "peer", po::value(&peer.peer_), "Peer server HTTPS origin")(
+            "relative-to", po::value<std::string>(),
+            "Keep paths below this directory on the source server")("peer", po::value(&peer.peer_),
+                                                                    "Peer server HTTPS origin")(
             "peer-username", po::value(&peer.username_),
             "Peer account")("peer-protocol", po::value(&peer_protocol),
                             "Server-to-server data protocol: http (HTTPS, default) or grpc")(
@@ -579,6 +581,15 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
                  (!pull && vm.count("confirmed")))
             throw std::invalid_argument(
                 "Check --peer-protocol, --peer-grpc-port, --confirmed and proxy options");
+        if (vm.count("relative-to"))
+        {
+            const auto& base = vm.at("relative-to").as<std::string>();
+            if (base.empty() ||
+                (!pull && (!upload || (!peer.verified_https_ && peer_protocol != "grpc"))))
+                throw std::invalid_argument("--relative-to requires verified HTTPS or gRPC upload, "
+                                            "or extraction from --peer");
+            peer.base_path_ = base;
+        }
         cmd.wait_ = vm.count("wait") != 0;
     }
     options.progress_ = [](const client::Progress& p)

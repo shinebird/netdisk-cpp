@@ -58,6 +58,7 @@ namespace netdisk::client
             std::string directory_, method_, codec_;
             std::optional<int> level_;
             bool confirmed_{};
+            std::optional<std::filesystem::path> base_path_;
     };
     struct ArchiveUploadResult
     {

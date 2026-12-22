@@ -85,8 +85,11 @@ export async function startTask(kind:Kind,input:Record<string,unknown>,signal:Ab
     return task
   }
   const taskId=crypto.randomUUID().replaceAll('-','')
+  const body={...input,taskId}
+  if(new TextEncoder().encode(JSON.stringify(body)).length>1024*1024)
+    throw new Error('任务请求超过 1 MiB，请分批提交。')
   try{
-    const result=await request(kind==='BATCH_UPLOAD'?'upload':'extract',{...input,taskId},signal)
+    const result=await request(kind==='BATCH_UPLOAD'?'upload':'extract',body,signal)
     return accepted(result)
   }catch(e){
     if(signal.aborted)throw e

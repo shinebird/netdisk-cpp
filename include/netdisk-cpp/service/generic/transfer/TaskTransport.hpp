@@ -29,6 +29,7 @@ namespace netdisk::service::transfer
             };
             bool task_list_websocket_{};
             bool naming_{};
+            bool archive_tree_{};
             std::size_t management_limit_{};
             bool upload_{}, extract_{}, grpc_upload_{}, pull_{}, grpc_pull_{},
                 verified_https_upload_{};

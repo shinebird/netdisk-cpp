@@ -80,6 +80,8 @@ HTTPS `POST /service/session/logout` 和 gRPC `Transfer.Logout` 共用会话。�
 
 两台网盘之间可以从源端「批量上传」，也可以在接收端打开「下载并解压」，选择「远端网盘」，填写源网盘的主机和登录端口、账号、文件或目录绝对路径及接收端保存目录。命令行使用 [`netdisk task extract --peer`](docs/transfer-tasks.md#从远端网盘主动拉取)。两种拉取协议均通过 TLS 直连，默认不覆盖。源端实时压缩，接收端流式解包，网页或终端无需中转文件。
 
+要把不同目录的同名文件传到一起，在「批量上传」的 HTTPS 校验或 gRPC 模式，或在「下载并解压」的远端网盘模式勾选「保留目录结构」。填写源网盘上的基目录，每行输入一个源路径。命令行使用 [`--relative-to`](docs/transfer-tasks.md#保留目录结构)。
+
 登录后在「批量上传」或「下载并解压」发起任务。服务器受理后可以关闭页面。在首页或工作区打开「后台任务」，可查看当前账号的进度和近期结果，或停止任务。刷新、断线和退出登录都不会主动停止已受理的后台任务。换设备后用同一账号登录即可重新查看。
 
 HTTPS 与 gRPC 可交叉启动、查询和停止任务。任务结束后保留至多 24 小时，每用户最多 100 条、每实例最多 1,000 条。默认历史随实例退出而清空。在执行端启用 [`--task-history sqlite`](docs/transfer-tasks.md#任务历史与重启恢复) 可恢复记录，重启不会自动重发归档或继续解包。接收端可单独配置[回执持久化](docs/native-archive-upload.md#接收端持久化)。若校验上传显示「结果待核实」且支持核实，可在网页任务详情或用 [`netdisk task verify`](docs/transfer-tasks.md#核实上传结果) 查询原接收端。没有可靠回执时，请先检查目标文件。详见[后台任务接口与恢复说明](docs/transfer-tasks.md)。
@@ -201,7 +203,7 @@ netdisk download resume --task TASK --protocol grpc --grpc-port 8444
 
 ### 批量压缩上传
 
-`netdisk upload --archive` 可通过 HTTPS 或 gRPC 把多个本地文件和目录打包发送，由服务端解包到目标目录。默认使用 ZIP，保留目录层级和空目录。
+`netdisk upload --archive` 可通过 HTTPS 或 gRPC 把多个本地文件和目录打包发送，由服务端解包到目标目录。默认使用 ZIP，保留目录层级和空目录。要保留所选项相对于本机某个目录的路径，加上 [`--relative-to`](docs/native-archive-upload.md#保留目录结构)。
 
 ```powershell
 netdisk upload --server https://localhost:8443 --username user --archive --method zstd --source "D:\资料\项目" --source "D:\资料\说明.txt" --destination "E:\收件"

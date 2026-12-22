@@ -44,6 +44,8 @@ namespace netdisk::service::transfer
                 request.level_ > profile->max_level_ || request.paths_.empty())
                 throw std::invalid_argument("Invalid archive upload");
             client::ArchiveUploadRequest input;
+            if (request.base_path_)
+                input.base_path_ = absolutePath(*request.base_path_);
             for (const auto& source : request.paths_)
                 input.sources_.push_back(absolutePath(source));
             absolutePath(request.destination_);

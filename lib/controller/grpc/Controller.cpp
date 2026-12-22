@@ -761,6 +761,20 @@ namespace netdisk::controller::grpc
             return taskFailure(result.error());
         }
 
+        auto readSelection(tx::TaskRequest& in, const auto& request) -> bool
+        {
+            if (request.has_tree())
+            {
+                if (request.paths_size() ||
+                    request.tree().paths_size() > static_cast<int>(tx::archive_tree_selections))
+                    return false;
+                in.base_path_ = request.tree().base_path();
+            }
+            const auto& paths = request.has_tree() ? request.tree().paths() : request.paths();
+            in.paths_.assign(paths.begin(), paths.end());
+            return true;
+        }
+
         void setProxy(tx::TaskRequest& in, const v1::TransferProxy& proxy)
         {
             in.proxy_type_ = proxy.type();
@@ -942,6 +956,7 @@ namespace netdisk::controller::grpc
                     response->set_transfer_tasks(tasks);
                     if (tasks)
                     {
+                        *response->mutable_background_archive_tree() = response->archive_tree();
                         auto* naming = response->mutable_task_naming();
                         naming->set_version(1);
                         naming->set_max_code_points(tx::task_name_points);
@@ -1074,7 +1089,9 @@ namespace netdisk::controller::grpc
                     in.host_ = peer.host();
                     in.username_ = peer.username();
                     in.token_ = peer.token();
-                    in.paths_.assign(peer.paths().begin(), peer.paths().end());
+                    if (!readSelection(in, peer))
+                        co_return ::grpc::Status(::grpc::INVALID_ARGUMENT,
+                                                 "Invalid archive selection");
                     in.method_ = peer.method();
                     in.codec_ = peer.codec();
                     in.setPullLevel(peer.has_level() ? std::optional(peer.level()) : std::nullopt);
@@ -1137,7 +1154,8 @@ namespace netdisk::controller::grpc
                     in.host_ = request->host();
                 in.username_ = request->username();
                 in.token_ = request->token();
-                in.paths_.assign(request->paths().begin(), request->paths().end());
+                if (!readSelection(in, *request))
+                    co_return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Invalid archive selection");
                 in.method_ = request->method();
                 in.codec_ = request->codec();
                 in.level_ = request->level();

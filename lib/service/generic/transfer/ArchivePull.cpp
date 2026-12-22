@@ -96,7 +96,7 @@ namespace netdisk::service::transfer
             auto& selection = input.archive_.emplace().request_;
             // Remote paths are interpreted by the peer in its own filesystem namespace.
             selection = {std::move(in.paths_), std::move(in.method_), std::move(in.codec_),
-                         in.level_};
+                         in.level_, std::move(in.base_path_)};
             if (!input.destination_.is_absolute() || selection.method_.empty() ||
                 !selectArchive(selection))
                 throw std::invalid_argument("Invalid archive selection");

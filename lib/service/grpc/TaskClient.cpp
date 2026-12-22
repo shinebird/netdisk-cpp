@@ -1,4 +1,5 @@
 #include "netdisk-cpp/service/grpc/TaskClient.hpp"
+#include "netdisk-cpp/service/generic/transfer/ArchiveDownload.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk/transfer/v1/transfer.grpc.pb.h"
 
@@ -165,6 +166,16 @@ namespace netdisk::service::grpc
             return out;
         }
 
+        void writeSelection(const tx::TaskRequest& in, auto& request)
+        {
+            if (in.base_path_)
+                request.mutable_tree()->set_base_path(*in.base_path_);
+            auto* paths =
+                in.base_path_ ? request.mutable_tree()->mutable_paths() : request.mutable_paths();
+            for (const auto& path : in.paths_)
+                *paths->Add() = path;
+        }
+
         void setProxy(const tx::TaskRequest& in, pb::TransferProxy& out)
         {
             out.set_type(in.proxy_type_);
@@ -218,6 +229,10 @@ namespace netdisk::service::grpc
                     if (res.version() != 1 || !res.transfer_tasks())
                         throw TaskRefused("Server does not support background tasks");
                     tx::TaskCapabilities caps;
+                    const auto& tree = res.background_archive_tree();
+                    caps.archive_tree_ = tree.version() == tx::archive_tree_version &&
+                                         tree.max_selections() >= tx::archive_tree_selections &&
+                                         tree.max_request_bytes() >= tx::archive_request_bytes;
                     const auto& naming = res.task_naming();
                     caps.naming_ = naming.version() == 1 && naming.rename() &&
                                    naming.max_bytes() == tx::task_name_bytes &&
@@ -333,8 +348,7 @@ namespace netdisk::service::grpc
                             req.set_host(in.host_);
                         req.set_username(in.username_);
                         req.set_token(in.token_);
-                        for (const auto& path : in.paths_)
-                            req.add_paths(path);
+                        writeSelection(in, req);
                         req.set_destination(in.destination_);
                         req.set_display_name(in.display_name_);
                         req.set_method(in.method_);
@@ -358,8 +372,7 @@ namespace netdisk::service::grpc
                             peer->set_port(*in.pull_port_);
                             peer->set_username(in.username_);
                             peer->set_token(in.token_);
-                            for (const auto& path : in.paths_)
-                                peer->add_paths(path);
+                            writeSelection(in, *peer);
                             peer->set_method(in.method_);
                             peer->set_codec(in.codec_);
                             peer->set_level(in.level_);

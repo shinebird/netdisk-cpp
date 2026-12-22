@@ -3,6 +3,7 @@ import {computed,nextTick,onMounted,onBeforeUnmount,reactive,ref,watch} from 'vu
 import TransferTasks from './TransferTasks.vue'
 import {taskName} from './transfer/taskTypes'
 import {startTask} from './transfer/taskApi'
+import {archivePreview,archiveSelection} from './transfer/archiveSelection'
 import ArchiveOptions from './ArchiveOptions.vue'
 import {auth,bytes,capabilities,parseCapabilities,encode,legacy,post,saved,type Profile} from './toolApi'
 const props=defineProps<{upload:boolean}>()
@@ -34,6 +35,20 @@ function proxyOptions() {
 watch(proxy,()=>localStorage.setItem('proxyOptions',JSON.stringify(proxy)))
 const profiles=ref<Profile[]>(legacy), local=ref<Profile[]>([]), archive=ref<{method:string;level:number;codec?:string}>({method:'zip',level:9})
 const checkedTransfer=computed(()=>pull.value||peerProtocol.value==='grpc'||peerProtocol.value==='verified')
+const treeSupported=ref(false),keepTree=ref(false),basePath=ref('')
+const treeMode=computed(()=>(props.upload||pull.value)&&keepTree.value)
+const selectedPaths=computed(()=>paths.value.split(/\r?\n/).map(p=>p.trim().replace(/^"(.*)"$/,'$1')).filter(Boolean))
+const treeNames=computed(()=>treeMode.value&&basePath.value?
+  archivePreview(selectedPaths.value.map(absolutePath=>({absolutePath})),basePath.value):[])
+watch(keepTree,enabled=>{
+  if(!props.upload)return
+  if(enabled){
+    if(fields.source)paths.value=sources().join('\n')
+  }else if(selectedPaths.value.some(p=>p.includes(';'))){
+    fields.source=''
+    notice.value='路径含分号，已保留多行清单。重新勾选「保留目录结构」即可查看。'
+  }else fields.source=selectedPaths.value.join(';')
+})
 const javaProfiles=computed(()=>local.value.filter(p=>legacy.some(old=>old.method===p.method)&&
   (p.method!=='zip'||p.codec==='deflate')))
 const busy=ref(false), stopping=ref(false), started=ref(false), notice=ref(''), error=ref(''), probing=ref(false)
@@ -62,7 +77,7 @@ watch(pull,()=>{
   fields.password='';error.value='';notice.value=''
   profiles.value=pull.value?local.value:legacy
 })
-watch(()=>[peerProtocol.value,grpcPort.value,fields.host,fields.dest,fields.username,fields.source,paths.value],()=>{confirmed.value=false})
+watch(()=>[peerProtocol.value,grpcPort.value,fields.host,fields.dest,fields.username,fields.source,paths.value,keepTree.value,basePath.value],()=>{confirmed.value=false})
 watch(()=>[peerProtocol.value,fields.host,fields.username,fields.password,proxy.useProxy,proxyType.value,proxy.proxy.hostname,proxy.proxy.port,proxyUsername.value,proxyPassword.value],()=>{
   profiles.value=checkedTransfer.value?local.value:peerProtocol.value==='java'?javaProfiles.value:legacy
   probeVersion++;probing.value=false;notice.value=''
@@ -118,6 +133,7 @@ async function submitBackground(){
         ?{grpcTarget:{host:url.hostname,port:grpcPort.value,confirmed:confirmed.value}}
         :verified?{verifiedHttpsTarget:{host:url.hostname,port:Number(url.port||443),confirmed:confirmed.value}}
         :{host:fields.host.trim(),...(peerProtocol.value==='java'?{javaCompatible:true}:{})}
+      const selection=archiveSelection(treeMode.value?selectedPaths.value:sources(),treeMode.value?basePath.value:undefined)
       const {headers,remote}=await credentials(verified)
       if(page.signal.aborted)return
       if(verified){
@@ -125,16 +141,16 @@ async function submitBackground(){
         if(!verifiedProfile(remote).download.some(p=>p.method===method&&p.codec===codec&&p.minLevel<=level&&level<=p.maxLevel))
           throw new Error('目标不支持所选压缩配置，请重新检测双方支持的压缩格式。')
       }
-      Object.assign(input,target,{username:headers.username,token:headers.Token,paths:sources(),...archive.value})
+      Object.assign(input,target,{username:headers.username,token:headers.Token,...selection,...archive.value})
     }else if(pull.value){
       const url=new URL(origin())
-      const selected=paths.value.split(/\r?\n/).map(p=>p.trim().replace(/^"(.*)"$/,'$1')).filter(Boolean)
+      const selected=selectedPaths.value
       if(!selected.length)throw new Error('请填写远端文件或目录的绝对路径。')
       const {headers}=await credentials()
       if(page.signal.aborted)return
       input.peerArchive={host:url.hostname,protocol:peerProtocol.value,
         port:peerProtocol.value==='grpc'?grpcPort.value:Number(url.port||443),
-        username:headers.username,token:headers.Token,paths:selected,...archive.value,
+        username:headers.username,token:headers.Token,...archiveSelection(selected,treeMode.value?basePath.value:undefined),...archive.value,
         confirmed:confirmed.value,...(digest.value?{sha256:digest.value}:{})}
     }else input.source=fields.source.trim()
     const task=await startTask(kind,input,page.signal)
@@ -201,6 +217,15 @@ function start(){
   if(peerProtocol.value==='verified'&&(!verifiedSupported.value||proxy.useProxy)){
     error.value='校验上传需要直连，请关闭代理或手动选择兼容模式。';return
   }
+  if(treeMode.value){
+    if(!treeSupported.value||!checkedTransfer.value){error.value='请切换到校验上传或 gRPC，或取消保留目录结构。';return}
+    if(!basePath.value||!selectedPaths.value.length||selectedPaths.value.length>10000){
+      error.value='请指定源端基目录并选择 1 至 10,000 项。';return
+    }
+    if([basePath.value,...selectedPaths.value].some(path=>path.split(/[\\/]/).includes('..'))){
+      error.value='基目录和源路径不能包含上级跳转。';return
+    }
+  }
   if(confirmed.value&&checkedTransfer.value&&
     !window.confirm('允许覆盖 '+(pull.value?'当前网盘':fields.host)+' 的 '+fields.dest+' 下的同名文件？'))return
   if(!pull.value&&proxy.useProxy&&(!proxy.proxy.hostname.trim()||!Number.isInteger(proxy.proxy.port)||proxy.proxy.port<1||proxy.proxy.port>65535)){
@@ -231,6 +256,8 @@ onMounted(async()=>{
   if(verifiedSupported.value)peerProtocol.value='verified'
   background.value=info?.transferTasks===true&&
     (props.upload?info.backgroundBatchUpload:info.backgroundExtraction)===true
+  const tree=info?.backgroundArchiveTree
+  treeSupported.value=background.value&&tree?.version===1&&tree.maxSelections>=10000&&tree.maxRequestBytes>=1024*1024
   naming.value=background.value&&info?.taskNaming?.version===1&&info.taskNaming.rename
   emit('tasks',info?.transferTasks===true)
   checking.value=false
@@ -277,10 +304,28 @@ onBeforeUnmount(()=>{page.abort();generation++;probeVersion++;busy.value=false;d
   <label v-if="checkedTransfer"><input type="checkbox" v-model="confirmed"> 允许覆盖目标目录中的同名文件</label>
 </div>
 <h2>{{ upload?'文件路径':'下载来源' }}</h2>
-<label v-if="pull" class="paths">远端文件及目录
+<div v-if="treeSupported&&(upload||pull)" class="tree-choice">
+  <label><input v-model="keepTree" type="checkbox" :disabled="!checkedTransfer&&!keepTree"> 保留目录结构</label>
+  <small v-if="!checkedTransfer">请选择 HTTPS 校验上传或 gRPC。兼容模式不支持保留相对路径。</small>
+  <template v-if="keepTree">
+    <label class="paths">{{ pull?'远端网盘基目录':'源服务器基目录' }}
+      <input v-model.trim="basePath" placeholder="输入源端的绝对目录" required>
+    </label>
+    <small>每行填写一个源路径，可包含分号。选中目录会传输其中全部可归档内容。</small>
+  </template>
+</div>
+<label v-if="pull||treeMode" class="paths">{{ pull?'远端文件及目录':'源文件及目录' }}
   <textarea v-model="paths" rows="4" placeholder="每行输入一个绝对路径" required></textarea>
 </label>
 <label v-else class="float"><input v-model="fields.source" :placeholder="upload?'输入源路径，多个路径用分号分隔':'输入下载链接或本地压缩包路径'" required><span>{{ upload?'上传路径':'下载链接' }}</span></label>
+<div v-if="treeMode&&selectedPaths.length&&basePath" class="tree-preview">
+  <template v-if="treeNames.length">
+    <strong>目标目录内的相对路径</strong>
+    <ul><li v-for="(item,index) in treeNames" :key="index">{{ item }}</li></ul>
+    <span v-if="selectedPaths.length>treeNames.length">另有 {{ selectedPaths.length-treeNames.length }} 项</span>
+  </template>
+  <span v-else>无法预览，请核对路径是否位于基目录内。最终路径由源网盘校验。</span>
+</div>
 <label class="float"><input v-model="fields.dest" placeholder="输入服务器上的保存路径" required><span>保存路径</span></label>
 <template v-if="naming">
   <label class="float"><input v-model="name" autocomplete="off" placeholder="任务名称（可选）" aria-describedby="nameHint"><span>任务名称（可选）</span></label>
@@ -290,7 +335,7 @@ onBeforeUnmount(()=>{page.abort();generation++;probeVersion++;busy.value=false;d
 <template v-if="upload||pull"><button v-if="local.length&&peerProtocol!=='grpc'&&peerProtocol!=='java'" type="button" :disabled="probing" @click="probe">{{ probing?'正在检测…':'检测双方支持的压缩格式' }}</button><ArchiveOptions :profiles="profiles" :storage-key="pull?'archivePullProfile':'uploadProfile'" @change="archive=$event"/></template>
 <label v-if="pull">归档 SHA-256（可选）<input v-model.trim="digest" pattern="[a-fA-F0-9]{64}" placeholder="64 位十六进制摘要"></label>
 <template v-else><label><input v-model="proxy.useProxy" type="checkbox" :disabled="peerProtocol==='grpc'||(peerProtocol==='verified'&&!proxy.useProxy)"> 使用代理</label><template v-if="proxy.useProxy"><label>代理协议<select v-model="proxyType"><option value="http">HTTP</option><option value="socks5" :disabled="!socksSupported">SOCKS5</option></select></label><div class="pair"><label>代理主机<input v-model.trim="proxy.proxy.hostname" required></label><label>端口<input type="number" v-model.number="proxy.proxy.port" min="1" max="65535" required></label></div><div v-if="proxyType==='socks5'" class="pair"><label>代理用户名（可选）<input v-model="proxyUsername" autocomplete="off" :required="!!proxyPassword"></label><label>代理密码<input type="password" v-model="proxyPassword" autocomplete="off" :required="!!proxyUsername"></label></div></template></template></div></details>
-<p v-if="notice" role="status">{{ notice }}</p><button class="primary start" :disabled="probing||checking">{{ upload?'开始上传':'开始下载' }}</button></fieldset></form>
+<p v-if="notice" role="status">{{ notice }}</p><button class="primary start" :disabled="probing||checking||(treeMode&&!checkedTransfer)">{{ upload?'开始上传':'开始下载' }}</button></fieldset></form>
 <p v-if="background&&error" role="alert">{{ error }}</p>
 </div>
 <TransferTasks v-if="background" ref="tasks" :kind="kind"/>
@@ -302,6 +347,11 @@ onBeforeUnmount(()=>{page.abort();generation++;probeVersion++;busy.value=false;d
 </template>
 
 <style scoped>
+.tree-choice,.tree-preview{display:grid;gap:8px;background:#eff6ff;color:#155c99;padding:12px;border-radius:8px;font-size:14px;overflow-wrap:anywhere}
+.tree-choice>label:first-child{display:flex;gap:6px;align-items:center;min-height:32px;cursor:pointer}
+.tree-choice>label:first-child:hover{color:#083e79}
+.tree-choice input:focus-visible{outline:2px solid #287dd8;outline-offset:2px}
+.tree-preview ul{margin:0;max-height:12em;overflow:auto;padding-left:20px}
 .paths{display:grid;gap:8px;color:#415f7c;font-size:14px}
 .paths textarea{resize:vertical;min-width:0;box-sizing:border-box;width:100%;font:inherit;padding:12px;border:1px solid #b8cde4;border-radius:8px;color:#173453}
 .paths textarea:focus{outline:2px solid #287dd8;outline-offset:1px}

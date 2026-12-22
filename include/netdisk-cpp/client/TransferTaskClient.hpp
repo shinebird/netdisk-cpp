@@ -50,6 +50,7 @@ namespace netdisk::client
             bool verified_https_{};
             bool java_compatible_{};
             std::string display_name_;
+            std::optional<std::string> base_path_;
     };
     using BatchUploadOptions = PeerArchiveOptions;
     struct UnconfirmedTask : std::runtime_error

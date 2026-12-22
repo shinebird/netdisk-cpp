@@ -1,3 +1,4 @@
+import {normalized} from '../transfer/archiveSelection'
 import {computed,ref,shallowRef,triggerRef,watch,type Ref} from 'vue'
 import {explain,query} from './fileApi'
 import {entry,ndjson,readEntries,type Entry} from './fileList'
@@ -20,22 +21,6 @@ export function containing(path:string){
   const parts=path.replaceAll('\\','/')
   const parent=parts.slice(0,parts.lastIndexOf('/'))
   return /^[a-z]:$/i.test(parent)?parent+'/':parent||'/'
-}
-
-// Preview only. The server derives and validates every archive name independently.
-function normalized(path:string){
-  return path.replaceAll('\\','/').replace(/\/+/g,'/').replace(/\/\.(?=\/|$)/g,'').replace(/\/$/,'')
-}
-export function archivePreview(selected:Map<string,Entry>,base:string){
-  const prefix=normalized(base)+'/'
-  const names:string[]=[]
-  for(const item of selected.values()){
-    const path=normalized(item.absolutePath)
-    if(!path.startsWith(prefix))return []
-    names.push(path.slice(prefix.length)+(item.isDirectory?'/':''))
-    if(names.length===20)break
-  }
-  return names
 }
 
 export function archiveConflict(selected:Map<string,Entry>,relative=false){

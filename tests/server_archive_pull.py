@@ -147,6 +147,12 @@ def failures(f, args, auth, base, cert, key):
                 wait(f, auth, submit(body)["taskId"], "FAILED")
                 assert not list(Path(body["destination"]).glob("*")), action
             mode[0] = "ok"
+            # This source supports ordinary archives only. Never retry as a flat selection.
+            body = job(data)
+            peer = body["peerArchive"]
+            peer["tree"] = dict(basePath=str(f.root), paths=peer.pop("paths"))
+            wait(f, auth, submit(body)["taskId"], "FAILED")
+            assert not list(Path(body["destination"]).glob("*"))
             body = job(data, sha256=digest(blob[0]).upper())
             good = wait(f, auth, submit(body)["taskId"])
             assert good["archivePull"]["digestVerified"]

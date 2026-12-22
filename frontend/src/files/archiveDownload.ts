@@ -1,3 +1,4 @@
+import {archiveSelection} from '../transfer/archiveSelection'
 import {auth,encode} from '../toolApi'
 import {legacyAttachment,type BrowserDownload} from './browserDownload'
 
@@ -15,7 +16,8 @@ function legacyDownload(paths:string[],singleDirectory:boolean,options:Options){
 }
 
 export function archiveDownload(paths:string[],singleDirectory:boolean,options:Options,supported:boolean,basePath?:string):BrowserDownload{
-  if(basePath!==undefined)return {kind:'archive',body:JSON.stringify({tree:{basePath,paths},...options})}
-  return {kind:'archive',body:supported?JSON.stringify({paths,...options}):'',
-    legacy:supported?undefined:()=>legacyDownload(paths,singleDirectory,options)}
+  if(supported||basePath!==undefined)
+    return {kind:'archive',body:JSON.stringify({...archiveSelection(paths,basePath),...options})}
+  return {kind:'archive',body:'',
+    legacy:()=>legacyDownload(paths,singleDirectory,options)}
 }

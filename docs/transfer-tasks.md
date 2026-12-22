@@ -90,6 +90,40 @@ netdisk task extract @server --source "D:\归档\备份.7z" --directory "D:\恢�
 
 如果 URL 包含签名或临时参数，请用 `--source-stdin` 代替 `--source`，避免写入命令行或历史记录。该选项只适用于解包任务。
 
+### 保留目录结构
+
+假设只需要 `D:\资料\甲\报告.pdf` 和 `D:\资料\乙\报告.pdf`，在源端指定 `D:\资料` 为基目录。两种方向都会在接收端创建 `E:\备份\甲\报告.pdf` 和 `E:\备份\乙\报告.pdf`。未选择的同级文件不会传输。
+
+| 操作 | 基目录和源文件所在机器 | 保存目录所在机器 |
+| --- | --- | --- |
+| `netdisk upload --archive` | 运行命令的计算机 | `--server` |
+| `netdisk task upload` | `--server` | `--peer` |
+| `netdisk task extract --peer` | `--peer` | `--server` |
+
+从源端推送时，显式选用 HTTPS 校验上传。
+
+```powershell
+netdisk task upload --server https://source.example.com:8443 --username sender `
+    --peer https://backup.example.com:8443 --peer-username receiver `
+    --https-mode verified --relative-to 'D:\资料' --source 'D:\资料\甲\报告.pdf' `
+    --source 'D:\资料\乙\报告.pdf' --directory 'E:\备份' --wait
+```
+
+也可以在接收端从源网盘拉取，下面的命令使用 gRPC 传输数据。
+
+```powershell
+netdisk task extract --server https://backup.example.com:8443 --username receiver `
+    --peer https://source.example.com:8443 --peer-username sender `
+    --peer-protocol grpc --peer-grpc-port 8444 --relative-to 'D:\资料' `
+    --source 'D:\资料\甲\报告.pdf' --source 'D:\资料\乙\报告.pdf' --directory 'E:\备份' --wait
+```
+
+网页中勾选「保留目录结构」，输入源端基目录和源路径，每行一项。分号可用于文件名。页面预览前 20 项，实际路径由源端校验。未勾选时沿用原有布局和输入方式。选择目录会包含整个可归档子树和空目录。单独选择文件时只创建必要的上级目录。
+
+- 后台任务使用绝对路径。显式选择最多 10,000 项，去重前计数。基目录必须存在，不能选中基目录本身、基目录外的路径、带 `..` 的路径或重叠的父子项。链接及保留路径规则与[原生上传](native-archive-upload.md#保留目录结构)一致。
+- 执行端须支持相对路径任务。推送由执行端构造归档，目标只需支持所选校验上传。拉取还要求源网盘支持[相对路径下载](native-archive-download.md#保留目录结构)并在响应中确认。能力不足时停止，避免无提示地改用顶层布局。
+- 旧版 HTTPS 上传、Java 兼容上传、本机归档解包和直链下载不接受该选项。默认不覆盖。若仅需传输客户端所在机器的文件，请用 `upload --archive`。
+
 ### 服务器间 HTTPS 校验上传
 
 从拥有源文件的网盘发起推送，发送端实时压缩并增量计算归档 SHA-256，接收端流式解包到暂存文件。双方都可以关闭 gRPC 构建。浏览器或 CLI 必须能登录两台服务器，发送端需要能用 HTTPS 直接访问接收端。自签名证书请参照[两台网盘互传](local-tls.md#两台网盘互传)。
@@ -415,6 +449,23 @@ gRPC 操作对应 `TASK_STOP`、`TASK_HIDE` 和 `TASK_SHOW`，`tasks` 中的 `ta
 
 `source` 也可填写服务器上的归档绝对路径。`destination` 是执行解包的服务器上的绝对目录。沿用[归档自动识别](native-archive-download.md)和现有网页解包行为。
 
+### 相对目录选择
+
+执行端通过 `backgroundArchiveTree` 或 `background_archive_tree` 单独声明支持后台任务的相对布局。版本为 1，`maxSelections` 为 10,000，`maxRequestBytes` 为 1,048,576，gRPC 对应 `max_selections` 和 `max_request_bytes`。请求大小包括任务编号、认证信息和其他正文参数。HTTPS 按 UTF-8 JSON 正文计算，gRPC 按序列化消息计算。
+
+推送时在请求顶层用下面的 `tree` 替换 `paths`。拉取时在 `peerArchive` 内做相同替换。HTTPS 不能同时出现两者。`tree` 只包含以下两个字段。
+
+```json
+{
+  "tree": {
+    "basePath": "D:\\资料",
+    "paths": ["D:\\资料\\甲\\报告.pdf", "D:\\资料\\乙\\报告.pdf"]
+  }
+}
+```
+
+gRPC 对应 `StartBatchUploadRequest.tree` 和 `PeerArchiveSource.tree`，填写 `base_path` 和 `paths`，原同级 `paths` 必须留空。任务状态、回执、进度和重启恢复格式不变。任务历史不新增基目录或选择清单字段。
+
 ### 远端网盘来源
 
 仍使用上面的下载解包接口。提前检查 `backgroundArchivePull`，若选择 gRPC 数据传输，还要检查 `backgroundGrpcPull`。gRPC 能力字段为 `background_archive_pull` 和 `background_grpc_pull`。旧执行端缺少能力时禁止提交。
@@ -568,6 +619,8 @@ gRPC 控制请求对应 `StartBatchUploadRequest.grpc_target`。目标主机不�
 旧网页仍可使用 `/service/util/downloadAndExtract`、`/service/util/batchUploadFiles`、`/service/util/stopTransfer` 以及原数字会话编号。旧同步传输不登记为新后台任务。连接未声明后台能力的服务时，网页沿用同步控制流程。
 
 ## 本机验证
+
+`python -B tests/server_archive_tree.py <exe> --grpc --browser --previous <P31-exe>` 验证同名文件、空目录、选择冲突、双协议控制和传输组合、移动端操作及旧端兼容性。测试纯 HTTPS 版本时去掉 `--grpc`。不指定 `--browser` 或 `--previous` 可分别跳过网页或旧程序对照。
 
 任务历史测试使用临时用户库、私有目录和本机 TLS 回环。`--previous` 可重复指定以检查旧版读写原有表后的兼容性。`--http-only` 用于验证不含 gRPC 的构建查看既有 gRPC 历史，`--browser` 需要 Playwright。测试纯 HTTPS 构建时移除 `--grpc` 和 `--http-only <http-exe>`。
 

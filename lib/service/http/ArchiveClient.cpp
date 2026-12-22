@@ -84,16 +84,20 @@ namespace netdisk::service::http
                     request.set("Token", token_);
                     request.keep_alive(false);
                     request.body() = encode(x);
-                    if (x.request_.base_path_)
+                    if (task_ || x.request_.base_path_)
                     {
                         const auto bytes = request.body().size();
                         if (bytes > tx::archive_request_bytes)
                             throw std::invalid_argument("Archive request too large");
                         const auto& profile = *x.plan_.profile_;
-                        if (!co_await supportsArchiveDownload(x.options_, token_, profile.method_,
-                                                              profile.codec_, x.plan_.level_,
-                                                              x.request_.paths_.size(), bytes))
-                            throw std::runtime_error("Unsupported relative archive download");
+                        if (!co_await supportsArchiveDownload(
+                                x.options_, token_, profile.method_, profile.codec_, x.plan_.level_,
+                                x.request_.base_path_ ? x.request_.paths_.size() : 0, bytes))
+                        {
+                            if (task_)
+                                task_->rejected_ = true;
+                            throw std::runtime_error("Unsupported archive download");
+                        }
                     }
                     request.prepare_payload();
                     co_await connection.connect(true, {});
@@ -160,13 +164,6 @@ namespace netdisk::service::http
     auto readTaskArchive(tx::ArchiveTransfer& x, const std::string& token, tx::TaskSession& session)
         -> cobalt::task<void>
     {
-        const auto& profile = *x.plan_.profile_;
-        if (!co_await supportsArchiveDownload(x.options_, token, profile.method_, profile.codec_,
-                                              x.plan_.level_))
-        {
-            session.rejected_ = true;
-            throw std::runtime_error("Unsupported archive download");
-        }
         ArchivePeer peer{token, utils::ssl::ClientTLS(true, x.options_.trust_), &session};
         co_await peer.receive(x);
     }

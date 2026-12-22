@@ -30,6 +30,7 @@ export interface ResumableUpload {
 }
 export interface Capabilities {
   archiveTree?:{version:number;maxSelections:number;maxRequestBytes:number}
+  backgroundArchiveTree?:Capabilities['archiveTree']
   fileSearch?:{version:number;maxResults:number;maxDepth:number;maxScanned:number}
   transferTasks?:boolean
   taskNaming?:{version:number;maxCodePoints:number;maxBytes:number;rename:boolean}

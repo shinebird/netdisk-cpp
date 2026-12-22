@@ -44,6 +44,7 @@ namespace netdisk::service::transfer
             std::string id_, destination_, source_, receipt_id_;
             std::string display_name_;
             std::vector<std::string> paths_;
+            std::optional<std::string> base_path_;
             std::string host_, username_, token_, method_, codec_;
             int level_{};
             PeerProtocol peer_protocol_{PeerProtocol::https};
@@ -57,6 +58,7 @@ namespace netdisk::service::transfer
                 return verified_https_port_ ? UploadMode::verified_https : UploadMode::legacy_https;
             }
             std::string expected_;
+            auto validArchiveTree() const -> bool;
             void setPullLevel(std::optional<int> level);
             bool confirmed_{};
             std::string proxy_type_, proxy_host_, proxy_username_, proxy_password_;

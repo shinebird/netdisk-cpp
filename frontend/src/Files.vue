@@ -13,7 +13,8 @@ import {useBrowserDownload} from './files/browserDownload'
 import {useFilePreview} from './files/filePreview'
 import {explain,FileError} from './files/fileApi'
 import {getFileInfo} from './files/fileList'
-import {archiveConflict,archivePreview,containing,useFileSearch} from './files/fileSearch'
+import {archivePreview} from './transfer/archiveSelection'
+import {archiveConflict,containing,useFileSearch} from './files/fileSearch'
 import {date,drive,size,title,useFileTable} from './files/fileTable'
 
 const emit=defineEmits<{tasks:[supported:boolean]}>()
@@ -49,7 +50,7 @@ const {sort,desc,checks,selected,first,page,pages,visible,allChecked,choose,togg
 const canKeepTree=computed(()=>archiveTree.value&&!!results.value&&!searching.value)
 watch(canKeepTree,()=>{keepTree.value=true})
 const archiveBase=computed(()=>canKeepTree.value&&keepTree.value?path.value:undefined)
-const previewNames=computed(()=>archiveBase.value?archivePreview(selected,archiveBase.value):[])
+const previewNames=computed(()=>archiveBase.value?archivePreview(selected.values(),archiveBase.value):[])
 const hasDirectory=computed(()=>[...selected.values()].some(item=>item.isDirectory))
 const conflict=computed(()=>results.value?archiveConflict(selected,!!archiveBase.value):'')
 const busy=computed(()=>loading.value||searching.value)

@@ -1,4 +1,5 @@
 #include "netdisk-cpp/controller/http/FileController.hpp"
+#include "netdisk-cpp/service/generic/transfer/ArchiveDownload.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/http/TaskMessage.hpp"
 
@@ -40,6 +41,23 @@ namespace netdisk::controller::http::response
             return request;
         }
 
+        void readSelection(const json::object& obj, tx::TaskRequest& in)
+        {
+            const auto* source = &obj;
+            if (const auto* tree = obj.if_contains("tree"))
+            {
+                source = &tree->as_object();
+                if (obj.contains("paths") || source->size() != 2)
+                    throw std::invalid_argument("Invalid archive selection");
+                in.base_path_.emplace(source->at("basePath").as_string());
+            }
+            const auto& paths = source->at("paths").as_array();
+            if (in.base_path_ && paths.size() > tx::archive_tree_selections)
+                throw std::invalid_argument("Too many archive sources");
+            for (const auto& item : paths)
+                in.paths_.emplace_back(item.as_string());
+        }
+
         auto parseTask(const json::object& obj, bool upload) -> tx::TaskRequest
         {
             tx::TaskRequest in;
@@ -73,8 +91,7 @@ namespace netdisk::controller::http::response
                     in.host_ = obj.at("host").as_string();
                 in.username_ = obj.at("username").as_string();
                 in.token_ = obj.at("token").as_string();
-                for (const auto& item : obj.at("paths").as_array())
-                    in.paths_.emplace_back(item.as_string());
+                readSelection(obj, in);
                 in.method_ = obj.at("method").as_string();
                 in.level_ = obj.at("level").to_number<int>();
                 fields = 8;
@@ -104,8 +121,7 @@ namespace netdisk::controller::http::response
                 in.pull_port_ = peer.at("port").to_number<std::uint32_t>();
                 in.username_ = peer.at("username").as_string();
                 in.token_ = peer.at("token").as_string();
-                for (const auto& item : peer.at("paths").as_array())
-                    in.paths_.emplace_back(item.as_string());
+                readSelection(peer, in);
                 in.method_ = peer.at("method").as_string();
                 if (auto* codec = peer.if_contains("codec"))
                     in.codec_ = codec->as_string();
