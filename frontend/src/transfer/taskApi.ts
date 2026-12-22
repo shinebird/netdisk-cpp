@@ -24,6 +24,23 @@ export async function list(signal:AbortSignal):Promise<Task[]>{
   if(!Array.isArray(tasks))throw new Error('无法获取任务列表。')
   return tasks.map(t=>checkTask(t))
 }
+export type ManagementAction='stop'|'hide'|'show'
+export const outcomes={
+  STOP_REQUESTED:'已请求停止',ALREADY_STOPPING:'正在停止',ALREADY_FINISHED:'已经结束',
+  HIDDEN:'已隐藏',ALREADY_HIDDEN:'此前已隐藏',RESTORED:'已恢复显示',ALREADY_VISIBLE:'已在当前列表',
+  NOT_FOUND:'记录不存在或已过期',STALE_INSTANCE:'任务已变化，请刷新',INVALID_STATE:'当前状态不允许操作',BUSY:'任务正忙'
+}
+export async function manage(action:ManagementAction,items:Task[],signal:AbortSignal){
+  const tasks=items.map(({taskId,instanceId})=>({taskId,instanceId}))
+  const {results}=await request('manage',{action,tasks},signal)
+  if(!Array.isArray(results)||results.length!==tasks.length)throw new Error()
+  return tasks.map((t,i)=>{
+    const r=results[i]
+    if(!r||r.taskId!==t.taskId||r.instanceId!==t.instanceId||!Object.hasOwn(outcomes,r.result))
+      throw new Error()
+    return r.result as keyof typeof outcomes
+  })
+}
 export async function stop(taskId:string,signal:AbortSignal){
   return checkTask(await request('stop',{taskId},signal),taskId)
 }

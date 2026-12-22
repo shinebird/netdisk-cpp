@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <tuple>
 
+#include <boost/uuid/random_generator.hpp>
+
 namespace netdisk::repository
 {
     namespace
@@ -12,6 +14,65 @@ namespace netdisk::repository
             return row.expires_ && row.expires_ <= now;
         }
     } // namespace
+
+    auto newTaskInstance() -> std::string
+    {
+        const auto id = boost::uuids::random_generator()();
+        constexpr std::string_view digits{"0123456789abcdef"};
+        std::string result;
+        result.reserve(32);
+        for (const auto byte : id)
+        {
+            result += digits[byte >> 4];
+            result += digits[byte & 15];
+        }
+        return result;
+    }
+
+    auto TaskIndex::planVisibility(std::int64_t owner, const TaskVisibilityChanges& changes,
+                                   bool hidden, std::int64_t now) const -> TaskVisibilityResults
+    {
+        using enum TaskVisibilityResult;
+        TaskVisibilityResults results;
+        results.reserve(changes.size());
+        for (const auto& change : changes)
+        {
+            auto it = rows_.find({owner, change.id_});
+            if (it == rows_.end() || expired(it->second, now))
+            {
+                results.push_back(missing);
+                continue;
+            }
+            const auto& row = it->second;
+            if (row.sequence_ != change.sequence_)
+                results.push_back(stale);
+            else if (row.revision_ != change.revision_)
+                results.push_back(busy);
+            else if (row.phase_ != TaskPhase::finished || row.info_.state_ == TaskState::uncertain)
+                results.push_back(invalid);
+            else
+                results.push_back(row.info_.hidden_ == hidden ? unchanged : changed);
+        }
+        return results;
+    }
+
+    void TaskIndex::publishVisibility(std::int64_t owner, const TaskVisibilityChanges& changes,
+                                      const TaskVisibilityResults& results, bool hidden)
+    {
+        // No allocating key lookups after commit. A sequence is unique across all tasks.
+        for (auto& [key, row] : rows_)
+        {
+            if (key.first != owner)
+                continue;
+            for (std::size_t i = 0; i < changes.size(); ++i)
+                if (results[i] == TaskVisibilityResult::changed &&
+                    row.sequence_ == changes[i].sequence_)
+                {
+                    row.info_.hidden_ = hidden;
+                    break;
+                }
+        }
+    }
 
     auto TaskIndex::find(std::int64_t owner, const std::string& id, std::int64_t now)
         -> std::optional<TransferTaskRecord>

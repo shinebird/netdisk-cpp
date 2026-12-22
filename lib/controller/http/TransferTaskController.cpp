@@ -14,6 +14,32 @@ namespace netdisk::controller::http::response
         namespace json = boost::json;
         namespace tx = service::transfer;
         namespace wire = boost::beast::http;
+        auto parseManagement(const json::object& obj) -> std::optional<tx::TaskManagementRequest>
+        {
+            const auto* action = obj.if_contains("action");
+            const auto* items = obj.if_contains("tasks");
+            if (obj.size() != 2 || !action || !items || !items->is_array() ||
+                items->as_array().size() > tx::task_management_limit)
+                return {};
+            tx::TaskManagementRequest request;
+            using enum tx::TaskManagementAction;
+            for (auto candidate : {stop, hide, show})
+                if (action->is_string() && action->as_string() == tx::actionName(candidate))
+                    request.action_ = candidate;
+            for (const auto& item : items->as_array())
+            {
+                if (!item.is_object() || item.as_object().size() != 2)
+                    return {};
+                auto* id = item.as_object().if_contains("taskId");
+                auto* instance = item.as_object().if_contains("instanceId");
+                if (!id || !instance || !id->is_string() || !instance->is_string())
+                    return {};
+                request.tasks_.push_back(
+                    {std::string(id->as_string()), std::string(instance->as_string())});
+            }
+            return request;
+        }
+
         auto parseTask(const json::object& obj, bool upload) -> tx::TaskRequest
         {
             tx::TaskRequest in;
@@ -147,7 +173,27 @@ namespace netdisk::controller::http::response
             status = service_unavailable;
         else if (auto* obj = value.if_object(); obj && !target.contains('?'))
         {
-            if (target == "/service/transfer/list" && obj->empty())
+            if (target == "/service/transfer/manage")
+            {
+                if (auto input = parseManagement(*obj))
+                {
+                    auto reply = co_await tasks->manage(owner, std::move(*input));
+                    if (reply)
+                    {
+                        auto& items = result["results"].emplace_array();
+                        for (const auto& [ref, outcome] : *reply)
+                            items.emplace_back(json::object{
+                                {    "taskId",                     ref.id_},
+                                {"instanceId",            ref.instance_id_},
+                                {    "result", tx::managementName(outcome)}
+                            });
+                        status = ok;
+                    }
+                    else
+                        status = failure(reply.error());
+                }
+            }
+            else if (target == "/service/transfer/list" && obj->empty())
             {
                 json::array items;
                 for (const auto& item : co_await tasks->list(owner))

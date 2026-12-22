@@ -14,6 +14,23 @@ namespace netdisk::repository
     inline constexpr int task_retention_seconds = 24 * 60 * 60;
     using TaskRecords = std::vector<TransferTaskRecord>;
 
+    struct TaskVisibilityChange
+    {
+            std::string id_;
+            std::int64_t sequence_, revision_;
+    };
+    enum class TaskVisibilityResult : std::uint8_t
+    {
+        changed,
+        unchanged,
+        missing,
+        stale,
+        busy,
+        invalid
+    };
+    using TaskVisibilityChanges = std::vector<TaskVisibilityChange>;
+    using TaskVisibilityResults = std::vector<TaskVisibilityResult>;
+    PRO_DEF_MEM_DISPATCH(SetTransferTaskVisibility, setVisibility);
     PRO_DEF_MEM_DISPATCH(TaskStoreCapabilities, capabilities);
     PRO_DEF_MEM_DISPATCH(InsertTransferTask, insert);
     PRO_DEF_MEM_DISPATCH(SaveTransferTask, save);
@@ -27,7 +44,11 @@ namespace netdisk::repository
     struct TransferTaskRepository
         : pro::facade_builder::add_convention<TaskStoreCapabilities,
                                               StoreCapabilities() const noexcept>::
-              add_convention<InsertTransferTask, bool(TransferTaskRecord&)>::
+              add_convention<SetTransferTaskVisibility,
+                             TaskVisibilityResults(
+                                 std::int64_t, const TaskVisibilityChanges&, bool,
+                                 std::int64_t)>::add_convention<InsertTransferTask,
+                                                                bool(TransferTaskRecord&)>::
                   add_convention<SaveTransferTask, void(TransferTaskRecord&)>::add_convention<
                       FindTransferTask, std::optional<TransferTaskRecord>(
                                             std::int64_t, const std::string&, std::int64_t)>::

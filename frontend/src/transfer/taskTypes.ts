@@ -8,6 +8,8 @@ export type State=keyof typeof states
 interface Receipt {archiveSize:string;extractedSize:string;fileCount:string;directoryCount:string;sha256:string}
 export interface Task {
   taskId:string
+  instanceId?:string
+  hidden?:boolean
   kind:Kind
   state:State
   createdAtMs:number
@@ -43,6 +45,9 @@ export function checkTask(value:any,id?:string):Task{
      !Number.isSafeInteger(value.createdAtMs)||!Number.isSafeInteger(value.progress?.processedFiles)||
      ![value.progress.transferredBytes,value.progress.processedBytes,value.progress.currentFileBytes]
        .every(n=>typeof n==='string'&&/^\d+$/.test(n)))throw new Error('任务响应不完整，请刷新任务列表。')
+  if(value.instanceId!==undefined&&(typeof value.instanceId!=='string'||!/^[a-f0-9]{32}$/.test(value.instanceId))||
+     value.hidden!==undefined&&(typeof value.hidden!=='boolean'||!value.instanceId)||
+     value.hidden&&(active(value)||value.state==='UNCERTAIN'))throw new Error('任务管理信息无效，请刷新。')
   if([value.restored,value.progressIncomplete,value.canVerify].some(v=>v!==undefined&&typeof v!=='boolean')||
       value.canVerify&&(!value.receiptId||value.state!=='UNCERTAIN')||
       value.restored&&active(value))throw new Error('任务恢复信息无效，请刷新。')

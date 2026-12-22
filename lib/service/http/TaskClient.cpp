@@ -51,6 +51,10 @@ namespace netdisk::service::http
                 out.recovered_ = doc.at("receiptRecovered").as_bool();
             }
             out.id_ = doc.at("taskId").as_string();
+            if (auto* instance = doc.if_contains("instanceId"))
+                out.instance_id_ = instance->as_string();
+            if (auto* hidden = doc.if_contains("hidden"))
+                out.hidden_ = hidden->as_bool();
             const auto& kind = doc.at("kind").as_string();
             if (kind == "BATCH_UPLOAD")
                 out.kind_ = tx::TaskKind::batch_upload;
@@ -315,6 +319,10 @@ namespace netdisk::service::http
                         doc.at("transferTasks") != true)
                         throw TaskRefused("Server does not support background tasks");
                     tx::TaskCapabilities result;
+                    if (auto m = doc.try_at("taskManagement");
+                        m && m->is_object() && m->try_at("version") && m->at("version") == 1 &&
+                        m->at("batchStop") == true && m->at("historyVisibility") == true)
+                        result.management_limit_ = m->at("maxItems").to_number<std::size_t>();
                     if (auto ws = doc.try_at("taskListWebSocket"); ws && ws->is_object())
                         result.task_list_websocket_ =
                             ws->try_at("version") && ws->at("version") == 1;
@@ -338,6 +346,40 @@ namespace netdisk::service::http
                                                         p.at("maxLevel").to_number<int>()});
                     co_return result;
                 }
+                auto manage(const tx::TaskManagementRequest& in)
+                    -> cobalt::task<tx::TaskManagementResults>
+                {
+                    json::object body{
+                        {"action", tx::actionName(in.action_)}
+                    };
+                    auto& tasks = body["tasks"].emplace_array();
+                    for (const auto& ref : in.tasks_)
+                        tasks.emplace_back(json::object{
+                            {    "taskId",          ref.id_},
+                            {"instanceId", ref.instance_id_}
+                        });
+                    auto doc = co_await request("/service/transfer/manage", body);
+                    tx::TaskManagementResults results;
+                    for (const auto& value : doc.at("results").as_array())
+                    {
+                        auto& item = results.emplace_back();
+                        item.task_.id_ = value.at("taskId").as_string();
+                        item.task_.instance_id_ = value.at("instanceId").as_string();
+                        const auto& name = value.at("result").as_string();
+                        for (unsigned i = 1;
+                             i <= static_cast<unsigned>(tx::TaskManagementResult::busy); ++i)
+                        {
+                            auto code = static_cast<tx::TaskManagementResult>(i);
+                            if (name == tx::managementName(code))
+                            {
+                                item.result_ = code;
+                                break;
+                            }
+                        }
+                    }
+                    co_return results;
+                }
+
                 auto call(TaskAction action, const tx::TaskRequest& in)
                     -> cobalt::task<tx::TaskList>
                 {

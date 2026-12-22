@@ -102,7 +102,8 @@ def exercise(f, args):
         for old, row in zip(saved, current):
             assert row["restored"] and not row["progress"]["currentFile"]
             assert not row["canVerify"]
-            for key in old.keys() - {"progress"}:
+            assert row["instanceId"] != old["instanceId"]
+            for key in old.keys() - {"progress", "instanceId"}:
                 assert row[key] == old[key], key
             assert post(f, auth, dict(taskId=row["taskId"]), 200, "stop") == row
         post(f, auth, bad, 409, "extract")
@@ -158,6 +159,9 @@ def exercise(f, args):
         auth = f.login()
         row = wait(f, auth, data["taskId"], "UNCERTAIN")
         assert row["canVerify"] and row["restored"]
+        rejected = post(f, auth, dict(action="hide", tasks=[dict(taskId=row["taskId"],
+                        instanceId=row["instanceId"])]), 200, "manage")
+        assert rejected["results"][0]["result"] == "INVALID_STATE"
         reply = post(f, auth, dict(taskId=row["taskId"], receiptId=row["receiptId"],
                      host=f"{HOST}:{addr}", username="user", token=auth["Token"]), 200, "verify")
         assert reply["state"] == "SUCCEEDED" and reply["receiptRecovered"]

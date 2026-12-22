@@ -7,6 +7,10 @@
 3. 可以按类型、状态筛选，展开「任务详情」查看完整编号、时间和处理量。显示「实时同步中」时，同一页面用一条 WSS 连接接收所有任务的变化，包括在其他设备启动的任务。连接中断时网页会定期查询 HTTPS 列表并尝试重连。连接仅支持单任务进度的旧服务器时，点击「查看实时进度」切换关注的任务。
 4. 需要中止时点击「停止传输」并确认，等待最终状态。停止不会回滚已写入的文件。下载中断、解包失败或上传失败后，先检查目标目录中的完整及部分文件，再决定是否重新发起。
 
+在「后台任务」页可勾选多项或「全选当前结果」。没有勾选时，可停止当前筛选结果中的活动任务，或只隐藏成功记录。失败和已停止的记录需要明确选中才能隐藏。确认前请核对数量，选择范围不会自动纳入后来出现的任务。批量操作结束后页面会汇总各项结果。
+
+「当前任务」默认排除已隐藏记录。要恢复显示，切到「已隐藏」并勾选记录，再点「恢复所选」。也可在「全部记录」中单独操作。隐藏影响同一账号的网页列表和近期任务，文件、回执、去重和历史配额保持不变。仍待核实的记录会保留在当前列表。旧服务器上只显示原有操作。
+
 **只有同一账号可管理任务。** 普通用户和管理员均遵循此规则。[退出登录](session-management.md)会关闭关联进度连接，已受理的任务继续执行。在其他标签页或设备上登录同一账号即可重新查看。目标服务器仍然独立校验它收到的请求。
 
 **默认使用内存历史。** 服务端关闭时停止受理并请求取消后台任务。需要在重启后查看历史时，可在执行任务的服务器启用 SQLite。结束记录最多保留 24 小时，每用户最多 100 条、每实例最多 1,000 条，超限先淘汰最早结束的记录。运行和等待中的任务不占历史配额。历史记录保留任务编号、类型、状态、时间、进度及错误码。远端拉取记录还会注明数据协议、覆盖选项及解包结果。上传记录还会注明数据协议，HTTPS 校验上传和 gRPC 上传另保留覆盖选项和已核实的回执或部分发布数量。进度可能包含归档内文件名。原始下载 URL、目标登录令牌和代理凭据不会放入历史记录或进度消息。
@@ -195,7 +199,8 @@ netdisk task stop @server --task $id
 | 操作 | 标准输出 |
 | --- | --- |
 | `upload`、`extract` | 受理快照。按原编号恢复时可能已经进入后续状态 |
-| `list` | 每行一个任务，空列表不输出 |
+| `list` | 每行一个任务，空列表不输出，默认包括已隐藏记录 |
+| `manage` | 每行一项处理结果，未选中任何任务时不输出 |
 | `list --watch` | 每行一条完整列表或增量更新，空列表也输出首条快照 |
 | `status` | 指定任务的快照 |
 | `watch` 或创建时加 `--wait` | 到达终态时输出最后快照 |
@@ -208,8 +213,37 @@ netdisk task stop @server --task $id
 | --- | --- |
 | 0 | 控制请求成功，或观察到传输成功。查询成功不保证任务成功 |
 | 1 | 参数、登录或操作失败，或等待的任务失败、已停止 |
-| 2 | 启动结果仍无法确认，或等待时收到 `UNCERTAIN`。重试前检查目标 |
+| 2 | 启动或管理结果未确认，或等待时收到 `UNCERTAIN`。先检查列表和目标 |
+| 3 | `manage` 至少一项不存在、实例已变化、状态不允许或正忙。请检查逐项结果 |
 | 130 | 本地命令被中断 |
+
+### 批量管理与记录整理
+
+`task manage` 使用一次列表查询选定本次操作的对象。指定任务时可以重复传 `--task`，每个编号只传一次。以下 PowerShell 示例中的 `$id1`、`$id2` 是从 `task list` 取得的两个任务编号，`$hiddenId` 是从已隐藏记录中选出的编号。
+
+```powershell
+$server = @('--server', 'https://localhost:8443', '--username', 'user')
+netdisk task list @server --visibility visible
+netdisk task manage @server --action stop --task $id1 --task $id2 --dry-run
+netdisk task manage @server --action stop --task $id1 --task $id2
+netdisk task manage @server --action hide --all
+netdisk task list @server --visibility hidden
+netdisk task manage @server --action show --task $hiddenId --protocol grpc --grpc-port 8444
+```
+
+用 `--all` 代替 `--task` 时，按以下规则选取。可用 `--state` 再限定一个大写[任务状态](#状态与进度)。
+
+| 操作 | 选取规则 |
+| --- | --- |
+| `--action stop --all` | 排队和运行中的任务。执行须加 `--yes`，即使另有状态筛选 |
+| `--action hide --all` | 当前可见的成功记录。隐藏失败或停止记录须明确加 `--state FAILED` 或 `--state STOPPED` |
+| `--action show --all` | 所有已隐藏记录，恢复后仍按原受理顺序显示 |
+
+`--dry-run` 只列出本次选定的编号和实例，标记为 `DRY_RUN`，无需 `--yes`。指定的编号不在列表中时报告 `NOT_FOUND`。预览不保留选择，也不保证执行时状态仍允许操作。下一次命令会重新查询，执行 `stop --all --yes` 前请考虑此间可能新建的任务。
+
+执行时，客户端按服务端公布的上限分批，逐批校验回执中的编号、实例、顺序和结果。具体含义见[批量管理接口](#批量管理接口)。单项失败不影响同批其他合法项。连接中断或回执无法确认时停止后续批次，已受理的操作可能继续完成。请重新查询列表，客户端不会自动重放，也不会向旧服务器逐个发送停止请求。原 `task stop --task <编号>` 仍可用于单项停止。
+
+`task list` 和 `task list --watch` 支持 `--visibility all`（默认）、`visible` 或 `hidden`。筛选在客户端进行，WSS 和轮询输出遵循相同规则。过滤后的 `removed` 表示任务离开当前视图，切换回可见范围时会收到 `upsert`。连接旧服务器时仍可查询全部记录。若服务器缺少管理能力，客户端会拒绝按可见性筛选和批量管理命令。
 
 ### 持续观察任务列表
 
@@ -269,6 +303,7 @@ netdisk task watch @server --task $id --watch-mode poll
 | 列出本账号的任务 | `/service/transfer/list` | `ListTransferTasks` |
 | 读取快照 | `/service/transfer/status` | `GetTransferTask` |
 | 请求停止 | `/service/transfer/stop` | `StopTransferTask` |
+| 批量停止、隐藏、恢复显示 | `/service/transfer/manage` | `ManageTransferTasks` |
 | 核实上传结果 | `/service/transfer/verify` | `VerifyTransferTask` |
 
 - 通过能力查询检查 `transferTasks`、`backgroundExtraction`、`backgroundBatchUpload`。gRPC 分别对应 `transfer_tasks`、`background_extraction`、`background_batch_upload`。关闭 gRPC 时 HTTPS 仍可用。
@@ -276,6 +311,34 @@ netdisk task watch @server --task $id --watch-mode poll
 - 启动成功返回 HTTP 202 或 gRPC OK 和排队快照。同一账号的任务记录还在时，重复启动相同编号返回 HTTP 409 或 `ALREADY_EXISTS`。请求超时或未收到受理回执时先按原编号查询，不要用新编号或旧接口自动重试。记录过期、被淘汰或更换历史存储后，任务编号不再提供去重保证。默认内存模式重启后同样失去去重记录。
 - 列表请求使用空对象 `{}`，返回 `tasks` 数组，按受理顺序由新到旧排列。查询和停止请求只传 `taskId`，例如 `{"taskId":"841b615ce37b4c4886d2f3e69a468008"}`。停止已结束的任务返回原结果。
 - 默认每个方向最多两个执行、四个额外等待。旧同步请求也会使用相同的工作池。若工作池在任务登记后已满，任务可转为 `FAILED` 并报告 `BUSY`。
+
+### 批量管理接口
+
+HTTPS 能力 `taskManagement` 的值为 `{"version":1,"maxItems":100,"batchStop":true,"historyVisibility":true}`。gRPC 使用 `task_management`，成员名为 `version`、`max_items`、`batch_stop` 和 `history_visibility`。任务快照增加服务端生成的 `instanceId` 和布尔值 `hidden`。同一任务在进程内保持同一实例编号。任务编号被重新使用或 SQLite 历史重新加载后，实例编号会变化，旧选择随之失效。
+
+`POST /service/transfer/manage` 接受 `stop`、`hide`、`show` 三种操作。以下为隐藏一条记录的请求及一种可能的响应。
+
+```json
+{"action":"hide","tasks":[{"taskId":"841b615ce37b4c4886d2f3e69a468008","instanceId":"53c9d938f2694139aa9e0f2facafcaea"}]}
+```
+
+```json
+{"results":[{"taskId":"841b615ce37b4c4886d2f3e69a468008","instanceId":"53c9d938f2694139aa9e0f2facafcaea","result":"HIDDEN"}]}
+```
+
+gRPC 操作对应 `TASK_STOP`、`TASK_HIDE` 和 `TASK_SHOW`，`tasks` 中的 `task_id`、`instance_id` 分别为两个 16 字节原值。响应的 `results` 中每项包含原 `task` 引用和 `result` 枚举。一次请求须有 1～100 项。未知操作、无效编号、任务编号重复或数量越界时整批拒绝，返回 HTTP 400 或 `INVALID_ARGUMENT`。账号取自认证信息。通过格式检查后，正常响应按请求顺序返回逐项结果。
+
+| 结果 | 含义 |
+| --- | --- |
+| `STOP_REQUESTED`、`ALREADY_STOPPING`、`ALREADY_FINISHED` | 已请求停止、正在停止或已经结束。以之后的实际终态为准 |
+| `HIDDEN`、`ALREADY_HIDDEN` | 已隐藏或此前已隐藏 |
+| `RESTORED`、`ALREADY_VISIBLE` | 已恢复显示或此前已可见 |
+| `NOT_FOUND` | 当前账号无此记录，包括过期或已淘汰的记录 |
+| `STALE_INSTANCE` | 任务实例已变化，请重新查询与选择 |
+| `INVALID_STATE` | 当前状态不允许操作。只有 `SUCCEEDED`、`FAILED`、`STOPPED` 可以隐藏或恢复 |
+| `BUSY` | 正在核实回执或记录已发生并发变化，稍后重新查询 |
+
+隐藏不会删除记录、清理文件、延长到期时间或重启传输。列表、单项查询和 WSS 仍提供完整记录，因此旧客户端也能看到隐藏项。同一批的可见性变更在 SQLite 中一起提交。数据库写入失败时整批可见性变更回滚。
 
 ### 下载并解包
 
@@ -422,6 +485,8 @@ gRPC 控制请求对应 `StartBatchUploadRequest.grpc_target`。目标主机不�
 
 快照及增量的 `sequence` 是从 `"1"` 开始连续递增的十进制字符串，作用域为当前连接。遇到缺号应重新取得完整列表。收到重复编号、未知移除项或不完整排序时不要应用该增量。历史淘汰导致的移除不表示任务已取消。
 
+隐藏和恢复通过 `upsert` 更新 `hidden`，原始 WSS 消息保留该任务的列表位置。批量管理复用这条通知通道，调用方应从控制请求的回执读取逐项结果。
+
 任务状态变化触发刷新，活动任务的进度约每 500 毫秒采样一次。每个账号共享一份采样，各订阅只等待最新列表，相对上次成功发送的列表生成增量。慢客户端可能略过中间状态。此通道用于观察当前状态，不保存事件日志。每个账号最多 16 条列表订阅，每个服务实例最多 128 条。达到上限时返回关闭码 1013。收到客户端关闭帧即释放订阅名额。退出登录或原登录到期会关闭列表连接，重新登录后可以继续观察。
 
 ### 单任务进度
@@ -444,6 +509,7 @@ gRPC 控制请求对应 `StartBatchUploadRequest.grpc_target`。目标主机不�
 任务历史测试使用临时用户库、私有目录和本机 TLS 回环。`--previous` 可重复指定以检查旧版读写原有表后的兼容性。`--http-only` 用于验证不含 gRPC 的构建查看既有 gRPC 历史，`--browser` 需要 Playwright。测试纯 HTTPS 构建时移除 `--grpc` 和 `--http-only <http-exe>`。
 
 ```sh
+python -B tests/transfer_task_management.py <exe> --grpc --previous <previous> --limits --browser
 python -B tests/transfer_task_persistence.py <exe> --grpc --previous <previous> --lifecycle <server-test>
 python -B tests/transfer_task_recovery.py <exe> --grpc --http-only <http-exe> --browser
 ```

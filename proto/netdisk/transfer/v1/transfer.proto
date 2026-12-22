@@ -28,6 +28,7 @@ service Transfer {
   rpc StartBatchUpload(StartBatchUploadRequest) returns (TransferTask);
   rpc ListTransferTasks(ListTransferTasksRequest) returns (ListTransferTasksResponse);
   rpc GetTransferTask(TransferTaskReference) returns (TransferTask);
+  rpc ManageTransferTasks(ManageTransferTasksRequest) returns (ManageTransferTasksResponse);
   rpc StopTransferTask(TransferTaskReference) returns (TransferTask);
 
   rpc BeginUpload(BeginUploadRequest) returns (UploadStatus);
@@ -62,6 +63,7 @@ message GetCapabilitiesResponse {
   bool background_verified_https_upload = 19;
   ArchiveReceiptCapabilities archive_receipts = 20;
   TaskHistoryCapabilities task_history = 21;
+  TaskManagementCapabilities task_management = 22;
 }
 
 message ArchiveReceiptCapabilities {
@@ -163,6 +165,53 @@ message StartBatchUploadRequest {
   bool java_compatible = 13;
 }
 
+message TaskManagementCapabilities {
+  uint32 version = 1;
+  uint32 max_items = 2;
+  bool batch_stop = 3;
+  bool history_visibility = 4;
+}
+
+message ManagedTaskReference {
+  bytes task_id = 1;
+  bytes instance_id = 2; // Fresh on every registration and process restart.
+}
+
+enum TaskManagementAction {
+  TASK_MANAGEMENT_UNSPECIFIED = 0;
+  TASK_STOP = 1;
+  TASK_HIDE = 2;
+  TASK_SHOW = 3;
+}
+
+message ManageTransferTasksRequest {
+  TaskManagementAction action = 1;
+  repeated ManagedTaskReference tasks = 2;
+}
+
+message ManagedTaskResult {
+  enum Result {
+    RESULT_UNSPECIFIED = 0;
+    STOP_REQUESTED = 1;
+    ALREADY_STOPPING = 2;
+    ALREADY_FINISHED = 3;
+    HIDDEN = 4;
+    ALREADY_HIDDEN = 5;
+    RESTORED = 6;
+    ALREADY_VISIBLE = 7;
+    NOT_FOUND = 8;
+    STALE_INSTANCE = 9;
+    INVALID_STATE = 10;
+    BUSY = 11;
+  }
+  ManagedTaskReference task = 1;
+  Result result = 2;
+}
+
+message ManageTransferTasksResponse {
+  repeated ManagedTaskResult results = 1;
+}
+
 message TaskHistoryCapabilities {
   bool persistent = 1;
   uint32 retention_seconds = 2;
@@ -242,6 +291,8 @@ message TransferTask {
   bool restored = 17;
   bool progress_incomplete = 18;
   optional bool can_verify = 19;
+  bytes instance_id = 20;
+  bool hidden = 21;
 }
 
 enum LogoutScope {

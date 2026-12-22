@@ -85,6 +85,11 @@ namespace netdisk::service::http
             {"createdAtMs",                    item.created_},
             {   "progress",              std::move(progress)}
         };
+        if (!item.instance_id_.empty())
+        {
+            out["instanceId"] = item.instance_id_;
+            out["hidden"] = item.hidden_;
+        }
         if (item.restored_)
             out["restored"] = true;
         if (item.progress_incomplete_)

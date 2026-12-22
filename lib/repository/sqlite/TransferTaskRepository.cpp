@@ -159,7 +159,8 @@ namespace netdisk::repository::sqlite
                 transferred_bytes,processed_bytes,processed_files,total_files,received_files,published_files,
                 digest_verified,receipt_id,receipt_recovered,t.archive_size,t.extracted_size,t.file_count,
                 t.directory_count,t.sha256,incomplete,c.peer_port,c.peer_fingerprint,c.archive_size,
-                c.extracted_size,c.file_count,c.directory_count,c.sha256 FROM transfer_tasks t
+                c.extracted_size,c.file_count,c.directory_count,c.sha256,h.sequence FROM transfer_tasks t
+                LEFT JOIN transfer_task_hidden h ON h.sequence=t.sequence
                 LEFT JOIN transfer_task_checks c ON c.sequence=t.sequence ORDER BY t.sequence)sql");
             TaskRecords rows;
             while (q.executeStep())
@@ -209,6 +210,11 @@ namespace netdisk::repository::sqlite
                 if (!q.isColumnNull(31))
                     row.check_ =
                         TaskCheck{static_cast<std::uint16_t>(number(31)), text(32), receipt(q, 33)};
+                info.instance_id_ = newTaskInstance();
+                info.hidden_ = !q.isColumnNull(38);
+                if (info.hidden_ &&
+                    (row.phase_ != TaskPhase::finished || info.state_ == TaskState::uncertain))
+                    throw std::runtime_error("Invalid hidden transfer task");
                 validate(row);
                 info.restored_ = true;
             }
@@ -259,6 +265,9 @@ namespace netdisk::repository::sqlite
         }
         if (!db.execAndGet("SELECT count(*)=1 AND min(version)=1 FROM task_meta").getInt())
             throw std::runtime_error("Incompatible transfer task schema");
+        db.exec(
+            "CREATE TABLE IF NOT EXISTS transfer_task_hidden("
+            "sequence INTEGER PRIMARY KEY REFERENCES transfer_tasks(sequence) ON DELETE CASCADE)");
         tx.commit();
     }
 
@@ -340,6 +349,39 @@ namespace netdisk::repository::sqlite
         for (auto& row : rows)
             rows_.emplace(Key{row.owner_, row.info_.id_}, std::move(row));
     }
+    auto TransferTaskRepository::setVisibility(std::int64_t owner,
+                                               const TaskVisibilityChanges& changes, bool hidden,
+                                               std::int64_t now) -> TaskVisibilityResults
+    {
+        // All writers lock database_ first. Readers keep using the committed index during I/O.
+        std::lock_guard database_lock(database_->mutex_);
+        TaskVisibilityResults results;
+        {
+            std::lock_guard lock(mutex_);
+            results = planVisibility(owner, changes, hidden, now);
+        }
+        if (std::ranges::find(results, TaskVisibilityResult::changed) == results.end())
+            return results;
+
+        auto& db = database_->db_;
+        SQLite::Transaction tx(db);
+        SQLite::Statement change(db, hidden ? "INSERT INTO transfer_task_hidden(sequence) VALUES(?)"
+                                            : "DELETE FROM transfer_task_hidden WHERE sequence=?");
+        for (std::size_t i = 0; i < changes.size(); ++i)
+        {
+            if (results[i] != TaskVisibilityResult::changed)
+                continue;
+            change.bind(1, changes[i].sequence_);
+            if (change.exec() != 1)
+                throw std::runtime_error("Inconsistent task visibility");
+            change.reset();
+        }
+        tx.commit();
+        std::lock_guard lock(mutex_);
+        publishVisibility(owner, changes, results, hidden);
+        return results;
+    }
+
     void TransferTaskRepository::purge(std::int64_t now)
     {
         std::lock_guard database_lock(database_->mutex_);

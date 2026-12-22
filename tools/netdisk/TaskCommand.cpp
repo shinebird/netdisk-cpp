@@ -4,8 +4,11 @@
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/http/TaskMessage.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <iostream>
+#include <map>
+#include <set>
 #include <stdexcept>
 #include <utility>
 
@@ -75,30 +78,175 @@ namespace
             client::PeerArchiveOptions peer_;
             std::string expected_;
             bool wait_{}, watch_list_{};
+            std::string visibility_{"all"}, operation_, state_;
+            std::vector<std::string> ids_;
+            tx::TaskManagementAction management_{};
+            bool all_{}, dry_{}, yes_{};
             client::WatchMode watch_mode_{client::WatchMode::automatic};
     };
+
+    auto matches(const Command& cmd, const client::TaskSnapshot& task) -> bool
+    {
+        return cmd.visibility_ == "all" || task.hidden_ == (cmd.visibility_ == "hidden");
+    }
+
+    // Rebuild the filtered order even when only the visibility of an existing row changed.
+    class ListOutput
+    {
+            const Command& cmd_;
+            std::uint64_t sequence_{};
+            std::map<std::string, client::TaskSnapshot> rows_;
+            std::vector<std::string> order_;
+            tx::TaskView previous_;
+
+            void emit(const client::TaskListUpdate& update)
+            {
+                if (update.snapshot_)
+                    sequence_ = 0;
+                auto message = netdisk::service::http::taskListMessage(update, ++sequence_);
+                if (!(std::cout << json::serialize(message) << std::endl))
+                    throw std::runtime_error("Cannot write task list update");
+            }
+
+        public:
+            explicit ListOutput(const Command& cmd) : cmd_(cmd) {}
+            void operator()(const client::TaskListUpdate& update)
+            {
+                if (cmd_.visibility_ == "all")
+                    return emit(update);
+                if (update.snapshot_)
+                {
+                    rows_.clear();
+                    order_.clear();
+                }
+                for (const auto& item : update.upsert_)
+                {
+                    rows_.insert_or_assign(item.id_, item);
+                    if (update.snapshot_)
+                        order_.push_back(item.id_);
+                }
+                for (const auto& id : update.removed_)
+                    rows_.erase(id);
+                if (update.order_)
+                    order_ = *update.order_;
+                tx::TaskView view;
+                for (const auto& id : order_)
+                    if (const auto& row = rows_.at(id); matches(cmd_, row))
+                        view.push_back(row);
+                if (update.snapshot_ || view != previous_)
+                    emit(tx::taskChanges(update.snapshot_ ? nullptr : &previous_, view));
+                previous_ = std::move(view);
+            }
+    };
+
+    auto target(const Command& cmd, const client::TaskSnapshot& item) -> bool
+    {
+        using enum tx::TaskState;
+        if (!cmd.state_.empty() && cmd.state_ != tx::stateName(item.state_))
+            return false;
+        switch (cmd.management_)
+        {
+        case tx::TaskManagementAction::stop:
+            return item.state_ == queued || item.state_ == running;
+        case tx::TaskManagementAction::hide:
+            return !item.hidden_ &&
+                   (item.state_ == succeeded ||
+                    (!cmd.state_.empty() && (item.state_ == failed || item.state_ == stopped)));
+        case tx::TaskManagementAction::show:
+            return item.hidden_;
+        }
+        return false;
+    }
+
+    void reportResult(const tx::TaskReference& ref, std::string_view result)
+    {
+        json::object row{
+            {"taskId", ref.id_},
+            {"result",  result}
+        };
+        if (!ref.instance_id_.empty())
+            row["instanceId"] = ref.instance_id_;
+        if (!(std::cout << json::serialize(row) << std::endl))
+            throw std::runtime_error("Cannot write management result");
+    }
+
+    auto manage(client::TransferTaskClient& api, const Command& cmd) -> cobalt::task<int>
+    {
+        const auto limit = api.managementLimit();
+        if (!limit)
+            throw std::runtime_error("Server does not support task management");
+        const auto rows = co_await api.list();
+        std::vector<tx::TaskReference> refs;
+        for (const auto& item : rows)
+        {
+            if (!tx::validTaskId(item.instance_id_))
+                throw std::runtime_error("Missing task instance ID");
+            if (cmd.all_ && target(cmd, item))
+                refs.push_back({item.id_, item.instance_id_});
+        }
+        for (const auto& id : cmd.ids_)
+        {
+            const auto it = std::ranges::find(rows, id, &client::TaskSnapshot::id_);
+            refs.push_back({id, it == rows.end() ? std::string{} : it->instance_id_});
+        }
+        int code = 0;
+        for (std::size_t start = 0; start < refs.size(); start += limit)
+        {
+            const auto end = std::min(start + limit, refs.size());
+            tx::TaskManagementRequest request;
+            request.action_ = cmd.management_;
+            for (auto i = start; i < end; ++i)
+                if (!refs[i].instance_id_.empty())
+                    request.tasks_.push_back(refs[i]);
+            if (refs.size() > limit)
+                std::cerr << "Batch " << (1 + start / limit) << " of "
+                          << (refs.size() + limit - 1) / limit << '\n';
+            tx::TaskManagementResults reply;
+            if (!cmd.dry_ && !request.tasks_.empty())
+                reply = co_await api.manage(std::move(request));
+            std::size_t next{};
+            for (auto i = start; i < end; ++i)
+            {
+                if (refs[i].instance_id_.empty())
+                {
+                    reportResult(refs[i], "NOT_FOUND");
+                    code = 3;
+                }
+                else if (cmd.dry_)
+                    reportResult(refs[i], "DRY_RUN");
+                else
+                {
+                    auto result = reply.at(next++).result_;
+                    reportResult(refs[i], tx::managementName(result));
+                    if (result >= tx::TaskManagementResult::not_found)
+                        code = 3;
+                }
+            }
+        }
+        co_return code;
+    }
 
     auto run(client::TransferTaskClient& api, Command& cmd, int& code) -> cobalt::task<void>
     {
         co_await api.login(std::move(cmd.password_));
+        if (cmd.action_ == "manage")
+        {
+            code = co_await manage(api, cmd);
+            co_return;
+        }
         if (cmd.action_ == "list")
         {
+            if (cmd.visibility_ != "all" && !api.managementLimit())
+                throw std::runtime_error("Server does not support task visibility");
             if (cmd.watch_list_)
             {
-                std::uint64_t sequence{};
-                auto report = [&](const client::TaskListUpdate& update)
-                {
-                    if (update.snapshot_)
-                        sequence = 0;
-                    auto message = netdisk::service::http::taskListMessage(update, ++sequence);
-                    if (!(std::cout << json::serialize(message) << std::endl))
-                        throw std::runtime_error("Cannot write task list update");
-                };
-                co_return co_await api.watchList(report, cmd.watch_mode_);
+                ListOutput report(cmd);
+                co_return co_await api.watchList(std::ref(report), cmd.watch_mode_);
             }
             const auto tasks = co_await api.list();
             for (const auto& task : tasks)
-                output(task);
+                if (matches(cmd, task))
+                    output(task);
             co_return;
         }
         client::TaskSnapshot item;
@@ -131,9 +279,10 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
     namespace po = boost::program_options;
     if (args.empty() || args.front() == "--help" || args.front() == "-h")
     {
-        std::cout << "Usage: netdisk task upload|extract|list|status|watch|stop|verify [options]\n"
-                     "Use netdisk task COMMAND --help for details. Paths belong to the servers.\n"
-                     "Ctrl+C exits the local command only. Use stop to cancel a remote task.\n";
+        std::cout
+            << "Usage: netdisk task upload|extract|list|status|watch|stop|verify|manage [options]\n"
+               "Use netdisk task COMMAND --help for details. Paths belong to the servers.\n"
+               "Ctrl+C exits the local command only. Use stop to cancel a remote task.\n";
         return args.empty() ? 1 : 0;
     }
     Command cmd;
@@ -143,7 +292,7 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
     const bool create = upload || cmd.action_ == "extract";
     const bool reference = cmd.action_ == "verify" || cmd.action_ == "watch" ||
                            cmd.action_ == "status" || cmd.action_ == "stop";
-    if (!create && !reference && cmd.action_ != "list")
+    if (!create && !reference && cmd.action_ != "list" && cmd.action_ != "manage")
         throw std::invalid_argument("Unknown task command");
     client::ClientOptions options;
     auto& peer = cmd.peer_;
@@ -161,9 +310,19 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
         "protocol", po::value(&protocol), "Control protocol: http (default) or grpc")(
         "grpc-port", po::value(&port), "gRPC TLS port on --server")(
         "work-mode", po::value(&mode), "auto, compact, dedicated or shared");
+    if (cmd.action_ == "manage")
+        desc.add_options()("action", po::value(&cmd.operation_), "stop, hide or show")(
+            "task", po::value(&cmd.ids_)->composing(), "Task ID, repeatable")(
+            "all", po::bool_switch(&cmd.all_),
+            "Select eligible tasks from one snapshot. Hide defaults to successful tasks")(
+            "state", po::value(&cmd.state_), "Limit --all to one state, e.g. RUNNING or FAILED")(
+            "dry-run", po::bool_switch(&cmd.dry_), "Print targets without changing tasks")(
+            "yes", po::bool_switch(&cmd.yes_), "Confirm --action stop --all");
     if (cmd.action_ == "list")
-        desc.add_options()("watch", po::bool_switch(&cmd.watch_list_),
-                           "Stream task list changes as JSON Lines until interrupted");
+        desc.add_options()("visibility", po::value(&cmd.visibility_),
+                           "visible, hidden or all (default)")(
+            "watch", po::bool_switch(&cmd.watch_list_),
+            "Stream task list changes as JSON Lines until interrupted");
     if (create || cmd.action_ == "watch" || cmd.action_ == "list")
         desc.add_options()(
             "watch-mode", po::value<std::string>(),
@@ -227,6 +386,35 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
     {
         std::cout << desc << '\n';
         return 0;
+    }
+    if (cmd.visibility_ != "all" && cmd.visibility_ != "visible" && cmd.visibility_ != "hidden")
+        throw std::invalid_argument("Expected --visibility visible, hidden or all");
+    if (cmd.action_ == "manage")
+    {
+        using A = tx::TaskManagementAction;
+        for (auto action : {A::stop, A::hide, A::show})
+            if (cmd.operation_ == tx::actionName(action))
+                cmd.management_ = action;
+        if (cmd.management_ == A{} || cmd.all_ != cmd.ids_.empty() ||
+            (!cmd.all_ && vm.count("state")))
+            throw std::invalid_argument(
+                "Specify an action and either --task or --all [--state STATE]");
+        if (cmd.all_ && cmd.management_ == A::stop && !cmd.dry_ && !cmd.yes_)
+            throw std::invalid_argument("Stopping all matching tasks requires --yes");
+        std::set<std::string_view> seen;
+        for (const auto& id : cmd.ids_)
+            if (!tx::validTaskId(id) || !seen.insert(id).second)
+                throw std::invalid_argument("Invalid or duplicate task ID");
+        if (vm.count("state"))
+        {
+            using enum tx::TaskState;
+            bool valid = false;
+            for (auto state : {queued, running, stopping, succeeded, failed, stopped, uncertain})
+                if (cmd.state_ == tx::stateName(state))
+                    valid = true;
+            if (!valid)
+                throw std::invalid_argument("Unknown task state");
+        }
     }
     if (vm.count("watch-mode"))
     {

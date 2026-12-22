@@ -206,6 +206,7 @@ namespace netdisk::service::transfer
         }
         if (!op)
             co_return std::unexpected(TaskError::invalid);
+        const auto instance_id = repository::newTaskInstance();
         auto session = std::make_shared<TaskSession>();
         auto accept = [&]() -> TaskResult
         {
@@ -225,6 +226,7 @@ namespace netdisk::service::transfer
             auto& record = entries_[key];
             record.session_ = session;
             record.info_.id_ = key.second;
+            record.info_.instance_id_ = instance_id;
             record.info_.kind_ = kind;
             if (kind == TaskKind::batch_upload)
                 record.info_.peer_protocol_ = protocol;

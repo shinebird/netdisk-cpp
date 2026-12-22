@@ -45,6 +45,10 @@ namespace netdisk::client
 
         void checkReceipt(const TaskSnapshot& item)
         {
+            if ((!item.instance_id_.empty() && !tx::validTaskId(item.instance_id_)) ||
+                (item.hidden_ && (item.instance_id_.empty() || active(item.state_) ||
+                                  item.state_ == tx::TaskState::uncertain)))
+                throw std::runtime_error("Invalid task management fields");
             const bool verified =
                 item.peer_protocol_ == tx::PeerProtocol::grpc || item.verified_https_;
             const bool success = item.state_ == tx::TaskState::succeeded;
@@ -151,6 +155,47 @@ namespace netdisk::client
             channel = service::http::taskChannel(x.options_, x.token_);
         x.features_ = co_await channel->features();
         x.channel_ = std::move(channel);
+    }
+
+    auto TransferTaskClient::managementLimit() const -> std::size_t
+    {
+        return std::min(tx::task_management_limit, impl_->features_.management_limit_);
+    }
+
+    auto TransferTaskClient::manage(tx::TaskManagementRequest request)
+        -> cobalt::task<tx::TaskManagementResults>
+    {
+        auto& x = *impl_;
+        x.begin();
+        boost::scope::scope_exit release([&] { x.busy_ = false; });
+        if (!tx::validManagement(request) || request.tasks_.size() > managementLimit())
+            throw std::invalid_argument("Invalid or unsupported task management request");
+        try
+        {
+            auto results = co_await x.channel_->manage(request);
+            if (results.size() != request.tasks_.size())
+                throw std::runtime_error("Incomplete management results");
+            using enum tx::TaskManagementResult;
+            using A = tx::TaskManagementAction;
+            for (std::size_t i = 0; i < results.size(); ++i)
+            {
+                auto code = results[i].result_;
+                if (results[i].task_ != request.tasks_[i] || code < stop_requested || code > busy ||
+                    (code <= already_finished && request.action_ != A::stop) ||
+                    ((code == hidden || code == already_hidden) && request.action_ != A::hide) ||
+                    ((code == restored || code == already_visible) && request.action_ != A::show))
+                    throw std::runtime_error("Invalid management response");
+            }
+            co_return results;
+        }
+        catch (const tx::TaskRefused&)
+        {
+            throw;
+        }
+        catch (const std::exception&)
+        {
+            throw UnconfirmedTask("Batch result unconfirmed. Check task list before retrying.");
+        }
     }
 
     auto TransferTaskClient::list() -> cobalt::task<tx::TaskList>
@@ -280,7 +325,8 @@ namespace netdisk::client
                 for (const auto& item : update->upsert_)
                 {
                     auto old = known.find(item.id_);
-                    if (old != known.end() && old->second.created_ == item.created_)
+                    if (old != known.end() && old->second.created_ == item.created_ &&
+                        old->second.instance_id_ == item.instance_id_)
                         checkUpdate(old->second, item);
                     else
                         checkReceipt(item);

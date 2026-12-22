@@ -479,6 +479,12 @@ namespace netdisk::controller::http
                         {         "version",   1},
                         {"sampleIntervalMs", 500}
                     };
+                    result["taskManagement"] = boost::json::object{
+                        {          "version",                                        1},
+                        {         "maxItems", service::transfer::task_management_limit},
+                        {        "batchStop",                                     true},
+                        {"historyVisibility",                                     true}
+                    };
                     result["taskHistory"] = boost::json::object{
                         {      "persistent",        config.tasks_->persistent()},
                         {"retentionSeconds", repository::task_retention_seconds},

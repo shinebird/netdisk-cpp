@@ -1,17 +1,42 @@
 <script setup lang="ts">
-import {computed,ref} from 'vue'
+import {computed,ref,watch} from 'vue'
+import TaskBatchActions from './transfer/TaskBatchActions.vue'
+import type {ManagementAction} from './transfer/taskApi'
 import ReceiptCheck from './transfer/ReceiptCheck.vue'
 import {bytes} from './toolApi'
 import {useTasks} from './transfer/taskManager'
-import {states,kinds,active,explanation,type Kind,type State} from './transfer/taskTypes'
+import {states,kinds,active,explanation,type Kind,type State,type Task} from './transfer/taskTypes'
 
 const props=defineProps<{kind?:Kind}>()
-const {rows,multi,expired,persistent,selected,focused,loading,live,error,refresh,requestStop,follow}=useTasks(props.kind)
+const {batchSize,managing,notice,manageTasks,rows,multi,expired,persistent,selected,focused,loading,live,error,refresh,requestStop,follow}=useTasks(props.kind)
 const filter=ref<State|''>(''),direction=ref<Kind|''>('')
-const visible=computed(()=>rows.value.filter(t=>(!filter.value||filter.value===t.state)&&
+const controls=computed(()=>!props.kind&&!!batchSize.value&&!expired.value)
+const scope=ref<'visible'|'hidden'|'all'>('visible')
+const checked=ref(new Map<string,string>())
+const visible=computed(()=>rows.value.filter(t=>
+  (!batchSize.value||scope.value==='all'||!!t.hidden===(scope.value==='hidden'))&&
+  (!filter.value||filter.value===t.state)&&
   (!direction.value||direction.value===t.kind)))
 const display=computed(()=>(props.kind?visible.value.slice(0,5):visible.value)
   .map(t=>({...t,receipt:t.verifiedHttpsUpload?.receipt??t.archiveReceipt})))
+const selectable=computed(()=>visible.value.filter(t=>!!t.instanceId))
+const chosen=computed(()=>selectable.value.filter(t=>checked.value.get(t.taskId)===t.instanceId))
+watch(selectable,()=>{
+  if(checked.value.size!==chosen.value.length)
+    checked.value=new Map(chosen.value.map(t=>[t.taskId,t.instanceId!]))
+})
+watch(expired,()=>checked.value.clear())
+function select(all:boolean){
+  checked.value=new Map(all?selectable.value.map(t=>[t.taskId,t.instanceId!]):[])
+}
+function toggle(t:Task){
+  if(!t.instanceId)return
+  if(checked.value.has(t.taskId))checked.value.delete(t.taskId)
+  else checked.value.set(t.taskId,t.instanceId)
+}
+async function apply(action:ManagementAction,tasks:Task[]){
+  if(await manageTasks(action,tasks))for(const t of tasks)checked.value.delete(t.taskId)
+}
 const date=(ms:number)=>new Date(ms).toLocaleString('zh-CN',{hour12:false})
 defineExpose({follow})
 </script>
@@ -24,6 +49,9 @@ defineExpose({follow})
     <button type="button" @click="refresh" :disabled="loading">刷新任务</button>
   </div>
   <div class="filters" v-if="!kind">
+    <select v-if="controls" aria-label="记录范围" v-model="scope">
+      <option value="visible">当前任务</option><option value="hidden">已隐藏</option><option value="all">全部记录</option>
+    </select>
     <select aria-label="任务类型" v-model="direction"><option value="">全部类型</option>
       <option v-for="(label,key) in kinds" :key="key" :value="key">{{ label }}</option></select>
     <select aria-label="任务状态" v-model="filter"><option value="">全部状态</option>
@@ -34,10 +62,19 @@ defineExpose({follow})
     <template v-if="persistent">重启后仍可查询记录，中断的任务不会自动重新执行。</template>
     <template v-else-if="persistent===false">服务器重启后清空记录。</template>
   </p>
+  <TaskBatchActions v-if="controls" :items="selectable" :chosen="chosen" :busy="managing"
+    @select="select" @apply="apply"/>
+  <p v-if="notice" class="hint" role="status">{{ notice }}</p>
   <p v-if="error" role="alert">{{ error }}</p>
   <p v-else-if="!display.length" class="empty">{{ loading?'正在查询…':'暂无匹配的任务' }}</p>
-  <article v-for="t in display" :key="t.taskId+'-'+t.createdAtMs" class="card" :class="{watching:multi?live&&active(t):t.taskId===focused?.taskId}" :aria-label="kinds[t.kind]+' '+t.taskId">
-    <div class="line"><strong>{{ kinds[t.kind] }}</strong><span class="badge" :class="t.state">{{ states[t.state] }}</span></div>
+  <article v-for="t in display" :key="t.instanceId||t.taskId+'-'+t.createdAtMs" class="card" :class="{watching:multi?live&&active(t):t.taskId===focused?.taskId}" :aria-label="kinds[t.kind]+' '+t.taskId">
+    <div class="line">
+      <label v-if="controls&&t.instanceId" class="pick">
+        <input type="checkbox" :aria-label="'选择任务 '+t.taskId" :checked="checked.get(t.taskId)===t.instanceId"
+          :disabled="managing" @change="toggle(t)"><strong>{{ kinds[t.kind] }}</strong>
+      </label>
+      <strong v-else>{{ kinds[t.kind] }}</strong>
+      <small v-if="t.hidden">已隐藏</small><span class="badge" :class="t.state">{{ states[t.state] }}</span></div>
     <small><template v-if="t.restored">重启后恢复的记录 · </template>{{ date(t.createdAtMs) }} · {{ t.taskId.slice(0,8) }}<template v-if="t.peerProtocol"> · {{ t.peerProtocol==='grpc'?'gRPC':t.verifiedHttpsUpload?'HTTPS 校验上传':'HTTPS 兼容上传' }}</template><template v-if="t.archivePull"> · 远端拉取 · {{ t.archivePull.protocol==='grpc'?'gRPC':'HTTPS' }}</template></small>
     <p v-if="t.progress.currentFile" class="filename">{{ t.progress.currentFile }}</p>
     <progress v-if="active(t)" aria-label="当前文件进度" :max="Number(t.progress.currentFileSize)||1"
@@ -87,7 +124,10 @@ defineExpose({follow})
     <div class="line actions" v-if="active(t)">
       <small v-if="!expired&&(multi||t.taskId===focused?.taskId)">{{ live?'实时更新':'定时刷新' }}</small>
       <button v-else-if="!expired" @click="selected=t.taskId">查看实时进度</button>
-      <button @click="requestStop(t)" :disabled="t.state==='STOPPING'">停止传输</button>
+      <button @click="requestStop(t)" :disabled="managing||expired||t.state==='STOPPING'">停止传输</button>
+    </div>
+    <div class="line actions" v-else-if="controls&&t.instanceId&&t.state!=='UNCERTAIN'">
+      <button :disabled="managing" @click="apply(t.hidden?'show':'hide',[t])">{{ t.hidden?'恢复显示':'隐藏记录' }}</button>
     </div>
   </article>
   <a v-if="kind" href="/user/transferTasks">查看全部后台任务 ›</a>
@@ -102,6 +142,7 @@ defineExpose({follow})
 .hint,.filters{margin-bottom:16px}
 .empty{padding:28px 12px;text-align:center;border:1px dashed #b8cee3;border-radius:12px}
 .card{margin:0 0 14px;border:1px solid #d6e4f0;padding:20px}
+.pick{display:flex;align-items:center;gap:8px;min-height:42px;cursor:pointer}
 .watching{border-color:#83b8ef}
 .badge{background:#edf3f9;border-radius:6px;font-size:14px;padding:3px 10px;color:#475f78}
 .RUNNING{color:#0756a1;background:#e2f1ff}

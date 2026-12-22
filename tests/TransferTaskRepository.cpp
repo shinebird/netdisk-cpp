@@ -48,16 +48,20 @@ namespace
         active.phase_ = repo::TaskPhase::executing;
         active.info_.state_ = repo::TaskState::running;
         store->save(active);
-        bool stale = false;
+        bool rejected = false;
         try
         {
             store->save(old);
         }
         catch (const std::runtime_error&)
         {
-            stale = true;
+            rejected = true;
         }
-        check(stale);
+        check(rejected);
+        using enum repo::TaskVisibilityResult;
+        auto ref = [](const repo::TransferTaskRecord& row)
+        { return repo::TaskVisibilityChange{row.info_.id_, row.sequence_, row.revision_}; };
+        check(store->setVisibility(1, {ref(active)}, true, 1001).front() == invalid);
         for (int owner = 1; owner <= 11; ++owner)
         {
             for (int i = 1; i <= 101; ++i)
@@ -69,6 +73,22 @@ namespace
                 r.info_.finished_ = 1100;
                 r.expires_ = 2100;
                 store->save(r);
+                if (i == 1)
+                {
+                    const repo::TaskVisibilityChanges changes{ref(r)};
+                    check(store->setVisibility(owner, changes, true, 1101).front() == changed);
+                    check(store->setVisibility(owner, changes, true, 1101).front() == unchanged);
+                    auto saved = store->find(owner, r.info_.id_, 1101).value();
+                    check(saved.info_.hidden_ && saved.expires_ == r.expires_ &&
+                          saved.revision_ == r.revision_);
+                    check(store->setVisibility(owner + 1, changes, true, 1101).front() == missing);
+                    check(store->setVisibility(owner, changes, false, 1101).front() == changed);
+                    auto version = ref(r);
+                    ++version.sequence_;
+                    check(store->setVisibility(owner, {version}, true, 1101).front() ==
+                          repo::TaskVisibilityResult::stale);
+                    check(store->setVisibility(owner, changes, true, 1101).front() == changed);
+                }
             }
             auto rows = store->list(owner, 1101);
             check(rows.size() == (owner == 1 ? 101 : 100) &&

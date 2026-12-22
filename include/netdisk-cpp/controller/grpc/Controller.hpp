@@ -64,6 +64,10 @@ namespace netdisk::controller::grpc
                                  const transfer::v1::TransferTaskReference* request,
                                  transfer::v1::TransferTask* response)
                 -> ::grpc::ServerUnaryReactor* override;
+            auto ManageTransferTasks(::grpc::CallbackServerContext* context,
+                                     const transfer::v1::ManageTransferTasksRequest* request,
+                                     transfer::v1::ManageTransferTasksResponse* response)
+                -> ::grpc::ServerUnaryReactor* override;
             auto StopTransferTask(::grpc::CallbackServerContext* context,
                                   const transfer::v1::TransferTaskReference* request,
                                   transfer::v1::TransferTask* response)

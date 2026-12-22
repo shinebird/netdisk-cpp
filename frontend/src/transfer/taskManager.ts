@@ -1,6 +1,6 @@
 import {computed,onBeforeUnmount,onMounted,ref,watch} from 'vue'
 import {active,type Kind,type Task} from './taskTypes'
-import {list,stop} from './taskApi'
+import {list,stop,manage,outcomes,type ManagementAction} from './taskApi'
 import {observe} from './taskProgress'
 import {observeList} from './taskListProgress'
 import {capabilities} from '../toolApi'
@@ -9,6 +9,7 @@ type Row=Task&{rate?:number;sampled:number}
 export function useTasks(kind?:Kind){
   const rows=ref<Row[]>([]),selected=ref(''),loading=ref(false),error=ref(''),live=ref(false)
   const multi=ref<boolean>(),persistent=ref<boolean>()
+  const batchSize=ref(0),managing=ref(false),notice=ref('')
   const controller=new AbortController(),signal=controller.signal
   const channel=typeof BroadcastChannel!=='undefined'?new BroadcastChannel('netdisk-tasks'):undefined
   let timer:number|undefined,version=0
@@ -17,13 +18,14 @@ export function useTasks(kind?:Kind){
     rows.value.find(active))
   function merge(task:Task,prev?:Row):Row{
     const now=performance.now()
-    if(prev&&prev.createdAtMs===task.createdAtMs){
+    if(prev&&prev.createdAtMs===task.createdAtMs&&prev.instanceId===task.instanceId){
       if(task.restored&&!prev.restored||task.errorCode==='HISTORY_UNAVAILABLE'&&active(prev))
         return {...task,sampled:now}
       if(prev.state==='UNCERTAIN'&&prev.receiptId&&task.receiptId===prev.receiptId&&
          (task.receiptRecovered||task.state==='UNCERTAIN'&&task.errorCode==='PUBLICATION_UNCERTAIN'))
         return {...task,sampled:now}
-      if(!active(prev)||prev.state==='STOPPING'&&active(task)&&task.state!=='STOPPING'||
+      if(!active(prev))return task.hidden===prev.hidden?prev:{...prev,hidden:task.hidden}
+      if(prev.state==='STOPPING'&&active(task)&&task.state!=='STOPPING'||
          prev.state==='RUNNING'&&task.state==='QUEUED')return prev
       const delta=Number(task.progress.transferredBytes)-Number(prev.progress.transferredBytes)
       if(delta<0)return prev
@@ -96,7 +98,41 @@ export function useTasks(kind?:Kind){
   watch(()=>multi.value===false?focused.value?.taskId:undefined,(id,_,cleanup)=>{
     if(id&&focused.value)cleanup(observe(focused.value,update,v=>{live.value=v}))
   })
+  async function manageTasks(action:ManagementAction,items:Task[]){
+    if(managing.value||!items.length||!batchSize.value||expired.value||items.some(t=>!t.instanceId))return false
+    const targets=items.slice()
+    const prompt=action==='stop'?`请求停止 ${targets.length} 项任务？已写入的文件可能保留，停止后需重新发起传输。`:
+      action==='hide'?`隐藏 ${targets.length} 条记录？文件不受影响，可在「已隐藏」中恢复显示。`+
+        (targets.some(t=>t.state!=='SUCCEEDED')?'\n包含失败或停止的任务，请核对可能已写入的文件。':''):
+        `恢复显示 ${targets.length} 条记录？`
+    if(!confirm(prompt))return false
+    const counts=new Map<keyof typeof outcomes,number>()
+    const summary=()=>[...counts].map(([k,n])=>`${outcomes[k]} ${n} 项`).join('，')
+    managing.value=true
+    let done=0
+    try{
+      while(done<targets.length){
+        const batch=targets.slice(done,done+batchSize.value)
+        notice.value=`正在处理第 ${1+Math.floor(done/batchSize.value)} / ${Math.ceil(targets.length/batchSize.value)} 批`
+        const results=await manage(action,batch,signal)
+        for(const result of results)counts.set(result,(counts.get(result)??0)+1)
+        done+=batch.length
+      }
+      notice.value=summary()
+      return true
+    }catch{
+      if(!signal.aborted)notice.value=[summary(),'本批结果未确认，已停止后续操作。请刷新核对。'].filter(Boolean).join('。')
+      return false
+    }finally{
+      managing.value=false
+      if(!signal.aborted){
+        channel?.postMessage('refresh')
+        autoRefresh()
+      }
+    }
+  }
   async function requestStop(task:Task){
+    if(batchSize.value&&task.instanceId)return manageTasks('stop',[task])
     if(!confirm('停止此任务？已写入的文件可能保留，之后需要重新发起传输。'))return
     try{
       follow(await stop(task.taskId,signal))
@@ -110,6 +146,10 @@ export function useTasks(kind?:Kind){
     const caps=await capabilities()
     if(signal.aborted)return
     if(caps)persistent.value=caps.taskHistory?.persistent??false
+    const capsManagement=caps?.taskManagement
+    if(capsManagement?.version===1&&capsManagement.batchStop&&capsManagement.historyVisibility&&
+       Number.isSafeInteger(capsManagement.maxItems)&&capsManagement.maxItems>0)
+      batchSize.value=Math.min(100,capsManagement.maxItems)
     multi.value=caps?.taskListWebSocket?.version===1
     if(multi.value)observeList(signal,pushed,denied=>{
       live.value=false
@@ -122,5 +162,5 @@ export function useTasks(kind?:Kind){
     })
   })
   onBeforeUnmount(()=>{controller.abort();clearTimeout(timer);channel?.close()})
-  return {rows,multi,expired,persistent,live,selected,loading,error,follow,refresh,requestStop,focused}
+  return {batchSize,managing,notice,manageTasks,rows,multi,expired,persistent,live,selected,loading,error,follow,refresh,requestStop,focused}
 }

@@ -596,6 +596,8 @@ namespace netdisk::controller::grpc
             if (in.can_verify_)
                 out.set_can_verify(*in.can_verify_);
             out.set_task_id(tx::binary(in.id_, 16));
+            out.set_instance_id(tx::binary(in.instance_id_, 16));
+            out.set_hidden(in.hidden_);
             if (in.peer_protocol_)
             {
                 const bool grpc = *in.peer_protocol_ == tx::PeerProtocol::grpc;
@@ -677,15 +679,10 @@ namespace netdisk::controller::grpc
                 p.set_received_files(*in.received_);
         }
 
-        auto taskReply(tx::TaskResult result, v1::TransferTask& out) -> ::grpc::Status
+        auto taskFailure(tx::TaskError error) -> ::grpc::Status
         {
-            if (result)
-            {
-                writeTask(*result, out);
-                return ::grpc::Status::OK;
-            }
             using enum ::grpc::StatusCode;
-            switch (result.error())
+            switch (error)
             {
             case tx::TaskError::missing:
                 return {NOT_FOUND, "Task unavailable"};
@@ -701,6 +698,16 @@ namespace netdisk::controller::grpc
                 return {UNAVAILABLE, "Server stopping"};
             }
             return {INTERNAL, "Task error"};
+        }
+
+        auto taskReply(tx::TaskResult result, v1::TransferTask& out) -> ::grpc::Status
+        {
+            if (result)
+            {
+                writeTask(*result, out);
+                return ::grpc::Status::OK;
+            }
+            return taskFailure(result.error());
         }
 
         void setProxy(tx::TaskRequest& in, const v1::TransferProxy& proxy)
@@ -884,6 +891,11 @@ namespace netdisk::controller::grpc
                     response->set_transfer_tasks(tasks);
                     if (tasks)
                     {
+                        auto* management = response->mutable_task_management();
+                        management->set_version(1);
+                        management->set_batch_stop(true);
+                        management->set_history_visibility(true);
+                        management->set_max_items(tx::task_management_limit);
                         auto* history = response->mutable_task_history();
                         history->set_persistent(persistent_tasks);
                         history->set_retention_seconds(repository::task_retention_seconds);
@@ -1149,6 +1161,48 @@ namespace netdisk::controller::grpc
                 in.token_ = request->token();
                 auto result = co_await tasks->verify(call.owner_, std::move(in), stop);
                 co_return taskReply(std::move(result), *response);
+            });
+    }
+
+    auto
+    TransferController::ManageTransferTasks(::grpc::CallbackServerContext* context,
+                                            const transfer::v1::ManageTransferTasksRequest* request,
+                                            transfer::v1::ManageTransferTasksResponse* response)
+        -> ::grpc::ServerUnaryReactor*
+    {
+        return startCall<agrpc::ServerUnaryReactor>(
+            executor_,
+            {*context, authentication_, workers_, ready_.load(), bearer(*context),
+             Permission::query_files},
+            [tasks = tasks_, request,
+             response](agrpc::ServerUnaryReactor&, Request& call,
+                       std::stop_token stop) -> cobalt::task<::grpc::Status>
+            {
+                if (!tasks)
+                    co_return ::grpc::Status(::grpc::UNAVAILABLE, "Task service unavailable");
+                call.check(stop);
+                if (request->tasks_size() > static_cast<int>(tx::task_management_limit) ||
+                    !v1::TaskManagementAction_IsValid(request->action()))
+                    co_return taskFailure(tx::TaskError::invalid);
+                tx::TaskManagementRequest input;
+                input.action_ = static_cast<tx::TaskManagementAction>(request->action());
+                for (const auto& ref : request->tasks())
+                {
+                    if (ref.task_id().size() != 16 || ref.instance_id().size() != 16)
+                        co_return taskFailure(tx::TaskError::invalid);
+                    input.tasks_.push_back({tx::hex(ref.task_id()), tx::hex(ref.instance_id())});
+                }
+                auto reply = co_await tasks->manage(call.owner_, std::move(input));
+                if (!reply)
+                    co_return taskFailure(reply.error());
+                for (const auto& [ref, outcome] : *reply)
+                {
+                    auto* item = response->add_results();
+                    item->mutable_task()->set_task_id(tx::binary(ref.id_, 16));
+                    item->mutable_task()->set_instance_id(tx::binary(ref.instance_id_, 16));
+                    item->set_result(static_cast<v1::ManagedTaskResult::Result>(outcome));
+                }
+                co_return ::grpc::Status::OK;
             });
     }
 

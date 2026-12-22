@@ -6,6 +6,8 @@
 
 namespace netdisk::repository
 {
+    auto newTaskInstance() -> std::string;
+
     enum class PeerProtocol : std::uint8_t
     {
         https,
@@ -45,6 +47,8 @@ namespace netdisk::repository
             std::optional<std::uint64_t> published_;
             bool restored_{}, progress_incomplete_{};
             std::optional<bool> can_verify_;
+            std::string instance_id_;
+            bool hidden_{};
             auto operator==(const TaskSnapshot&) const -> bool = default;
     };
 

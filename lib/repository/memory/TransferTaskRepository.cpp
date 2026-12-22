@@ -29,6 +29,16 @@ namespace netdisk::repository::memory
             trim(row.owner_);
     }
 
+    auto TransferTaskRepository::setVisibility(std::int64_t owner,
+                                               const TaskVisibilityChanges& changes, bool hidden,
+                                               std::int64_t now) -> TaskVisibilityResults
+    {
+        std::lock_guard lock(mutex_);
+        auto results = planVisibility(owner, changes, hidden, now);
+        publishVisibility(owner, changes, results, hidden);
+        return results;
+    }
+
     void TransferTaskRepository::purge(std::int64_t now)
     {
         std::lock_guard lock(mutex_);

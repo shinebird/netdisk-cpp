@@ -134,7 +134,8 @@ namespace netdisk::controller::http
                                   response::batchUploadFiles);
         for (const auto route :
              {"/service/transfer/extract", "/service/transfer/upload", "/service/transfer/list",
-              "/service/transfer/status", "/service/transfer/stop", "/service/transfer/verify"})
+              "/service/transfer/status", "/service/transfer/stop", "/service/transfer/verify",
+              "/service/transfer/manage"})
         {
             server.addRequestHandler(post, route, request::transferJson, 1024U * 1024U);
             server.addResponseHandler(post, route, response::transferTask);

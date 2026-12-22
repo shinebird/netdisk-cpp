@@ -91,7 +91,8 @@ def check_mock(f, tls, archive):
 
         def do_GET(self):
             assert self.path == "/service/capabilities"
-            self.reply(dict(version=1, transferTasks=mode != "unsupported", backgroundExtraction=True))
+            self.reply(dict(version=1, transferTasks=mode != "unsupported", backgroundExtraction=True,
+                            taskManagement=dict(version=1, maxItems=2, batchStop=True, historyVisibility=True)))
 
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -100,6 +101,19 @@ def check_mock(f, tls, archive):
                 return
             assert self.headers["Token"] == login_token
             calls.append(self.path)
+            if mode in ("lost-batch", "split", "wrong-batch"):
+                if self.path == "/service/transfer/list":
+                    self.reply(dict(tasks=[dict(**ref, kind="DOWNLOAD_AND_EXTRACT", state="RUNNING",
+                                    createdAtMs=1, startedAtMs=2, progress=dict(currentFile="",
+                                    currentFileBytes="0", processedFiles=0, transferredBytes="0",
+                                    processedBytes="0")) for ref in refs]))
+                    return
+                assert self.path == "/service/transfer/manage" and body["action"] == "stop"
+                sent.extend(body["tasks"])
+                if mode != "lost-batch":
+                    result = [dict(**ref, result="STOP_REQUESTED") for ref in body["tasks"]]
+                    self.reply(dict(results=result[::-1] if mode == "wrong-batch" else result))
+                return
             if self.path == "/service/transfer/extract":
                 last.update(body)
                 return
@@ -136,6 +150,16 @@ def check_mock(f, tls, archive):
         mode = "expired"
         f.invoke("list", origin=origin, code=1)
         assert calls == ["/service/transfer/list"]
+        refs = [dict(taskId=secrets.token_hex(16), instanceId=secrets.token_hex(16)) for _ in range(5)]
+        for mode in ("lost-batch", "wrong-batch", "split"):
+            calls.clear()
+            sent = []
+            rows = f.invoke("manage", "--all", "--yes", "--action", "stop", origin=origin,
+                            code=0 if mode == "split" else 2)
+            count = 3 if mode == "split" else 1
+            assert calls == ["/service/transfer/list"] + ["/service/transfer/manage"] * count
+            assert sent == refs[:2 * count] and len(rows) == (5 if mode == "split" else 0)
+        print("PASS fixed selection, split requests and no replay after lost or mismatched batch replies")
     print("PASS lost start reply, one lookup, missing or mismatched ID, old server and expired login")
 
 

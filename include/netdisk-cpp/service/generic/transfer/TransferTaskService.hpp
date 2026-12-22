@@ -5,6 +5,7 @@
 #include "netdisk-cpp/service/generic/transfer/ArchiveReceiptService.hpp"
 #include "netdisk-cpp/service/generic/transfer/ArchiveUploadTask.hpp"
 #include "netdisk-cpp/service/generic/transfer/TaskListObserver.hpp"
+#include "netdisk-cpp/service/generic/transfer/TaskManagement.hpp"
 #include "netdisk-cpp/service/generic/transfer/TransferTask.hpp"
 
 #include <expected>
@@ -55,6 +56,8 @@ namespace netdisk::service::transfer
             auto supportsGrpcPull() const -> bool { return static_cast<bool>(grpc_pull_); }
             auto start(std::int64_t owner, TaskRequest request) -> boost::cobalt::task<TaskResult>;
             auto list(std::int64_t owner) -> boost::cobalt::task<std::vector<TaskSnapshot>>;
+            auto manage(std::int64_t owner, TaskManagementRequest request)
+                -> boost::cobalt::task<std::expected<TaskManagementResults, TaskError>>;
             auto subscribe(std::int64_t owner) { return observer_.subscribe(owner); }
             auto status(std::int64_t owner, std::string id, bool stop = false)
                 -> boost::cobalt::task<TaskResult>;

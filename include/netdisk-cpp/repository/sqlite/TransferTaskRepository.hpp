@@ -15,6 +15,8 @@ namespace netdisk::repository::sqlite
             auto insert(TransferTaskRecord& row) -> bool;
             void save(TransferTaskRecord& row);
             void recover(std::int64_t now);
+            auto setVisibility(std::int64_t owner, const TaskVisibilityChanges& changes,
+                               bool hidden, std::int64_t now) -> TaskVisibilityResults;
             void purge(std::int64_t now);
 
         private:

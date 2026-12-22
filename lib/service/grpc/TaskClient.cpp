@@ -65,6 +65,8 @@ namespace netdisk::service::grpc
             if (item.has_can_verify())
                 out.can_verify_ = item.can_verify();
             out.id_ = tx::hex(item.task_id());
+            out.instance_id_ = tx::hex(item.instance_id());
+            out.hidden_ = item.hidden();
             if (item.kind() == pb::BATCH_UPLOAD)
                 out.kind_ = tx::TaskKind::batch_upload;
             else if (item.kind() != pb::DOWNLOAD_AND_EXTRACT)
@@ -212,6 +214,10 @@ namespace netdisk::service::grpc
                     if (res.version() != 1 || !res.transfer_tasks())
                         throw TaskRefused("Server does not support background tasks");
                     tx::TaskCapabilities caps;
+                    const auto& management = res.task_management();
+                    if (management.version() == 1 && management.batch_stop() &&
+                        management.history_visibility())
+                        caps.management_limit_ = management.max_items();
                     caps.upload_ = res.background_batch_upload();
                     caps.verified_https_upload_ = res.background_verified_https_upload();
                     caps.grpc_upload_ = res.background_grpc_upload();
@@ -222,6 +228,32 @@ namespace netdisk::service::grpc
                         caps.profiles_.push_back(
                             {p.method(), p.codec(), p.min_level(), p.max_level()});
                     co_return caps;
+                }
+
+                auto manage(const tx::TaskManagementRequest& in)
+                    -> cobalt::task<tx::TaskManagementResults>
+                {
+                    pb::ManageTransferTasksRequest req;
+                    pb::ManageTransferTasksResponse res;
+                    req.set_action(static_cast<pb::TaskManagementAction>(in.action_));
+                    for (const auto& ref : in.tasks_)
+                    {
+                        auto* target = req.add_tasks();
+                        target->set_task_id(tx::binary(ref.id_, 16));
+                        target->set_instance_id(tx::binary(ref.instance_id_, 16));
+                    }
+                    co_await unary(&Stub::async::ManageTransferTasks, req, res);
+                    tx::TaskManagementResults results;
+                    for (const auto& item : res.results())
+                    {
+                        if (!pb::ManagedTaskResult::Result_IsValid(item.result()))
+                            throw std::runtime_error("Invalid management result");
+                        results.push_back({
+                            {tx::hex(item.task().task_id()), tx::hex(item.task().instance_id())},
+                            static_cast<tx::TaskManagementResult>(item.result())
+                        });
+                    }
+                    co_return results;
                 }
 
                 auto call(TaskAction action, const tx::TaskRequest& in)
