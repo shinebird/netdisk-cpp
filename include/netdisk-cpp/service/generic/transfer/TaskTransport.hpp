@@ -1,6 +1,7 @@
 #pragma once
 
 #include "netdisk-cpp/service/generic/transfer/TaskManagement.hpp"
+#include "netdisk-cpp/service/generic/transfer/TaskNaming.hpp"
 #include "netdisk-cpp/service/generic/transfer/TransferTask.hpp"
 
 #include <stdexcept>
@@ -27,6 +28,7 @@ namespace netdisk::service::transfer
                     int min_, max_;
             };
             bool task_list_websocket_{};
+            bool naming_{};
             std::size_t management_limit_{};
             bool upload_{}, extract_{}, grpc_upload_{}, pull_{}, grpc_pull_{},
                 verified_https_upload_{};
@@ -44,15 +46,18 @@ namespace netdisk::service::transfer
     using TaskList = std::vector<TaskSnapshot>;
 
     PRO_DEF_MEM_DISPATCH(QueryTaskFeatures, features);
+    PRO_DEF_MEM_DISPATCH(RenameTask, rename);
     PRO_DEF_MEM_DISPATCH(ManageTasks, manage);
     PRO_DEF_MEM_DISPATCH(CallTask, call);
     struct TaskTransport
         : pro::facade_builder::add_convention<QueryTaskFeatures,
                                               boost::cobalt::task<TaskCapabilities>()>::
-              add_convention<ManageTasks, boost::cobalt::task<TaskManagementResults>(
-                                              const TaskManagementRequest&)>::
-                  add_convention<CallTask, boost::cobalt::task<TaskList>(TaskAction,
-                                                                         const TaskRequest&)>::build
+              add_convention<RenameTask,
+                             boost::cobalt::task<TaskSnapshot>(const RenameTaskRequest&)>::
+                  add_convention<ManageTasks, boost::cobalt::task<TaskManagementResults>(
+                                                  const TaskManagementRequest&)>::
+                      add_convention<CallTask, boost::cobalt::task<TaskList>(
+                                                   TaskAction, const TaskRequest&)>::build
     {
     };
     using TaskChannel = pro::proxy<TaskTransport>;

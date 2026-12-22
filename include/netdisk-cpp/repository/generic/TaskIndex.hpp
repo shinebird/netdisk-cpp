@@ -20,6 +20,10 @@ namespace netdisk::repository
             std::mutex mutex_;
             std::map<Key, TransferTaskRecord> rows_;
             // Called under mutex_. SQLite releases the index lock during its transaction.
+            auto planName(const Key& key, const TaskNameChange& change, std::int64_t now) const
+                -> TaskNameResult;
+            void publishName(const Key& key, TaskNameChange& change);
+            static void publishExecution(TransferTaskRecord& stored, const TransferTaskRecord& row);
             auto planVisibility(std::int64_t owner, const TaskVisibilityChanges& changes,
                                 bool hidden, std::int64_t now) const -> TaskVisibilityResults;
             void publishVisibility(std::int64_t owner, const TaskVisibilityChanges& changes,

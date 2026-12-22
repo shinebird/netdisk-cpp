@@ -45,6 +45,10 @@ namespace netdisk::client
 
         void checkReceipt(const TaskSnapshot& item)
         {
+            if ((!item.display_name_.empty() && !item.name_version_) ||
+                (item.name_version_ && item.instance_id_.empty()) ||
+                tx::normalizedTaskName(item.display_name_) != item.display_name_)
+                throw std::runtime_error("Invalid task name fields");
             if ((!item.instance_id_.empty() && !tx::validTaskId(item.instance_id_)) ||
                 (item.hidden_ && (item.instance_id_.empty() || active(item.state_) ||
                                   item.state_ == tx::TaskState::uncertain)))
@@ -155,6 +159,39 @@ namespace netdisk::client
             channel = service::http::taskChannel(x.options_, x.token_);
         x.features_ = co_await channel->features();
         x.channel_ = std::move(channel);
+    }
+
+    auto TransferTaskClient::rename(tx::RenameTaskRequest request) -> cobalt::task<TaskSnapshot>
+    {
+        auto& x = *impl_;
+        x.begin();
+        boost::scope::scope_exit release([&] { x.busy_ = false; });
+        if (!x.features_.naming_)
+            throw std::runtime_error("Server does not support task naming");
+        const auto& ref = request.task_;
+        auto name = tx::normalizedTaskName(request.display_name_);
+        if (!tx::validTaskId(ref.id_) || !tx::validTaskId(ref.instance_id_) || !name)
+            throw std::invalid_argument("Invalid task rename request");
+        request.display_name_ = std::move(*name);
+        try
+        {
+            auto item = co_await x.channel_->rename(request);
+            checkReceipt(item);
+            if (item.id_ != ref.id_ || item.instance_id_ != ref.instance_id_ ||
+                item.display_name_ != request.display_name_ ||
+                item.name_version_ < request.expected_version_ ||
+                item.name_version_ - request.expected_version_ > 1)
+                throw std::runtime_error("Invalid rename response");
+            co_return item;
+        }
+        catch (const tx::TaskRefused&)
+        {
+            throw;
+        }
+        catch (const std::exception&)
+        {
+            throw UnconfirmedTask("Rename result unconfirmed. Check task status before retrying.");
+        }
     }
 
     auto TransferTaskClient::managementLimit() const -> std::size_t
@@ -535,6 +572,12 @@ namespace netdisk::client
 
     auto TransferTaskClient::Impl::start(tx::TaskRequest& request) -> cobalt::task<TaskSnapshot>
     {
+        auto name = tx::normalizedTaskName(request.display_name_);
+        if (!name)
+            throw std::invalid_argument("Invalid task name");
+        if (!name->empty() && !features_.naming_)
+            throw std::runtime_error("Server does not support task naming");
+        request.display_name_ = std::move(*name);
         request.id_ = identifier();
         auto matches = [&](const TaskSnapshot& item)
         {
@@ -553,7 +596,8 @@ namespace netdisk::client
         try
         {
             auto item = co_await single(TaskAction::start, request);
-            if (matches(item) && item.state_ == tx::TaskState::queued)
+            if (matches(item) && item.state_ == tx::TaskState::queued &&
+                item.display_name_ == request.display_name_)
                 co_return item;
         }
         catch (const tx::TaskRefused&)
@@ -571,7 +615,8 @@ namespace netdisk::client
                 tx::TaskRequest ref;
                 ref.id_ = request.id_;
                 auto item = co_await single(TaskAction::status, ref);
-                if (matches(item))
+                if (matches(item) &&
+                    (item.display_name_ == request.display_name_ || item.name_version_ > 1))
                     co_return item;
             }
             catch (const std::exception&)
@@ -596,6 +641,7 @@ namespace netdisk::client
         tx::TaskRequest in;
         in.source_ = std::move(request.source_);
         in.destination_ = std::move(request.directory_);
+        in.display_name_ = std::move(request.display_name_);
         setProxy(in, std::move(request.proxy_));
         co_return co_await x.start(in);
     }
@@ -662,6 +708,7 @@ namespace netdisk::client
         in.kind_ = pull ? tx::TaskKind::download_and_extract : tx::TaskKind::batch_upload;
         in.paths_ = std::move(request.sources_);
         in.destination_ = std::move(request.directory_);
+        in.display_name_ = std::move(request.display_name_);
         in.host_ = boost::urls::parse_uri(peer.server_).value().encoded_authority();
         in.username_ = std::move(request.username_);
         setProxy(in, std::move(request.proxy_));

@@ -70,6 +70,8 @@ co_return co_await core::work::run(
 - 归档回执按账号和 16 字节编号隔离。活动记录不参与历史淘汰。结束后最多保留 24 小时，每账号 100 条、每实例 1,000 条。Memory 按单调时钟过期，按结束顺序淘汰。SQLite 保留可跨重启的时间戳。查询不会延长有效期。
 - 归档服务先登记 `RECEIVING`，校验通过后记录 `PUBLISHING`，全部发布后再提交 `COMMITTED`。只有已确认成功的记录对外返回完整摘要。中断恢复遵循[归档回执规则](native-archive-upload.md#接收端持久化)，不根据落盘数量推测成功。
 - 任务历史使用独立的 `task_meta` 版本、`transfer_tasks` 和 `transfer_task_checks`。`insert` 以账号与任务编号去重。`save` 按自增序号和修订号校验旧记录，防止迟到的结果覆盖新任务。`recover` 在监听前处理未结束的任务，`purge` 清除到期记录。终态保留上限与归档回执相同，各自计算。核实不会延长原到期时间。阶段和恢复结果见[任务历史与重启恢复](transfer-tasks.md#任务历史与重启恢复)。
+- 任务展示名称由 `renameTask` 更新，使用独立的 `name_version`。`TaskIndex::planName` 复查账号、任务序号、有效期和名称版本。保存进度、执行终态和核实结果时，`publishExecution` 保留索引中最新的名称、名称版本与隐藏状态。运行中快照也从已提交记录读取名称。
+- SQLite 使用 `transfer_task_names` 附表，按任务序号关联并级联删除。具名创建与任务登记共用事务。从未命名的记录没有附表行。清除名称只清空文本并递增版本，防止旧快照再次生效。改名不更新执行修订号，提交后才发布索引。继续使用 `task_meta` 版本 1，P27 可读取原任务。
 - 历史可见性由 `setVisibility` 批量更新。Memory 和 SQLite 共用 `TaskIndex::planVisibility`，按账号、任务序号、修订号、状态与到期时间复查选择。实例编号只在当前进程内有效。SQLite 使用附表 `transfer_task_hidden`，以 `transfer_tasks.sequence` 为主键和级联删除外键，存在记录即为隐藏。保留 `task_meta` 版本 1，旧程序仍可读取全部任务，隐藏项照常参与去重、配额和淘汰。
 - SQLite 写入端串行化复查和提交，只为实际发生的可见性变化开启一个事务。事务提交后才发布内存索引并通知订阅方。执行数据库 I/O 时不持有索引锁，查询可以读取上次已提交的状态。隐藏或恢复不改动任务进度、修订号及到期时间。
 

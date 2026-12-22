@@ -163,11 +163,14 @@ def execute(f, args, history):
                          source=f"http://{HOST}:{port}/hold", destination=str(f.root / str(i))), 202)
                          for i in range(4)]
                 assert arrived.wait(10)
+                for i, item in enumerate(items):
+                    renamed = post(f, auth, "rename", dict(**ref(item), displayName=str(i), expectedNameVersion=0))
+                    assert renamed["displayName"] == str(i)
                 assert manage(f, auth, "hide", items) == ["INVALID_STATE"] * len(items)
                 outcomes = command_line("stop", "--all", "--yes")
                 assert len(outcomes) == len(items) and all(t["result"] == "STOP_REQUESTED" for t in outcomes)
                 for t in items:
-                    wait(f, auth, t["taskId"], "STOPPED")
+                    assert wait(f, auth, t["taskId"], "STOPPED")["nameVersion"] == 1
             finally:
                 release.set()
         print("PASS cancellation of active and queued tasks")

@@ -598,6 +598,8 @@ namespace netdisk::controller::grpc
             out.set_task_id(tx::binary(in.id_, 16));
             out.set_instance_id(tx::binary(in.instance_id_, 16));
             out.set_hidden(in.hidden_);
+            out.set_display_name(in.display_name_);
+            out.set_name_version(in.name_version_);
             if (in.peer_protocol_)
             {
                 const bool grpc = *in.peer_protocol_ == tx::PeerProtocol::grpc;
@@ -688,6 +690,8 @@ namespace netdisk::controller::grpc
                 return {NOT_FOUND, "Task unavailable"};
             case tx::TaskError::invalid:
                 return {INVALID_ARGUMENT, "Invalid task request"};
+            case tx::TaskError::conflict:
+                return {ABORTED, "Task instance or name has changed"};
             case tx::TaskError::duplicate:
                 return {ALREADY_EXISTS, "Task ID already registered"};
             case tx::TaskError::busy:
@@ -891,6 +895,11 @@ namespace netdisk::controller::grpc
                     response->set_transfer_tasks(tasks);
                     if (tasks)
                     {
+                        auto* naming = response->mutable_task_naming();
+                        naming->set_version(1);
+                        naming->set_max_code_points(tx::task_name_points);
+                        naming->set_max_bytes(tx::task_name_bytes);
+                        naming->set_rename(true);
                         auto* management = response->mutable_task_management();
                         management->set_version(1);
                         management->set_batch_stop(true);
@@ -1001,6 +1010,7 @@ namespace netdisk::controller::grpc
                 tx::TaskRequest in;
                 in.id_ = tx::hex(request->task_id());
                 in.destination_ = request->destination();
+                in.display_name_ = request->display_name();
                 setProxy(in, request->proxy());
                 in.source_ = request->source();
                 if (request->has_peer_archive())
@@ -1052,6 +1062,7 @@ namespace netdisk::controller::grpc
                 tx::TaskRequest in;
                 in.id_ = tx::hex(request->task_id());
                 in.destination_ = request->destination();
+                in.display_name_ = request->display_name();
                 setProxy(in, request->proxy());
                 in.kind_ = tx::TaskKind::batch_upload;
                 in.java_compatible_ = request->java_compatible();
@@ -1161,6 +1172,38 @@ namespace netdisk::controller::grpc
                 in.token_ = request->token();
                 auto result = co_await tasks->verify(call.owner_, std::move(in), stop);
                 co_return taskReply(std::move(result), *response);
+            });
+    }
+
+    auto
+    TransferController::RenameTransferTask(::grpc::CallbackServerContext* context,
+                                           const transfer::v1::RenameTransferTaskRequest* request,
+                                           transfer::v1::TransferTask* response)
+        -> ::grpc::ServerUnaryReactor*
+    {
+        return startCall<agrpc::ServerUnaryReactor>(
+            executor_,
+            {*context, authentication_, workers_, ready_.load(), bearer(*context),
+             Permission::query_files},
+            [tasks = tasks_, request,
+             response](agrpc::ServerUnaryReactor&, Request& call,
+                       std::stop_token stop) -> cobalt::task<::grpc::Status>
+            {
+                if (!tasks)
+                    co_return ::grpc::Status(::grpc::UNAVAILABLE, "Task service unavailable");
+                call.check(stop);
+                const auto& ref = request->task();
+                if (ref.task_id().size() != 16 || ref.instance_id().size() != 16 ||
+                    !request->has_expected_name_version() || !request->has_display_name() ||
+                    request->ByteSizeLong() > 1024U * 1024U)
+                    co_return taskFailure(tx::TaskError::invalid);
+                tx::RenameTaskRequest input{
+                    {tx::hex(ref.task_id()), tx::hex(ref.instance_id())},
+                    request->display_name(),
+                    request->expected_name_version()
+                };
+                co_return taskReply(co_await tasks->rename(call.owner_, std::move(input)),
+                                    *response);
             });
     }
 

@@ -14,6 +14,23 @@ namespace netdisk::repository
     inline constexpr int task_retention_seconds = 24 * 60 * 60;
     using TaskRecords = std::vector<TransferTaskRecord>;
 
+    struct TaskNameChange
+    {
+            std::string id_;
+            std::int64_t sequence_{};
+            std::uint32_t expected_version_{};
+            std::string name_;
+    };
+    enum class TaskNameResult : std::uint8_t
+    {
+        changed,
+        unchanged,
+        missing,
+        stale,
+        conflict
+    };
+    PRO_DEF_MEM_DISPATCH(RenameTransferTask, renameTask);
+
     struct TaskVisibilityChange
     {
             std::string id_;
@@ -42,8 +59,12 @@ namespace netdisk::repository
     // find/list read the bounded index only. Other calls may perform blocking I/O.
     // A successful insert assigns a sequence, each successful save advances revision.
     struct TransferTaskRepository
-        : pro::facade_builder::add_convention<TaskStoreCapabilities,
-                                              StoreCapabilities() const noexcept>::
+        : pro::facade_builder::add_convention<
+              TaskStoreCapabilities,
+              StoreCapabilities()
+                  const noexcept>::add_convention<RenameTransferTask,
+                                                  TaskNameResult(std::int64_t, TaskNameChange,
+                                                                 std::int64_t)>::
               add_convention<SetTransferTaskVisibility,
                              TaskVisibilityResults(
                                  std::int64_t, const TaskVisibilityChanges&, bool,

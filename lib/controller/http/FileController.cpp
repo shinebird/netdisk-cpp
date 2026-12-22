@@ -479,6 +479,12 @@ namespace netdisk::controller::http
                         {         "version",   1},
                         {"sampleIntervalMs", 500}
                     };
+                    result["taskNaming"] = boost::json::object{
+                        {      "version",                                   1},
+                        {"maxCodePoints", service::transfer::task_name_points},
+                        {     "maxBytes",  service::transfer::task_name_bytes},
+                        {       "rename",                                true}
+                    };
                     result["taskManagement"] = boost::json::object{
                         {          "version",                                        1},
                         {         "maxItems", service::transfer::task_management_limit},

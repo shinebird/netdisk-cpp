@@ -1,5 +1,6 @@
 """Reattach to uncertain uploads across restarts with refreshed credentials and no replay."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import os
 from pathlib import Path
@@ -74,9 +75,21 @@ def exercise(f, args):
             for field in ("archiveSize", "extractedSize", "fileCount", "directoryCount", "sha256"):
                 record.mode = field
                 assert post(f, auth, data, 200, "verify")["state"] == "UNCERTAIN"
+            current = wait(f, auth, manual["taskId"], "UNCERTAIN")
+            record.mode = "hold"
+            with ThreadPoolExecutor(1) as pool:
+                future = pool.submit(f.invoke, "verify", "--task", manual["taskId"], "--peer", "https://"+host,
+                                     "--peer-username", "user", lines=(secrets.token_hex(12),))
+                try:
+                    assert record.entered.wait(15)
+                    named = post(f, auth, dict(taskId=manual["taskId"], instanceId=current["instanceId"],
+                                 displayName="核实中", expectedNameVersion=0), 200, "rename")
+                    assert named["state"] == "UNCERTAIN"
+                finally:
+                    record.release.set()
+                row, = future.result()
             record.mode = "ok"
-            row, = f.invoke("verify", "--task", manual["taskId"], "--peer", "https://"+host,
-                            "--peer-username", "user", lines=(secrets.token_hex(12),))
+            assert row["displayName"] == "核实中" and row["nameVersion"] == 1
             assert row["state"] == "SUCCEEDED" and row["receiptRecovered"] and not row["canVerify"]
             if args.browser:
                 script = Path(__file__).resolve().parents[1] / "frontend/tests/archive-receipts.mjs"

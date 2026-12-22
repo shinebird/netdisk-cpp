@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <stdexcept>
+#include <utility>
 
 namespace netdisk::repository::sqlite
 {
@@ -159,7 +160,8 @@ namespace netdisk::repository::sqlite
                 transferred_bytes,processed_bytes,processed_files,total_files,received_files,published_files,
                 digest_verified,receipt_id,receipt_recovered,t.archive_size,t.extracted_size,t.file_count,
                 t.directory_count,t.sha256,incomplete,c.peer_port,c.peer_fingerprint,c.archive_size,
-                c.extracted_size,c.file_count,c.directory_count,c.sha256,h.sequence FROM transfer_tasks t
+                c.extracted_size,c.file_count,c.directory_count,c.sha256,h.sequence,n.display_name,n.name_version FROM transfer_tasks t
+                LEFT JOIN transfer_task_names n ON n.sequence=t.sequence
                 LEFT JOIN transfer_task_hidden h ON h.sequence=t.sequence
                 LEFT JOIN transfer_task_checks c ON c.sequence=t.sequence ORDER BY t.sequence)sql");
             TaskRecords rows;
@@ -212,6 +214,15 @@ namespace netdisk::repository::sqlite
                         TaskCheck{static_cast<std::uint16_t>(number(31)), text(32), receipt(q, 33)};
                 info.instance_id_ = newTaskInstance();
                 info.hidden_ = !q.isColumnNull(38);
+                if (!q.isColumnNull(40))
+                {
+                    const auto version = number(40);
+                    info.display_name_ = text(39);
+                    if (version <= 0 || !std::in_range<std::uint32_t>(version) ||
+                        info.display_name_.size() > 256)
+                        throw std::runtime_error("Invalid task name");
+                    info.name_version_ = static_cast<std::uint32_t>(version);
+                }
                 if (info.hidden_ &&
                     (row.phase_ != TaskPhase::finished || info.state_ == TaskState::uncertain))
                     throw std::runtime_error("Invalid hidden transfer task");
@@ -265,6 +276,11 @@ namespace netdisk::repository::sqlite
         }
         if (!db.execAndGet("SELECT count(*)=1 AND min(version)=1 FROM task_meta").getInt())
             throw std::runtime_error("Incompatible transfer task schema");
+        db.exec(R"sql(
+            CREATE TABLE IF NOT EXISTS transfer_task_names(
+                sequence INTEGER PRIMARY KEY REFERENCES transfer_tasks(sequence) ON DELETE CASCADE,
+                display_name TEXT NOT NULL,
+                name_version INTEGER NOT NULL CHECK(name_version BETWEEN 1 AND 4294967295)))sql");
         db.exec(
             "CREATE TABLE IF NOT EXISTS transfer_task_hidden("
             "sequence INTEGER PRIMARY KEY REFERENCES transfer_tasks(sequence) ON DELETE CASCADE)");
@@ -295,6 +311,16 @@ namespace netdisk::repository::sqlite
         if (!q.exec())
             return false;
         row.sequence_ = db.getLastInsertRowid();
+        if (!info.display_name_.empty())
+        {
+            SQLite::Statement name(
+                db, "INSERT INTO transfer_task_names(sequence,display_name,name_version) "
+                    "VALUES(?,?,1)");
+            name.bind(1, row.sequence_);
+            name.bind(2, info.display_name_);
+            if (name.exec() != 1)
+                throw std::runtime_error("Failed to store task name");
+        }
         tx.commit();
         std::lock_guard lock(mutex_);
         expire(info.created_);
@@ -315,7 +341,7 @@ namespace netdisk::repository::sqlite
         tx.commit();
         ++row.revision_;
         std::lock_guard lock(mutex_);
-        rows_.at(Key{row.owner_, row.info_.id_}) = row;
+        publishExecution(rows_.at(Key{row.owner_, row.info_.id_}), row);
         if (row.expires_)
             trim(row.owner_);
     }
@@ -349,6 +375,38 @@ namespace netdisk::repository::sqlite
         for (auto& row : rows)
             rows_.emplace(Key{row.owner_, row.info_.id_}, std::move(row));
     }
+    auto TransferTaskRepository::renameTask(std::int64_t owner, TaskNameChange change,
+                                            std::int64_t now) -> TaskNameResult
+    {
+        std::lock_guard database_lock(database_->mutex_);
+        const Key key{owner, change.id_};
+        {
+            std::lock_guard lock(mutex_);
+            const auto result = planName(key, change, now);
+            if (result != TaskNameResult::changed)
+                return result;
+        }
+
+        auto& db = database_->db_;
+        SQLite::Transaction tx(db);
+        SQLite::Statement q(
+            db, change.expected_version_
+                    ? "UPDATE transfer_task_names SET display_name=?,name_version=name_version+1 "
+                      "WHERE sequence=? AND name_version=?"
+                    : "INSERT INTO transfer_task_names(display_name,sequence,name_version) "
+                      "VALUES(?,?,1) ON CONFLICT(sequence) DO NOTHING");
+        q.bind(1, change.name_);
+        q.bind(2, change.sequence_);
+        if (change.expected_version_)
+            q.bind(3, static_cast<std::int64_t>(change.expected_version_));
+        if (q.exec() != 1)
+            return TaskNameResult::conflict;
+        tx.commit();
+        std::lock_guard lock(mutex_);
+        publishName(key, change);
+        return TaskNameResult::changed;
+    }
+
     auto TransferTaskRepository::setVisibility(std::int64_t owner,
                                                const TaskVisibilityChanges& changes, bool hidden,
                                                std::int64_t now) -> TaskVisibilityResults

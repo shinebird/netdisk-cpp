@@ -9,6 +9,8 @@ interface Receipt {archiveSize:string;extractedSize:string;fileCount:string;dire
 export interface Task {
   taskId:string
   instanceId?:string
+  displayName?:string
+  nameVersion?:number
   hidden?:boolean
   kind:Kind
   state:State
@@ -39,6 +41,16 @@ export interface Task {
   }
 }
 export const active=(t:Task)=>['QUEUED','RUNNING','STOPPING'].includes(t.state)
+export function taskName(input:string){
+  const text=input.replace(/^\p{Zs}+|\p{Zs}+$/gu,'')
+  if(/[\p{Cc}\p{Cs}\p{Zl}\p{Zp}]/u.test(text)||[...text].length>64)return undefined
+  return text
+}
+export function matchesSearch(task:Task,search:string){
+  const fold=(s:string)=>s.replace(/[A-Z]/g,c=>c.toLowerCase())
+  const key=fold(search)
+  return !key||task.taskId.includes(key)||fold(task.displayName??'').includes(key)
+}
 export function checkTask(value:any,id?:string):Task{
   if(!value||!Object.hasOwn(states,value.state)||!Object.hasOwn(kinds,value.kind)||
      !/^[a-f0-9]{32}$/.test(value.taskId)||id&&value.taskId!==id||
@@ -48,6 +60,10 @@ export function checkTask(value:any,id?:string):Task{
   if(value.instanceId!==undefined&&(typeof value.instanceId!=='string'||!/^[a-f0-9]{32}$/.test(value.instanceId))||
      value.hidden!==undefined&&(typeof value.hidden!=='boolean'||!value.instanceId)||
      value.hidden&&(active(value)||value.state==='UNCERTAIN'))throw new Error('任务管理信息无效，请刷新。')
+  if((value.displayName!==undefined||value.nameVersion!==undefined)&&
+     (!value.instanceId||typeof value.displayName!=='string'||taskName(value.displayName)!==value.displayName||
+      !Number.isSafeInteger(value.nameVersion)||value.nameVersion<0||value.nameVersion>0xffffffff||
+      value.displayName&&!value.nameVersion))throw new Error('任务名称信息无效，请刷新。')
   if([value.restored,value.progressIncomplete,value.canVerify].some(v=>v!==undefined&&typeof v!=='boolean')||
       value.canVerify&&(!value.receiptId||value.state!=='UNCERTAIN')||
       value.restored&&active(value))throw new Error('任务恢复信息无效，请刷新。')

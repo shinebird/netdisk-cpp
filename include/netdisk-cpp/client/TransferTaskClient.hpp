@@ -3,6 +3,7 @@
 #include "netdisk-cpp/client/ClientOptions.hpp"
 #include "netdisk-cpp/service/generic/transfer/TaskListUpdate.hpp"
 #include "netdisk-cpp/service/generic/transfer/TaskManagement.hpp"
+#include "netdisk-cpp/service/generic/transfer/TaskNaming.hpp"
 
 #include <functional>
 #include <memory>
@@ -34,6 +35,7 @@ namespace netdisk::client
     {
             std::string source_, directory_;
             TaskProxy proxy_;
+            std::string display_name_;
     };
     struct PeerArchiveOptions
     {
@@ -47,6 +49,7 @@ namespace netdisk::client
             TaskProxy proxy_;
             bool verified_https_{};
             bool java_compatible_{};
+            std::string display_name_;
     };
     using BatchUploadOptions = PeerArchiveOptions;
     struct UnconfirmedTask : std::runtime_error
@@ -76,6 +79,8 @@ namespace netdisk::client
                 -> boost::cobalt::task<TaskSnapshot>;
             auto startUpload(BatchUploadOptions request) -> boost::cobalt::task<TaskSnapshot>;
             auto list() -> boost::cobalt::task<std::vector<TaskSnapshot>>;
+            auto rename(service::transfer::RenameTaskRequest request)
+                -> boost::cobalt::task<TaskSnapshot>;
             auto managementLimit() const -> std::size_t;
             auto manage(service::transfer::TaskManagementRequest request)
                 -> boost::cobalt::task<service::transfer::TaskManagementResults>;

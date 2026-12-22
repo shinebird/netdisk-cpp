@@ -55,6 +55,14 @@ namespace netdisk::service::http
                 out.instance_id_ = instance->as_string();
             if (auto* hidden = doc.if_contains("hidden"))
                 out.hidden_ = hidden->as_bool();
+            if (doc.contains("displayName") || doc.contains("nameVersion"))
+            {
+                out.display_name_ = doc.at("displayName").as_string();
+                const auto version = doc.at("nameVersion").as_int64();
+                if (!std::in_range<std::uint32_t>(version))
+                    throw std::runtime_error("Invalid task name version");
+                out.name_version_ = static_cast<std::uint32_t>(version);
+            }
             const auto& kind = doc.at("kind").as_string();
             if (kind == "BATCH_UPLOAD")
                 out.kind_ = tx::TaskKind::batch_upload;
@@ -150,6 +158,8 @@ namespace netdisk::service::http
                 {     "taskId",          in.id_},
                 {"destination", in.destination_}
             };
+            if (!in.display_name_.empty())
+                doc["displayName"] = in.display_name_;
             if (in.kind_ == tx::TaskKind::batch_upload)
             {
                 if (in.uploadMode() != tx::UploadMode::legacy_https)
@@ -297,6 +307,9 @@ namespace netdisk::service::http
                         const auto code = res.get().result_int();
                         if (legacy && (code == 404 || code == 405))
                             co_return json::value{};
+                        if (code == 409 && path == "/service/transfer/rename")
+                            throw TaskRefused(
+                                "Task instance or name has changed. Refresh before editing.");
                         if (code != expected)
                             checkStatus(code);
                         auto doc = json::parse(res.get().body());
@@ -319,6 +332,10 @@ namespace netdisk::service::http
                         doc.at("transferTasks") != true)
                         throw TaskRefused("Server does not support background tasks");
                     tx::TaskCapabilities result;
+                    if (auto n = doc.try_at("taskNaming"); n && n->is_object())
+                        result.naming_ = n->at("version") == 1 && n->at("rename") == true &&
+                                         n->at("maxBytes") == tx::task_name_bytes &&
+                                         n->at("maxCodePoints") == tx::task_name_points;
                     if (auto m = doc.try_at("taskManagement");
                         m && m->is_object() && m->try_at("version") && m->at("version") == 1 &&
                         m->at("batchStop") == true && m->at("historyVisibility") == true)
@@ -346,6 +363,18 @@ namespace netdisk::service::http
                                                         p.at("maxLevel").to_number<int>()});
                     co_return result;
                 }
+                auto rename(const tx::RenameTaskRequest& in) -> cobalt::task<tx::TaskSnapshot>
+                {
+                    json::object body{
+                        {             "taskId",          in.task_.id_},
+                        {         "instanceId", in.task_.instance_id_},
+                        {        "displayName",      in.display_name_},
+                        {"expectedNameVersion",  in.expected_version_}
+                    };
+                    auto doc = co_await request("/service/transfer/rename", body);
+                    co_return decode(doc);
+                }
+
                 auto manage(const tx::TaskManagementRequest& in)
                     -> cobalt::task<tx::TaskManagementResults>
                 {

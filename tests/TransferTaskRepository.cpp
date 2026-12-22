@@ -45,9 +45,39 @@ namespace
         auto active = store->find(1, task(1, 0).info_.id_, 1001).value();
         check(!store->find(2, active.info_.id_, 1001));
         auto old = active;
+        using Name = repo::TaskNameResult;
+        repo::TaskNameChange name{active.info_.id_, active.sequence_, 0, "first"};
+        check(store->renameTask(2, name, 1001) == Name::missing);
+        ++name.sequence_;
+        check(store->renameTask(1, name, 1001) == Name::stale);
+        --name.sequence_;
+        winners = 0;
+        {
+            std::vector<std::jthread> threads;
+            for (int i = 0; i < 8; ++i)
+                threads.emplace_back(
+                    [&]
+                    {
+                        gate.arrive_and_wait();
+                        if (store->renameTask(1, name, 1001) == Name::changed)
+                            ++winners;
+                    });
+        }
+        check(winners == 1);
+        check(store->renameTask(1, name, 1001) == Name::conflict);
+        name.expected_version_ = 1;
+        check(store->renameTask(1, name, 1001) == Name::unchanged);
         active.phase_ = repo::TaskPhase::executing;
         active.info_.state_ = repo::TaskState::running;
         store->save(active);
+        const auto named = store->find(1, name.id_, 1001).value();
+        check(named.info_.display_name_ == "first" && named.info_.name_version_ == 1 &&
+              named.revision_ == 1);
+        name.name_.clear();
+        check(store->renameTask(1, name, 1001) == Name::changed);
+        name.expected_version_ = 2;
+        name.name_ = "second";
+        check(store->renameTask(1, name, 1001) == Name::changed);
         bool rejected = false;
         try
         {
@@ -113,6 +143,7 @@ auto main() -> int
     exercise(sql);
     sql->recover(2200);
     auto item = sql->find(1, task(1, 0).info_.id_, 2200).value();
+    check(item.info_.display_name_ == "second" && item.info_.name_version_ == 3);
     check(item.info_.restored_ && item.info_.progress_incomplete_ &&
           item.info_.state_ == repo::TaskState::stopped);
     sql->recover(2300);

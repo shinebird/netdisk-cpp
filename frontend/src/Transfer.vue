@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import {computed,nextTick,onMounted,onBeforeUnmount,reactive,ref,watch} from 'vue'
 import TransferTasks from './TransferTasks.vue'
+import {taskName} from './transfer/taskTypes'
 import {startTask} from './transfer/taskApi'
 import ArchiveOptions from './ArchiveOptions.vue'
 import {auth,bytes,capabilities,parseCapabilities,encode,legacy,post,saved,type Profile} from './toolApi'
@@ -8,6 +9,7 @@ const props=defineProps<{upload:boolean}>()
 const emit=defineEmits<{tasks:[supported:boolean]}>()
 const tasks=ref<InstanceType<typeof TransferTasks>>()
 const background=ref(false),checking=ref(true)
+const naming=ref(false),name=ref('')
 const canPull=ref(false),pull=ref(false),paths=ref(''),digest=ref('')
 const grpcSupported=ref(false), verifiedSupported=ref(false), peerProtocol=ref<'http'|'grpc'|'verified'|'java'>('http')
 const grpcPort=ref<number>(), confirmed=ref(false)
@@ -102,6 +104,11 @@ function sources(){
 async function submitBackground(){
   try{
     const input:Record<string,unknown>={destination:fields.dest}
+    if(naming.value){
+      const label=taskName(name.value)
+      if(label===undefined)throw new Error('请使用不超过 64 个字符的单行任务名称。')
+      if(label)input.displayName=label
+    }
     if(!pull.value&&proxy.useProxy)input.proxy={type:proxyType.value,host:proxy.proxy.hostname,port:Number(proxy.proxy.port),
       ...(proxyType.value==='socks5'&&proxyUsername.value?{username:proxyUsername.value,password:proxyPassword.value}:{})}
     if(props.upload){
@@ -133,6 +140,7 @@ async function submitBackground(){
     const task=await startTask(kind,input,page.signal)
     if(page.signal.aborted)return
     tasks.value?.follow(task)
+    name.value=''
     fields.password=proxyPassword.value=''
     // Credential changes clear earlier capability messages.
     await nextTick()
@@ -223,6 +231,7 @@ onMounted(async()=>{
   if(verifiedSupported.value)peerProtocol.value='verified'
   background.value=info?.transferTasks===true&&
     (props.upload?info.backgroundBatchUpload:info.backgroundExtraction)===true
+  naming.value=background.value&&info?.taskNaming?.version===1&&info.taskNaming.rename
   emit('tasks',info?.transferTasks===true)
   checking.value=false
 })
@@ -273,6 +282,10 @@ onBeforeUnmount(()=>{page.abort();generation++;probeVersion++;busy.value=false;d
 </label>
 <label v-else class="float"><input v-model="fields.source" :placeholder="upload?'输入源路径，多个路径用分号分隔':'输入下载链接或本地压缩包路径'" required><span>{{ upload?'上传路径':'下载链接' }}</span></label>
 <label class="float"><input v-model="fields.dest" placeholder="输入服务器上的保存路径" required><span>保存路径</span></label>
+<template v-if="naming">
+  <label class="float"><input v-model="name" autocomplete="off" placeholder="任务名称（可选）" aria-describedby="nameHint"><span>任务名称（可选）</span></label>
+  <small id="nameHint" class="hint">同一账号的其他设备可见，请勿填写密码或令牌。{{ [...(taskName(name)??name)].length }} / 64</small>
+</template>
 <details><summary>传输设置</summary><div class="options">
 <template v-if="upload||pull"><button v-if="local.length&&peerProtocol!=='grpc'&&peerProtocol!=='java'" type="button" :disabled="probing" @click="probe">{{ probing?'正在检测…':'检测双方支持的压缩格式' }}</button><ArchiveOptions :profiles="profiles" :storage-key="pull?'archivePullProfile':'uploadProfile'" @change="archive=$event"/></template>
 <label v-if="pull">归档 SHA-256（可选）<input v-model.trim="digest" pattern="[a-fA-F0-9]{64}" placeholder="64 位十六进制摘要"></label>

@@ -155,6 +155,10 @@ namespace netdisk::service::transfer
     {
         if (!validTaskId(request.id_))
             co_return std::unexpected(TaskError::invalid);
+        auto name = normalizedTaskName(request.display_name_);
+        if (!name)
+            co_return std::unexpected(TaskError::invalid);
+        request.display_name_.clear();
         const Key key{owner, request.id_};
         const auto kind = request.kind_;
         const auto protocol = request.peer_protocol_;
@@ -227,6 +231,8 @@ namespace netdisk::service::transfer
             record.session_ = session;
             record.info_.id_ = key.second;
             record.info_.instance_id_ = instance_id;
+            record.info_.display_name_ = std::move(*name);
+            record.info_.name_version_ = record.info_.display_name_.empty() ? 0 : 1;
             record.info_.kind_ = kind;
             if (kind == TaskKind::batch_upload)
                 record.info_.peer_protocol_ = protocol;
@@ -438,7 +444,10 @@ namespace netdisk::service::transfer
             if (it != entries_.end())
             {
                 sample(it->second);
-                return it->second.info_;
+                auto out = it->second.info_;
+                out.display_name_ = info.display_name_;
+                out.name_version_ = info.name_version_;
+                return out;
             }
             // A terminal transaction failed. Do not expose the earlier active row as live.
             auto out = info;

@@ -42,6 +42,7 @@ namespace netdisk::service::transfer
     {
             TaskKind kind_{};
             std::string id_, destination_, source_, receipt_id_;
+            std::string display_name_;
             std::vector<std::string> paths_;
             std::string host_, username_, token_, method_, codec_;
             int level_{};

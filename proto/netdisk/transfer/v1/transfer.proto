@@ -29,6 +29,7 @@ service Transfer {
   rpc ListTransferTasks(ListTransferTasksRequest) returns (ListTransferTasksResponse);
   rpc GetTransferTask(TransferTaskReference) returns (TransferTask);
   rpc ManageTransferTasks(ManageTransferTasksRequest) returns (ManageTransferTasksResponse);
+  rpc RenameTransferTask(RenameTransferTaskRequest) returns (TransferTask);
   rpc StopTransferTask(TransferTaskReference) returns (TransferTask);
 
   rpc BeginUpload(BeginUploadRequest) returns (UploadStatus);
@@ -64,6 +65,7 @@ message GetCapabilitiesResponse {
   ArchiveReceiptCapabilities archive_receipts = 20;
   TaskHistoryCapabilities task_history = 21;
   TaskManagementCapabilities task_management = 22;
+  TaskNamingCapabilities task_naming = 23;
 }
 
 message ArchiveReceiptCapabilities {
@@ -132,6 +134,7 @@ message StartDownloadAndExtractRequest {
   TransferProxy proxy = 4;
   // Mutually exclusive with source and proxy.
   PeerArchiveSource peer_archive = 5;
+  string display_name = 6;
 }
 
 message GrpcBatchUploadTarget {
@@ -163,6 +166,20 @@ message StartBatchUploadRequest {
   VerifiedHttpsUploadTarget verified_https_target = 12;
   // Original Java receiver. Only valid with host, without capability discovery.
   bool java_compatible = 13;
+  string display_name = 14;
+}
+
+message TaskNamingCapabilities {
+  uint32 version = 1;
+  uint32 max_code_points = 2;
+  uint32 max_bytes = 3;
+  bool rename = 4;
+}
+
+message RenameTransferTaskRequest {
+  ManagedTaskReference task = 1;
+  optional string display_name = 2; // Explicit empty string clears the name.
+  optional uint32 expected_name_version = 3;
 }
 
 message TaskManagementCapabilities {
@@ -293,6 +310,8 @@ message TransferTask {
   optional bool can_verify = 19;
   bytes instance_id = 20;
   bool hidden = 21;
+  string display_name = 22;
+  uint32 name_version = 23;
 }
 
 enum LogoutScope {

@@ -89,6 +89,8 @@ namespace netdisk::service::http
         {
             out["instanceId"] = item.instance_id_;
             out["hidden"] = item.hidden_;
+            out["displayName"] = item.display_name_;
+            out["nameVersion"] = item.name_version_;
         }
         if (item.restored_)
             out["restored"] = true;

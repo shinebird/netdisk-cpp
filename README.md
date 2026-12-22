@@ -84,6 +84,8 @@ HTTPS 与 gRPC 可交叉启动、查询和停止任务。任务结束后保留�
 
 原生命令 `netdisk task` 可以管理同一批服务器任务。例如从网页启动后，在命令行执行 `netdisk task list --server https://localhost:8443 --username user` 查看任务编号，再用 `netdisk task watch --server https://localhost:8443 --username user --task <编号>` 持续观察。在 `task list` 后加 `--watch` 可持续接收当前账号的[完整列表和变更](docs/transfer-tasks.md#持续观察任务列表)，包括其他设备新建的任务。`watch` 和 `--wait` 默认通过 [WSS 接收进度](docs/transfer-tasks.md#实时观察与断线恢复)，HTTPS 和 gRPC 控制命令共用同一条通知通道。网络环境不支持 WebSocket 时可指定 `--watch-mode poll`。
 
+创建后台任务时可以填写名称，或在 `netdisk task upload`、`netdisk task extract` 中加 `--name "家庭照片备份"`。在「后台任务」页或用 `netdisk task rename` 修改名称，同一账号的其他设备可同步看到。网页搜索框和 `netdisk task list --search "照片"` 都可以按名称或编号筛选。详见[任务命名与搜索](docs/transfer-tasks.md#任务命名与搜索)。
+
 「后台任务」可按当前筛选结果批量停止传输，或隐藏、恢复已结束的记录。命令行可先用 `netdisk task manage --server https://localhost:8443 --username user --action hide --all --dry-run` 预览将隐藏的成功记录。隐藏对同一账号的其他设备生效，文件和历史保留期限不变。详见[批量管理与记录整理](docs/transfer-tasks.md#批量管理与记录整理)。
 
 使用 [服务器后台任务命令](docs/transfer-tasks.md#原生客户端)从一台网盘向另一台网盘发送目录时，数据直接在两台服务器之间传输。网页在发送端支持时优先选择 [HTTPS 校验上传](docs/transfer-tasks.md#服务器间-https-校验上传)。命令行使用 `netdisk task upload --https-mode verified`，也可选择 [gRPC 直连](docs/transfer-tasks.md#服务器间-grpc-批量上传) `--peer-protocol grpc --peer-grpc-port <接收端端口>`。两者默认不覆盖，成功后可核对归档 SHA-256 和文件数量。**命令行省略传输选项时仍使用 [HTTPS 兼容上传](docs/transfer-tasks.md#服务器间-https-校验上传)，可能覆盖同名文件。** 向原 Java 版网盘发送时，请显式选择 [HTTPS（原 Java 版）](docs/transfer-tasks.md#向原-java-版上传) 或使用 `--https-mode java`，跳过接收端不支持的能力查询。

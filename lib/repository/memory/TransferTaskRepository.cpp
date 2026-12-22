@@ -24,9 +24,20 @@ namespace netdisk::repository::memory
             it->second.revision_ != row.revision_)
             throw std::runtime_error("Stale transfer task");
         ++row.revision_;
-        it->second = row;
+        publishExecution(it->second, row);
         if (row.expires_)
             trim(row.owner_);
+    }
+
+    auto TransferTaskRepository::renameTask(std::int64_t owner, TaskNameChange change,
+                                            std::int64_t now) -> TaskNameResult
+    {
+        std::lock_guard lock(mutex_);
+        const Key key{owner, change.id_};
+        const auto result = planName(key, change, now);
+        if (result == TaskNameResult::changed)
+            publishName(key, change);
+        return result;
     }
 
     auto TransferTaskRepository::setVisibility(std::int64_t owner,

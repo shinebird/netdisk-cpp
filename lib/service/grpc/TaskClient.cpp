@@ -33,6 +33,8 @@ namespace netdisk::service::grpc
             {
             case OK:
                 return;
+            case ABORTED:
+                throw TaskRefused("Task instance or name has changed. Refresh before editing.");
             case INVALID_ARGUMENT:
                 throw TaskRefused("Invalid task request");
             case UNAUTHENTICATED:
@@ -67,6 +69,8 @@ namespace netdisk::service::grpc
             out.id_ = tx::hex(item.task_id());
             out.instance_id_ = tx::hex(item.instance_id());
             out.hidden_ = item.hidden();
+            out.display_name_ = item.display_name();
+            out.name_version_ = item.name_version();
             if (item.kind() == pb::BATCH_UPLOAD)
                 out.kind_ = tx::TaskKind::batch_upload;
             else if (item.kind() != pb::DOWNLOAD_AND_EXTRACT)
@@ -214,6 +218,10 @@ namespace netdisk::service::grpc
                     if (res.version() != 1 || !res.transfer_tasks())
                         throw TaskRefused("Server does not support background tasks");
                     tx::TaskCapabilities caps;
+                    const auto& naming = res.task_naming();
+                    caps.naming_ = naming.version() == 1 && naming.rename() &&
+                                   naming.max_bytes() == tx::task_name_bytes &&
+                                   naming.max_code_points() == tx::task_name_points;
                     const auto& management = res.task_management();
                     if (management.version() == 1 && management.batch_stop() &&
                         management.history_visibility())
@@ -228,6 +236,18 @@ namespace netdisk::service::grpc
                         caps.profiles_.push_back(
                             {p.method(), p.codec(), p.min_level(), p.max_level()});
                     co_return caps;
+                }
+
+                auto rename(const tx::RenameTaskRequest& in) -> cobalt::task<tx::TaskSnapshot>
+                {
+                    pb::RenameTransferTaskRequest req;
+                    req.mutable_task()->set_task_id(tx::binary(in.task_.id_, 16));
+                    req.mutable_task()->set_instance_id(tx::binary(in.task_.instance_id_, 16));
+                    req.set_display_name(in.display_name_);
+                    req.set_expected_name_version(in.expected_version_);
+                    pb::TransferTask res;
+                    co_await unary(&Stub::async::RenameTransferTask, req, res);
+                    co_return decode(res);
                 }
 
                 auto manage(const tx::TaskManagementRequest& in)
@@ -316,6 +336,7 @@ namespace netdisk::service::grpc
                         for (const auto& path : in.paths_)
                             req.add_paths(path);
                         req.set_destination(in.destination_);
+                        req.set_display_name(in.display_name_);
                         req.set_method(in.method_);
                         req.set_codec(in.codec_);
                         req.set_level(in.level_);
@@ -349,6 +370,7 @@ namespace netdisk::service::grpc
                         else
                             req.set_source(in.source_);
                         req.set_destination(in.destination_);
+                        req.set_display_name(in.display_name_);
                         if (!in.proxy_type_.empty())
                             setProxy(in, *req.mutable_proxy());
                         co_await unary(&Stub::async::StartDownloadAndExtract, req, res);

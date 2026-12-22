@@ -92,6 +92,7 @@ def check_mock(f, tls, archive):
         def do_GET(self):
             assert self.path == "/service/capabilities"
             self.reply(dict(version=1, transferTasks=mode != "unsupported", backgroundExtraction=True,
+                            taskNaming=dict(version=1, maxCodePoints=64, maxBytes=256, rename=True),
                             taskManagement=dict(version=1, maxItems=2, batchStop=True, historyVisibility=True)))
 
         def do_POST(self):
@@ -101,6 +102,15 @@ def check_mock(f, tls, archive):
                 return
             assert self.headers["Token"] == login_token
             calls.append(self.path)
+            if mode in ("lost-name", "wrong-name"):
+                assert self.path == "/service/transfer/rename" and body["expectedNameVersion"] == 3
+                if mode == "wrong-name":
+                    self.reply(dict(taskId=body["taskId"], instanceId=secrets.token_hex(16),
+                                    displayName=body["displayName"], nameVersion=4,
+                                    kind="DOWNLOAD_AND_EXTRACT", state="RUNNING", createdAtMs=1,
+                                    progress=dict(currentFile="", currentFileBytes="0", processedFiles=0,
+                                                  transferredBytes="0", processedBytes="0")))
+                return
             if mode in ("lost-batch", "split", "wrong-batch"):
                 if self.path == "/service/transfer/list":
                     self.reply(dict(tasks=[dict(**ref, kind="DOWNLOAD_AND_EXTRACT", state="RUNNING",
@@ -159,6 +169,12 @@ def check_mock(f, tls, archive):
             count = 3 if mode == "split" else 1
             assert calls == ["/service/transfer/list"] + ["/service/transfer/manage"] * count
             assert sent == refs[:2 * count] and len(rows) == (5 if mode == "split" else 0)
+        for mode in ("lost-name", "wrong-name"):
+            calls.clear()
+            f.invoke("rename", "--task", secrets.token_hex(16), "--instance", secrets.token_hex(16),
+                     "--name", "test", "--name-version", "3", origin=origin, code=2)
+            assert calls == ["/service/transfer/rename"]
+        print("PASS rename is not replayed after lost or mismatched replies")
         print("PASS fixed selection, split requests and no replay after lost or mismatched batch replies")
     print("PASS lost start reply, one lookup, missing or mismatched ID, old server and expired login")
 
@@ -291,7 +307,9 @@ def run(f, args):
         for protocol in (["http", "grpc"] if args.grpc else ["http"]):
             alt = "http" if protocol == "grpc" else reverse
             dest = root / ("local-" + protocol)
-            job, = f.invoke("extract", "--source", archive, "--directory", dest, protocol=protocol)
+            job, = f.invoke("extract", "--source", archive, "--directory", dest,
+                            "--name", "示例", protocol=protocol)
+            assert job["displayName"] == "示例" and job["nameVersion"] == 1
             assert job["state"] == "QUEUED"
             ref = ["--task", job["taskId"]]
             final, = f.invoke("watch", *ref, protocol=alt)
@@ -318,7 +336,8 @@ def run(f, args):
         upload(root / "wrong", lines=(secrets.token_hex(16),), code=1)
         for method, protocol in (("zip", "http"), ("zstd", reverse)):
             dest = root / method
-            job, = upload(dest, "--source", leaf, protocol=protocol, method=method)
+            job, = upload(dest, "--source", leaf, "--name", "归档", protocol=protocol, method=method)
+            assert job["displayName"] == "归档" and job["nameVersion"] == 1
             assert job["state"] == "SUCCEEDED" and job["progress"]["processedFiles"] == 3
             verify(dest / source.name)
             assert (dest / leaf.name).read_bytes() == leaf.read_bytes()

@@ -5,6 +5,7 @@
 #include "netdisk-cpp/service/http/TaskMessage.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <iostream>
 #include <map>
@@ -74,6 +75,8 @@ namespace
     struct Command
     {
             std::string action_, id_, password_;
+            std::string name_, instance_, search_;
+            std::uint32_t name_version_{};
             client::ExtractionOptions extraction_;
             client::PeerArchiveOptions peer_;
             std::string expected_;
@@ -87,7 +90,16 @@ namespace
 
     auto matches(const Command& cmd, const client::TaskSnapshot& task) -> bool
     {
-        return cmd.visibility_ == "all" || task.hidden_ == (cmd.visibility_ == "hidden");
+        if (cmd.visibility_ != "all" && task.hidden_ != (cmd.visibility_ == "hidden"))
+            return false;
+        const auto fold = [](char ch)
+        { return ch >= 'A' && ch <= 'Z' ? static_cast<char>(ch + ('a' - 'A')) : ch; };
+        const auto contains = [&](std::string_view value)
+        {
+            return std::ranges::contains_subrange(value, cmd.search_, std::ranges::equal_to{}, fold,
+                                                  fold);
+        };
+        return cmd.search_.empty() || contains(task.display_name_) || contains(task.id_);
     }
 
     // Rebuild the filtered order even when only the visibility of an existing row changed.
@@ -112,7 +124,7 @@ namespace
             explicit ListOutput(const Command& cmd) : cmd_(cmd) {}
             void operator()(const client::TaskListUpdate& update)
             {
-                if (cmd_.visibility_ == "all")
+                if (cmd_.visibility_ == "all" && cmd_.search_.empty())
                     return emit(update);
                 if (update.snapshot_)
                 {
@@ -250,7 +262,21 @@ namespace
             co_return;
         }
         client::TaskSnapshot item;
-        if (cmd.action_ == "verify")
+        if (cmd.action_ == "rename")
+        {
+            if (cmd.instance_.empty())
+            {
+                const auto current = co_await api.status(cmd.id_);
+                cmd.instance_ = current.instance_id_;
+                cmd.name_version_ = current.name_version_;
+            }
+            tx::RenameTaskRequest request{
+                {cmd.id_, cmd.instance_},
+                cmd.name_, cmd.name_version_
+            };
+            item = co_await api.rename(std::move(request));
+        }
+        else if (cmd.action_ == "verify")
         {
             item = co_await api.verify(cmd.id_, std::move(cmd.peer_));
             code = item.state_ == tx::TaskState::succeeded   ? 0
@@ -279,10 +305,10 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
     namespace po = boost::program_options;
     if (args.empty() || args.front() == "--help" || args.front() == "-h")
     {
-        std::cout
-            << "Usage: netdisk task upload|extract|list|status|watch|stop|verify|manage [options]\n"
-               "Use netdisk task COMMAND --help for details. Paths belong to the servers.\n"
-               "Ctrl+C exits the local command only. Use stop to cancel a remote task.\n";
+        std::cout << "Usage: netdisk task "
+                     "upload|extract|list|status|watch|stop|verify|manage|rename [options]\n"
+                     "Use netdisk task COMMAND --help for details. Paths belong to the servers.\n"
+                     "Ctrl+C exits the local command only. Use stop to cancel a remote task.\n";
         return args.empty() ? 1 : 0;
     }
     Command cmd;
@@ -290,7 +316,8 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
     args.erase(args.begin());
     const bool upload = cmd.action_ == "upload";
     const bool create = upload || cmd.action_ == "extract";
-    const bool reference = cmd.action_ == "verify" || cmd.action_ == "watch" ||
+    const bool rename = cmd.action_ == "rename";
+    const bool reference = rename || cmd.action_ == "verify" || cmd.action_ == "watch" ||
                            cmd.action_ == "status" || cmd.action_ == "stop";
     if (!create && !reference && cmd.action_ != "list" && cmd.action_ != "manage")
         throw std::invalid_argument("Unknown task command");
@@ -310,6 +337,15 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
         "protocol", po::value(&protocol), "Control protocol: http (default) or grpc")(
         "grpc-port", po::value(&port), "gRPC TLS port on --server")(
         "work-mode", po::value(&mode), "auto, compact, dedicated or shared");
+    if (create || rename)
+        desc.add_options()("name", po::value(&cmd.name_),
+                           "Display name for the task (up to 64 Unicode code points)");
+    if (rename)
+        desc.add_options()("clear", "Clear the display name")(
+            "instance", po::value(&cmd.instance_),
+            "Expected instance ID (requires --name-version)")(
+            "name-version", po::value<std::string>(),
+            "Expected name version (requires --instance)");
     if (cmd.action_ == "manage")
         desc.add_options()("action", po::value(&cmd.operation_), "stop, hide or show")(
             "task", po::value(&cmd.ids_)->composing(), "Task ID, repeatable")(
@@ -319,8 +355,9 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
             "dry-run", po::bool_switch(&cmd.dry_), "Print targets without changing tasks")(
             "yes", po::bool_switch(&cmd.yes_), "Confirm --action stop --all");
     if (cmd.action_ == "list")
-        desc.add_options()("visibility", po::value(&cmd.visibility_),
-                           "visible, hidden or all (default)")(
+        desc.add_options()("search", po::value(&cmd.search_),
+                           "Match name or task ID, ignoring ASCII case")(
+            "visibility", po::value(&cmd.visibility_), "visible, hidden or all (default)")(
             "watch", po::bool_switch(&cmd.watch_list_),
             "Stream task list changes as JSON Lines until interrupted");
     if (create || cmd.action_ == "watch" || cmd.action_ == "list")
@@ -386,6 +423,36 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
     {
         std::cout << desc << '\n';
         return 0;
+    }
+    if (rename)
+    {
+        if (vm.count("name") == vm.count("clear") ||
+            vm.count("instance") != vm.count("name-version"))
+            throw std::invalid_argument(
+                "Specify --name or --clear, and supply --instance and --name-version together");
+        if (vm.count("instance"))
+        {
+            const auto& value = vm.at("name-version").as<std::string>();
+            const auto end = value.data() + value.size();
+            const auto parsed = std::from_chars(value.data(), end, cmd.name_version_);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || !tx::validTaskId(cmd.instance_))
+                throw std::invalid_argument("Invalid task instance or name version");
+        }
+    }
+    if (vm.count("name"))
+    {
+        auto name = tx::normalizedTaskName(cmd.name_);
+        if (!name || name->empty())
+            throw std::invalid_argument(
+                "Expected a nonempty single-line task name of at most 64 code points");
+        cmd.name_ = std::move(*name);
+        if (create)
+        {
+            if (upload || vm.count("peer"))
+                peer.display_name_ = cmd.name_;
+            else
+                cmd.extraction_.display_name_ = cmd.name_;
+        }
     }
     if (cmd.visibility_ != "all" && cmd.visibility_ != "visible" && cmd.visibility_ != "hidden")
         throw std::invalid_argument("Expected --visibility visible, hidden or all");

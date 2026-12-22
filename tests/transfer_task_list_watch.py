@@ -98,11 +98,13 @@ class View:
 
 
 @contextmanager
-def cli(f, protocol, policy="auto", interrupt=False, visibility=None):
+def cli(f, protocol, policy="auto", interrupt=False, visibility=None, search=None):
     flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
     args = f.command("list", "--watch", "--watch-mode", policy, protocol=protocol)
     if visibility:
         args.extend(["--visibility", visibility])
+    if search is not None:
+        args.extend(["--search", search])
     with subprocess.Popen(args, cwd=f.root, env=f.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, creationflags=flags, text=True, encoding="utf8") as child:
         limit = threading.Timer(50, child.kill)

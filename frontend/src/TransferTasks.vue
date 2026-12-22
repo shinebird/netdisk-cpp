@@ -1,24 +1,37 @@
 <script setup lang="ts">
 import {computed,ref,watch} from 'vue'
+import TaskNameEditor from './transfer/TaskNameEditor.vue'
 import TaskBatchActions from './transfer/TaskBatchActions.vue'
 import type {ManagementAction} from './transfer/taskApi'
 import ReceiptCheck from './transfer/ReceiptCheck.vue'
 import {bytes} from './toolApi'
 import {useTasks} from './transfer/taskManager'
-import {states,kinds,active,explanation,type Kind,type State,type Task} from './transfer/taskTypes'
+import {states,kinds,active,matchesSearch,explanation,type Kind,type State,type Task} from './transfer/taskTypes'
 
 const props=defineProps<{kind?:Kind}>()
-const {batchSize,managing,notice,manageTasks,rows,multi,expired,persistent,selected,focused,loading,live,error,refresh,requestStop,follow}=useTasks(props.kind)
+const {naming,saveName,batchSize,managing,notice,manageTasks,rows,multi,expired,persistent,selected,focused,loading,live,error,refresh,requestStop,follow}=useTasks(props.kind)
 const filter=ref<State|''>(''),direction=ref<Kind|''>('')
 const controls=computed(()=>!props.kind&&!!batchSize.value&&!expired.value)
+const search=ref('')
 const scope=ref<'visible'|'hidden'|'all'>('visible')
 const checked=ref(new Map<string,string>())
 const visible=computed(()=>rows.value.filter(t=>
   (!batchSize.value||scope.value==='all'||!!t.hidden===(scope.value==='hidden'))&&
+  matchesSearch(t,search.value)&&
   (!filter.value||filter.value===t.state)&&
   (!direction.value||direction.value===t.kind)))
-const display=computed(()=>(props.kind?visible.value.slice(0,5):visible.value)
-  .map(t=>({...t,receipt:t.verifiedHttpsUpload?.receipt??t.archiveReceipt})))
+// Keep an open draft mounted if a remote edit moves it outside the current filter.
+const editing=ref(new Set<string>())
+function markEditing(instance:string,open:boolean){
+  if(open)editing.value.add(instance)
+  else editing.value.delete(instance)
+}
+const display=computed(()=>{
+  const matches=new Set(visible.value)
+  const cards=props.kind?visible.value.slice(0,5):
+    rows.value.filter(t=>matches.has(t)||t.instanceId&&editing.value.has(t.instanceId))
+  return cards.map(t=>({...t,matched:matches.has(t),receipt:t.verifiedHttpsUpload?.receipt??t.archiveReceipt}))
+})
 const selectable=computed(()=>visible.value.filter(t=>!!t.instanceId))
 const chosen=computed(()=>selectable.value.filter(t=>checked.value.get(t.taskId)===t.instanceId))
 watch(selectable,()=>{
@@ -49,6 +62,7 @@ defineExpose({follow})
     <button type="button" @click="refresh" :disabled="loading">刷新任务</button>
   </div>
   <div class="filters" v-if="!kind">
+    <input type="search" v-model="search" aria-label="搜索任务名称或编号" placeholder="搜索任务名称或编号">
     <select v-if="controls" aria-label="记录范围" v-model="scope">
       <option value="visible">当前任务</option><option value="hidden">已隐藏</option><option value="all">全部记录</option>
     </select>
@@ -69,13 +83,16 @@ defineExpose({follow})
   <p v-else-if="!display.length" class="empty">{{ loading?'正在查询…':'暂无匹配的任务' }}</p>
   <article v-for="t in display" :key="t.instanceId||t.taskId+'-'+t.createdAtMs" class="card" :class="{watching:multi?live&&active(t):t.taskId===focused?.taskId}" :aria-label="kinds[t.kind]+' '+t.taskId">
     <div class="line">
-      <label v-if="controls&&t.instanceId" class="pick">
+      <label v-if="controls&&t.instanceId&&t.matched" class="pick">
         <input type="checkbox" :aria-label="'选择任务 '+t.taskId" :checked="checked.get(t.taskId)===t.instanceId"
-          :disabled="managing" @change="toggle(t)"><strong>{{ kinds[t.kind] }}</strong>
+          :disabled="managing" @change="toggle(t)"><strong>{{ t.displayName||kinds[t.kind] }}</strong>
       </label>
-      <strong v-else>{{ kinds[t.kind] }}</strong>
+      <strong v-else>{{ t.displayName||kinds[t.kind] }}</strong>
       <small v-if="t.hidden">已隐藏</small><span class="badge" :class="t.state">{{ states[t.state] }}</span></div>
-    <small><template v-if="t.restored">重启后恢复的记录 · </template>{{ date(t.createdAtMs) }} · {{ t.taskId.slice(0,8) }}<template v-if="t.peerProtocol"> · {{ t.peerProtocol==='grpc'?'gRPC':t.verifiedHttpsUpload?'HTTPS 校验上传':'HTTPS 兼容上传' }}</template><template v-if="t.archivePull"> · 远端拉取 · {{ t.archivePull.protocol==='grpc'?'gRPC':'HTTPS' }}</template></small>
+    <small><template v-if="t.displayName">{{ kinds[t.kind] }} · </template><template v-if="t.restored">重启后恢复的记录 · </template>{{ date(t.createdAtMs) }} · {{ t.taskId.slice(0,8) }}<template v-if="t.peerProtocol"> · {{ t.peerProtocol==='grpc'?'gRPC':t.verifiedHttpsUpload?'HTTPS 校验上传':'HTTPS 兼容上传' }}</template><template v-if="t.archivePull"> · 远端拉取 · {{ t.archivePull.protocol==='grpc'?'gRPC':'HTTPS' }}</template></small>
+    <small v-if="!t.matched">此任务已移出筛选结果，仅在编辑期间保留。</small>
+    <TaskNameEditor v-if="!kind&&naming&&!expired&&t.instanceId&&t.nameVersion!==undefined"
+      :task="t" :save="saveName" :disabled="managing" @editing="markEditing(t.instanceId,$event)"/>
     <p v-if="t.progress.currentFile" class="filename">{{ t.progress.currentFile }}</p>
     <progress v-if="active(t)" aria-label="当前文件进度" :max="Number(t.progress.currentFileSize)||1"
        :value="Number(t.progress.currentFileSize)>0?Number(t.progress.currentFileBytes):undefined"></progress>
@@ -135,6 +152,8 @@ defineExpose({follow})
 </template>
 
 <style scoped>
+.filters input[type=search]{min-width:0;max-width:100%;flex:1 1 210px}
+.pick{min-width:0}
 .tasks{min-width:0;overflow-wrap:anywhere}
 .heading,.line,.filters,.metrics{display:flex;align-items:center;flex-wrap:wrap;gap:10px}
 .heading,.line{justify-content:space-between}

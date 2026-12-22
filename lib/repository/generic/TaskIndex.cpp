@@ -1,6 +1,7 @@
 #include "netdisk-cpp/repository/generic/TaskIndex.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <tuple>
 
 #include <boost/uuid/random_generator.hpp>
@@ -27,6 +28,41 @@ namespace netdisk::repository
             result += digits[byte & 15];
         }
         return result;
+    }
+
+    auto TaskIndex::planName(const Key& key, const TaskNameChange& change, std::int64_t now) const
+        -> TaskNameResult
+    {
+        using enum TaskNameResult;
+        const auto it = rows_.find(key);
+        if (it == rows_.end() || expired(it->second, now))
+            return missing;
+        if (it->second.sequence_ != change.sequence_)
+            return stale;
+        const auto& info = it->second.info_;
+        if (info.name_version_ != change.expected_version_)
+            return conflict;
+        if (info.display_name_ == change.name_)
+            return unchanged;
+        return info.name_version_ == std::numeric_limits<std::uint32_t>::max() ? conflict : changed;
+    }
+
+    void TaskIndex::publishName(const Key& key, TaskNameChange& change)
+    {
+        auto& info = rows_.at(key).info_;
+        info.display_name_ = std::move(change.name_);
+        ++info.name_version_;
+    }
+
+    // Execution and verification hold their own snapshots across asynchronous work.
+    // A newer name or visibility change belongs to the committed index.
+    void TaskIndex::publishExecution(TransferTaskRecord& stored, const TransferTaskRecord& row)
+    {
+        auto next = row;
+        next.info_.display_name_ = std::move(stored.info_.display_name_);
+        next.info_.name_version_ = stored.info_.name_version_;
+        next.info_.hidden_ = stored.info_.hidden_;
+        stored = std::move(next);
     }
 
     auto TaskIndex::planVisibility(std::int64_t owner, const TaskVisibilityChanges& changes,

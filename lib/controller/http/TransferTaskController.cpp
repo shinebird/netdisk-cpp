@@ -135,6 +135,11 @@ namespace netdisk::controller::http::response
                     in.proxy_password_ = proxy.at("password").as_string();
                 }
             }
+            if (auto* name = obj.if_contains("displayName"))
+            {
+                ++fields;
+                in.display_name_ = name->as_string();
+            }
             if (obj.size() != fields)
                 throw std::invalid_argument("Unexpected field");
             return in;
@@ -149,6 +154,7 @@ namespace netdisk::controller::http::response
                 return bad_request;
             case tx::TaskError::missing:
                 return not_found;
+            case tx::TaskError::conflict:
             case tx::TaskError::duplicate:
                 return conflict;
             case tx::TaskError::busy:
@@ -218,6 +224,24 @@ namespace netdisk::controller::http::response
                     }
                     if (input)
                         task = co_await tasks->start(owner, std::move(*input));
+                }
+                else if (target == "/service/transfer/rename" && obj->size() == 4)
+                {
+                    auto* id = obj->if_contains("taskId");
+                    auto* instance = obj->if_contains("instanceId");
+                    auto* name = obj->if_contains("displayName");
+                    auto* version = obj->if_contains("expectedNameVersion");
+                    if (id && id->is_string() && instance && instance->is_string() && name &&
+                        name->is_string() && version && version->is_int64() &&
+                        std::in_range<std::uint32_t>(version->as_int64()))
+                    {
+                        tx::RenameTaskRequest input{
+                            {std::string(id->as_string()), std::string(instance->as_string())},
+                            std::string(name->as_string()),
+                            static_cast<std::uint32_t>(version->as_int64())
+                        };
+                        task = co_await tasks->rename(owner, std::move(input));
+                    }
                 }
                 else if (target == "/service/transfer/verify" && obj->size() == 5)
                 {

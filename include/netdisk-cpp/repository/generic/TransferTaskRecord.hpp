@@ -49,6 +49,8 @@ namespace netdisk::repository
             std::optional<bool> can_verify_;
             std::string instance_id_;
             bool hidden_{};
+            std::string display_name_;
+            std::uint32_t name_version_{};
             auto operator==(const TaskSnapshot&) const -> bool = default;
     };
 

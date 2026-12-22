@@ -60,6 +60,7 @@ def exercise(f, args):
         payload = os.urandom(377)
         ref = dict(uploadId=call("begin", begin(f.destination, "ordinary", payload))["uploadId"])
         data = job(source, f.destination, addr, auth["Token"])
+        data["displayName"] = "上传"
         with ThreadPoolExecutor(4) as pool:
             a = pool.submit(part, call, ref, 0, payload)
             post(f, auth, data)
@@ -67,12 +68,14 @@ def exercise(f, args):
             a.result()
             ordinary = call("commit", dict(ref, sha256=checksum(payload)))
         success = wait(f, auth, data["taskId"])
+        assert success["displayName"] == "上传"
         assert success["verifiedHttpsUpload"]["receipt"]["fileCount"] == "1"
         assert (f.destination / source.name).read_bytes() == source.read_bytes()
         target = f.root / "pulled"
         pull = dict(taskId=secrets.token_hex(16), destination=str(target),
                     peerArchive=dict(protocol="http", host=HOST, port=addr, username="user",
                                      token=auth["Token"], paths=[str(source)], method="tar"))
+        pull["displayName"] = "拉取"
         post(f, auth, pull, 202, "extract")
         pulled = wait(f, auth, pull["taskId"])
         assert (target / source.name).read_bytes() == source.read_bytes()

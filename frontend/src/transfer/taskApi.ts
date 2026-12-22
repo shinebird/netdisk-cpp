@@ -41,6 +41,23 @@ export async function manage(action:ManagementAction,items:Task[],signal:AbortSi
     return r.result as keyof typeof outcomes
   })
 }
+export async function rename(task:Task,displayName:string,signal:AbortSignal){
+  const {taskId,instanceId,nameVersion}=task
+  if(!instanceId||nameVersion===undefined)throw new Error('请刷新任务列表。')
+  try{
+    const result=checkTask(await request('rename',{taskId,instanceId,displayName,expectedNameVersion:nameVersion},signal),taskId)
+    if(result.instanceId!==instanceId||result.displayName!==displayName||
+       result.nameVersion!==nameVersion+Number(displayName!==task.displayName))throw new Error()
+    return result
+  }catch(e){
+    if(e instanceof RequestError){
+      if(e.status===409)throw new Error('任务或名称已变化，请核对最新记录。')
+      if(e.status===400)throw new Error('请检查任务名称。')
+      throw e
+    }
+    throw new Error('未能确认名称是否已保存，请刷新核对。')
+  }
+}
 export async function stop(taskId:string,signal:AbortSignal){
   return checkTask(await request('stop',{taskId},signal),taskId)
 }
@@ -55,9 +72,9 @@ export async function startTask(kind:Kind,input:Record<string,unknown>,signal:Ab
   const target=input.grpcTarget as {confirmed:boolean}|undefined
   const verified=input.verifiedHttpsTarget as {confirmed:boolean}|undefined
   const pull=input.peerArchive as {protocol:string;confirmed:boolean;sha256?:string}|undefined
-  function accepted(value:unknown){
+  function accepted(value:unknown,recovered=false){
     const task=checkTask(value,taskId)
-    if(task.kind!==kind||(task.peerProtocol??'http')!==(target?'grpc':'http')||
+    if(task.kind!==kind||((task.displayName??'')!==(input.displayName??'')&&!(recovered&&(task.nameVersion??0)>1))||(task.peerProtocol??'http')!==(target?'grpc':'http')||
       Boolean(task.verifiedHttpsUpload)!==Boolean(verified)||
       verified&&task.verifiedHttpsUpload?.confirmed!==verified.confirmed||
       Boolean(task.archivePull)!==Boolean(pull)||
@@ -76,7 +93,7 @@ export async function startTask(kind:Kind,input:Record<string,unknown>,signal:Ab
     if(e instanceof RequestError&&e.status<500&&e.status!==409)throw e
     // The original call may already be running. Never submit it a second time.
     try{
-      return accepted(await request('status',{taskId},signal))
+      return accepted(await request('status',{taskId},signal),true)
     }catch{}
     throw new Error('未能确认是否已受理，请检查后台任务及目标文件。任务编号 '+taskId)
   }

@@ -7,6 +7,10 @@
 3. 可以按类型、状态筛选，展开「任务详情」查看完整编号、时间和处理量。显示「实时同步中」时，同一页面用一条 WSS 连接接收所有任务的变化，包括在其他设备启动的任务。连接中断时网页会定期查询 HTTPS 列表并尝试重连。连接仅支持单任务进度的旧服务器时，点击「查看实时进度」切换关注的任务。
 4. 需要中止时点击「停止传输」并确认，等待最终状态。停止不会回滚已写入的文件。下载中断、解包失败或上传失败后，先检查目标目录中的完整及部分文件，再决定是否重新发起。
 
+创建时可以填写「任务名称」，例如「家庭照片备份」。同一账号的其他设备可看到名称，使用 SQLite 时还会保存到数据库。**请勿在名称中填写密码、令牌或含授权信息的链接。** 名称留空时仍按任务类型显示，程序不会自动用路径、地址或文件名填充。
+
+在「后台任务」中点「重命名」即可编辑。按 Enter 保存，Esc 取消，点「清除名称」恢复默认显示。其他设备抢先改名时，先核对最新名称，再决定是否基于它继续编辑。重命名使任务不再符合当前筛选时，编辑中的卡片会暂时保留，排除在「全选当前结果」之外。
+
 在「后台任务」页可勾选多项或「全选当前结果」。没有勾选时，可停止当前筛选结果中的活动任务，或只隐藏成功记录。失败和已停止的记录需要明确选中才能隐藏。确认前请核对数量，选择范围不会自动纳入后来出现的任务。批量操作结束后页面会汇总各项结果。
 
 「当前任务」默认排除已隐藏记录。要恢复显示，切到「已隐藏」并勾选记录，再点「恢复所选」。也可在「全部记录」中单独操作。隐藏影响同一账号的网页列表和近期任务，文件、回执、去重和历史配额保持不变。仍待核实的记录会保留在当前列表。旧服务器上只显示原有操作。
@@ -40,7 +44,7 @@ SQLite 记录位于可执行文件同目录的 `uploads.db`，与用户库绑定
 | `COMMIT_READY`，HTTPS 校验上传或 gRPC 上传 | `UNCERTAIN / RECEIPT_UNKNOWN` | 此阶段先于最后的提交动作，接收端可能尚未收到提交。可核实时按[核实上传结果](#核实上传结果)操作 |
 | `FINISHED` | 保留原结果、结束时间及到期时间 | 待核实的任务仍可按条件查询回执 |
 
-意外中断且未写入终态的任务以恢复时刻作为结束时间。正在运行的进度保留在内存中，任务表只在受理、执行、校验上传提交前、结束和核实结果改变时写入。存储的信息包括计数、状态、回执和核实所需的目标指纹、数据端口及预期校验值。任务表不保存文件名、目录、原始 URL、目标主机及用户名明文、密码、令牌、代理凭据或归档正文。请继续保护 `uploads.db`，同库其他功能可能记录文件路径。
+意外中断且未写入终态的任务以恢复时刻作为结束时间。正在运行的进度保留在内存中，任务表只在受理、执行、校验上传提交前、结束和核实结果改变时写入。存储的信息包括计数、状态、回执和核实所需的目标指纹、数据端口及预期校验值。任务表不从传输参数保存文件名、目录、原始 URL、目标主机及用户名明文、密码、令牌、代理凭据或归档正文。自定义名称由用户提供，使用独立附表保存。请继续保护 `uploads.db`，同库其他功能可能记录文件路径。
 
 HTTPS 能力中的 `taskHistory` 和 gRPC 的 `task_history` 返回 `persistent`、`retentionSeconds`、`maxPerUser`、`maxTotal`（gRPC 字段为下划线命名）。任务快照还提供以下信息。
 
@@ -200,6 +204,7 @@ netdisk task stop @server --task $id
 | --- | --- |
 | `upload`、`extract` | 受理快照。按原编号恢复时可能已经进入后续状态 |
 | `list` | 每行一个任务，空列表不输出，默认包括已隐藏记录 |
+| `rename` | 名称更新后的任务快照，包含最新名称版本 |
 | `manage` | 每行一项处理结果，未选中任何任务时不输出 |
 | `list --watch` | 每行一条完整列表或增量更新，空列表也输出首条快照 |
 | `status` | 指定任务的快照 |
@@ -213,9 +218,37 @@ netdisk task stop @server --task $id
 | --- | --- |
 | 0 | 控制请求成功，或观察到传输成功。查询成功不保证任务成功 |
 | 1 | 参数、登录或操作失败，或等待的任务失败、已停止 |
-| 2 | 启动或管理结果未确认，或等待时收到 `UNCERTAIN`。先检查列表和目标 |
+| 2 | 启动、改名或批量管理结果未确认，或等待时收到 `UNCERTAIN`。先检查列表和目标 |
 | 3 | `manage` 至少一项不存在、实例已变化、状态不允许或正忙。请检查逐项结果 |
 | 130 | 本地命令被中断 |
+
+### 任务命名与搜索
+
+执行端支持任务命名时，可以在 `task upload` 和 `task extract` 创建任务时加 `--name`，也可以稍后给已有任务命名。名称只保留在执行端。它不改变归档名、解包路径或远端协议，向原 Java 版网盘上传时也不会将名称发送给接收端。
+
+```powershell
+$server = @('--server', 'https://localhost:8443', '--username', 'user')
+$task = netdisk task extract @server --source 'D:\Backup\photos.tar' `
+    --directory 'D:\Photos' --name '照片归档' | ConvertFrom-Json
+$id = $task.taskId
+netdisk task rename @server --task $id --name '家庭照片备份'
+netdisk task list @server --search '照片' --visibility visible
+netdisk task list @server --search '照片' --watch
+```
+
+默认改名先查询当前快照，再用该快照的实例编号和名称版本提交。脚本若要基于先前看到的快照修改，请显式传入这两个值。以下命令分别演示带条件的更新和清除名称。`--clear` 与 `--name` 互斥。
+
+```powershell
+$row = netdisk task status @server --task $id | ConvertFrom-Json
+netdisk task rename @server --task $id --instance $row.instanceId `
+    --name-version $row.nameVersion --name '照片备份（已核对）'
+netdisk task rename @server --task $id --clear
+```
+
+- 名称允许重复，任务编号仍是查询依据。排队、执行中、停止中、已结束、结果待核实或已隐藏的任务均可改名。改名不改变进度、回执、顺序、隐藏状态和到期时间。
+- 如果实例或版本已变化，请获取新快照并重新确认。若请求发出后未收到可靠回执，命令返回 2，不自动重复改名。用 `task status` 核对。
+- `--search` 按名称或任务编号做子串匹配，仅 ASCII 字母忽略大小写。可与 `--visibility`、`--watch`、`--watch-mode` 组合。搜索只在客户端筛选现有列表，不改变服务端查询或订阅范围。匹配项加入或移出观察视图时，命令输出相应的 `upsert` 或 `removed`。
+- 旧执行端仍支持无名称的创建、列表和按编号搜索。缺少命名能力时，网页收起命名控件，新命令行客户端拒绝具名创建和改名。旧客户端仍可操作新版任务，会忽略新增的名称字段。
 
 ### 批量管理与记录整理
 
@@ -303,6 +336,7 @@ netdisk task watch @server --task $id --watch-mode poll
 | 列出本账号的任务 | `/service/transfer/list` | `ListTransferTasks` |
 | 读取快照 | `/service/transfer/status` | `GetTransferTask` |
 | 请求停止 | `/service/transfer/stop` | `StopTransferTask` |
+| 修改或清除展示名称 | `/service/transfer/rename` | `RenameTransferTask` |
 | 批量停止、隐藏、恢复显示 | `/service/transfer/manage` | `ManageTransferTasks` |
 | 核实上传结果 | `/service/transfer/verify` | `VerifyTransferTask` |
 
@@ -311,6 +345,35 @@ netdisk task watch @server --task $id --watch-mode poll
 - 启动成功返回 HTTP 202 或 gRPC OK 和排队快照。同一账号的任务记录还在时，重复启动相同编号返回 HTTP 409 或 `ALREADY_EXISTS`。请求超时或未收到受理回执时先按原编号查询，不要用新编号或旧接口自动重试。记录过期、被淘汰或更换历史存储后，任务编号不再提供去重保证。默认内存模式重启后同样失去去重记录。
 - 列表请求使用空对象 `{}`，返回 `tasks` 数组，按受理顺序由新到旧排列。查询和停止请求只传 `taskId`，例如 `{"taskId":"841b615ce37b4c4886d2f3e69a468008"}`。停止已结束的任务返回原结果。
 - 默认每个方向最多两个执行、四个额外等待。旧同步请求也会使用相同的工作池。若工作池在任务登记后已满，任务可转为 `FAILED` 并报告 `BUSY`。
+
+### 任务命名接口
+
+HTTPS 能力 `taskNaming` 返回 `{"version":1,"maxCodePoints":64,"maxBytes":256,"rename":true}`。gRPC 对应 `task_naming`。创建请求可选传入 `displayName` 或 `display_name`。调用前请先检查能力，旧版 gRPC 服务可能忽略未知字段。
+
+HTTPS 任务快照增加 `displayName` 和 `nameVersion`，gRPC 分别为 `display_name` 和 `name_version`。新建未命名任务版本为 0，创建时已命名则为 1。每次改名或清除名称后版本加一，清除后仍保留版本。版本匹配且设置的名称相同时，返回原快照，不写库或触发额外通知。
+
+`POST /service/transfer/rename` 的四个字段都必须提供。清除时传入空字符串。示例中的版本号取自此前读取的同一实例快照。
+
+```json
+{
+  "taskId": "841b615ce37b4c4886d2f3e69a468008",
+  "instanceId": "53c9d938f2694139aa9e0f2facafcaea",
+  "displayName": "照片备份",
+  "expectedNameVersion": 1
+}
+```
+
+gRPC 使用 `RenameTransferTaskRequest`，其中 `task` 复用 `ManagedTaskReference`，两个编号为 16 字节原值。需要显式设置 `display_name` 与 `expected_name_version`，包括空字符串和版本 0。两端成功均返回完整任务快照，名称变化通过原有 WSS 列表增量同步。
+
+| 条件 | HTTPS | gRPC |
+| --- | --- | --- |
+| 缺字段、无效编号或名称不合规 | 400 | `INVALID_ARGUMENT` |
+| 本账号无此任务或记录过期 | 404 | `NOT_FOUND` |
+| 实例、名称版本不匹配或版本已达到上限且仍需更改 | 409 | `ABORTED` |
+| 工作池繁忙 | 429 | `RESOURCE_EXHAUSTED` |
+| 正在停机或存储不可用 | 503 | `UNAVAILABLE` |
+
+名称须为合法 UTF-8，禁止控制字符、换行及段落分隔符。去掉首尾 Unicode 空格分隔符后，最多 64 个 Unicode 码点、256 字节。仅含空格时按空名称处理。命令行请用 `--clear` 显式清除。
 
 ### 批量管理接口
 
@@ -509,6 +572,7 @@ gRPC 控制请求对应 `StartBatchUploadRequest.grpc_target`。目标主机不�
 任务历史测试使用临时用户库、私有目录和本机 TLS 回环。`--previous` 可重复指定以检查旧版读写原有表后的兼容性。`--http-only` 用于验证不含 gRPC 的构建查看既有 gRPC 历史，`--browser` 需要 Playwright。测试纯 HTTPS 构建时移除 `--grpc` 和 `--http-only <http-exe>`。
 
 ```sh
+python -B tests/transfer_task_naming.py <exe> --grpc --previous <P27-exe> --browser
 python -B tests/transfer_task_management.py <exe> --grpc --previous <previous> --limits --browser
 python -B tests/transfer_task_persistence.py <exe> --grpc --previous <previous> --lifecycle <server-test>
 python -B tests/transfer_task_recovery.py <exe> --grpc --http-only <http-exe> --browser
