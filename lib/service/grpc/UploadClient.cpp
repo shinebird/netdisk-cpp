@@ -388,6 +388,7 @@ namespace netdisk::service::grpc
                             auto* commit = message.mutable_commit();
                             commit->set_archive_size(x.sent());
                             commit->set_sha256(x.digest());
+                            co_await x.prepareCommit();
                             if (stop_.stop_requested())
                                 throw std::runtime_error("Archive stopped");
                             committing = true;

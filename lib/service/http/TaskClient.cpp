@@ -39,6 +39,12 @@ namespace netdisk::service::http
         {
             const auto& doc = value.as_object();
             tx::TaskSnapshot out;
+            if (auto* restored = doc.if_contains("restored"))
+                out.restored_ = restored->as_bool();
+            if (auto* incomplete = doc.if_contains("progressIncomplete"))
+                out.progress_incomplete_ = incomplete->as_bool();
+            if (auto* verify = doc.if_contains("canVerify"))
+                out.can_verify_ = verify->as_bool();
             if (auto* id = doc.if_contains("receiptId"))
             {
                 out.receipt_id_ = tx::binary(id->as_string(), 16);

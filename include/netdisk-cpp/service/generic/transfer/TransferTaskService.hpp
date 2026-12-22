@@ -1,16 +1,17 @@
 #pragma once
 
 #include "netdisk-cpp/core/work/WorkManager.hpp"
+#include "netdisk-cpp/repository/generic/TransferTaskRepository.hpp"
 #include "netdisk-cpp/service/generic/transfer/ArchiveReceiptService.hpp"
+#include "netdisk-cpp/service/generic/transfer/ArchiveUploadTask.hpp"
 #include "netdisk-cpp/service/generic/transfer/TransferTask.hpp"
 
-#include <chrono>
 #include <expected>
 #include <functional>
 #include <map>
+#include <set>
 #include <utility>
 
-#include <boost/asio/steady_timer.hpp>
 #include <boost/asio/strand.hpp>
 
 namespace netdisk::service::transfer
@@ -21,9 +22,16 @@ namespace netdisk::service::transfer
         missing,
         duplicate,
         busy,
-        draining
+        draining,
+        unavailable
     };
     using TaskResult = std::expected<TaskSnapshot, TaskError>;
+
+    struct TaskReceiptLookups
+    {
+            utils::ssl::TrustStore trust_;
+            ReceiptLookup https_{}, grpc_{};
+    };
 
     class TransferTaskService
     {
@@ -50,18 +58,17 @@ namespace netdisk::service::transfer
                 -> boost::cobalt::task<TaskResult>;
             auto verify(std::int64_t owner, TaskRequest request, std::stop_token stop)
                 -> boost::cobalt::task<TaskResult>;
+            void initialize(repository::TransferTaskStore store, TaskReceiptLookups lookups);
+            auto persistent() const -> bool { return store_->capabilities().persistent_; }
+            void cleanup();
             void beginDrain();
 
         private:
-            using Clock = std::chrono::steady_clock;
+            using Row = repository::TransferTaskRecord;
             struct Record
             {
                     TaskSnapshot info_;
-                    std::shared_ptr<ArchiveCheck> check_;
-                    bool checking_{};
                     std::shared_ptr<TaskSession> session_;
-                    Clock::time_point ended_{};
-                    std::uint64_t sequence_{};
             };
             using Key = std::pair<std::int64_t, std::string>;
             using Entries = std::map<Key, Record>;
@@ -69,16 +76,20 @@ namespace netdisk::service::transfer
             boost::asio::strand<boost::asio::any_io_executor> registry_;
             core::work::WorkManager& workers_;
             const unsigned upload_limit_, extraction_limit_;
-            boost::asio::steady_timer expiry_;
-            bool scheduled_{};
+            repository::TransferTaskStore store_;
+            TaskReceiptLookups lookups_;
+            std::set<Key> checking_;
             Prepare prepare_, grpc_upload_, pull_, grpc_pull_, verified_https_upload_;
             Entries entries_;
-            std::uint64_t sequence_{};
+            bool storage_failed_{};
             std::atomic_bool draining_{};
-            void prune(std::int64_t owner);
+            auto snapshot(const Row& row) -> TaskSnapshot;
+            auto save(Row& row) -> boost::cobalt::task<void>;
+            auto checkpoint(Row& row, const TaskSession& session, const ArchiveReceipt& expected)
+                -> boost::cobalt::task<void>;
             static void sample(Record& record);
             static void cancel(Record& record);
-            auto execute(Key key, std::shared_ptr<TaskSession> session, TaskKind kind, Operation op)
+            auto execute(Row row, std::shared_ptr<TaskSession> session, Operation op)
                 -> boost::cobalt::task<void>;
     };
 } // namespace netdisk::service::transfer

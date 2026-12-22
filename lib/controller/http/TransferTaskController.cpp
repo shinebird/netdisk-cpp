@@ -127,6 +127,7 @@ namespace netdisk::controller::http::response
                 return conflict;
             case tx::TaskError::busy:
                 return too_many_requests;
+            case tx::TaskError::unavailable:
             case tx::TaskError::draining:
                 return service_unavailable;
             }

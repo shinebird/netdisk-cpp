@@ -50,21 +50,28 @@ namespace
         auto previous = item.transferred_;
         for (;;)
         {
-            if (item.kind_ != kind || item.created_ != created || item.transferred_ < previous ||
-                item.peer_protocol_ != protocol || item.pull_protocol_ != pull ||
-                item.verified_https_ != verified || item.confirmed_ != confirmed)
+            const bool reset = (item.restored_ || item.error_ == "HISTORY_UNAVAILABLE") &&
+                               item.progress_incomplete_ &&
+                               (item.state_ == stopped || item.state_ == uncertain);
+            if (item.kind_ != kind || item.created_ != created ||
+                (!reset && item.transferred_ < previous) || item.peer_protocol_ != protocol ||
+                item.pull_protocol_ != pull || item.verified_https_ != verified ||
+                item.confirmed_ != confirmed)
                 throw std::runtime_error("Inconsistent task update");
             const auto now = Clock::now();
             auto report = taskMessage(item);
             const auto seconds = std::chrono::duration<double>(now - last).count();
-            report["bytesPerSecond"] = seconds > 0 ? (item.transferred_ - previous) / seconds : 0.;
+            report["bytesPerSecond"] =
+                !reset && seconds > 0 ? (item.transferred_ - previous) / seconds : 0.;
             std::cerr << json::serialize(report) << '\n';
             if (item.state_ != queued && item.state_ != running && item.state_ != stopping)
             {
                 output(item);
+                if (item.progress_incomplete_)
+                    std::cerr << "Progress is incomplete. Check the destination before retrying.\n";
                 if (item.state_ == uncertain)
                 {
-                    std::cerr << "Check destination before retrying this upload.\n";
+                    std::cerr << "Check destination before retrying this transfer.\n";
                     co_return 2;
                 }
                 co_return item.state_ == succeeded ? 0 : 1;

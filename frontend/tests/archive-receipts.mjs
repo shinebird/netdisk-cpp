@@ -22,6 +22,10 @@ try{
   assert(await interrupted.getByRole('button',{name:'再次核实'}).isVisible())
   await interrupted.locator('summary').tap()
   const card=page.getByRole('article',{name:'批量上传 '+id})
+  if(process.env.NETDISK_RESTORED){
+    await page.getByText(/重启后仍可查询记录/).waitFor()
+    await card.getByText(/重启后恢复的记录/).waitFor()
+  }
   await card.getByText('结果待核实',{exact:true}).waitFor()
   await card.locator('summary').tap()
   await card.getByText(receipt,{exact:true}).waitFor()

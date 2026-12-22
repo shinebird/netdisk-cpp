@@ -15,7 +15,7 @@ async function copy(){
   }catch{message.value='请直接选择上方的回执编号复制。'}
 }
 async function submit(){
-  if(busy.value||props.task.state!=='UNCERTAIN')return
+  if(busy.value||props.task.canVerify===false||props.task.state!=='UNCERTAIN')return
   busy.value=true
   message.value=''
   const {signal}=controller
@@ -52,7 +52,7 @@ async function submit(){
 <template>
 <div class="check">
   <button type="button" @click="copy" :disabled="busy">复制回执编号</button>
-  <form v-if="task.state==='UNCERTAIN'" @submit.prevent="submit" autocomplete="off">
+  <form v-if="task.state==='UNCERTAIN'&&task.canVerify!==false" @submit.prevent="submit" autocomplete="off">
     <p>请使用原目标网盘的 HTTPS 地址和上传账号登录。仅查询回执，不会重新上传。</p>
     <label>目标网盘<input v-model="host" placeholder="主机名:HTTPS 端口" required :disabled="busy"></label>
     <label>目标用户名<input v-model="username" required :disabled="busy"></label>

@@ -14,6 +14,8 @@ export function useTasks(kind?:Kind){
   function merge(task:Task,prev?:Row):Row{
     const now=performance.now()
     if(prev&&prev.createdAtMs===task.createdAtMs){
+      if(task.restored&&!prev.restored||task.errorCode==='HISTORY_UNAVAILABLE'&&active(prev))
+        return {...task,sampled:now}
       if(prev.state==='UNCERTAIN'&&prev.receiptId&&task.receiptId===prev.receiptId&&
          (task.receiptRecovered||task.state==='UNCERTAIN'&&task.errorCode==='PUBLICATION_UNCERTAIN'))
         return {...task,sampled:now}

@@ -125,6 +125,7 @@ namespace netdisk::service::http
                         wire::fields trailers;
                         trailers.set(wire::field::content_digest, contentDigest(x.digest()));
                         const auto end = wire::make_chunk_last(trailers);
+                        co_await x.prepareCommit();
                         if (x.options_.stop_.stop_requested())
                             throw std::runtime_error("Archive stopped");
                         terminating = true;

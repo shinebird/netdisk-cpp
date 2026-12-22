@@ -61,6 +61,7 @@ message GetCapabilitiesResponse {
   bool background_grpc_pull = 18;
   bool background_verified_https_upload = 19;
   ArchiveReceiptCapabilities archive_receipts = 20;
+  TaskHistoryCapabilities task_history = 21;
 }
 
 message ArchiveReceiptCapabilities {
@@ -162,6 +163,13 @@ message StartBatchUploadRequest {
   bool java_compatible = 13;
 }
 
+message TaskHistoryCapabilities {
+  bool persistent = 1;
+  uint32 retention_seconds = 2;
+  uint32 max_per_user = 3;
+  uint32 max_total = 4;
+}
+
 message TransferTaskReference { bytes task_id = 1; }
 message ListTransferTasksRequest {}
 message ListTransferTasksResponse { repeated TransferTask tasks = 1; }
@@ -231,6 +239,9 @@ message TransferTask {
   VerifiedHttpsUploadInfo verified_https_upload = 14;
   bytes receipt_id = 15;
   bool receipt_recovered = 16;
+  bool restored = 17;
+  bool progress_incomplete = 18;
+  optional bool can_verify = 19;
 }
 
 enum LogoutScope {

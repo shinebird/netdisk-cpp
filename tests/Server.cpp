@@ -23,6 +23,8 @@ auto main(int argc, char* argv[]) -> int
         options.resumable_upload_ = "http";
     if (argc == 2 && std::string_view(argv[1]) == "--archive-receipts")
         options.archive_receipts_ = "sqlite";
+    if (argc == 2 && std::string_view(argv[1]) == "--task-history")
+        options.task_history_ = "sqlite";
     std::uint16_t rpc{};
     if (!(std::cin >> options.http_port_ >> rpc >> options.threads_))
     {

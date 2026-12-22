@@ -78,12 +78,18 @@ namespace netdisk::service::http
         if (item.received_)
             progress["receivedFiles"] = *item.received_;
         boost::json::object out{
-            {     "taskId",               item.id_},
-            {       "kind",   taskName(item.kind_)},
-            {      "state", stateName(item.state_)},
-            {"createdAtMs",          item.created_},
-            {   "progress",    std::move(progress)}
+            {     "taskId",                         item.id_},
+            {       "kind",   transfer::taskName(item.kind_)},
+            {      "state", transfer::stateName(item.state_)},
+            {"createdAtMs",                    item.created_},
+            {   "progress",              std::move(progress)}
         };
+        if (item.restored_)
+            out["restored"] = true;
+        if (item.progress_incomplete_)
+            out["progressIncomplete"] = true;
+        if (item.can_verify_)
+            out["canVerify"] = *item.can_verify_;
         if (!item.receipt_id_.empty())
         {
             out["receiptId"] = transfer::hex(item.receipt_id_);

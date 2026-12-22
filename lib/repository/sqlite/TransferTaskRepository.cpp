@@ -1,0 +1,351 @@
+#include "netdisk-cpp/repository/sqlite/TransferTaskRepository.hpp"
+
+#include <algorithm>
+#include <array>
+#include <stdexcept>
+
+namespace netdisk::repository::sqlite
+{
+    namespace
+    {
+        constexpr std::array states{"QUEUED", "RUNNING", "STOPPING", "SUCCEEDED",
+                                    "FAILED", "STOPPED", "UNCERTAIN"};
+        constexpr std::array phases{"ACCEPTED", "EXECUTING", "COMMIT_READY", "FINISHED"};
+
+        void blob(SQLite::Statement& q, int i, const std::string& bytes)
+        {
+            q.bind(i, bytes.data(), static_cast<int>(bytes.size()));
+        }
+        void clean(SQLite::Database& db, std::int64_t now)
+        {
+            SQLite::Statement q(db, "DELETE FROM transfer_tasks WHERE expires<=?");
+            q.bind(1, now);
+            q.exec();
+        }
+        void limitOwner(SQLite::Database& db, std::int64_t owner)
+        {
+            SQLite::Statement personal(
+                db,
+                "DELETE FROM transfer_tasks WHERE sequence IN (SELECT sequence FROM transfer_tasks "
+                "WHERE owner=? AND finished IS NOT NULL ORDER BY finished DESC,sequence DESC LIMIT "
+                "-1 OFFSET ?)");
+            personal.bind(1, owner);
+            personal.bind(2, task_owner_limit);
+            personal.exec();
+        }
+        void limitTotal(SQLite::Database& db)
+        {
+            SQLite::Statement all(
+                db,
+                "DELETE FROM transfer_tasks WHERE sequence IN (SELECT sequence FROM transfer_tasks "
+                "WHERE finished IS NOT NULL ORDER BY finished DESC,sequence DESC LIMIT -1 OFFSET "
+                "?)");
+            all.bind(1, task_total_limit);
+            all.exec();
+        }
+        void bindReceipt(SQLite::Statement& q, int i, const ArchiveReceipt& receipt)
+        {
+            q.bind(i, static_cast<std::int64_t>(receipt.archive_size_));
+            q.bind(i + 1, static_cast<std::int64_t>(receipt.extracted_size_));
+            q.bind(i + 2, static_cast<std::int64_t>(receipt.files_));
+            q.bind(i + 3, static_cast<std::int64_t>(receipt.directories_));
+            blob(q, i + 4, receipt.digest_);
+        }
+        auto receipt(SQLite::Statement& q, int i) -> ArchiveReceipt
+        {
+            ArchiveReceipt r;
+            for (auto* field : {&r.archive_size_, &r.extracted_size_, &r.files_, &r.directories_})
+                *field = q.getColumn(i++).getInt64();
+            r.digest_ = q.getColumn(i).getString();
+            return r;
+        }
+        void update(SQLite::Database& db, const TransferTaskRecord& row)
+        {
+            const auto& info = row.info_;
+            SQLite::Statement q(db,
+                                R"sql(UPDATE transfer_tasks SET state=?,phase=?,revision=revision+1,
+                started=?,finished=?,expires=?,error_code=?,transferred_bytes=?,processed_bytes=?,
+                processed_files=?,total_files=?,received_files=?,published_files=?,digest_verified=?,
+                receipt_id=?,receipt_recovered=?,archive_size=?,extracted_size=?,file_count=?,
+                directory_count=?,sha256=?,incomplete=?
+                WHERE sequence=? AND owner=? AND task_id=? AND revision=?)sql");
+            q.bind(1, states.at(static_cast<unsigned>(info.state_)));
+            q.bind(2, phases.at(static_cast<unsigned>(row.phase_)));
+            if (info.started_)
+                q.bind(3, info.started_);
+            if (info.finished_)
+                q.bind(4, info.finished_);
+            if (row.expires_)
+                q.bind(5, row.expires_);
+            q.bind(6, info.error_);
+            q.bind(7, static_cast<std::int64_t>(info.transferred_));
+            q.bind(8, static_cast<std::int64_t>(info.processed_));
+            q.bind(9, static_cast<std::int64_t>(info.files_));
+            if (info.count_)
+                q.bind(10, static_cast<std::int64_t>(*info.count_));
+            if (info.received_)
+                q.bind(11, static_cast<std::int64_t>(*info.received_));
+            if (info.published_)
+                q.bind(12, static_cast<std::int64_t>(*info.published_));
+            q.bind(13, static_cast<int>(info.digest_verified_));
+            if (!info.receipt_id_.empty())
+                blob(q, 14, info.receipt_id_);
+            q.bind(15, static_cast<int>(info.recovered_));
+            if (info.receipt_)
+                bindReceipt(q, 16, *info.receipt_);
+            q.bind(21, static_cast<int>(info.progress_incomplete_));
+            q.bind(22, row.sequence_);
+            q.bind(23, row.owner_);
+            q.bind(24, info.id_);
+            q.bind(25, row.revision_);
+            if (q.exec() != 1)
+                throw std::runtime_error("Stale transfer task");
+            if (row.check_ && row.phase_ == TaskPhase::commit_ready)
+            {
+                SQLite::Statement check(db,
+                                        "INSERT INTO transfer_task_checks VALUES(?,?,?,?,?,?,?,?)");
+                check.bind(1, row.sequence_);
+                check.bind(2, static_cast<int>(row.check_->port_));
+                blob(check, 3, row.check_->fingerprint_);
+                bindReceipt(check, 4, row.check_->expected_);
+                check.exec();
+            }
+            if (row.phase_ == TaskPhase::finished && !row.check_)
+            {
+                SQLite::Statement erase(db, "DELETE FROM transfer_task_checks WHERE sequence=?");
+                erase.bind(1, row.sequence_);
+                erase.exec();
+            }
+        }
+
+        void validate(const TransferTaskRecord& row)
+        {
+            const auto& info = row.info_;
+            const bool upload = info.kind_ == TaskKind::batch_upload;
+            const bool verified = info.verified_https_ || info.peer_protocol_ == PeerProtocol::grpc;
+            const bool finished = row.phase_ == TaskPhase::finished;
+            const bool ready = row.phase_ == TaskPhase::commit_ready;
+            const bool terminal =
+                info.state_ == TaskState::succeeded || info.state_ == TaskState::failed ||
+                info.state_ == TaskState::uncertain || info.state_ == TaskState::stopped;
+            if (info.created_ <= 0 || info.id_.size() != 32 ||
+                info.id_.find_first_not_of("0123456789abcdef") != std::string::npos ||
+                upload != info.peer_protocol_.has_value() || (upload && info.pull_protocol_) ||
+                (info.verified_https_ && info.peer_protocol_ != PeerProtocol::https) ||
+                (ready && !verified) || finished != terminal ||
+                (finished && row.expires_ <= info.finished_))
+                throw std::runtime_error("Inconsistent transfer task record");
+
+            const auto matches = [&](const ArchiveReceipt& r)
+            {
+                return r.digest_.size() == 32 && r.files_ == info.files_ &&
+                       r.archive_size_ == info.transferred_ && r.extracted_size_ == info.processed_;
+            };
+            const bool pending =
+                !info.receipt_id_.empty() && (ready || info.state_ == TaskState::uncertain);
+            const bool confirmed =
+                (verified || info.pull_protocol_) && info.state_ == TaskState::succeeded;
+            if (row.check_.has_value() != pending ||
+                (row.check_ && (!verified || !matches(row.check_->expected_))) ||
+                info.receipt_.has_value() != confirmed ||
+                (info.receipt_ && !matches(*info.receipt_)))
+                throw std::runtime_error("Inconsistent transfer task receipt");
+        }
+
+        auto readAll(SQLite::Database& db) -> TaskRecords
+        {
+            SQLite::Statement q(db, R"sql(SELECT t.sequence,owner,task_id,kind,state,phase,revision,
+                created,started,finished,expires,error_code,peer_protocol,pull_protocol,verified_https,confirmed,
+                transferred_bytes,processed_bytes,processed_files,total_files,received_files,published_files,
+                digest_verified,receipt_id,receipt_recovered,t.archive_size,t.extracted_size,t.file_count,
+                t.directory_count,t.sha256,incomplete,c.peer_port,c.peer_fingerprint,c.archive_size,
+                c.extracted_size,c.file_count,c.directory_count,c.sha256 FROM transfer_tasks t
+                LEFT JOIN transfer_task_checks c ON c.sequence=t.sequence ORDER BY t.sequence)sql");
+            TaskRecords rows;
+            while (q.executeStep())
+            {
+                auto& row = rows.emplace_back();
+                auto& info = row.info_;
+                auto number = [&](int i) { return q.getColumn(i).getInt64(); };
+                auto text = [&](int i) { return q.getColumn(i).getString(); };
+                row.sequence_ = number(0);
+                row.owner_ = number(1);
+                info.id_ = text(2);
+                info.kind_ = static_cast<TaskKind>(number(3));
+                auto state = std::ranges::find(states, text(4));
+                auto phase = std::ranges::find(phases, text(5));
+                if (state == states.end() || phase == phases.end())
+                    throw std::runtime_error("Invalid task state");
+                info.state_ = static_cast<TaskState>(state - states.begin());
+                row.phase_ = static_cast<TaskPhase>(phase - phases.begin());
+                row.revision_ = number(6);
+                info.created_ = number(7);
+                info.started_ = number(8);
+                info.finished_ = number(9);
+                row.expires_ = number(10);
+                info.error_ = text(11);
+                if (!q.isColumnNull(12))
+                    info.peer_protocol_ = static_cast<PeerProtocol>(number(12));
+                if (!q.isColumnNull(13))
+                    info.pull_protocol_ = static_cast<PeerProtocol>(number(13));
+                info.verified_https_ = number(14);
+                info.confirmed_ = number(15);
+                info.transferred_ = number(16);
+                info.processed_ = number(17);
+                info.files_ = number(18);
+                if (!q.isColumnNull(19))
+                    info.count_ = number(19);
+                if (!q.isColumnNull(20))
+                    info.received_ = number(20);
+                if (!q.isColumnNull(21))
+                    info.published_ = number(21);
+                info.digest_verified_ = number(22);
+                if (!q.isColumnNull(23))
+                    info.receipt_id_ = text(23);
+                info.recovered_ = number(24);
+                if (!q.isColumnNull(25))
+                    info.receipt_ = receipt(q, 25);
+                info.progress_incomplete_ = number(30);
+                if (!q.isColumnNull(31))
+                    row.check_ =
+                        TaskCheck{static_cast<std::uint16_t>(number(31)), text(32), receipt(q, 33)};
+                validate(row);
+                info.restored_ = true;
+            }
+            return rows;
+        }
+    } // namespace
+
+    TransferTaskRepository::TransferTaskRepository(std::shared_ptr<UploadDatabase> database)
+        : database_(std::move(database))
+    {
+        std::lock_guard lock(database_->mutex_);
+        auto& db = database_->db_;
+        SQLite::Transaction tx(db);
+        if (!db.execAndGet("SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN "
+                           "('task_meta','transfer_tasks','transfer_task_checks')")
+                 .getInt())
+        {
+            db.exec(R"sql(
+                CREATE TABLE task_meta(version INTEGER NOT NULL);
+                INSERT INTO task_meta VALUES(1);
+                CREATE TABLE transfer_tasks(
+                    sequence INTEGER PRIMARY KEY AUTOINCREMENT,owner INTEGER NOT NULL,
+                    task_id TEXT NOT NULL CHECK(length(task_id)=32),kind INTEGER NOT NULL CHECK(kind IN (0,1)),
+                    state TEXT NOT NULL DEFAULT 'QUEUED',phase TEXT NOT NULL DEFAULT 'ACCEPTED',
+                    revision INTEGER NOT NULL DEFAULT 0,created INTEGER NOT NULL,started INTEGER,
+                    finished INTEGER,expires INTEGER,error_code TEXT NOT NULL DEFAULT '',
+                    peer_protocol INTEGER CHECK(peer_protocol IN (0,1)),pull_protocol INTEGER CHECK(pull_protocol IN (0,1)),
+                    verified_https INTEGER NOT NULL,confirmed INTEGER NOT NULL,
+                    transferred_bytes INTEGER NOT NULL DEFAULT 0,processed_bytes INTEGER NOT NULL DEFAULT 0,
+                    processed_files INTEGER NOT NULL DEFAULT 0,total_files INTEGER,received_files INTEGER,
+                    published_files INTEGER,digest_verified INTEGER NOT NULL DEFAULT 0,
+                    receipt_id BLOB CHECK(length(receipt_id)=16),receipt_recovered INTEGER NOT NULL DEFAULT 0,
+                    archive_size INTEGER,extracted_size INTEGER,file_count INTEGER,directory_count INTEGER,
+                    sha256 BLOB CHECK(length(sha256)=32),incomplete INTEGER NOT NULL DEFAULT 0,
+                    UNIQUE(owner,task_id),CHECK((phase='FINISHED')=(finished IS NOT NULL)),
+                    CHECK((finished IS NULL)=(expires IS NULL)));
+                CREATE INDEX tasks_owner_finished ON transfer_tasks(owner,finished,sequence);
+                CREATE INDEX tasks_finished ON transfer_tasks(finished,sequence);
+                CREATE INDEX tasks_expires ON transfer_tasks(expires);
+                CREATE TABLE transfer_task_checks(
+                    sequence INTEGER PRIMARY KEY REFERENCES transfer_tasks(sequence) ON DELETE CASCADE,
+                    peer_port INTEGER NOT NULL CHECK(peer_port BETWEEN 1 AND 65535),
+                    peer_fingerprint BLOB NOT NULL CHECK(length(peer_fingerprint)=32),
+                    archive_size INTEGER NOT NULL CHECK(archive_size>0),extracted_size INTEGER NOT NULL,
+                    file_count INTEGER NOT NULL,directory_count INTEGER NOT NULL,
+                    sha256 BLOB NOT NULL CHECK(length(sha256)=32));
+            )sql");
+        }
+        if (!db.execAndGet("SELECT count(*)=1 AND min(version)=1 FROM task_meta").getInt())
+            throw std::runtime_error("Incompatible transfer task schema");
+        tx.commit();
+    }
+
+    auto TransferTaskRepository::insert(TransferTaskRecord& row) -> bool
+    {
+        std::lock_guard database_lock(database_->mutex_);
+        auto& db = database_->db_;
+        SQLite::Transaction tx(db);
+        const auto& info = row.info_;
+        clean(db, info.created_);
+        SQLite::Statement q(
+            db, "INSERT INTO transfer_tasks(owner,task_id,kind,created,peer_protocol,pull_protocol,"
+                "verified_https,confirmed) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(owner,task_id) DO "
+                "NOTHING");
+        q.bind(1, row.owner_);
+        q.bind(2, info.id_);
+        q.bind(3, static_cast<int>(info.kind_));
+        q.bind(4, info.created_);
+        if (info.peer_protocol_)
+            q.bind(5, static_cast<int>(*info.peer_protocol_));
+        if (info.pull_protocol_)
+            q.bind(6, static_cast<int>(*info.pull_protocol_));
+        q.bind(7, static_cast<int>(info.verified_https_));
+        q.bind(8, static_cast<int>(info.confirmed_));
+        if (!q.exec())
+            return false;
+        row.sequence_ = db.getLastInsertRowid();
+        tx.commit();
+        std::lock_guard lock(mutex_);
+        expire(info.created_);
+        rows_.insert_or_assign(Key{row.owner_, info.id_}, row);
+        return true;
+    }
+    void TransferTaskRepository::save(TransferTaskRecord& row)
+    {
+        std::lock_guard database_lock(database_->mutex_);
+        auto& db = database_->db_;
+        SQLite::Transaction tx(db);
+        update(db, row);
+        if (row.expires_)
+        {
+            limitOwner(db, row.owner_);
+            limitTotal(db);
+        }
+        tx.commit();
+        ++row.revision_;
+        std::lock_guard lock(mutex_);
+        rows_.at(Key{row.owner_, row.info_.id_}) = row;
+        if (row.expires_)
+            trim(row.owner_);
+    }
+    void TransferTaskRepository::recover(std::int64_t now)
+    {
+        std::lock_guard database_lock(database_->mutex_);
+        auto& db = database_->db_;
+        SQLite::Transaction tx(db);
+        clean(db, now);
+        auto rows = readAll(db);
+        bool changed = false;
+        for (auto& row : rows)
+            if (row.phase_ != TaskPhase::finished)
+            {
+                recoverInterrupted(row, now);
+                update(db, row);
+                changed = true;
+            }
+        if (changed)
+        {
+            // Apply every per-account limit before trimming the global history.
+            for (const auto& row : rows)
+                if (row.info_.finished_ == now)
+                    limitOwner(db, row.owner_);
+            limitTotal(db);
+            rows = readAll(db);
+        }
+        tx.commit();
+        std::lock_guard lock(mutex_);
+        rows_.clear();
+        for (auto& row : rows)
+            rows_.emplace(Key{row.owner_, row.info_.id_}, std::move(row));
+    }
+    void TransferTaskRepository::purge(std::int64_t now)
+    {
+        std::lock_guard database_lock(database_->mutex_);
+        auto& db = database_->db_;
+        clean(db, now);
+        std::lock_guard lock(mutex_);
+        expire(now);
+    }
+} // namespace netdisk::repository::sqlite

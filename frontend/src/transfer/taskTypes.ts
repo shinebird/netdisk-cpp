@@ -18,6 +18,9 @@ export interface Task {
   confirmed?:boolean
   receiptId?:string
   receiptRecovered?:boolean
+  restored?:boolean
+  progressIncomplete?:boolean
+  canVerify?:boolean
   archiveReceipt?:Receipt
   verifiedHttpsUpload?:{confirmed:boolean;receipt?:Receipt;publishedFiles?:string}
   archivePull?:{protocol:'http'|'grpc';confirmed:boolean;digestVerified:boolean;receipt?:Receipt;publishedFiles?:string}
@@ -40,6 +43,9 @@ export function checkTask(value:any,id?:string):Task{
      !Number.isSafeInteger(value.createdAtMs)||!Number.isSafeInteger(value.progress?.processedFiles)||
      ![value.progress.transferredBytes,value.progress.processedBytes,value.progress.currentFileBytes]
        .every(n=>typeof n==='string'&&/^\d+$/.test(n)))throw new Error('任务响应不完整，请刷新任务列表。')
+  if([value.restored,value.progressIncomplete,value.canVerify].some(v=>v!==undefined&&typeof v!=='boolean')||
+      value.canVerify&&(!value.receiptId||value.state!=='UNCERTAIN')||
+      value.restored&&active(value))throw new Error('任务恢复信息无效，请刷新。')
   const pull=value.archivePull, grpc=value.peerProtocol==='grpc'
   const verified=value.verifiedHttpsUpload
   const r=pull?.receipt??verified?.receipt??value.archiveReceipt
@@ -73,6 +79,11 @@ export function checkTask(value:any,id?:string):Task{
   return value
 }
 export function explanation(task:Task){
+  if(task.errorCode==='HISTORY_UNAVAILABLE')return '任务记录保存失败。请检查目标文件和服务器存储，避免重复传输。'
+  if(task.errorCode==='SERVER_RESTARTED')return task.progressIncomplete?
+    '服务器重启，任务已中断。请检查目标目录中已写入的内容。':'服务器重启，任务已停止，未提交。'
+  if(task.state==='UNCERTAIN'&&task.receiptId&&task.canVerify===false)
+    return '当前服务器无法核实原协议的回执。请检查目标目录，避免重复上传。'
   if(task.state==='UNCERTAIN'&&task.errorCode==='PUBLICATION_UNCERTAIN')
     return '接收端无法确认文件是否已全部发布。请检查目标目录，避免重复上传或覆盖已有文件。'
   if(task.state==='UNCERTAIN'&&task.receiptId)return '未确认接收结果。可在任务详情中核实回执，核实前请勿重复上传。'

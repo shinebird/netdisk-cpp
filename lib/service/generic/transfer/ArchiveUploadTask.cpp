@@ -182,6 +182,15 @@ namespace netdisk::service::transfer
             check_->expected_ = ArchiveReceipt{sent_, stats_->source_, stats_->files_,
                                                stats_->directories_, digest()};
     }
+    auto ArchiveUploadTransfer::prepareCommit() -> cobalt::task<void>
+    {
+        if (task_ && task_->prepare_commit_)
+        {
+            const ArchiveReceipt expected{sent_, stats_->source_, stats_->files_,
+                                          stats_->directories_, digest()};
+            co_await task_->prepare_commit_(expected);
+        }
+    }
     auto ArchiveCheck::query(const std::string& token, std::stop_token stop, bool retry) const
         -> cobalt::task<std::optional<ArchiveStatus>>
     {

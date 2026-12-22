@@ -1,5 +1,7 @@
 #pragma once
 
+#include "netdisk-cpp/repository/generic/StoreCapabilities.hpp"
+
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -8,11 +10,6 @@
 
 namespace netdisk::repository
 {
-    struct StoreCapabilities
-    {
-            bool persistent_{};
-            bool inline_access_{};
-    };
 
     // Raw identifiers and digests. No filenames, destination paths or credentials.
     struct ArchiveReceiptRecord

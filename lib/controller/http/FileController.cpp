@@ -474,11 +474,19 @@ namespace netdisk::controller::http
                     {           "batchUploadArchive",                                                 true},
                 };
                 if (config.tasks_)
+                {
+                    result["taskHistory"] = boost::json::object{
+                        {      "persistent",        config.tasks_->persistent()},
+                        {"retentionSeconds", repository::task_retention_seconds},
+                        {      "maxPerUser",       repository::task_owner_limit},
+                        {        "maxTotal",       repository::task_total_limit}
+                    };
                     result["archiveReceipts"] = boost::json::object{
                         {"retentionSeconds", service::transfer::archive_retention_seconds},
                         {      "persistent",        config.tasks_->receipts_.persistent()},
                         {   "crossProtocol",              config.tasks_->receipts_.cross_}
                     };
+                }
                 if (config.uploads_)
                 {
                     namespace tx = service::transfer;

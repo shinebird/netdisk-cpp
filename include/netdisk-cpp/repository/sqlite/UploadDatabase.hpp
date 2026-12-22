@@ -8,6 +8,7 @@
 
 namespace netdisk::repository::sqlite
 {
+    class TransferTaskRepository;
     class UploadRepository;
     class ArchiveReceiptRepository;
 
@@ -20,6 +21,7 @@ namespace netdisk::repository::sqlite
 
         private:
             friend class UploadRepository;
+            friend class TransferTaskRepository;
             friend class ArchiveReceiptRepository;
             std::mutex mutex_;
             SQLite::Database db_;

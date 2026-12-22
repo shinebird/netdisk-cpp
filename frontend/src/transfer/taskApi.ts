@@ -16,7 +16,7 @@ class RequestError extends Error{
     super(({400:'请检查路径、代理和压缩选项。',401:'登录已失效，请重新登录。',
       403:'当前账号无权操作。',404:'未找到任务，记录可能已过期。',
       409:'任务编号已存在。',429:'任务队列已满，请稍后重试。',
-      503:'服务器正在停止。'} as Record<number,string>)[status]||'服务器返回 HTTP '+status)
+      503:'服务器正在停止或任务记录暂时不可用。'} as Record<number,string>)[status]||'服务器返回 HTTP '+status)
   }
 }
 export async function list(signal:AbortSignal):Promise<Task[]>{

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "netdisk-cpp/repository/generic/ArchiveReceipt.hpp"
+
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -7,12 +9,7 @@
 
 namespace netdisk::service::transfer
 {
-    struct ArchiveReceipt
-    {
-            std::uint64_t archive_size_{}, extracted_size_{}, files_{}, directories_{};
-            std::string digest_;
-            auto operator==(const ArchiveReceipt&) const -> bool = default;
-    };
+    using repository::ArchiveReceipt;
     enum class ReceiptState : std::uint8_t
     {
         receiving,

@@ -22,6 +22,7 @@ CMake 用 `Netdisk::Repository` 链接工厂。只需接口的模块可以依赖
 | `UserStore` | `openUserStore` 打开已有用户库。登录按用户名查询，注销全部设备时按账号编号查询 | SQLite |
 | `UploadStore` | `openTransferStores` 在启用普通续传时创建。`find` 使用上传编号，`findByRequest` 使用请求编号 | SQLite |
 | `ArchiveReceiptStore` | `openTransferStores` 根据 `--archive-receipts` 选择。`insert` 原子登记，重复时返回原指纹，`save` 检查旧状态 | Memory 或 SQLite |
+| `TransferTaskStore` | `openTransferStores` 根据 `--task-history` 选择。登记任务、保存阶段、查询和恢复共享同一接口 | Memory 或 SQLite |
 | `DownloadStore` | `openDownloadStore` 管理原生客户端下载任务。`existing` 只读打开，缺少数据库时返回空代理。`create` 允许创建和更新 | SQLite |
 
 构造 Server 的调用方持有 `UserStore`，直至 `Server::run()` 返回。项目内嵌调用方从传递具体连接改为传递通用仓储引用。
@@ -33,14 +34,15 @@ netdisk::server::Server server(std::move(options),
 server.run();
 ```
 
-每个 Server 在监听前创建需要的上传仓储并完成恢复。两个持久化仓储共享一份 `UploadDatabase` 和互斥锁，最后一个使用者释放时关闭连接。用户库绑定仍由规范路径和文件身份组成。收到停机请求时先停止接收、排空任务，再释放仓储。启动失败时不会切换到其他后端。
+每个 Server 在监听前创建需要的传输仓储并完成恢复。普通续传、归档回执和执行端任务历史中的所有 SQLite 仓储共享一份 `UploadDatabase` 和互斥锁，最后一个使用者释放时关闭连接。用户库绑定仍由规范路径和文件身份组成。收到停机请求时先停止接收、排空任务，再释放仓储。启动失败时不会切换到其他后端。
 
-| 普通续传 | 归档回执 | `uploads.db` |
-| --- | --- | --- |
-| 关闭 | Memory | 不打开 |
-| 关闭 | SQLite | 仅归档回执使用 |
-| 开启 | Memory | 仅普通续传使用 |
-| 开启 | SQLite | 共享一份独占连接 |
+| 普通续传 | 归档回执 | 任务历史 | `uploads.db` |
+| --- | --- | --- | --- |
+| 关闭 | Memory | Memory | 不打开 |
+| 开启 | Memory | Memory | 仅普通续传使用 |
+| 关闭 | SQLite | Memory | 仅归档回执使用 |
+| 关闭 | Memory | SQLite | 仅任务历史使用 |
+| 任意 | 任意 | 任意 | 两项或三项需要 SQLite 时共享一份独占连接 |
 
 原生客户端的 `downloads.db` 独立于服务端。`DownloadJournal` 保持跨进程任务锁，`DownloadSink` 校验文件身份及前缀后续传。上传客户端仍使用三阶段 JSON 快照。运行中的取消、哈希上下文、令牌、WebSocket 订阅及任务执行状态继续由各自服务管理。
 
@@ -58,6 +60,7 @@ co_return co_await core::work::run(
 ```
 
 - 登录和会话核验使用 `WorkKind::login`。续传和下载将记录读写放入对应的文件任务。流式接收使用已取得的工作许可，在原解包任务里提交发布状态。工作线程内直接调用同步接口，避免再占用一个许可。
+- 任务仓储的 `find` 和 `list` 在两个后端都只访问内存索引。SQLite 写操作通过文件工作池执行，事务提交后更新索引。工作池繁忙时可等待许可，结果未知的事务不自动重放。实时进度在服务内合并，不逐条写入数据库。
 - `shared` 只允许明确可共享的计算任务进入网络池。不要将数据库调用标为可共享计算。启动恢复、退出后的资源销毁和独立的离线查询不需要启动额外的事件循环。
 - 取消可以结束尚在排队的等待。运行中的同步调用需等其安全返回，不能假定取消令牌能中断 SQL。借用协程局部对象的工作必须在协程返回前结束。
 - `persistent_` 表示重启后可恢复，`inline_access_` 表示支持在调用线程完成轻量操作。内存回执的提前登记、查询和未完成登记的析构收尾使用后者。SQLite 在许可取得后、读取正文前登记，失败收尾在工作线程执行。
@@ -66,6 +69,7 @@ co_return co_await core::work::run(
 
 - 归档回执按账号和 16 字节编号隔离。活动记录不参与历史淘汰。结束后最多保留 24 小时，每账号 100 条、每实例 1,000 条。Memory 按单调时钟过期，按结束顺序淘汰。SQLite 保留可跨重启的时间戳。查询不会延长有效期。
 - 归档服务先登记 `RECEIVING`，校验通过后记录 `PUBLISHING`，全部发布后再提交 `COMMITTED`。只有已确认成功的记录对外返回完整摘要。中断恢复遵循[归档回执规则](native-archive-upload.md#接收端持久化)，不根据落盘数量推测成功。
+- 任务历史使用独立的 `task_meta` 版本、`transfer_tasks` 和 `transfer_task_checks`。`insert` 以账号与任务编号去重。`save` 按自增序号和修订号校验旧记录，防止迟到的结果覆盖新任务。`recover` 在监听前处理未结束的任务，`purge` 清除到期记录。终态保留上限与归档回执相同，各自计算。核实不会延长原到期时间。阶段和恢复结果见[任务历史与重启恢复](transfer-tasks.md#任务历史与重启恢复)。
 - 普通续传保留会话互斥、上传代次、配额和同目录发布。数据库更新与成功回执在同一事务提交。文件校验和跨进程恢复见[普通文件续传](resumable-upload.md)。数据库事务和锁都不会跨越网络等待。
 
 ## 新增后端
@@ -81,8 +85,9 @@ co_return co_await core::work::run(
 
 ```sh
 python -B tests/repository_boundaries.py
-cmake --build <build> --target netdisk netdisk-server-test netdisk-repository-test netdisk-http-workers-test
+cmake --build <build> --target netdisk netdisk-server-test netdisk-repository-test netdisk-task-repository-test netdisk-http-workers-test
 <build>/netdisk-repository-test
+<build>/netdisk-task-repository-test
 python -B tests/http_workers.py <build>/netdisk-http-workers-test
 python -B tests/archive_receipts.py <build>/tools/netdisk/netdisk --grpc --history
 python -B tests/archive_receipts.py <build>/tools/netdisk/netdisk --grpc --sqlite --history

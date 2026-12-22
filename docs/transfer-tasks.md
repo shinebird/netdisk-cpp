@@ -9,9 +9,46 @@
 
 **只有同一账号可管理任务。** 普通用户和管理员均遵循此规则。[退出登录](session-management.md)会关闭关联进度连接，已受理的任务继续执行。在其他标签页或设备上登录同一账号即可重新查看。目标服务器仍然独立校验它收到的请求。
 
-**恢复范围限于当前 Server 实例。** 每项任务都在内存中运行。服务端关闭时停止受理并请求取消后台任务，重启后不保留任务。结束记录最多保留 24 小时，每用户最多 100 条、每实例最多 1,000 条，超限先淘汰最早结束的记录。运行和等待中的任务不占历史配额。历史记录保留任务编号、类型、状态、时间、进度及错误码。远端拉取记录还会注明数据协议、覆盖选项及解包结果。上传记录还会注明数据协议，HTTPS 校验上传和 gRPC 上传另保留覆盖选项和已核实的回执或部分发布数量。进度可能包含归档内文件名。原始下载 URL、目标登录令牌和代理凭据不会放入历史记录或进度消息。
+**默认使用内存历史。** 服务端关闭时停止受理并请求取消后台任务。需要在重启后查看历史时，可在执行任务的服务器启用 SQLite。结束记录最多保留 24 小时，每用户最多 100 条、每实例最多 1,000 条，超限先淘汰最早结束的记录。运行和等待中的任务不占历史配额。历史记录保留任务编号、类型、状态、时间、进度及错误码。远端拉取记录还会注明数据协议、覆盖选项及解包结果。上传记录还会注明数据协议，HTTPS 校验上传和 gRPC 上传另保留覆盖选项和已核实的回执或部分发布数量。进度可能包含归档内文件名。原始下载 URL、目标登录令牌和代理凭据不会放入历史记录或进度消息。
 
 普通文件续传、浏览器保存文件、原生客户端本地任务和批量下载链接仍按各自的接口管理。后台归档任务不支持暂停后按归档字节偏移续传。
+
+## 任务历史与重启恢复
+
+执行端启动时选择 `--task-history memory`（默认）或 `--task-history sqlite`。下例中的服务器同时担任执行端和接收端。两台服务器协作时，分别在发起任务的服务器开启 `--task-history sqlite`，在接收上传的服务器开启 [`--archive-receipts sqlite`](native-archive-upload.md#接收端持久化)。两项开关相互独立，均不要求开启普通文件续传。
+
+```powershell
+netdisk --database-path users.db --http-port 8443 --grpc-port 8444 `
+    --tls-cert-chain server.pem --tls-private-key server-key.pem `
+    --task-history sqlite --archive-receipts sqlite
+```
+
+SQLite 记录位于可执行文件同目录的 `uploads.db`，与用户库绑定。切回内存模式不会加载已有任务表。重新启用 SQLite 时仍按原到期时间筛选已结束的记录。数据库版本不支持、绑定不符或恢复失败会阻止启动。不要删除共享数据库来清除单个任务。
+
+**重启不会重新执行任务。** 重新登录原账号后，在网页的「后台任务」或 `netdisk task list` 查看结果。正常停机尽量完成收尾，意外退出则按最后提交到数据库的阶段恢复。
+
+| 最后保存的阶段 | 重启后的结果 | 操作建议 |
+| --- | --- | --- |
+| 受理事务尚未提交 | 没有该记录，任务尚未派发 | 先按原任务编号查询 |
+| `ACCEPTED` | `STOPPED / SERVER_RESTARTED` | 尚未执行 |
+| `EXECUTING`，下载解包、远端拉取或校验上传 | `STOPPED / SERVER_RESTARTED`，进度可能不完整 | 检查已解出的文件，停止不撤销已发布内容 |
+| `EXECUTING`，HTTPS 兼容上传或 Java 上传 | `UNCERTAIN / RECEIPT_UNKNOWN`，进度可能不完整 | 到目标目录核对 |
+| `COMMIT_READY`，HTTPS 校验上传或 gRPC 上传 | `UNCERTAIN / RECEIPT_UNKNOWN` | 此阶段先于最后的提交动作，接收端可能尚未收到提交。可核实时按[核实上传结果](#核实上传结果)操作 |
+| `FINISHED` | 保留原结果、结束时间及到期时间 | 待核实的任务仍可按条件查询回执 |
+
+意外中断且未写入终态的任务以恢复时刻作为结束时间。正在运行的进度保留在内存中，任务表只在受理、执行、校验上传提交前、结束和核实结果改变时写入。存储的信息包括计数、状态、回执和核实所需的目标指纹、数据端口及预期校验值。任务表不保存文件名、目录、原始 URL、目标主机及用户名明文、密码、令牌、代理凭据或归档正文。请继续保护 `uploads.db`，同库其他功能可能记录文件路径。
+
+HTTPS 能力中的 `taskHistory` 和 gRPC 的 `task_history` 返回 `persistent`、`retentionSeconds`、`maxPerUser`、`maxTotal`（gRPC 字段为下划线命名）。任务快照还提供以下信息。
+
+| HTTPS | gRPC | 说明 |
+| --- | --- | --- |
+| `restored` | `restored` | 从上次实例的数据库恢复，与通过回执查询确认结果的 `receiptRecovered` 分开 |
+| `progressIncomplete` | `progress_incomplete` | 中断前的进度可能未保存，零值不能证明没有传输或落盘 |
+| `canVerify` | `can_verify` | 当前实例能否核实该待核实任务。旧服务未提供时客户端兼容原有判断 |
+
+核实时重新提供原接收端和账号，使用新令牌和执行端当前的信任配置。关闭 gRPC 的构建可查看旧 gRPC 记录，但不能用 HTTPS 代替原 gRPC 数据通道查询回执。重新启用支持该数据协议的构建后可在保留期内再次核实。
+
+受理登记失败时不启动传输，写入提交前的检查点失败时不发送最终提交。若最终结果无法写入，当前实例显示 `UNCERTAIN / HISTORY_UNAVAILABLE` 并停止受理新任务。请检查磁盘与数据库，解决问题后重启，按恢复结果核实目标，避免重复覆盖。
 
 ## 原生客户端
 
@@ -111,7 +148,7 @@ gRPC 默认拒绝同名文件。明确允许覆盖时加 `--confirmed`，网页�
 
 最终提交时发生通信中断，发送端会按原数据协议自动查询，最多三次，合计限时 10 秒。查询只传回执编号和鉴权信息，源目录不会被再次读取，归档也不会重发。自动查询沿用原目标令牌，令牌过期后需要重新登录。明确的失败或部分发布会更新为 `FAILED`。仍无法确认时保留 `UNCERTAIN`。
 
-**网页**中打开「后台任务」的「任务详情」。带回执编号的「结果待核实」任务可输入原目标网盘的 HTTPS 主机和端口、原目标用户名及密码，点击「核实回执」。网页向目标网盘登录，将本次令牌交给执行端，密码不会写入任务记录。核实完成后可刷新页面查看结果。
+**网页**中打开「后台任务」的「任务详情」。支持核实的「结果待核实」任务可输入原目标网盘的 HTTPS 主机和端口、原目标用户名及密码，点击「核实回执」。网页向目标网盘登录，将本次令牌交给执行端，密码不会写入任务记录。核实完成后可刷新页面查看结果。
 
 **命令行**使用执行端账号和任务编号，再登录接收端。控制协议可与创建时不同。以下 `$id` 应替换为待核实的校验上传任务编号。
 
@@ -122,7 +159,7 @@ netdisk task verify --server https://source.example.com:8443 --username user `
 
 - 每次手动核实只查一次。只有归档 SHA-256、归档和解包字节数、文件和目录数与发送时保存的五个值全部匹配，才转为 `SUCCEEDED`。命令退出码 0 表示已确认成功，1 表示已确认失败或命令失败，2 表示仍待核实。无法确认时请检查目标文件。
 - HTTP 请求携带 `taskId`、`receiptId`、`host`、`username`、`token`。`host` 为接收端 HTTPS 登录地址的主机与端口，不含协议名和路径。gRPC 对应 `VerifyTransferTaskRequest`，两个编号为原始 16 字节。执行端校验原任务、回执编号、目标主机及账号，HTTPS 数据连接还核对端口。gRPC 数据连接固定使用原 gRPC 端口。核实不能更换目标或打开覆盖。
-- 同一任务只允许一次在途核实。已核实的任务可通过 `status` 再次读取。查询不延长历史保留时间。发送端对可核实的任务另在内部保留原连接参数、账号和五项校验值，不留密码或令牌。任务快照只增加 `receiptId` 和 `receiptRecovered`，gRPC 为 `receipt_id` 和 `receipt_recovered`。后者为真表示最终结论来自后续查询。
+- 同一任务只允许一次在途核实。已核实的任务可通过 `status` 再次读取。查询不延长历史保留时间。发送端对可核实的任务保留目标指纹、端口和五项校验值。任务快照中的回执字段为 `receiptId` 和 `receiptRecovered`，gRPC 为 `receipt_id` 和 `receipt_recovered`。后者为真表示最终结论来自后续查询。
 - 两台服务器分别管理历史。接收端启用 [`--archive-receipts sqlite`](native-archive-upload.md#接收端持久化) 后，重启仍能查询保留期内的归档回执。发送端任务已过期或因重启丢失时，可用 `netdisk upload receipt` 向接收端单独查询。请保留回执编号和原始校验值。
 - 如果接收端返回 `IN_DOUBT`，任务保持 `UNCERTAIN`，错误码为 `PUBLICATION_UNCERTAIN`。网页提示检查目标目录，手动核实只查询原回执。此时或回执缺失时，请逐项核对目标内容，避免自动重传。
 
@@ -196,7 +233,7 @@ netdisk task stop @server --task $id
 
 - 通过能力查询检查 `transferTasks`、`backgroundExtraction`、`backgroundBatchUpload`。gRPC 分别对应 `transfer_tasks`、`background_extraction`、`background_batch_upload`。关闭 gRPC 时 HTTPS 仍可用。
 - 每次新建任务由调用方生成随机 16 字节编号。HTTPS 传 32 位小写十六进制 `taskId`，gRPC 传 16 字节原值 `task_id`。两种协议可交叉使用。启动请求上限为 1 MiB。
-- 启动成功返回 HTTP 202 或 gRPC OK 和排队快照。同一账号的任务记录还在时，重复启动相同编号返回 HTTP 409 或 `ALREADY_EXISTS`。请求超时或未收到受理回执时先按原编号查询，不要用新编号或旧接口自动重试。记录过期、被淘汰或服务器重启后，任务编号不再提供去重保证。
+- 启动成功返回 HTTP 202 或 gRPC OK 和排队快照。同一账号的任务记录还在时，重复启动相同编号返回 HTTP 409 或 `ALREADY_EXISTS`。请求超时或未收到受理回执时先按原编号查询，不要用新编号或旧接口自动重试。记录过期、被淘汰或更换历史存储后，任务编号不再提供去重保证。默认内存模式重启后同样失去去重记录。
 - 列表请求使用空对象 `{}`，返回 `tasks` 数组，按受理顺序由新到旧排列。查询和停止请求只传 `taskId`，例如 `{"taskId":"841b615ce37b4c4886d2f3e69a468008"}`。停止已结束的任务返回原结果。
 - 默认每个方向最多两个执行、四个额外等待。旧同步请求也会使用相同的工作池。若工作池在任务登记后已满，任务可转为 `FAILED` 并报告 `BUSY`。
 
@@ -342,6 +379,20 @@ gRPC 控制请求对应 `StartBatchUploadRequest.grpc_target`。目标主机不�
 旧网页仍可使用 `/service/util/downloadAndExtract`、`/service/util/batchUploadFiles`、`/service/util/stopTransfer` 以及原数字会话编号。旧同步传输不登记为新后台任务。连接未声明后台能力的服务时，网页沿用同步控制流程。
 
 ## 本机验证
+
+任务历史测试使用临时用户库、私有目录和本机 TLS 回环。`--previous` 可重复指定以检查旧版读写原有表后的兼容性。`--http-only` 用于验证不含 gRPC 的构建查看既有 gRPC 历史，`--browser` 需要 Playwright。测试纯 HTTPS 构建时移除 `--grpc` 和 `--http-only <http-exe>`。
+
+```sh
+python -B tests/transfer_task_persistence.py <exe> --grpc --previous <previous> --lifecycle <server-test>
+python -B tests/transfer_task_recovery.py <exe> --grpc --http-only <http-exe> --browser
+```
+
+以下故障测试先在新的隔离目录生成 `sqlite/TransferTaskRepository.cpp`、`TransferTaskService.cpp` 和 `ArchiveUploadTask.cpp` 的诊断副本。用同配置的独立构建将这三个编译单元替换为生成目录下的同名文件，其他代码保持一致。诊断程序只用于暂停进程，恢复验证使用常规程序。测试逐项终止子进程，覆盖登记事务、排队、正文、提交前后、终态事务和手动核实，不模拟硬件掉电。
+
+```sh
+python -B tests/transfer_task_crash.py --prepare <new-directory>
+python -B tests/transfer_task_crash.py <exe> --grpc --diagnostic <diagnostic-exe>
+```
 
 [远端拉取测试](../tests/server_archive_pull.py)使用独立账号、进程和临时证书。关闭 gRPC 时去掉 `--grpc`，可用 `--http-cli` 指定只编译了 HTTPS 的客户端来控制支持 gRPC 出站的执行端。加 `--profiles` 覆盖公布的全部压缩配置，`--legacy` 可指定 P18 程序检查新旧任务兼容性。`--short-source` 仅用于独立的短令牌测试程序（有效期 3～10 秒），验证在途传输与排队任务跨过期时间的行为。
 

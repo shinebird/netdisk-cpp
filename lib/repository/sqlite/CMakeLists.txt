@@ -12,6 +12,7 @@ add_library(NetdiskRepoistorySQLite STATIC ${generated_sources}
     DataBaseConnection.cpp
     UserRepository.cpp
     ArchiveReceiptRepository.cpp
+    TransferTaskRepository.cpp
     UploadDatabase.cpp
     UploadRepository.cpp
     DownloadRepository.cpp)

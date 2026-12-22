@@ -46,6 +46,7 @@ namespace netdisk::service::transfer
             bool recovered_{};
             void enableReceipts(ReceiptLookup lookup);
             void freeze();
+            auto prepareCommit() -> boost::cobalt::task<void>;
             auto recover(const std::string& token)
                 -> boost::cobalt::task<std::optional<ArchiveReceipt>>;
             std::shared_ptr<TaskSession> task_;

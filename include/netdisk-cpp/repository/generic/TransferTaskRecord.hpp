@@ -1,0 +1,72 @@
+#pragma once
+
+#include "netdisk-cpp/repository/generic/ArchiveReceipt.hpp"
+
+#include <optional>
+
+namespace netdisk::repository
+{
+    enum class PeerProtocol : std::uint8_t
+    {
+        https,
+        grpc
+    };
+    enum class TaskKind : std::uint8_t
+    {
+        download_and_extract,
+        batch_upload
+    };
+    enum class TaskState : std::uint8_t
+    {
+        queued,
+        running,
+        stopping,
+        succeeded,
+        failed,
+        stopped,
+        uncertain
+    };
+
+    struct TaskSnapshot
+    {
+            std::string receipt_id_;
+            bool recovered_{};
+            std::string id_;
+            TaskKind kind_{};
+            TaskState state_{};
+            std::int64_t created_{}, started_{}, finished_{};
+            std::string error_, file_;
+            std::uint64_t written_{}, files_{}, transferred_{}, processed_{};
+            std::optional<std::uint64_t> size_, count_, received_;
+            std::optional<PeerProtocol> peer_protocol_, pull_protocol_;
+            bool digest_verified_{}, verified_https_{};
+            bool confirmed_{};
+            std::optional<ArchiveReceipt> receipt_;
+            std::optional<std::uint64_t> published_;
+            bool restored_{}, progress_incomplete_{};
+            std::optional<bool> can_verify_;
+    };
+
+    enum class TaskPhase : std::uint8_t
+    {
+        accepted,
+        executing,
+        commit_ready,
+        finished
+    };
+
+    struct TaskCheck
+    {
+            std::uint16_t port_{};
+            std::string fingerprint_;
+            ArchiveReceipt expected_;
+    };
+
+    struct TransferTaskRecord
+    {
+            std::int64_t owner_{}, sequence_{}, revision_{}, expires_{};
+            TaskPhase phase_{};
+            TaskSnapshot info_;
+            std::optional<TaskCheck> check_;
+    };
+} // namespace netdisk::repository

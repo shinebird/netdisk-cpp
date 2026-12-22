@@ -591,6 +591,10 @@ namespace netdisk::controller::grpc
         {
             out.set_receipt_id(in.receipt_id_);
             out.set_receipt_recovered(in.recovered_);
+            out.set_restored(in.restored_);
+            out.set_progress_incomplete(in.progress_incomplete_);
+            if (in.can_verify_)
+                out.set_can_verify(*in.can_verify_);
             out.set_task_id(tx::binary(in.id_, 16));
             if (in.peer_protocol_)
             {
@@ -691,6 +695,8 @@ namespace netdisk::controller::grpc
                 return {ALREADY_EXISTS, "Task ID already registered"};
             case tx::TaskError::busy:
                 return {RESOURCE_EXHAUSTED, "Transfer queue full"};
+            case tx::TaskError::unavailable:
+                return {UNAVAILABLE, "Task history unavailable"};
             case tx::TaskError::draining:
                 return {UNAVAILABLE, "Server stopping"};
             }
@@ -864,8 +870,8 @@ namespace netdisk::controller::grpc
                      transfer::v1::GetCapabilitiesResponse* response,
                      security::Authentication& authentication, std::string token, bool ready,
                      tx::UploadService* uploads, bool batches, bool sessions, bool tasks,
-                     bool persistent, bool grpc_upload, bool pull, bool grpc_pull,
-                     bool verified_upload) -> cobalt::task<void>
+                     bool persistent, bool persistent_tasks, bool grpc_upload, bool pull,
+                     bool grpc_pull, bool verified_upload) -> cobalt::task<void>
         {
             ::grpc::Status status;
             try
@@ -878,6 +884,11 @@ namespace netdisk::controller::grpc
                     response->set_transfer_tasks(tasks);
                     if (tasks)
                     {
+                        auto* history = response->mutable_task_history();
+                        history->set_persistent(persistent_tasks);
+                        history->set_retention_seconds(repository::task_retention_seconds);
+                        history->set_max_per_user(repository::task_owner_limit);
+                        history->set_max_total(repository::task_total_limit);
                         auto* caps = response->mutable_archive_receipts();
                         caps->set_retention_seconds(tx::archive_retention_seconds);
                         caps->set_cross_protocol(true);
@@ -940,6 +951,7 @@ namespace netdisk::controller::grpc
              token = bearer(*context), ready = ready_.load(), uploads = resumable_,
              batches = batches_ != nullptr, sessions = sessions_ != nullptr,
              tasks = tasks_ != nullptr, persistent = tasks_ && tasks_->receipts_.persistent(),
+             persistent_tasks = tasks_ && tasks_->persistent(),
              grpc_upload = tasks_ && tasks_->supportsGrpcUpload(),
              pull = tasks_ && tasks_->supportsPull(),
              grpc_pull = tasks_ && tasks_->supportsGrpcPull(),
@@ -948,7 +960,8 @@ namespace netdisk::controller::grpc
                 cobalt::spawn(strand,
                               respond(std::move(operation), response, *auth, std::move(token),
                                       ready, uploads, batches, sessions, tasks, persistent,
-                                      grpc_upload, pull, grpc_pull, verified_upload),
+                                      persistent_tasks, grpc_upload, pull, grpc_pull,
+                                      verified_upload),
                               asio::detached);
             });
         return result;

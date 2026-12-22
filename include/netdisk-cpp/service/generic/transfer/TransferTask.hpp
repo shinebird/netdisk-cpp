@@ -1,9 +1,12 @@
 #pragma once
 
+#include "netdisk-cpp/repository/generic/TransferTaskRecord.hpp"
+
 #include "netdisk-cpp/service/generic/transfer/ArchiveReceipt.hpp"
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <stop_token>
@@ -11,37 +14,20 @@
 #include <string_view>
 #include <vector>
 
+#include <boost/cobalt/task.hpp>
 #include <boost/lockfree/spsc_value.hpp>
 
 namespace netdisk::service::transfer
 {
-    enum class PeerProtocol : std::uint8_t
-    {
-        https,
-        grpc
-    };
+    using repository::PeerProtocol;
     enum class UploadMode : std::uint8_t
     {
         legacy_https,
         verified_https,
         grpc
     };
-    enum class TaskKind : std::uint8_t
-    {
-        download_and_extract,
-        batch_upload
-    };
-    enum class TaskState : std::uint8_t
-    {
-        queued,
-        running,
-        stopping,
-        succeeded,
-        failed,
-        stopped,
-        uncertain
-    };
-
+    using repository::TaskKind;
+    using repository::TaskState;
     auto taskName(TaskKind kind) -> std::string_view;
     auto stateName(TaskState state) -> std::string_view;
     auto validTaskId(std::string_view id) -> bool;
@@ -98,6 +84,7 @@ namespace netdisk::service::transfer
             std::atomic_int64_t received_{};
             // Accessed by the task's execution strand, including the final response reader.
             std::shared_ptr<ArchiveCheck> check_;
+            std::function<boost::cobalt::task<void>(const ArchiveReceipt&)> prepare_commit_;
             bool recovered_{};
             bool sending_end_{}, confirmed_{}, rejected_{}, publication_uncertain_{};
             bool digest_verified_{}, digest_mismatch_{};
@@ -105,21 +92,5 @@ namespace netdisk::service::transfer
             std::optional<std::uint64_t> published_;
     };
 
-    struct TaskSnapshot
-    {
-            std::string receipt_id_;
-            bool recovered_{};
-            std::string id_;
-            TaskKind kind_{};
-            TaskState state_{};
-            std::int64_t created_{}, started_{}, finished_{};
-            std::string error_, file_;
-            std::uint64_t written_{}, files_{}, transferred_{}, processed_{};
-            std::optional<std::uint64_t> size_, count_, received_;
-            std::optional<PeerProtocol> peer_protocol_, pull_protocol_;
-            bool digest_verified_{}, verified_https_{};
-            bool confirmed_{};
-            std::optional<ArchiveReceipt> receipt_;
-            std::optional<std::uint64_t> published_;
-    };
+    using repository::TaskSnapshot;
 } // namespace netdisk::service::transfer

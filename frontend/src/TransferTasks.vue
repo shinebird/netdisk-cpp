@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import {computed,ref} from 'vue'
+import {computed,onMounted,ref} from 'vue'
 import ReceiptCheck from './transfer/ReceiptCheck.vue'
-import {bytes} from './toolApi'
+import {bytes,capabilities} from './toolApi'
 import {useTasks} from './transfer/taskManager'
 import {states,kinds,active,explanation,type Kind,type State} from './transfer/taskTypes'
 
@@ -13,6 +13,13 @@ const visible=computed(()=>rows.value.filter(t=>(!filter.value||filter.value===t
 const display=computed(()=>(props.kind?visible.value.slice(0,5):visible.value)
   .map(t=>({...t,receipt:t.verifiedHttpsUpload?.receipt??t.archiveReceipt})))
 const date=(ms:number)=>new Date(ms).toLocaleString('zh-CN',{hour12:false})
+const persistent=ref<boolean>()
+onMounted(async()=>{
+  if(!props.kind){
+    const caps=await capabilities()
+    if(caps)persistent.value=caps.taskHistory?.persistent??false
+  }
+})
 defineExpose({follow})
 </script>
 
@@ -29,16 +36,20 @@ defineExpose({follow})
       <option v-for="(label,key) in states" :key="key" :value="key">{{ label }}</option></select>
     <span>共 {{ visible.length }} 项</span>
   </div>
-  <p class="hint" v-if="!kind">离开网页后，服务器会继续传输。结束记录最多保留 24 小时，服务器重启后清空。</p>
+  <p class="hint" v-if="!kind">离开网页后，服务器会继续传输。结束记录最多保留 24 小时。
+    <template v-if="persistent">重启后仍可查询记录，中断的任务不会自动重新执行。</template>
+    <template v-else-if="persistent===false">服务器重启后清空记录。</template>
+  </p>
   <p v-if="error" role="alert">{{ error }}</p>
   <p v-else-if="!display.length" class="empty">{{ loading?'正在查询…':'暂无匹配的任务' }}</p>
   <article v-for="t in display" :key="t.taskId" class="card" :class="{watching:t.taskId===focused?.taskId}" :aria-label="kinds[t.kind]+' '+t.taskId">
     <div class="line"><strong>{{ kinds[t.kind] }}</strong><span class="badge" :class="t.state">{{ states[t.state] }}</span></div>
-    <small>{{ date(t.createdAtMs) }} · {{ t.taskId.slice(0,8) }}<template v-if="t.peerProtocol"> · {{ t.peerProtocol==='grpc'?'gRPC':t.verifiedHttpsUpload?'HTTPS 校验上传':'HTTPS 兼容上传' }}</template><template v-if="t.archivePull"> · 远端拉取 · {{ t.archivePull.protocol==='grpc'?'gRPC':'HTTPS' }}</template></small>
+    <small><template v-if="t.restored">重启后恢复的记录 · </template>{{ date(t.createdAtMs) }} · {{ t.taskId.slice(0,8) }}<template v-if="t.peerProtocol"> · {{ t.peerProtocol==='grpc'?'gRPC':t.verifiedHttpsUpload?'HTTPS 校验上传':'HTTPS 兼容上传' }}</template><template v-if="t.archivePull"> · 远端拉取 · {{ t.archivePull.protocol==='grpc'?'gRPC':'HTTPS' }}</template></small>
     <p v-if="t.progress.currentFile" class="filename">{{ t.progress.currentFile }}</p>
     <progress v-if="active(t)" aria-label="当前文件进度" :max="Number(t.progress.currentFileSize)||1"
        :value="Number(t.progress.currentFileSize)>0?Number(t.progress.currentFileBytes):undefined"></progress>
-    <div class="metrics">
+    <p v-if="t.progressIncomplete" class="hint">进度记录不完整，请以目标目录的实际内容为准。</p>
+    <div v-else class="metrics">
       <span>已处理 {{ t.progress.processedFiles }}<template v-if="t.progress.totalFiles!==undefined"> / {{ t.progress.totalFiles }}</template> 个文件</span>
       <span>传输 {{ bytes(Number(t.progress.transferredBytes)) }}</span>
       <span v-if="t.rate!==undefined&&t.state==='RUNNING'">{{ bytes(t.rate) }}/s</span>
@@ -50,7 +61,7 @@ defineExpose({follow})
         <dt>任务编号</dt><dd>{{ t.taskId }}</dd>
         <template v-if="t.startedAtMs"><dt>开始时间</dt><dd>{{ date(t.startedAtMs) }}</dd></template>
         <template v-if="t.finishedAtMs"><dt>结束时间</dt><dd>{{ date(t.finishedAtMs) }}</dd></template>
-        <dt>{{ t.kind==='BATCH_UPLOAD'?'已读取':'已解包' }}</dt><dd>{{ bytes(Number(t.progress.processedBytes)) }}</dd>
+        <dt v-if="!t.progressIncomplete">{{ t.kind==='BATCH_UPLOAD'?'已读取':'已解包' }}</dt><dd v-if="!t.progressIncomplete">{{ bytes(Number(t.progress.processedBytes)) }}</dd>
         <template v-if="t.progress.receivedFiles!==undefined"><dt>对端接收进度</dt><dd>{{ t.progress.receivedFiles }} 个文件</dd></template>
         <template v-if="t.peerProtocol==='grpc'||t.verifiedHttpsUpload"><dt>同名文件</dt><dd>{{ (t.verifiedHttpsUpload?.confirmed??t.confirmed)?'允许覆盖':'不覆盖' }}</dd></template>
         <template v-if="t.archivePull">

@@ -1,0 +1,23 @@
+#pragma once
+
+#include "netdisk-cpp/repository/generic/TaskIndex.hpp"
+#include "netdisk-cpp/repository/sqlite/UploadDatabase.hpp"
+
+#include <memory>
+
+namespace netdisk::repository::sqlite
+{
+    class TransferTaskRepository : public TaskIndex
+    {
+        public:
+            explicit TransferTaskRepository(std::shared_ptr<UploadDatabase> database);
+            auto capabilities() const noexcept -> StoreCapabilities { return {true, false}; }
+            auto insert(TransferTaskRecord& row) -> bool;
+            void save(TransferTaskRecord& row);
+            void recover(std::int64_t now);
+            void purge(std::int64_t now);
+
+        private:
+            std::shared_ptr<UploadDatabase> database_;
+    };
+} // namespace netdisk::repository::sqlite

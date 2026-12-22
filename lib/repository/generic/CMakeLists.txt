@@ -8,7 +8,7 @@ string(REGEX REPLACE "/include.*$" "" Boost_ROOT ${Boost_INCLUDE_DIRS})
 set(Boost_LIBRARY_DIR "${Boost_ROOT}/lib" CACHE PATH "${Boost_ROOT}/lib")
 
 add_library(NetdiskRepoistoryGeneric STATIC UserRepository.cpp
-    User.cpp)
+    User.cpp TaskIndex.cpp)
 add_library(Netdisk::Repository::Generic ALIAS NetdiskRepoistoryGeneric)
 add_library(Netdisk::Repoistory::Generic ALIAS NetdiskRepoistoryGeneric)
 target_include_directories(NetdiskRepoistoryGeneric PUBLIC ${Boost_INCLUDE_DIRS})

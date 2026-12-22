@@ -60,6 +60,10 @@ namespace netdisk::service::grpc
             tx::TaskSnapshot out;
             out.receipt_id_ = item.receipt_id();
             out.recovered_ = item.receipt_recovered();
+            out.restored_ = item.restored();
+            out.progress_incomplete_ = item.progress_incomplete();
+            if (item.has_can_verify())
+                out.can_verify_ = item.can_verify();
             out.id_ = tx::hex(item.task_id());
             if (item.kind() == pb::BATCH_UPLOAD)
                 out.kind_ = tx::TaskKind::batch_upload;

@@ -96,7 +96,7 @@ netdisk serve --database-path users.db --http-port 8443 --grpc-port 8444 `
 - 在开始接收前登记 `RECEIVING`。归档校验通过后，先持久化 `PUBLISHING` 和预期回执，再逐文件发布。全部发布并提交 `COMMITTED` 后才回复成功。正常上传只在这三个边界记录状态，文件内容不经过数据库。
 - SQLite 事务无法与多个文件的发布同时提交。下次以 `sqlite` 启动时，在监听前将中断的 `RECEIVING` 记为 `FAILED`，将中断的 `PUBLISHING` 记为 `IN_DOUBT`。后者可能已发布零个、部分或全部文件。若发布后的最终事务失败，服务尝试立即登记 `IN_DOUBT`。数据库仍不可写时，原 `PUBLISHING` 留待恢复。已确认的终态保留原到期时间。
 - 恢复不会重新解包、覆盖、回滚或扫描目标树推断成功。进程异常退出可能留下暂存文件或空目录。请核对原文件清单和目标内容后再处理。切换到 `memory` 后当前实例看不到库中的归档记录，切回 `sqlite` 也不会导入内存记录。切换期间请避免复用旧编号。
-- 接收端回执持久化不恢复发送端的后台任务。请保留编号和发送时的五项校验值。发送端重启后仍可用 `netdisk upload receipt` 单独查询并核对。
+- 发送端可独立启用 [`--task-history sqlite`](transfer-tasks.md#任务历史与重启恢复)。重启后重新登录，使用网页或 `netdisk task verify` 核实保留下来的待核实任务。若发送端没有记录，仍可凭回执编号用 `netdisk upload receipt` 单独查询并与保存的五项校验值核对。
 
 ### 接口约定
 

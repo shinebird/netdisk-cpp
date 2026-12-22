@@ -1,0 +1,26 @@
+#pragma once
+
+#include "netdisk-cpp/repository/generic/TransferTaskRepository.hpp"
+
+#include <map>
+#include <mutex>
+
+namespace netdisk::repository
+{
+    // SQLite publishes to this index only after commit. Readers never take the DB lock.
+    class TaskIndex
+    {
+        public:
+            auto find(std::int64_t owner, const std::string& id, std::int64_t now)
+                -> std::optional<TransferTaskRecord>;
+            auto list(std::int64_t owner, std::int64_t now) -> TaskRecords;
+
+        protected:
+            using Key = std::pair<std::int64_t, std::string>;
+            std::mutex mutex_;
+            std::map<Key, TransferTaskRecord> rows_;
+            void trim(std::int64_t owner);
+            void expire(std::int64_t now);
+            static void recoverInterrupted(TransferTaskRecord& row, std::int64_t now);
+    };
+} // namespace netdisk::repository

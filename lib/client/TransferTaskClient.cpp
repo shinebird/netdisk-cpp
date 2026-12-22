@@ -254,7 +254,8 @@ namespace netdisk::client
         tx::TaskRequest in;
         in.id_ = std::move(id);
         auto item = co_await x.single(TaskAction::status, in);
-        if (item.state_ != tx::TaskState::uncertain || item.receipt_id_.empty())
+        if (item.state_ != tx::TaskState::uncertain || item.receipt_id_.empty() ||
+            item.can_verify_ == false)
             throw std::invalid_argument("Expected an uncertain task with a receipt ID");
         in.receipt_id_ = item.receipt_id_;
         ClientOptions options;
