@@ -24,12 +24,14 @@ namespace netdisk::service::transfer
     TransferTaskService::TransferTaskService(asio::any_io_executor executor,
                                              work::WorkManager& workers,
                                              const work::WorkOptions& options, Prepare prepare,
-                                             Prepare grpc_upload, Prepare pull, Prepare grpc_pull)
+                                             Prepare grpc_upload, Prepare pull, Prepare grpc_pull,
+                                             Prepare verified_https_upload)
         : executor_(std::move(executor)), registry_(asio::make_strand(executor_)),
           workers_(workers), upload_limit_(options.upload_threads_ + 4),
           extraction_limit_(options.extraction_threads_ + 4), expiry_(registry_),
           prepare_(std::move(prepare)), grpc_upload_(std::move(grpc_upload)),
-          pull_(std::move(pull)), grpc_pull_(std::move(grpc_pull))
+          pull_(std::move(pull)), grpc_pull_(std::move(grpc_pull)),
+          verified_https_upload_(std::move(verified_https_upload))
     {
     }
 
@@ -125,24 +127,44 @@ namespace netdisk::service::transfer
         const bool confirmed = request.confirmed_;
         const bool grpc = protocol == PeerProtocol::grpc;
         const bool pull = request.pull_port_.has_value();
+        const bool verified = request.verified_https_port_.has_value();
+        if (request.java_compatible_ && (kind != TaskKind::batch_upload || verified || grpc))
+            co_return std::unexpected(TaskError::invalid);
+        if (verified && (kind != TaskKind::batch_upload || grpc || request.peer_grpc_port_))
+            co_return std::unexpected(TaskError::invalid);
         if (pull && (kind != TaskKind::download_and_extract || !request.source_.empty() ||
                      request.peer_grpc_port_))
             co_return std::unexpected(TaskError::invalid);
-        if ((grpc || pull) &&
+        if ((grpc || pull || verified) &&
             (!request.proxy_type_.empty() || !request.proxy_host_.empty() || request.proxy_port_ ||
              !request.proxy_username_.empty() || !request.proxy_password_.empty()))
             co_return std::unexpected(TaskError::invalid);
         if (!pull && ((grpc && kind != TaskKind::batch_upload) ||
-                      (!grpc && (confirmed || request.peer_grpc_port_))))
+                      (!grpc && !verified && (confirmed || request.peer_grpc_port_))))
             co_return std::unexpected(TaskError::invalid);
         Operation op;
         try
         {
-            const auto& prepare =
-                pull ? (grpc ? grpc_pull_ : pull_) : (grpc ? grpc_upload_ : prepare_);
-            if (!prepare)
+            const Prepare* prepare = &prepare_;
+            if (pull)
+                prepare = grpc ? &grpc_pull_ : &pull_;
+            else if (kind == TaskKind::batch_upload)
+            {
+                switch (request.uploadMode())
+                {
+                case UploadMode::verified_https:
+                    prepare = &verified_https_upload_;
+                    break;
+                case UploadMode::grpc:
+                    prepare = &grpc_upload_;
+                    break;
+                case UploadMode::legacy_https:
+                    break;
+                }
+            }
+            if (!*prepare)
                 co_return std::unexpected(TaskError::invalid);
-            op = prepare(std::move(request));
+            op = (*prepare)(std::move(request));
         }
         catch (const std::exception&)
         {
@@ -174,6 +196,7 @@ namespace netdisk::service::transfer
             if (pull)
                 record.info_.pull_protocol_ = protocol;
             record.info_.confirmed_ = confirmed;
+            record.info_.verified_https_ = verified;
             record.info_.created_ = timestamp();
             auto strand = asio::make_strand(executor_);
             asio::post(strand,

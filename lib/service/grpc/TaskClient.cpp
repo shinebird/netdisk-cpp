@@ -113,9 +113,22 @@ namespace netdisk::service::grpc
                 if (pull.has_published_files())
                     out.published_ = pull.published_files();
             }
-            if (item.has_archive_receipt() || pull.has_receipt())
+            const auto& verified = item.verified_https_upload();
+            if (item.has_verified_https_upload())
             {
-                const auto& r = item.has_archive_pull() ? pull.receipt() : item.archive_receipt();
+                if (out.peer_protocol_ != tx::PeerProtocol::https || item.has_archive_receipt() ||
+                    item.has_published_files() || item.has_confirmed())
+                    throw std::runtime_error("Invalid verified HTTPS upload");
+                out.verified_https_ = true;
+                out.confirmed_ = verified.confirmed();
+                if (verified.has_published_files())
+                    out.published_ = verified.published_files();
+            }
+            if (item.has_archive_receipt() || pull.has_receipt() || verified.has_receipt())
+            {
+                const auto& r = item.has_archive_pull() ? pull.receipt()
+                                : out.verified_https_   ? verified.receipt()
+                                                        : item.archive_receipt();
                 out.receipt_ = tx::ArchiveReceipt{r.archive_size(), r.extracted_size(),
                                                   r.file_count(), r.directory_count(), r.sha256()};
             }
@@ -194,6 +207,7 @@ namespace netdisk::service::grpc
                         throw TaskRefused("Server does not support background tasks");
                     tx::TaskCapabilities caps;
                     caps.upload_ = res.background_batch_upload();
+                    caps.verified_https_upload_ = res.background_verified_https_upload();
                     caps.grpc_upload_ = res.background_grpc_upload();
                     caps.extract_ = res.background_extraction();
                     caps.pull_ = res.background_archive_pull();
@@ -231,8 +245,16 @@ namespace netdisk::service::grpc
                     else if (in.kind_ == tx::TaskKind::batch_upload)
                     {
                         pb::StartBatchUploadRequest req;
+                        req.set_java_compatible(in.java_compatible_);
                         req.set_task_id(id);
-                        if (in.peer_protocol_ == tx::PeerProtocol::grpc)
+                        if (in.verified_https_port_)
+                        {
+                            auto* target = req.mutable_verified_https_target();
+                            target->set_host(in.host_);
+                            target->set_port(*in.verified_https_port_);
+                            target->set_confirmed(in.confirmed_);
+                        }
+                        else if (in.peer_protocol_ == tx::PeerProtocol::grpc)
                         {
                             auto* target = req.mutable_grpc_target();
                             target->set_host(in.host_);

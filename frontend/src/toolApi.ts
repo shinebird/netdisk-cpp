@@ -32,6 +32,8 @@ export interface Capabilities {
   transferTasks?:boolean
   backgroundBatchUpload?:boolean
   backgroundGrpcUpload?:boolean
+  backgroundVerifiedHttpsUpload?:boolean
+  uploadArchive?:boolean
   backgroundExtraction?:boolean
   backgroundArchivePull?:boolean
   backgroundGrpcPull?:boolean

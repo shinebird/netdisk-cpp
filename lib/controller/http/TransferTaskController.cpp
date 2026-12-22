@@ -23,15 +23,23 @@ namespace netdisk::controller::http::response
             if (upload)
             {
                 in.kind_ = tx::TaskKind::batch_upload;
-                if (auto* target = obj.if_contains("grpcTarget"))
+                const auto* grpc = obj.if_contains("grpcTarget");
+                const auto* verified = obj.if_contains("verifiedHttpsTarget");
+                if (auto* target = grpc ? grpc : verified)
                 {
                     const auto& peer = target->as_object();
-                    if (obj.contains("host") || obj.contains("proxy") ||
+                    if ((grpc && verified) || obj.contains("host") || obj.contains("proxy") ||
                         peer.size() != (peer.contains("confirmed") ? 3U : 2U))
-                        throw std::invalid_argument("Invalid gRPC target");
-                    in.peer_protocol_ = tx::PeerProtocol::grpc;
+                        throw std::invalid_argument("Invalid archive target");
                     in.host_ = peer.at("host").as_string();
-                    in.peer_grpc_port_ = peer.at("port").to_number<std::uint32_t>();
+                    const auto port = peer.at("port").to_number<std::uint32_t>();
+                    if (verified)
+                        in.verified_https_port_ = port;
+                    else
+                    {
+                        in.peer_protocol_ = tx::PeerProtocol::grpc;
+                        in.peer_grpc_port_ = port;
+                    }
                     if (auto* confirmed = peer.if_contains("confirmed"))
                         in.confirmed_ = confirmed->as_bool();
                 }
@@ -44,6 +52,11 @@ namespace netdisk::controller::http::response
                 in.method_ = obj.at("method").as_string();
                 in.level_ = obj.at("level").to_number<int>();
                 fields = 8;
+                if (auto* java = obj.if_contains("javaCompatible"))
+                {
+                    in.java_compatible_ = java->as_bool();
+                    ++fields;
+                }
                 if (auto* codec = obj.if_contains("codec"))
                 {
                     in.codec_ = codec->as_string();

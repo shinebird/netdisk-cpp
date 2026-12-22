@@ -145,6 +145,7 @@ try{
   await page.unroute('**/service/capabilities')
   await page.goto(origin+'/user/batchUploadFiles')
   await page.getByText('传输设置').click()
+  await page.getByLabel('服务器间传输协议').selectOption('http')
   await page.getByLabel('使用代理').check()
   assert.equal(await page.getByLabel('代理协议').inputValue(),'http')
   await page.getByLabel('代理协议').selectOption('socks5')

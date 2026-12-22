@@ -44,6 +44,7 @@ namespace
         const auto created = item.created_;
         const auto protocol = item.peer_protocol_;
         const auto pull = item.pull_protocol_;
+        const bool verified = item.verified_https_;
         const bool confirmed = item.confirmed_;
         auto last = Clock::now();
         auto previous = item.transferred_;
@@ -51,7 +52,7 @@ namespace
         {
             if (item.kind_ != kind || item.created_ != created || item.transferred_ < previous ||
                 item.peer_protocol_ != protocol || item.pull_protocol_ != pull ||
-                item.confirmed_ != confirmed)
+                item.verified_https_ != verified || item.confirmed_ != confirmed)
                 throw std::runtime_error("Inconsistent task update");
             const auto now = Clock::now();
             auto report = taskMessage(item);
@@ -173,11 +174,15 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
             "Peer account")("peer-protocol", po::value(&peer_protocol),
                             "Server-to-server data protocol: http (HTTPS, default) or grpc")(
             "peer-grpc-port", po::value(&peer_port), "Peer gRPC TLS port (direct only)")(
-            "confirmed", "Allow replacement on gRPC upload or peer extraction")(
+            "confirmed", "Allow replacement on verified HTTPS or gRPC upload or peer extraction")(
             "method", po::value(&peer.method_), "Archive method (default zip)")(
             "codec", po::value(&peer.codec_), "Archive codec")("level", po::value(&level),
                                                                "Compression level");
-        if (!upload)
+        if (upload)
+            desc.add_options()("https-mode", po::value<std::string>(),
+                               "HTTPS upload: verified (direct, with receipt), legacy (default) or "
+                               "java (original Java server). Legacy and Java may overwrite");
+        else
             desc.add_options()("sha256", po::value<std::string>(),
                                "Expected SHA-256 of the archive from --peer")(
                 "source-stdin", "Read one source line after passwords, e.g. a private URL");
@@ -257,7 +262,23 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
                 throw std::invalid_argument("Check proxy options");
             proxy.port_ = static_cast<std::uint16_t>(proxy_port);
         }
-        if (peer_protocol == "grpc" && peer_port && peer_port <= 65535 && proxy.type_.empty())
+        if (vm.count("https-mode"))
+        {
+            const auto& https = vm.at("https-mode").as<std::string>();
+            if (peer_protocol != "http" ||
+                (https != "verified" && https != "legacy" && https != "java"))
+                throw std::invalid_argument(
+                    "Expected --https-mode verified, legacy or java with HTTPS");
+            peer.verified_https_ = https == "verified";
+            peer.java_compatible_ = https == "java";
+        }
+        if (peer.verified_https_)
+        {
+            if (vm.count("peer-grpc-port") || !proxy.type_.empty())
+                throw std::invalid_argument("Verified HTTPS upload requires a direct HTTPS target");
+            peer.confirmed_ = vm.count("confirmed") != 0;
+        }
+        else if (peer_protocol == "grpc" && peer_port && peer_port <= 65535 && proxy.type_.empty())
         {
             peer.peer_protocol_ = tx::PeerProtocol::grpc;
             peer.peer_grpc_port_ = static_cast<std::uint16_t>(peer_port);

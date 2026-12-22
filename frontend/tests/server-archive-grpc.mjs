@@ -14,7 +14,8 @@ try{
   await Promise.all([page.waitForURL('**/user/files'),page.getByRole('button',{name:'登录'}).click()])
   await page.goto(origin+'/user/batchUploadFiles')
   const protocol=page.getByLabel('服务器间传输协议')
-  assert.equal(await protocol.inputValue(),'http')
+  assert.equal(await protocol.inputValue(),'verified')
+  await protocol.selectOption('http')
   if(!port){
     assert(await protocol.locator('[value=grpc]').evaluate(option=>option.disabled))
   }else{

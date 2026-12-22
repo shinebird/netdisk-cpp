@@ -17,6 +17,7 @@ export interface Task {
   peerProtocol?:'http'|'grpc'
   confirmed?:boolean
   archiveReceipt?:Receipt
+  verifiedHttpsUpload?:{confirmed:boolean;receipt?:Receipt;publishedFiles?:string}
   archivePull?:{protocol:'http'|'grpc';confirmed:boolean;digestVerified:boolean;receipt?:Receipt;publishedFiles?:string}
   publishedFiles?:string
   progress:{
@@ -38,8 +39,15 @@ export function checkTask(value:any,id?:string):Task{
      ![value.progress.transferredBytes,value.progress.processedBytes,value.progress.currentFileBytes]
        .every(n=>typeof n==='string'&&/^\d+$/.test(n)))throw new Error('任务响应不完整，请刷新任务列表。')
   const pull=value.archivePull, grpc=value.peerProtocol==='grpc'
-  const r=pull?.receipt??value.archiveReceipt
+  const verified=value.verifiedHttpsUpload
+  const r=pull?.receipt??verified?.receipt??value.archiveReceipt
   const decimal=(v:unknown)=>typeof v==='string'&&/^\d+$/.test(v)
+  if(verified!==undefined&&(!verified||value.kind!=='BATCH_UPLOAD'||value.peerProtocol!=='http'||
+      typeof verified.confirmed!=='boolean'||value.archiveReceipt!==undefined||value.confirmed!==undefined||
+      value.publishedFiles!==undefined||pull!==undefined||
+      verified.publishedFiles!==undefined&&(value.state!=='FAILED'||!decimal(verified.publishedFiles)||
+        Number(verified.publishedFiles)>value.progress.processedFiles||value.errorCode!=='PARTIAL_PUBLICATION')))
+    throw new Error('HTTPS 上传回执不完整，请检查目标目录。')
   if(pull!==undefined&&(!pull||value.kind!=='DOWNLOAD_AND_EXTRACT'||
       !['http','grpc'].includes(pull.protocol)||typeof pull.confirmed!=='boolean'||
       typeof pull.digestVerified!=='boolean'||pull.digestVerified&&value.state!=='SUCCEEDED'||
@@ -49,7 +57,7 @@ export function checkTask(value:any,id?:string):Task{
         Number(pull.publishedFiles)>value.progress.processedFiles||value.errorCode!=='PARTIAL_EXTRACTION')))
     throw new Error('拉取回执不完整，请检查保存目录。')
   if(value.peerProtocol!==undefined&&(value.kind!=='BATCH_UPLOAD'||(!grpc&&value.peerProtocol!=='http'))||
-    grpc&&typeof value.confirmed!=='boolean'||((grpc||pull!==undefined)&&value.state==='SUCCEEDED')!==(r!==undefined)||
+    grpc&&typeof value.confirmed!=='boolean'||((grpc||verified!==undefined||pull!==undefined)&&value.state==='SUCCEEDED')!==(r!==undefined)||
     r!==undefined&&(!r||typeof r.sha256!=='string'||!/^[a-f0-9]{64}$/.test(r.sha256)||
       !decimal(r.directoryCount)||r.archiveSize!==value.progress.transferredBytes||r.archiveSize==='0'||
       r.extractedSize!==value.progress.processedBytes||r.fileCount!==String(value.progress.processedFiles)||
@@ -64,7 +72,7 @@ export function explanation(task:Task){
   if(task.state!=='FAILED')return ''
   switch(task.errorCode){
     case 'BUSY':return '服务器繁忙，请稍后再试。'
-    case 'PARTIAL_PUBLICATION':return '目标服务器已发布 '+task.publishedFiles+' 个文件。请核对目录后再重试。'
+    case 'PARTIAL_PUBLICATION':return '目标服务器已发布 '+(task.verifiedHttpsUpload?.publishedFiles??task.publishedFiles)+' 个文件。请核对目录后再重试。'
     case 'PARTIAL_EXTRACTION':return '已发布 '+task.archivePull?.publishedFiles+' 个文件，请核对保存目录后再重试。'
     case 'DIGEST_MISMATCH':return '归档 SHA-256 与预期不符，未发布文件。'
     case 'PEER_REJECTED':return task.archivePull?'源网盘拒绝了下载，请检查权限、路径和压缩配置。':'目标服务器拒绝了上传，请检查权限、同名文件和压缩格式。'

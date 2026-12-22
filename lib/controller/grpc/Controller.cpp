@@ -591,9 +591,14 @@ namespace netdisk::controller::grpc
                 pull->set_confirmed(in.confirmed_);
                 pull->set_digest_verified(in.digest_verified_);
             }
+            auto* verified = in.verified_https_ ? out.mutable_verified_https_upload() : nullptr;
+            if (verified)
+                verified->set_confirmed(in.confirmed_);
             if (in.receipt_)
             {
-                auto* r = pull ? pull->mutable_receipt() : out.mutable_archive_receipt();
+                auto* r = pull       ? pull->mutable_receipt()
+                          : verified ? verified->mutable_receipt()
+                                     : out.mutable_archive_receipt();
                 r->set_archive_size(in.receipt_->archive_size_);
                 r->set_extracted_size(in.receipt_->extracted_size_);
                 r->set_file_count(in.receipt_->files_);
@@ -604,6 +609,8 @@ namespace netdisk::controller::grpc
             {
                 if (pull)
                     pull->set_published_files(*in.published_);
+                else if (verified)
+                    verified->set_published_files(*in.published_);
                 else
                     out.set_published_files(*in.published_);
             }
@@ -845,7 +852,8 @@ namespace netdisk::controller::grpc
                      transfer::v1::GetCapabilitiesResponse* response,
                      security::Authentication& authentication, std::string token, bool ready,
                      tx::UploadService* uploads, bool batches, bool sessions, bool tasks,
-                     bool grpc_upload, bool pull, bool grpc_pull) -> cobalt::task<void>
+                     bool grpc_upload, bool pull, bool grpc_pull, bool verified_upload)
+            -> cobalt::task<void>
         {
             ::grpc::Status status;
             try
@@ -859,6 +867,7 @@ namespace netdisk::controller::grpc
                     response->set_background_extraction(tasks);
                     response->set_background_batch_upload(tasks);
                     response->set_background_grpc_upload(grpc_upload);
+                    response->set_background_verified_https_upload(verified_upload);
                     response->set_background_archive_pull(pull);
                     response->set_background_grpc_pull(grpc_pull);
                     response->set_session_logout(sessions);
@@ -906,20 +915,22 @@ namespace netdisk::controller::grpc
         auto reactor = agrpc::make_reactor<agrpc::ServerUnaryReactor>(strand);
         auto* result = reactor->get();
         // Construct the Cobalt task on the application executor, off the gRPC callback thread.
-        asio::post(strand,
-                   [strand, operation = std::move(reactor), response, auth = &authentication_,
-                    token = bearer(*context), ready = ready_.load(), uploads = resumable_,
-                    batches = batches_ != nullptr, sessions = sessions_ != nullptr,
-                    tasks = tasks_ != nullptr, grpc_upload = tasks_ && tasks_->supportsGrpcUpload(),
-                    pull = tasks_ && tasks_->supportsPull(),
-                    grpc_pull = tasks_ && tasks_->supportsGrpcPull()]() mutable -> void
-                   {
-                       cobalt::spawn(strand,
-                                     respond(std::move(operation), response, *auth,
-                                             std::move(token), ready, uploads, batches, sessions,
-                                             tasks, grpc_upload, pull, grpc_pull),
-                                     asio::detached);
-                   });
+        asio::post(
+            strand,
+            [strand, operation = std::move(reactor), response, auth = &authentication_,
+             token = bearer(*context), ready = ready_.load(), uploads = resumable_,
+             batches = batches_ != nullptr, sessions = sessions_ != nullptr,
+             tasks = tasks_ != nullptr, grpc_upload = tasks_ && tasks_->supportsGrpcUpload(),
+             pull = tasks_ && tasks_->supportsPull(),
+             grpc_pull = tasks_ && tasks_->supportsGrpcPull(),
+             verified_upload = tasks_ && tasks_->supportsVerifiedHttpsUpload()]() mutable -> void
+            {
+                cobalt::spawn(strand,
+                              respond(std::move(operation), response, *auth, std::move(token),
+                                      ready, uploads, batches, sessions, tasks, grpc_upload, pull,
+                                      grpc_pull, verified_upload),
+                              asio::detached);
+            });
         return result;
     }
 
@@ -998,7 +1009,18 @@ namespace netdisk::controller::grpc
                 in.destination_ = request->destination();
                 setProxy(in, request->proxy());
                 in.kind_ = tx::TaskKind::batch_upload;
-                if (request->has_grpc_target())
+                in.java_compatible_ = request->java_compatible();
+                if (request->has_verified_https_target())
+                {
+                    if (!request->host().empty() || request->has_proxy() ||
+                        request->has_grpc_target())
+                        co_return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Invalid HTTPS target");
+                    const auto& target = request->verified_https_target();
+                    in.host_ = target.host();
+                    in.verified_https_port_ = target.port();
+                    in.confirmed_ = target.confirmed();
+                }
+                else if (request->has_grpc_target())
                 {
                     if (!request->host().empty() || request->has_proxy())
                         co_return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Invalid gRPC target");

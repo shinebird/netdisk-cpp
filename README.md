@@ -60,7 +60,7 @@ netdisk --database-path users.db --listen-address 127.0.0.1 --http-port 8443 --g
 
 1. 通过 HTTPS `POST /login` 提交 `username` 和 `password`，从成功响应取出 `Token`。HTTPS 和 WSS 保留原有请求头及浏览器票据用法。
 2. 建立信任服务端证书的 gRPC TLS 通道。每次调用添加唯一的 `authorization` 元数据，值为 `Bearer <Token>`。只传令牌，不另传用户名。请勿将令牌写入命令行或日志。
-3. 使用空请求调用 [Transfer.GetCapabilities](proto/netdisk/transfer/v1/transfer.proto)。普通用户和管理员均可查询。返回版本 1、`download` 列表以及 `list_files`、`get_file_info`、`download_file`、`upload_file`、`download_archive`、`upload_archive`、`batch_download_links`、`session_logout`、`logout_all_sessions`、`transfer_tasks`、`background_batch_upload`、`background_extraction` 十二个开关。旧服务未返回的开关按关闭处理。`download` 与 HTTPS `GET /service/capabilities` 共用 `archiveProfiles()`，按归档方法和编解码器匹配最低、最高及默认压缩等级。
+3. 使用空请求调用 [Transfer.GetCapabilities](proto/netdisk/transfer/v1/transfer.proto)。普通用户和管理员均可查询。返回版本 1、`download` 列表以及 `list_files`、`get_file_info`、`download_file`、`upload_file`、`download_archive`、`upload_archive`、`batch_download_links`、`session_logout`、`logout_all_sessions`、`transfer_tasks`、`background_batch_upload`、`background_extraction`、`background_grpc_upload`、`background_archive_pull`、`background_grpc_pull`、`background_verified_https_upload` 等能力开关。旧服务未返回的开关按关闭处理。`download` 与 HTTPS `GET /service/capabilities` 共用 `archiveProfiles()`，按归档方法和编解码器匹配最低、最高及默认压缩等级。
 
 签名密钥与活跃会话只保存在当前 Server 实例内。令牌有效期为两小时，每位用户最多保留十个，成功认证会刷新最近使用顺序。已通过鉴权的文件传输不会因令牌过期中断。新的请求（包括下一段续传和最终提交）仍需有效令牌。服务重启后需重新登录。缺少凭据、重复头、校验失败、令牌过期、已退出或已淘汰时返回 `UNAUTHENTICATED`。已认证但无权限返回 `PERMISSION_DENIED`。启动和停止期间尚能到达控制器的请求返回 `UNAVAILABLE`。
 
@@ -78,7 +78,7 @@ HTTPS `POST /service/session/logout` 和 gRPC `Transfer.Logout` 共用会话。�
 
 HTTPS 与 gRPC 可交叉启动、查询和停止任务。任务保存在当前 Server 实例内，结束后保留至多 24 小时，每用户最多 100 条、每实例最多 1,000 条。服务重启会清空记录。若显示「结果待核实」，请先检查目标文件。详见[后台任务接口与恢复说明](docs/transfer-tasks.md)。
 
-原生命令 `netdisk task` 可以管理同一批服务器任务。例如从网页启动后，在命令行执行 `netdisk task list --server https://localhost:8443 --username user` 查看任务编号，再用 `netdisk task watch --server https://localhost:8443 --username user --task <编号>` 持续观察。使用 [服务器后台任务命令](docs/transfer-tasks.md#原生客户端)从一台网盘向另一台网盘发送目录时，数据直接在两台服务器之间传输。默认使用兼容 Java 版的 HTTPS，可能覆盖同名文件。网页也可选择 [gRPC 直连](docs/transfer-tasks.md#服务器间-grpc-批量上传)，CLI 使用 `--peer-protocol grpc --peer-grpc-port <接收端端口>`。该模式默认不覆盖，成功后可核对归档 SHA-256 和文件数量。
+原生命令 `netdisk task` 可以管理同一批服务器任务。例如从网页启动后，在命令行执行 `netdisk task list --server https://localhost:8443 --username user` 查看任务编号，再用 `netdisk task watch --server https://localhost:8443 --username user --task <编号>` 持续观察。使用 [服务器后台任务命令](docs/transfer-tasks.md#原生客户端)从一台网盘向另一台网盘发送目录时，数据直接在两台服务器之间传输。网页在发送端支持时优先选择 [HTTPS 校验上传](docs/transfer-tasks.md#服务器间-https-校验上传)。命令行使用 `netdisk task upload --https-mode verified`，也可选择 [gRPC 直连](docs/transfer-tasks.md#服务器间-grpc-批量上传) `--peer-protocol grpc --peer-grpc-port <接收端端口>`。两者默认不覆盖，成功后可核对归档 SHA-256 和文件数量。**命令行省略传输选项时仍使用 [HTTPS 兼容上传](docs/transfer-tasks.md#服务器间-https-校验上传)，可能覆盖同名文件。** 向原 Java 版网盘发送时，请显式选择 [HTTPS（原 Java 版）](docs/transfer-tasks.md#向原-java-版上传) 或使用 `--https-mode java`，跳过接收端不支持的能力查询。
 
 ### 文件列表与属性
 

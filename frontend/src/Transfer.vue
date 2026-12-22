@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import {nextTick,onMounted,onBeforeUnmount,reactive,ref,watch} from 'vue'
+import {computed,nextTick,onMounted,onBeforeUnmount,reactive,ref,watch} from 'vue'
 import TransferTasks from './TransferTasks.vue'
 import {startTask} from './transfer/taskApi'
 import ArchiveOptions from './ArchiveOptions.vue'
@@ -9,7 +9,7 @@ const emit=defineEmits<{tasks:[supported:boolean]}>()
 const tasks=ref<InstanceType<typeof TransferTasks>>()
 const background=ref(false),checking=ref(true)
 const canPull=ref(false),pull=ref(false),paths=ref(''),digest=ref('')
-const grpcSupported=ref(false), peerProtocol=ref<'http'|'grpc'>('http')
+const grpcSupported=ref(false), verifiedSupported=ref(false), peerProtocol=ref<'http'|'grpc'|'verified'|'java'>('http')
 const grpcPort=ref<number>(), confirmed=ref(false)
 const kind=props.upload?'BATCH_UPLOAD':'DOWNLOAD_AND_EXTRACT'
 const page=new AbortController()
@@ -31,6 +31,9 @@ function proxyOptions() {
 }
 watch(proxy,()=>localStorage.setItem('proxyOptions',JSON.stringify(proxy)))
 const profiles=ref<Profile[]>(legacy), local=ref<Profile[]>([]), archive=ref<{method:string;level:number;codec?:string}>({method:'zip',level:9})
+const checkedTransfer=computed(()=>pull.value||peerProtocol.value==='grpc'||peerProtocol.value==='verified')
+const javaProfiles=computed(()=>local.value.filter(p=>legacy.some(old=>old.method===p.method)&&
+  (p.method!=='zip'||p.codec==='deflate')))
 const busy=ref(false), stopping=ref(false), started=ref(false), notice=ref(''), error=ref(''), probing=ref(false)
 const stats=ref<Record<string,any>>({}), session=ref<number>(), phase=ref('等待开始')
 interface Socket {close():void;send(message:string):void;onopen:(()=>void)|null;onclose:(()=>void)|null;onmessage:((e:MessageEvent)=>void)|null}
@@ -57,22 +60,33 @@ watch(pull,()=>{
   fields.password='';error.value='';notice.value=''
   profiles.value=pull.value?local.value:legacy
 })
-watch(()=>[peerProtocol.value,grpcPort.value,fields.host,fields.dest,fields.username,paths.value],()=>{confirmed.value=false})
-watch(()=>[peerProtocol.value,fields.host,fields.username,fields.password,proxy.useProxy,proxyType.value,proxy.proxy.hostname,proxy.proxy.port,proxyUsername.value,proxyPassword.value],()=>{profiles.value=pull.value||peerProtocol.value==='grpc'?local.value:legacy;probeVersion++;probing.value=false;notice.value=''})
+watch(()=>[peerProtocol.value,grpcPort.value,fields.host,fields.dest,fields.username,fields.source,paths.value],()=>{confirmed.value=false})
+watch(()=>[peerProtocol.value,fields.host,fields.username,fields.password,proxy.useProxy,proxyType.value,proxy.proxy.hostname,proxy.proxy.port,proxyUsername.value,proxyPassword.value],()=>{
+  profiles.value=checkedTransfer.value?local.value:peerProtocol.value==='java'?javaProfiles.value:legacy
+  probeVersion++;probing.value=false;notice.value=''
+})
+function verifiedProfile(remote:Awaited<ReturnType<typeof capabilities>>){
+  if(!remote?.uploadArchive)throw new Error('无法确认目标支持校验上传。请检查目标版本和权限，使用原 Java 版时请手动选择「HTTPS（原 Java 版）」。')
+  return remote
+}
 async function probe(){
   const version=++probeVersion
   probing.value=true;error.value=''
   try{
+    if(peerProtocol.value==='verified'&&proxy.useProxy)throw new Error('请先关闭代理，或手动选择兼容模式。')
     const {remote}=await credentials(true)
     if(version!==probeVersion)return
     const matches:Profile[]=[]
-    if(remote&&(pull.value?remote.downloadArchive:remote.batchUploadArchive))for(const p of local.value){
+    const verified=peerProtocol.value==='verified'
+    if(verified)verifiedProfile(remote)
+    if(remote&&(pull.value?remote.downloadArchive:verified||remote.batchUploadArchive))for(const p of local.value){
       const r=remote.download.find(r=>r.method===p.method&&r.codec===p.codec)
       if(!r)continue
       const minLevel=Math.max(p.minLevel,r.minLevel),maxLevel=Math.min(p.maxLevel,r.maxLevel)
       if(minLevel<=maxLevel)matches.push({...p,minLevel,maxLevel,defaultLevel:Math.min(maxLevel,Math.max(minLevel,p.defaultLevel))})
     }
     if(pull.value&&!matches.length)throw new Error('未能确认远端支持归档下载和所选压缩格式，请检查版本与权限。')
+    if(verified&&!matches.length)throw new Error('未找到双方都支持的压缩配置。')
     profiles.value=matches.length?matches:legacy
     notice.value=matches.length?'已加载双方支持的压缩格式':'使用旧版服务器压缩选项'
   }catch(e){if(version===probeVersion)error.value=message(e)}
@@ -91,11 +105,19 @@ async function submitBackground(){
     if(!pull.value&&proxy.useProxy)input.proxy={type:proxyType.value,host:proxy.proxy.hostname,port:Number(proxy.proxy.port),
       ...(proxyType.value==='socks5'&&proxyUsername.value?{username:proxyUsername.value,password:proxyPassword.value}:{})}
     if(props.upload){
+      const url=new URL(origin())
+      const verified=peerProtocol.value==='verified'
       const target=peerProtocol.value==='grpc'
-        ?{grpcTarget:{host:new URL(origin()).hostname,port:grpcPort.value,confirmed:confirmed.value}}
-        :{host:fields.host.trim()}
-      const {headers}=await credentials()
+        ?{grpcTarget:{host:url.hostname,port:grpcPort.value,confirmed:confirmed.value}}
+        :verified?{verifiedHttpsTarget:{host:url.hostname,port:Number(url.port||443),confirmed:confirmed.value}}
+        :{host:fields.host.trim(),...(peerProtocol.value==='java'?{javaCompatible:true}:{})}
+      const {headers,remote}=await credentials(verified)
       if(page.signal.aborted)return
+      if(verified){
+        const {method,codec,level}=archive.value
+        if(!verifiedProfile(remote).download.some(p=>p.method===method&&p.codec===codec&&p.minLevel<=level&&level<=p.maxLevel))
+          throw new Error('目标不支持所选压缩配置，请重新检测双方支持的压缩格式。')
+      }
       Object.assign(input,target,{username:headers.username,token:headers.Token,paths:sources(),...archive.value})
     }else if(pull.value){
       const url=new URL(origin())
@@ -168,7 +190,10 @@ function start(){
     const port=grpcPort.value
     if(!port||!Number.isInteger(port)||port<1||port>65535){error.value='请填写有效的目标 gRPC 端口。';return}
   }
-  if(confirmed.value&&(pull.value||peerProtocol.value==='grpc')&&
+  if(peerProtocol.value==='verified'&&(!verifiedSupported.value||proxy.useProxy)){
+    error.value='校验上传需要直连，请关闭代理或手动选择兼容模式。';return
+  }
+  if(confirmed.value&&checkedTransfer.value&&
     !window.confirm('允许覆盖 '+(pull.value?'当前网盘':fields.host)+' 的 '+fields.dest+' 下的同名文件？'))return
   if(!pull.value&&proxy.useProxy&&(!proxy.proxy.hostname.trim()||!Number.isInteger(proxy.proxy.port)||proxy.proxy.port<1||proxy.proxy.port>65535)){
     error.value='请在传输设置中填写代理地址和有效端口';return
@@ -193,7 +218,9 @@ onMounted(async()=>{
   socksSupported.value=info?.socks5Proxy===true
   canPull.value=!props.upload&&info?.transferTasks===true&&info.backgroundExtraction===true&&info.backgroundArchivePull===true
   grpcSupported.value=(props.upload?info?.backgroundGrpcUpload:info?.backgroundGrpcPull)===true
-  if(info&&(canPull.value||props.upload&&(info.batchUploadArchive||grpcSupported.value)))local.value=info.download
+  verifiedSupported.value=props.upload&&info?.transferTasks===true&&info.backgroundBatchUpload===true&&info.backgroundVerifiedHttpsUpload===true
+  if(info&&(canPull.value||props.upload&&(info.batchUploadArchive||grpcSupported.value||verifiedSupported.value)))local.value=info.download
+  if(verifiedSupported.value)peerProtocol.value='verified'
   background.value=info?.transferTasks===true&&
     (props.upload?info.backgroundBatchUpload:info.backgroundExtraction)===true
   emit('tasks',info?.transferTasks===true)
@@ -217,19 +244,28 @@ onBeforeUnmount(()=>{page.abort();generation++;probeVersion++;busy.value=false;d
 <label class="float"><input v-model="fields.password" type="password" autocomplete="current-password" placeholder="请输入密码" required><span>密码</span></label></div></template>
 <div v-if="(upload||pull)&&background" class="options peer">
   <label>服务器间传输协议<select v-model="peerProtocol">
-    <option value="http">{{ pull?'HTTPS（TLS 直连）':'HTTPS（兼容 Java 版）' }}</option>
+    <option v-if="verifiedSupported" value="verified">HTTPS（完整性校验，推荐）</option>
+    <option value="http">{{ pull?'HTTPS（TLS 直连）':'HTTPS（兼容模式，自动检测）' }}</option>
+    <option v-if="upload&&javaProfiles.length" value="java">HTTPS（原 Java 版）</option>
     <option value="grpc" :disabled="!grpcSupported||(!pull&&proxy.useProxy)">gRPC（TLS 直连）</option>
   </select></label>
   <template v-if="peerProtocol==='grpc'">
     <label class="float"><input v-model.number="grpcPort" type="number" min="1" max="65535" required placeholder="请输入目标 gRPC 端口"><span>{{ pull?'源网盘 gRPC 端口':'目标 gRPC 端口' }}</span></label>
     <p>上方主机地址用于 HTTPS 登录。执行端会在传输前通过 gRPC 核对压缩格式和级别。</p>
   </template>
+  <template v-else-if="peerProtocol==='verified'">
+    <p v-if="proxy.useProxy">已保存代理设置。请在传输设置中关闭代理，或手动选择兼容模式。</p>
+    <p v-else>通过 HTTPS 直连，校验归档 SHA-256 后发布文件。目标为原 Java 版时请选择「HTTPS（原 Java 版）」。</p>
+  </template>
+  <template v-else-if="peerProtocol==='java'">
+    <p>仅用于原 Java 版网盘。登录后直接上传，跳过压缩能力检测，可能覆盖同名文件。原 Java 版不提供归档校验回执。</p>
+  </template>
   <template v-else-if="!pull">
     <p>HTTPS 上传可能覆盖目标目录中的同名文件。</p>
     <p v-if="!grpcSupported">当前发送服务器不支持 gRPC 后台上传。</p>
     <p v-else-if="proxy.useProxy">如需使用 gRPC，请先在传输设置中关闭代理。</p>
   </template>
-  <label v-if="pull||peerProtocol==='grpc'"><input type="checkbox" v-model="confirmed"> 允许覆盖目标目录中的同名文件</label>
+  <label v-if="checkedTransfer"><input type="checkbox" v-model="confirmed"> 允许覆盖目标目录中的同名文件</label>
 </div>
 <h2>{{ upload?'文件路径':'下载来源' }}</h2>
 <label v-if="pull" class="paths">远端文件及目录
@@ -238,9 +274,9 @@ onBeforeUnmount(()=>{page.abort();generation++;probeVersion++;busy.value=false;d
 <label v-else class="float"><input v-model="fields.source" :placeholder="upload?'输入源路径，多个路径用分号分隔':'输入下载链接或本地压缩包路径'" required><span>{{ upload?'上传路径':'下载链接' }}</span></label>
 <label class="float"><input v-model="fields.dest" placeholder="输入服务器上的保存路径" required><span>保存路径</span></label>
 <details><summary>传输设置</summary><div class="options">
-<template v-if="upload||pull"><button v-if="local.length&&peerProtocol==='http'" type="button" :disabled="probing" @click="probe">{{ probing?'正在检测…':'检测双方支持的压缩格式' }}</button><ArchiveOptions :profiles="profiles" :storage-key="pull?'archivePullProfile':'uploadProfile'" @change="archive=$event"/></template>
+<template v-if="upload||pull"><button v-if="local.length&&peerProtocol!=='grpc'&&peerProtocol!=='java'" type="button" :disabled="probing" @click="probe">{{ probing?'正在检测…':'检测双方支持的压缩格式' }}</button><ArchiveOptions :profiles="profiles" :storage-key="pull?'archivePullProfile':'uploadProfile'" @change="archive=$event"/></template>
 <label v-if="pull">归档 SHA-256（可选）<input v-model.trim="digest" pattern="[a-fA-F0-9]{64}" placeholder="64 位十六进制摘要"></label>
-<template v-else><label><input v-model="proxy.useProxy" type="checkbox" :disabled="peerProtocol==='grpc'"> 使用代理</label><template v-if="proxy.useProxy"><label>代理协议<select v-model="proxyType"><option value="http">HTTP</option><option value="socks5" :disabled="!socksSupported">SOCKS5</option></select></label><div class="pair"><label>代理主机<input v-model.trim="proxy.proxy.hostname" required></label><label>端口<input type="number" v-model.number="proxy.proxy.port" min="1" max="65535" required></label></div><div v-if="proxyType==='socks5'" class="pair"><label>代理用户名（可选）<input v-model="proxyUsername" autocomplete="off" :required="!!proxyPassword"></label><label>代理密码<input type="password" v-model="proxyPassword" autocomplete="off" :required="!!proxyUsername"></label></div></template></template></div></details>
+<template v-else><label><input v-model="proxy.useProxy" type="checkbox" :disabled="peerProtocol==='grpc'||(peerProtocol==='verified'&&!proxy.useProxy)"> 使用代理</label><template v-if="proxy.useProxy"><label>代理协议<select v-model="proxyType"><option value="http">HTTP</option><option value="socks5" :disabled="!socksSupported">SOCKS5</option></select></label><div class="pair"><label>代理主机<input v-model.trim="proxy.proxy.hostname" required></label><label>端口<input type="number" v-model.number="proxy.proxy.port" min="1" max="65535" required></label></div><div v-if="proxyType==='socks5'" class="pair"><label>代理用户名（可选）<input v-model="proxyUsername" autocomplete="off" :required="!!proxyPassword"></label><label>代理密码<input type="password" v-model="proxyPassword" autocomplete="off" :required="!!proxyUsername"></label></div></template></template></div></details>
 <p v-if="notice" role="status">{{ notice }}</p><button class="primary start" :disabled="probing||checking">{{ upload?'开始上传':'开始下载' }}</button></fieldset></form>
 <p v-if="background&&error" role="alert">{{ error }}</p>
 </div>

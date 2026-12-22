@@ -18,6 +18,7 @@ namespace netdisk::service::http
             std::vector<std::filesystem::path> paths_;
             const utils::compression::ArchiveProfile* profile_{};
             int level_{};
+            bool java_compatible_{};
     };
     auto loginUploadPeer(std::string host, std::string username, std::string password,
                          TransferProxy proxy, bool query_capabilities, core::http::Config& config)

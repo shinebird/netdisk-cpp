@@ -101,10 +101,15 @@ namespace netdisk::service::http
             pull["digestVerified"] = item.digest_verified_;
             details = &pull;
         }
+        else if (item.verified_https_)
+        {
+            details = &out["verifiedHttpsUpload"].emplace_object();
+            (*details)["confirmed"] = item.confirmed_;
+        }
         if (item.receipt_)
         {
             const auto& r = *item.receipt_;
-            (*details)[item.pull_protocol_ ? "receipt" : "archiveReceipt"] = boost::json::object{
+            (*details)[details == &out ? "archiveReceipt" : "receipt"] = boost::json::object{
                 {   "archiveSize",   std::to_string(r.archive_size_)},
                 { "extractedSize", std::to_string(r.extracted_size_)},
                 {     "fileCount",          std::to_string(r.files_)},
@@ -169,6 +174,9 @@ namespace netdisk::service::http
             input.profile_ = utils::compression::findProfile(request.method_, request.codec_);
             require(input.profile_ && request.level_ >= input.profile_->min_level_ &&
                     request.level_ <= input.profile_->max_level_);
+            input.java_compatible_ = request.java_compatible_;
+            if (input.java_compatible_)
+                require(transfer::isJavaArchive(input.profile_->method_, input.profile_->codec_));
             input.level_ = request.level_;
             input.proxy_ = proxy(request);
             for (auto& item : request.paths_)

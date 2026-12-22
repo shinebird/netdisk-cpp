@@ -27,15 +27,16 @@ namespace netdisk::client
     {
         void checkReceipt(const TaskSnapshot& item)
         {
-            const bool grpc = item.peer_protocol_ == tx::PeerProtocol::grpc;
+            const bool verified =
+                item.peer_protocol_ == tx::PeerProtocol::grpc || item.verified_https_;
             const bool success = item.state_ == tx::TaskState::succeeded;
             const bool pull = item.pull_protocol_.has_value();
             if ((pull && (item.kind_ != tx::TaskKind::download_and_extract || item.received_ ||
                           (item.digest_verified_ && !success))) ||
                 (item.peer_protocol_ && item.kind_ != tx::TaskKind::batch_upload) ||
-                ((grpc || pull) && success) != item.receipt_.has_value() ||
+                ((verified || pull) && success) != item.receipt_.has_value() ||
                 (item.published_ &&
-                 ((!grpc && !pull) || item.state_ != tx::TaskState::failed ||
+                 ((!verified && !pull) || item.state_ != tx::TaskState::failed ||
                   item.error_ != (pull ? "PARTIAL_EXTRACTION" : "PARTIAL_PUBLICATION") ||
                   *item.published_ > item.files_)))
                 throw std::runtime_error("Invalid task receipt");
@@ -179,6 +180,7 @@ namespace netdisk::client
         auto matches = [&](const TaskSnapshot& item)
         {
             return item.kind_ == request.kind_ &&
+                   item.verified_https_ == request.verified_https_port_.has_value() &&
                    item.pull_protocol_.has_value() == request.pull_port_.has_value() &&
                    item.pull_protocol_.value_or(item.peer_protocol_.value_or(
                        tx::PeerProtocol::https)) == request.peer_protocol_ &&
@@ -273,7 +275,23 @@ namespace netdisk::client
         in.host_ = boost::urls::parse_uri(peer.server_).value().encoded_authority();
         in.username_ = std::move(request.username_);
         setProxy(in, std::move(request.proxy_));
-        if (pull)
+        if (request.java_compatible_ &&
+            (pull || request.verified_https_ || request.peer_protocol_ != tx::PeerProtocol::https))
+            throw std::invalid_argument("Java mode requires HTTPS upload");
+        in.java_compatible_ = request.java_compatible_;
+        if (request.verified_https_)
+        {
+            if (pull || request.peer_protocol_ != tx::PeerProtocol::https ||
+                request.peer_grpc_port_ || !in.proxy_type_.empty())
+                throw std::invalid_argument("Verified HTTPS upload requires a direct HTTPS target");
+            if (!x.features_.verified_https_upload_)
+                throw std::runtime_error("Server does not support verified HTTPS upload");
+            const auto url = boost::urls::parse_uri(peer.server_).value();
+            in.host_ = url.encoded_host();
+            in.verified_https_port_ = url.has_port() ? url.port_number() : 443;
+            in.confirmed_ = request.confirmed_;
+        }
+        else if (pull)
         {
             if (!in.proxy_type_.empty() || (!expected.empty() && expected.size() != 32))
                 throw std::invalid_argument("Invalid archive pull options");
@@ -307,6 +325,8 @@ namespace netdisk::client
             throw std::invalid_argument("Unknown archive format");
         in.method_ = profile->method_;
         in.codec_ = profile->codec_;
+        if (in.java_compatible_ && !tx::isJavaArchive(in.method_, in.codec_))
+            throw std::invalid_argument("Unsupported Java archive format");
         in.level_ = request.level_.value_or(profile->default_level_);
         if (!std::ranges::any_of(x.features_.profiles_,
                                  [&](const auto& p)
@@ -315,7 +335,7 @@ namespace netdisk::client
                                             in.level_ >= p.min_ && in.level_ <= p.max_;
                                  }))
             throw std::invalid_argument("Archive format or level unsupported by executing server");
-        if (pull)
+        if (pull || request.verified_https_)
         {
             peer.username_ = in.username_;
             peer.trust_ = x.options_.trust_;

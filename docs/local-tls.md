@@ -55,7 +55,7 @@ netdisk task upload --server https://b.home.arpa:8443 --username user `
     --peer-protocol grpc --peer-grpc-port 8444 --source 'D:\照片' --directory 'E:\备份' --wait
 ```
 
-去掉 `--peer-protocol grpc --peer-grpc-port 8444` 即使用 HTTPS 上传。两条路径的覆盖规则见[后台任务说明](transfer-tasks.md#服务器间-grpc-批量上传)。
+要使用 [HTTPS 校验上传](transfer-tasks.md#服务器间-https-校验上传)，将 `--peer-protocol grpc --peer-grpc-port 8444` 替换为 `--https-mode verified`，仍需 A 信任 B 和 C、B 信任 C。B 关闭对端校验时不提供此功能。省略这组选项会使用旧版 HTTPS 上传，可能覆盖文件。向原 Java 版发送请指定 [`--https-mode java`](transfer-tasks.md#向原-java-版上传)，仍需让 A 和 B 信任 C 的证书。
 
 ### 从接收端发起下载
 

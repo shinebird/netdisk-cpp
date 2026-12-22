@@ -57,6 +57,8 @@ netdisk upload --server https://localhost:8443 --username user --protocol grpc -
 
 HTTPS `GET /service/capabilities` 的 `uploadArchive` 与 gRPC `GetCapabilities` 的 `upload_archive` 分别表示该协议支持此功能。原生客户端要求版本 1，按 `download` 中的 23 种共用配置核对方法、编码器及等级。旧版 `batchUploadArchive` 仅表示原网页批量上传可用。所选协议不支持时终止，避免静默更换接口。
 
+[服务器间 HTTPS 校验上传](transfer-tasks.md#服务器间-https-校验上传)和服务器间 gRPC 上传也使用这里的接收接口。`netdisk upload --archive` 从客户端读文件，`netdisk task upload` 从执行任务的服务器读文件。只有后者需要指定 `--https-mode verified` 才能使用 HTTPS 校验上传。
+
 ### HTTPS
 
 向 `POST /service/file/upload/archive` 发送 HTTP/1.1 请求。沿用登录后的 `username` 和 `Token`，使用以下请求头。

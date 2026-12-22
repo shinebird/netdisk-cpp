@@ -9,7 +9,8 @@ const {rows,selected,focused,loading,live,error,refresh,requestStop,follow}=useT
 const filter=ref<State|''>(''),direction=ref<Kind|''>('')
 const visible=computed(()=>rows.value.filter(t=>(!filter.value||filter.value===t.state)&&
   (!direction.value||direction.value===t.kind)))
-const display=computed(()=>props.kind?visible.value.slice(0,5):visible.value)
+const display=computed(()=>(props.kind?visible.value.slice(0,5):visible.value)
+  .map(t=>({...t,receipt:t.verifiedHttpsUpload?.receipt??t.archiveReceipt})))
 const date=(ms:number)=>new Date(ms).toLocaleString('zh-CN',{hour12:false})
 defineExpose({follow})
 </script>
@@ -32,7 +33,7 @@ defineExpose({follow})
   <p v-else-if="!display.length" class="empty">{{ loading?'正在查询…':'暂无匹配的任务' }}</p>
   <article v-for="t in display" :key="t.taskId" class="card" :class="{watching:t.taskId===focused?.taskId}" :aria-label="kinds[t.kind]+' '+t.taskId">
     <div class="line"><strong>{{ kinds[t.kind] }}</strong><span class="badge" :class="t.state">{{ states[t.state] }}</span></div>
-    <small>{{ date(t.createdAtMs) }} · {{ t.taskId.slice(0,8) }}<template v-if="t.peerProtocol"> · {{ t.peerProtocol==='grpc'?'gRPC':'HTTPS' }}</template><template v-if="t.archivePull"> · 远端拉取 · {{ t.archivePull.protocol==='grpc'?'gRPC':'HTTPS' }}</template></small>
+    <small>{{ date(t.createdAtMs) }} · {{ t.taskId.slice(0,8) }}<template v-if="t.peerProtocol"> · {{ t.peerProtocol==='grpc'?'gRPC':t.verifiedHttpsUpload?'HTTPS 校验上传':'HTTPS 兼容上传' }}</template><template v-if="t.archivePull"> · 远端拉取 · {{ t.archivePull.protocol==='grpc'?'gRPC':'HTTPS' }}</template></small>
     <p v-if="t.progress.currentFile" class="filename">{{ t.progress.currentFile }}</p>
     <progress v-if="active(t)" aria-label="当前文件进度" :max="Number(t.progress.currentFileSize)||1"
        :value="Number(t.progress.currentFileSize)>0?Number(t.progress.currentFileBytes):undefined"></progress>
@@ -41,6 +42,7 @@ defineExpose({follow})
       <span>传输 {{ bytes(Number(t.progress.transferredBytes)) }}</span>
       <span v-if="t.rate!==undefined&&t.state==='RUNNING'">{{ bytes(t.rate) }}/s</span>
     </div>
+    <p v-if="t.verifiedHttpsUpload&&t.state==='RUNNING'&&t.progress.totalFiles!==undefined" class="hint">正在等待接收端确认</p>
     <p v-if="explanation(t)" class="reason">{{ explanation(t) }}</p>
     <details><summary>任务详情</summary>
       <dl>
@@ -49,7 +51,7 @@ defineExpose({follow})
         <template v-if="t.finishedAtMs"><dt>结束时间</dt><dd>{{ date(t.finishedAtMs) }}</dd></template>
         <dt>{{ t.kind==='BATCH_UPLOAD'?'已读取':'已解包' }}</dt><dd>{{ bytes(Number(t.progress.processedBytes)) }}</dd>
         <template v-if="t.progress.receivedFiles!==undefined"><dt>对端接收进度</dt><dd>{{ t.progress.receivedFiles }} 个文件</dd></template>
-        <template v-if="t.peerProtocol==='grpc'"><dt>同名文件</dt><dd>{{ t.confirmed?'允许覆盖':'不覆盖' }}</dd></template>
+        <template v-if="t.peerProtocol==='grpc'||t.verifiedHttpsUpload"><dt>同名文件</dt><dd>{{ (t.verifiedHttpsUpload?.confirmed??t.confirmed)?'允许覆盖':'不覆盖' }}</dd></template>
         <template v-if="t.archivePull">
           <dt>同名文件</dt><dd>{{ t.archivePull.confirmed?'允许覆盖':'不覆盖' }}</dd>
           <template v-if="t.archivePull.receipt">
@@ -60,11 +62,12 @@ defineExpose({follow})
             <dt>摘要校验</dt><dd>{{ t.archivePull.digestVerified?'与预期一致':'仅计算，未提供预期值' }}</dd>
           </template>
         </template>
-        <template v-if="t.archiveReceipt">
-          <dt>归档回执</dt><dd>{{ t.archiveReceipt.fileCount }} 个文件，{{ t.archiveReceipt.directoryCount }} 个目录</dd>
-          <dt>归档字节</dt><dd>{{ t.archiveReceipt.archiveSize }}</dd>
-          <dt>解包字节</dt><dd>{{ t.archiveReceipt.extractedSize }}</dd>
-          <dt>SHA-256</dt><dd>{{ t.archiveReceipt.sha256 }}</dd>
+        <template v-if="t.receipt">
+          <dt>归档回执</dt><dd>{{ t.receipt.fileCount }} 个文件，{{ t.receipt.directoryCount }} 个目录</dd>
+          <dt>归档字节</dt><dd>{{ t.receipt.archiveSize }}</dd>
+          <dt>解包字节</dt><dd>{{ t.receipt.extractedSize }}</dd>
+          <dt>SHA-256</dt><dd>{{ t.receipt.sha256 }}</dd>
+          <dt>摘要校验</dt><dd>已通过</dd>
         </template>
         <template v-if="t.errorCode"><dt>错误代码</dt><dd>{{ t.errorCode }}</dd></template>
       </dl>

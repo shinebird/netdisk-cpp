@@ -20,6 +20,12 @@ namespace netdisk::service::transfer
         https,
         grpc
     };
+    enum class UploadMode : std::uint8_t
+    {
+        legacy_https,
+        verified_https,
+        grpc
+    };
     enum class TaskKind : std::uint8_t
     {
         download_and_extract,
@@ -40,6 +46,12 @@ namespace netdisk::service::transfer
     auto stateName(TaskState state) -> std::string_view;
     auto validTaskId(std::string_view id) -> bool;
 
+    constexpr auto isJavaArchive(std::string_view method, std::string_view codec) -> bool
+    {
+        return method == "tar" || method == "xz" || method == "zstd" || method == "gzip" ||
+               method == "bzip2" || (method == "zip" && codec == "deflate");
+    }
+
     struct TaskRequest
     {
             TaskKind kind_{};
@@ -49,7 +61,14 @@ namespace netdisk::service::transfer
             int level_{};
             PeerProtocol peer_protocol_{PeerProtocol::https};
             std::uint32_t peer_grpc_port_{};
-            std::optional<std::uint32_t> pull_port_;
+            std::optional<std::uint32_t> pull_port_, verified_https_port_;
+            bool java_compatible_{};
+            auto uploadMode() const -> UploadMode
+            {
+                if (peer_protocol_ == PeerProtocol::grpc)
+                    return UploadMode::grpc;
+                return verified_https_port_ ? UploadMode::verified_https : UploadMode::legacy_https;
+            }
             std::string expected_;
             void setPullLevel(std::optional<int> level);
             bool confirmed_{};
@@ -93,7 +112,7 @@ namespace netdisk::service::transfer
             std::uint64_t written_{}, files_{}, transferred_{}, processed_{};
             std::optional<std::uint64_t> size_, count_, received_;
             std::optional<PeerProtocol> peer_protocol_, pull_protocol_;
-            bool digest_verified_{};
+            bool digest_verified_{}, verified_https_{};
             bool confirmed_{};
             std::optional<ArchiveReceipt> receipt_;
             std::optional<std::uint64_t> published_;

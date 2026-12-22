@@ -9,7 +9,7 @@
 
 **只有同一账号可管理任务。** 普通用户和管理员均遵循此规则。[退出登录](session-management.md)会关闭关联进度连接，已受理的任务继续执行。在其他标签页或设备上登录同一账号即可重新查看。目标服务器仍然独立校验它收到的请求。
 
-**恢复范围限于当前 Server 实例。** 每项任务都在内存中运行。服务端关闭时停止受理并请求取消后台任务，重启后不保留任务。结束记录最多保留 24 小时，每用户最多 100 条、每实例最多 1,000 条，超限先淘汰最早结束的记录。运行和等待中的任务不占历史配额。历史记录保留任务编号、类型、状态、时间、进度及错误码。远端拉取记录还会注明数据协议、覆盖选项及解包结果。上传记录还会注明数据协议，gRPC 上传另保留覆盖选项和已核实的回执或部分发布数量。进度可能包含归档内文件名。原始下载 URL、目标登录令牌和代理凭据不会放入历史记录或进度消息。
+**恢复范围限于当前 Server 实例。** 每项任务都在内存中运行。服务端关闭时停止受理并请求取消后台任务，重启后不保留任务。结束记录最多保留 24 小时，每用户最多 100 条、每实例最多 1,000 条，超限先淘汰最早结束的记录。运行和等待中的任务不占历史配额。历史记录保留任务编号、类型、状态、时间、进度及错误码。远端拉取记录还会注明数据协议、覆盖选项及解包结果。上传记录还会注明数据协议，HTTPS 校验上传和 gRPC 上传另保留覆盖选项和已核实的回执或部分发布数量。进度可能包含归档内文件名。原始下载 URL、目标登录令牌和代理凭据不会放入历史记录或进度消息。
 
 普通文件续传、浏览器保存文件、原生客户端本地任务和批量下载链接仍按各自的接口管理。后台归档任务不支持暂停后按归档字节偏移续传。
 
@@ -31,8 +31,8 @@ $id = ($json | ConvertFrom-Json).taskId
 netdisk task status @server --task $id
 ```
 
-- `--source` 可重复，指执行端的绝对路径。`--directory` 指接收端的绝对目录。不要将同机接收目录放入源目录树。默认使用兼容 Java 版的 HTTPS 批量接收，可能覆盖同名文件，请事先核对目标位置。
-- 默认 ZIP Deflate。使用 `--method`、`--codec`、`--level` 选择压缩配置。客户端核对执行端的能力。接收端的能力由客户端通过 HTTPS 或由执行端通过 gRPC 核对。未指定等级时采用本版对应配置的默认值。旧版接收端只选 ZIP Deflate、tar、xz、zstd、gzip 或 bzip2。执行端必须支持后台任务，不会回退到旧同步接口。
+- `--source` 可重复，指执行端的绝对路径。`--directory` 指接收端的绝对目录。不要将同机接收目录放入源目录树。默认使用旧版 HTTPS 批量接收，可能覆盖同名文件，请事先核对目标位置。
+- 默认 ZIP Deflate。使用 `--method`、`--codec`、`--level` 选择压缩配置。客户端核对执行端的能力。校验上传由执行端核对接收端的能力，自动检测模式由客户端和执行端分别查询，原 Java 版模式跳过接收端能力查询。未指定等级时采用本版对应配置的默认值。旧版接收端只选 ZIP Deflate、tar、xz、zstd、gzip 或 bzip2。执行端必须支持后台任务，不会回退到旧同步接口。
 - 默认受理后返回。使用 `--wait` 等待终态。启动前会向标准错误流写入 `submitting` 和随机任务编号。若回执不完整或连接中断，客户端会尝试按原编号查询一次，不重新提交。主动中断时请自行检查编号。记录已丢失时还需要核对目标文件。
 
 让执行端从公共直链下载并解包，或直接解包执行端已有的文件。两种方式的保存目录都在执行端。
@@ -45,9 +45,47 @@ netdisk task extract @server --source "D:\归档\备份.7z" --directory "D:\恢�
 
 如果 URL 包含签名或临时参数，请用 `--source-stdin` 代替 `--source`，避免写入命令行或历史记录。该选项只适用于解包任务。
 
+### 服务器间 HTTPS 校验上传
+
+从拥有源文件的网盘发起推送，发送端实时压缩并增量计算归档 SHA-256，接收端流式解包到暂存文件。双方都可以关闭 gRPC 构建。浏览器或 CLI 必须能登录两台服务器，发送端需要能用 HTTPS 直接访问接收端。自签名证书请参照[两台网盘互传](local-tls.md#两台网盘互传)。
+
+```powershell
+netdisk task upload --server https://source.example.com:8443 --username sender `
+    --peer https://backup.example.com:8443 --peer-username receiver `
+    --https-mode verified --source 'D:\照片' --source 'D:\文档' `
+    --directory 'E:\备份' --method zstd --level 4 --wait
+```
+
+| 上传方式 | 命令行选项 | 同名文件 | 代理 |
+| --- | --- | --- | --- |
+| HTTPS 校验上传 | `--https-mode verified` | 默认拒绝，显式 `--confirmed` 可覆盖 | 直连 |
+| gRPC | `--peer-protocol grpc --peer-grpc-port 8444` | 默认拒绝，显式 `--confirmed` 可覆盖 | 直连 |
+| HTTPS 兼容上传 | `--https-mode legacy` 或省略数据传输选项 | 可能覆盖，不接受 `--confirmed` | 支持 |
+| [HTTPS 原 Java 版](#向原-java-版上传) | `--https-mode java` | 可能覆盖，不接受 `--confirmed` | 支持 |
+
+- 网页在发送端具备校验上传能力时默认选中「HTTPS（完整性校验，推荐）」。目标为原 Java 版时，请手动选择「HTTPS（原 Java 版）」。保存过代理设置的用户需先关闭代理才能使用直连。勾选覆盖后提交还需再次确认。
+- 自动检测模式仍会访问 `GET /service/capabilities`。原 Java 版可能对这个未实现的接口返回 `401`。自动检测和校验上传都保留权限错误，不会自动切换到 Java 模式。
+- `--https-mode` 只适用于 `task upload` 的 HTTPS 数据连接。可另加 `--protocol grpc --grpc-port 8444` 用 gRPC 管理任务。协议、能力或证书验证失败均不会自动更换传输方式。
+- 使用 HTTPS 校验上传时，发送端取得上传许可后再向接收端查询能力，收到 `100 Continue` 才开始发送归档。已鉴权的正文没有总时限，排队时令牌过期会导致新请求被拒绝。归档不支持断点续传。
+- HTTPS 校验上传的接收端先校验完整归档，再逐文件发布。发布前失败会清理暂存文件，可能留下新建目录。整批发布可能部分完成。发送端核对摘要、归档字节、解包字节、文件数和目录数，全部吻合才标记成功。回执丢失时请先检查目标目录。
+
+### 向原 Java 版上传
+
+将执行端更新至支持 Java 模式的 C++ 网盘。在「批量上传」中选择「HTTPS（原 Java 版）」，或在命令行显式使用 `--https-mode java`。建议先选空目录，避免覆盖已有文件。
+
+```powershell
+netdisk task upload --server https://source.example.com:8443 --username sender `
+    --peer https://java.example.com:8443 --peer-username receiver `
+    --https-mode java --source 'D:\照片' --directory 'E:\备份' --method zip --wait
+```
+
+登录成功后，执行端将归档发往 `POST /service/file/batchUploadFiles`。仅跳过对接收端的能力查询，沿用 HTTPS 信任配置和目标账号的令牌鉴权。可选 ZIP Deflate、tar、xz、zstd、gzip 或 bzip2。网页只显示这六种格式中发送端支持的配置。
+
+Java 模式以发送完成和目标返回 HTTP 200 判断成功。接收端不提供新版的 SHA-256 回执。任务中断、响应丢失或解包失败时，请检查目标文件再决定是否重新发送。
+
 ### 服务器间 gRPC 批量上传
 
-网页在「批量上传」中选择「服务器间传输协议」。主机地址仍填接收端的 HTTPS 登录地址，另填同一主机的 gRPC 端口。网页只负责登录、提交任务和观察进度。选择 gRPC 后可选发送端支持的压缩配置，任务执行时还会检查接收端。启用代理时只能选择 HTTPS。
+网页在「批量上传」中选择「服务器间传输协议」。主机地址仍填接收端的 HTTPS 登录地址，另填同一主机的 gRPC 端口。网页只负责登录、提交任务和观察进度。选择 gRPC 后可选发送端支持的压缩配置，任务执行时还会检查接收端。启用代理时可选择 HTTPS 兼容上传或原 Java 版模式。
 
 以下命令使用 HTTPS 管理发送端，由发送端通过 gRPC 向接收端传输归档。
 
@@ -65,7 +103,7 @@ netdisk task upload @server --peer https://backup.example.com:8443 `
 
 使用 gRPC 发送需要发送端构建时启用 gRPC。用 HTTPS 控制时，发送端可以不开 gRPC 监听，CLI 也可以是关闭 gRPC 的构建。接收端必须开启 gRPC 监听，发送端需信任它的证书。目标账号需有上传权限。能力不匹配、证书校验失败、令牌无效或端口不可用时任务失败，不会切换到 HTTPS 或自动重传。
 
-gRPC 默认拒绝同名文件。明确允许覆盖时加 `--confirmed`，网页需勾选后再次确认。HTTPS 不接受该选项。gRPC 接收端先暂存解包数据，校验和半关闭成功后逐个发布，整个目录没有原子替换保证。正在传输的正文没有总时限。排队到令牌过期时，新请求需要重新登录。生成的归档不支持断点续传。
+gRPC 默认拒绝同名文件。明确允许覆盖时加 `--confirmed`，网页需勾选后再次确认。HTTPS 兼容上传不接受该选项。gRPC 接收端先暂存解包数据，校验和半关闭成功后逐个发布，整个目录没有原子替换保证。正在传输的正文没有总时限。排队到令牌过期时，新请求需要重新登录。生成的归档不支持断点续传。
 
 ### 从远端网盘主动拉取
 
@@ -193,7 +231,26 @@ netdisk task stop @server --task $id
 
 请求头验证发起任务的账号，正文的 `username` 和 `token` 用于目标服务器。`host` 只填主机及可选端口，`paths` 使用源服务器上的绝对路径，`destination` 是目标服务器的保存目录。按双方支持的压缩格式选择 `method`、`codec` 和 `level`。请勿将令牌写入命令行、URL 或日志。
 
-直链下载和 HTTPS 数据上传可选用 `proxy` 对象，如 `{"type":"http","host":"127.0.0.1","port":8080}`。类型为 `socks5` 时还可同时提供代理 `username` 和 `password`。直连时省略整个对象。
+原 Java 版上传在上述 `host` 请求中另加 `"javaCompatible": true`。gRPC 控制使用 `StartBatchUploadRequest.java_compatible = true`。只适用于上传，不能和 `verifiedHttpsTarget`、`grpcTarget` 或 `confirmed` 混用。旧版 gRPC 控制服务可能忽略新增字段，需先升级执行端。
+
+直链下载、HTTPS 兼容上传和原 Java 版上传可选用 `proxy` 对象，如 `{"type":"http","host":"127.0.0.1","port":8080}`。类型为 `socks5` 时还可同时提供代理 `username` 和 `password`。直连时省略整个对象。
+
+使用 HTTPS 校验上传时，要求发送端的 `backgroundVerifiedHttpsUpload` 或 `background_verified_https_upload` 为真。用下面的请求向 `POST /service/transfer/upload` 提交任务。
+
+```json
+{
+  "taskId": "0123456789abcdef0123456789abcdef",
+  "verifiedHttpsTarget": { "host": "peer.example.com", "port": 8443, "confirmed": false },
+  "username": "receiver",
+  "token": "<目标服务器令牌>",
+  "paths": ["D:\\照片", "D:\\文档"],
+  "destination": "E:\\备份",
+  "method": "zstd",
+  "level": 4
+}
+```
+
+gRPC 控制使用 `StartBatchUploadRequest.verified_https_target`。主机名与端口分开，IPv6 地址带方括号。不能同时填写顶层 `host`、`grpcTarget` 或 `proxy`。接收端必须提供版本 1 的 `uploadArchive` 和匹配的压缩配置。仅有 `batchUploadArchive` 不足以使用[归档上传接口](native-archive-upload.md#https)。关闭发送端的证书校验也会禁用校验上传。
 
 使用服务器间 gRPC 传输时，先检查执行端的 `backgroundGrpcUpload` 或 `background_grpc_upload`。缺少该能力时不要提交。请求使用 `grpcTarget` 替换上例的顶层 `host` 字段。
 
@@ -240,9 +297,9 @@ gRPC 控制请求对应 `StartBatchUploadRequest.grpc_target`。目标主机不�
 
 远端拉取的 `archivePull`（gRPC 为 `archive_pull`）包含 `protocol`、`confirmed`、`digestVerified`。成功时 `receipt` 的字段与下方上传回执相同。仅在提交了预期摘要且校验成功时 `digestVerified` 为真。摘要不符时报告 `DIGEST_MISMATCH` 并停止发布。发布过程中失败且已有文件发布时报告 `PARTIAL_EXTRACTION` 和 `archivePull.publishedFiles`。这些字段不用于旧直链或本地解包任务。
 
-上传快照标明 `peerProtocol`（`http` 或 `grpc`）。旧版缺少该字段时按 HTTPS 处理。gRPC 快照的 `confirmed` 表示是否允许覆盖。发送期间只有本地归档和发送进度，收到并核对回执后才给出 `receivedFiles`，包括零文件的归档。
+上传快照标明 `peerProtocol`（`http` 或 `grpc`）。旧版缺少该字段时按 HTTPS 处理。HTTPS 校验上传的 `peerProtocol` 为 `http`，同时包含 `verifiedHttpsUpload`（gRPC 控制为 `verified_https_upload`），其中的 `confirmed` 表示是否允许覆盖。成功时嵌套 `receipt`，部分发布时嵌套 `publishedFiles`。gRPC 数据上传沿用顶层 `confirmed`、`archiveReceipt` 和 `publishedFiles`。两种校验上传都在收到并核对回执后才给出 `receivedFiles`，包括零文件的归档。旧客户端可以查看基本状态，核对新版回执请使用支持校验上传的客户端。
 
-- 成功的 `archiveReceipt` 包含 `archiveSize`、`extractedSize`、`fileCount`、`directoryCount` 的十进制字符串和归档正文的 `sha256` 小写十六进制摘要。gRPC 的 `archive_receipt` 使用 `UploadArchiveResponse`，数字为 uint64，摘要为原始 32 字节。
+- 成功的 `receipt` 或 `archiveReceipt` 包含 `archiveSize`、`extractedSize`、`fileCount`、`directoryCount` 的十进制字符串和归档正文的 `sha256` 小写十六进制摘要。gRPC 的 `archive_receipt` 使用 `UploadArchiveResponse`，数字为 uint64，摘要为原始 32 字节。
 - 接收端明确拒绝时返回 `FAILED / PEER_REJECTED`。明确报告部分发布时返回 `FAILED / PARTIAL_PUBLICATION`，`publishedFiles` 为已发布文件数的十进制字符串，gRPC 为 `published_files`。
 - 已尝试提交后丢失回执、校验不符或取消而未取得可靠结果时返回 `UNCERTAIN / RECEIPT_UNKNOWN`。先核对目标目录，尤其不要自动开启覆盖重试。
 
@@ -269,17 +326,25 @@ gRPC 控制请求对应 `StartBatchUploadRequest.grpc_target`。目标主机不�
 python -B tests/server_archive_pull.py build/grpc-functional/tools/netdisk/netdisk --grpc --browser --lifecycle build/grpc-functional/netdisk-server-test
 ```
 
+[HTTPS 校验上传测试](../tests/server_archive_https.py)使用临时目录和回环 TLS。关闭 gRPC 构建时去掉 `--grpc`。可用 `--legacy` 指向 P19 程序，`--short-receiver` 指向专用的短令牌接收端（令牌寿命 3～10 秒）。
+
+```sh
+python -B tests/server_archive_https.py build/grpc-functional/tools/netdisk/netdisk --grpc --browser --profiles --lifecycle build/grpc-functional/netdisk-server-test
+```
+
 服务器间 gRPC 上传可用以下命令验证。可选 `--http-cli` 指向关闭 gRPC 的 CLI，用来验证控制端与发送端可独立构建。关闭 gRPC 的发送端可去掉 `--grpc`、`--profiles` 和 `--lifecycle` 验证拒绝路径。
 
 ```powershell
 python -B tests/server_archive_grpc.py build/grpc-functional/tools/netdisk/netdisk --grpc --profiles --browser --lifecycle build/grpc-functional/netdisk-server-test
 ```
 
-原生命令测试会启动两个独立的本机网盘实例。可选的 `--profiles` 测试全部压缩配置，`--signals` 要求运行环境能向子进程发送 SIGINT 或 Windows Ctrl+Break，`--browser` 测试网页和命令行互相接管。关闭 gRPC 的构建去掉 `--grpc`。
+原生命令测试会启动两个独立的本机网盘实例。Java 兼容测试还模拟接收端对能力查询返回 `401`、对上传返回 `403`，验证直连和 SOCKS5 路径。可选的 `--profiles` 测试全部压缩配置，`--signals` 要求运行环境能向子进程发送 SIGINT 或 Windows Ctrl+Break，`--browser` 测试网页和命令行互相接管。关闭 gRPC 的构建去掉 `--grpc`。
 
 ```sh
 python -B tests/native_transfer_tasks.py build/grpc-functional/tools/netdisk/netdisk --grpc --browser --signals --profiles
 ```
+
+要与原 Java 服务互测，请用独立测试账号和空的目标目录，按[向原 Java 版上传](#向原-java-版上传)分别发送六种格式。每种格式使用不同目录，包含中文文件名、空文件、空目录和长度为 1 MiB 加 377 字节的文件。完成后在两端逐个比对文件 SHA-256 并核对目录结构。再用 `--protocol grpc --grpc-port <执行端端口>` 重复同样的上传，接收端仍只需 HTTPS。
 
 按 [本机功能测试](../README.md#本机功能测试)构建主程序与生命周期测试程序。Windows 下为可执行文件加上 `.exe`。测试只使用回环监听、临时数据库、归档和 TLS 证书。
 

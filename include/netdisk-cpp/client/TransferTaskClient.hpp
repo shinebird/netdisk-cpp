@@ -31,6 +31,8 @@ namespace netdisk::client
             std::uint16_t peer_grpc_port_{};
             bool confirmed_{};
             TaskProxy proxy_;
+            bool verified_https_{};
+            bool java_compatible_{};
     };
     using BatchUploadOptions = PeerArchiveOptions;
     struct UnconfirmedTask : std::runtime_error

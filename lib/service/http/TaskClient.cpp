@@ -90,7 +90,17 @@ namespace netdisk::service::http
                 out.confirmed_ = detail->at("confirmed").as_bool();
                 out.digest_verified_ = detail->at("digestVerified").as_bool();
             }
-            if (auto p = detail->if_contains(out.pull_protocol_ ? "receipt" : "archiveReceipt"))
+            if (auto* verified = doc.if_contains("verifiedHttpsUpload"))
+            {
+                if (out.peer_protocol_ != tx::PeerProtocol::https ||
+                    doc.contains("archiveReceipt") || doc.contains("publishedFiles") ||
+                    doc.contains("confirmed"))
+                    throw std::runtime_error("Invalid verified HTTPS upload");
+                out.verified_https_ = true;
+                detail = &verified->as_object();
+                out.confirmed_ = detail->at("confirmed").as_bool();
+            }
+            if (auto p = detail->if_contains(detail == &doc ? "archiveReceipt" : "receipt"))
                 out.receipt_ =
                     tx::ArchiveReceipt{bytes(p->at("archiveSize")), bytes(p->at("extractedSize")),
                                        bytes(p->at("fileCount")), bytes(p->at("directoryCount")),
@@ -127,14 +137,19 @@ namespace netdisk::service::http
             };
             if (in.kind_ == tx::TaskKind::batch_upload)
             {
-                if (in.peer_protocol_ == tx::PeerProtocol::grpc)
-                    doc["grpcTarget"] = json::object{
-                        {     "host",           in.host_},
-                        {     "port", in.peer_grpc_port_},
-                        {"confirmed",      in.confirmed_}
+                if (in.uploadMode() != tx::UploadMode::legacy_https)
+                    doc[in.verified_https_port_ ? "verifiedHttpsTarget" : "grpcTarget"] =
+                        json::object{
+                            {     "host",                                             in.host_},
+                            {     "port", in.verified_https_port_.value_or(in.peer_grpc_port_)},
+                            {"confirmed",                                        in.confirmed_}
                     };
                 else
+                {
                     doc["host"] = in.host_;
+                    if (in.java_compatible_)
+                        doc["javaCompatible"] = true;
+                }
                 doc["username"] = in.username_;
                 doc["token"] = in.token_;
                 doc["paths"] = json::value_from(in.paths_);
@@ -293,6 +308,8 @@ namespace netdisk::service::http
                                      doc.at("backgroundBatchUpload") == true;
                     result.extract_ = doc.try_at("backgroundExtraction") &&
                                       doc.at("backgroundExtraction") == true;
+                    result.verified_https_upload_ = doc.try_at("backgroundVerifiedHttpsUpload") &&
+                                                    doc.at("backgroundVerifiedHttpsUpload") == true;
                     result.grpc_upload_ = doc.try_at("backgroundGrpcUpload") &&
                                           doc.at("backgroundGrpcUpload") == true;
                     result.pull_ = doc.try_at("backgroundArchivePull") &&
@@ -382,13 +399,13 @@ namespace netdisk::service::http
             // As on the web, the server reaches the peer through its own SOCKS5 tunnel.
             Channel control(options, token);
             json::object data{
-                {             "host",       in.host_},
-                {         "username",   in.username_},
-                {         "password",       password},
-                {"queryCapabilities",           true},
-                {        "proxyType",       "socks5"},
-                {    "proxyHostName", in.proxy_host_},
-                {        "proxyPort", in.proxy_port_}
+                {             "host",             in.host_},
+                {         "username",         in.username_},
+                {         "password",             password},
+                {"queryCapabilities", !in.java_compatible_},
+                {        "proxyType",             "socks5"},
+                {    "proxyHostName",       in.proxy_host_},
+                {        "proxyPort",       in.proxy_port_}
             };
             if (!in.proxy_username_.empty())
             {
@@ -412,7 +429,7 @@ namespace netdisk::service::http
             peer.stop_ = options.stop_;
             peer.trust_ = options.trust_;
             peer_token = co_await login(peer, password);
-            if (in.peer_protocol_ == tx::PeerProtocol::grpc)
+            if (in.peer_protocol_ == tx::PeerProtocol::grpc || in.java_compatible_)
                 co_return peer_token;
             Channel remote(peer, peer_token);
             capabilities = co_await remote.request("/service/capabilities", {}, 200, true);
@@ -427,9 +444,7 @@ namespace netdisk::service::http
                     in.level_ <= p.at("maxLevel").to_number<int>())
                     co_return peer_token;
         }
-        else if (in.method_ == "tar" || in.method_ == "xz" || in.method_ == "zstd" ||
-                 in.method_ == "gzip" || in.method_ == "bzip2" ||
-                 (in.method_ == "zip" && in.codec_ == "deflate"))
+        else if (tx::isJavaArchive(in.method_, in.codec_))
             co_return peer_token;
         throw std::invalid_argument("Archive format or level unsupported by receiving server");
     }

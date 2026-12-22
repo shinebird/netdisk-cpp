@@ -29,10 +29,13 @@ export async function stop(taskId:string,signal:AbortSignal){
 }
 export async function startTask(kind:Kind,input:Record<string,unknown>,signal:AbortSignal){
   const target=input.grpcTarget as {confirmed:boolean}|undefined
+  const verified=input.verifiedHttpsTarget as {confirmed:boolean}|undefined
   const pull=input.peerArchive as {protocol:string;confirmed:boolean;sha256?:string}|undefined
   function accepted(value:unknown){
     const task=checkTask(value,taskId)
     if(task.kind!==kind||(task.peerProtocol??'http')!==(target?'grpc':'http')||
+      Boolean(task.verifiedHttpsUpload)!==Boolean(verified)||
+      verified&&task.verifiedHttpsUpload?.confirmed!==verified.confirmed||
       Boolean(task.archivePull)!==Boolean(pull)||
       pull&&(task.archivePull?.protocol!==pull.protocol||task.archivePull.confirmed!==pull.confirmed||
         task.archivePull.receipt&&(task.archivePull.digestVerified!==Boolean(pull.sha256)||

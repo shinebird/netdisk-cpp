@@ -33,8 +33,12 @@ namespace netdisk::service::transfer
             TransferTaskService(boost::asio::any_io_executor executor,
                                 core::work::WorkManager& workers,
                                 const core::work::WorkOptions& options, Prepare prepare,
-                                Prepare grpc_upload = {}, Prepare pull = {},
-                                Prepare grpc_pull = {});
+                                Prepare grpc_upload = {}, Prepare pull = {}, Prepare grpc_pull = {},
+                                Prepare verified_https_upload = {});
+            auto supportsVerifiedHttpsUpload() const -> bool
+            {
+                return static_cast<bool>(verified_https_upload_);
+            }
             auto supportsGrpcUpload() const -> bool { return static_cast<bool>(grpc_upload_); }
             auto supportsPull() const -> bool { return static_cast<bool>(pull_); }
             auto supportsGrpcPull() const -> bool { return static_cast<bool>(grpc_pull_); }
@@ -61,7 +65,7 @@ namespace netdisk::service::transfer
             const unsigned upload_limit_, extraction_limit_;
             boost::asio::steady_timer expiry_;
             bool scheduled_{};
-            Prepare prepare_, grpc_upload_, pull_, grpc_pull_;
+            Prepare prepare_, grpc_upload_, pull_, grpc_pull_, verified_https_upload_;
             Entries entries_;
             std::uint64_t sequence_{};
             std::atomic_bool draining_{};

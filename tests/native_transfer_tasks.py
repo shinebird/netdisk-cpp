@@ -158,6 +158,9 @@ def run(f, args):
     release = threading.Event()
     arrived = threading.Event()
     uploads = []
+    capability_status = 404
+    probes = []
+    upload_status = 200
 
     class Origin(BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -165,7 +168,8 @@ def run(f, args):
 
         def do_GET(self):
             if self.path == "/service/capabilities":
-                self.send_error(404)
+                probes.append(self.path)
+                self.send_error(capability_status)
                 return
             self.send_response(200)
             self.send_header("Content-Length", str(len(data)))
@@ -199,8 +203,8 @@ def run(f, args):
             with tarfile.open(fileobj=io.BytesIO(buf)) as reader:
                 assert hashlib.sha256(reader.extractfile(leaf.name).read()).digest() == sha
             uploads.append(len(buf))
-            if len(uploads) == 1:
-                self.send_response(200)
+            if len(uploads) != 2:  # Lose the second reply only.
+                self.send_response(upload_status)
                 self.send_header("Content-Length", "0")
                 self.end_headers()
 
@@ -329,6 +333,27 @@ def run(f, args):
         upload(root / "unsupported", origin=secure, file=leaf, method="7z", code=1)
         assert len(uploads) == 2
         print("PASS legacy tar, unsupported format and lost final reply without retransmission")
+
+        # The Java receiver denies the unknown capability route even after login.
+        capability_status = 401
+        probes.clear()
+        upload(root / "blocked", origin=secure, file=leaf, code=1)
+        assert len(probes) == 1 and len(uploads) == 2
+        probes.clear()
+        java = ["--https-mode", "java"]
+        upload(root / "bad-format", *java, origin=secure, file=leaf, method="7z", code=1)
+        job, = upload(root / "java", *java, origin=secure, file=leaf)
+        assert job["state"] == "SUCCEEDED" and "verifiedHttpsUpload" not in job
+        socks.routes[HOST, https] = HOST, https
+        start = len(socks.targets)
+        job, = upload(root / "java-socks", *java, *proxy, origin=secure, file=leaf,
+                      protocol=reverse, lines=(other, socks_password))
+        assert job["state"] == "SUCCEEDED" and socks.targets[start:] == [(HOST, https)] * 2
+        upload_status = 403
+        job, = upload(root / "java-denied", *java, origin=secure, file=leaf, code=1)
+        assert job["state"] == "FAILED" and job["errorCode"] == "PEER_REJECTED"
+        assert not probes and len(uploads) == 5
+        print("PASS Java direct and SOCKS5, no capability probe, legacy 401 and upload 403 preserved")
 
         tunnel = socketserver.ThreadingTCPServer((HOST, 0), Tunnel)
         tunnel.count = 0

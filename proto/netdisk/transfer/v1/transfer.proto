@@ -57,6 +57,7 @@ message GetCapabilitiesResponse {
   bool background_grpc_upload = 16;
   bool background_archive_pull = 17;
   bool background_grpc_pull = 18;
+  bool background_verified_https_upload = 19;
 }
 
 // The caller supplies a random 16-byte task_id. IDs are scoped to this user and server.
@@ -97,6 +98,12 @@ message GrpcBatchUploadTarget {
   bool confirmed = 3;
 }
 
+message VerifiedHttpsUploadTarget {
+  string host = 1;
+  uint32 port = 2;
+  bool confirmed = 3;
+}
+
 message StartBatchUploadRequest {
   bytes task_id = 1;
   string host = 2;
@@ -110,6 +117,10 @@ message StartBatchUploadRequest {
   TransferProxy proxy = 10;
   // Set grpc_target instead of host. Old senders must reject a missing HTTPS host.
   GrpcBatchUploadTarget grpc_target = 11;
+  // Direct TLS only. Omit host, proxy and grpc_target so older servers reject this request.
+  VerifiedHttpsUploadTarget verified_https_target = 12;
+  // Original Java receiver. Only valid with host, without capability discovery.
+  bool java_compatible = 13;
 }
 
 message TransferTaskReference { bytes task_id = 1; }
@@ -158,6 +169,12 @@ message ArchivePullInfo {
   optional uint64 published_files = 5;
 }
 
+message VerifiedHttpsUploadInfo {
+  bool confirmed = 1;
+  UploadArchiveResponse receipt = 2;
+  optional uint64 published_files = 3;
+}
+
 message TransferTask {
   bytes task_id = 1;
   TransferTaskKind kind = 2;
@@ -172,6 +189,7 @@ message TransferTask {
   UploadArchiveResponse archive_receipt = 11;
   optional uint64 published_files = 12;
   ArchivePullInfo archive_pull = 13;
+  VerifiedHttpsUploadInfo verified_https_upload = 14;
 }
 
 enum LogoutScope {

@@ -320,7 +320,11 @@ namespace netdisk::service::http
         request.set("Token", token);
         auto response = co_await peer.request(request, {});
         if (response.result_int() != 200)
+        {
+            if (x.task_ && response.result_int() >= 400 && response.result_int() < 500)
+                x.task_->rejected_ = true;
             throw std::runtime_error("Archive capabilities unavailable");
+        }
         auto doc = json::parse(response.body());
         const auto* enabled = doc.as_object().if_contains("uploadArchive");
         if (enabled && *enabled == true && doc.at("version") == 1)
@@ -334,6 +338,8 @@ namespace netdisk::service::http
                     co_return;
             }
         }
+        if (x.task_)
+            x.task_->rejected_ = true;
         throw std::runtime_error("Unsupported archive upload or compression profile");
     }
     auto login(const client::ClientOptions& options, const std::string& password)

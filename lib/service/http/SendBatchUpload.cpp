@@ -4,6 +4,7 @@
 #include "netdisk-cpp/core/http/detail/ChunkBuffer.hpp"
 #include "netdisk-cpp/core/work/Worker.hpp"
 #include "netdisk-cpp/service/generic/transfer/ArchiveDownload.hpp"
+#include "netdisk-cpp/service/generic/transfer/TransferTask.hpp"
 #include "netdisk-cpp/utils/compression/ArchiveStream.hpp"
 #include "netdisk-cpp/utils/ssl/ClientTLS.hpp"
 
@@ -285,6 +286,7 @@ namespace netdisk::service::http
         auto files = co_await core::work::run(permit, work);
         auto& tls = config.getClientTLS();
         bool modern{};
+        if (!input.java_compatible_)
         {
             TransferConnection probe(executor, tls,
                                      boost::urls::parse_authority(input.host_).value(), stop);
@@ -292,9 +294,7 @@ namespace netdisk::service::http
             modern = co_await capabilities(probe, input);
         }
         auto method = input.profile_->method_;
-        if (!modern &&
-            !(method == "tar" || method == "xz" || method == "zstd" || method == "gzip" ||
-              method == "bzip2" || (method == "zip" && input.profile_->codec_ == "deflate")))
+        if (!modern && !transfer::isJavaArchive(method, input.profile_->codec_))
             throw archive::InvalidArchive("Unsupported archive");
         std::stop_source observe_stop;
         std::stop_callback stop_receipts(stop, [&] { observe_stop.request_stop(); });
