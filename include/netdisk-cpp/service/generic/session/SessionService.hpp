@@ -1,6 +1,7 @@
 #pragma once
 
 #include "netdisk-cpp/core/work/WorkManager.hpp"
+#include "netdisk-cpp/repository/generic/UserRepository.hpp"
 
 #include <cstdint>
 #include <expected>
@@ -12,11 +13,6 @@
 #include <vector>
 
 #include <boost/cobalt/task.hpp>
-
-namespace netdisk::repository::database::sqlite
-{
-    class Connection;
-}
 
 namespace netdisk::service::session
 {
@@ -39,8 +35,8 @@ namespace netdisk::service::session
             using Revoke = std::function<std::vector<std::string>(
                 std::int64_t, const std::string&, const std::optional<std::string>&)>;
             using Cleanup = std::function<void(std::int64_t, std::string_view)>;
-            SessionService(core::work::WorkManager& workers,
-                           repository::database::sqlite::Connection& database, Revoke revoke);
+            SessionService(core::work::WorkManager& workers, repository::UserStore& users,
+                           Revoke revoke);
             // Set up observers before starting the listeners.
             void onRevoke(Cleanup cleanup);
             auto logout(std::int64_t owner, const std::string& token, Scope scope,
@@ -49,7 +45,7 @@ namespace netdisk::service::session
 
         private:
             core::work::WorkManager& workers_;
-            repository::database::sqlite::Connection& database_;
+            repository::UserStore& users_;
             Revoke revoke_;
             std::vector<Cleanup> observers_;
     };

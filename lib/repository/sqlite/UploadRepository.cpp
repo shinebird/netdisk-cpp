@@ -36,11 +36,11 @@ namespace netdisk::repository::sqlite
         }
     } // namespace
 
-    auto UploadRepository::find(std::int64_t owner, const std::string& id, bool request)
+    auto UploadRepository::lookup(std::int64_t owner, const std::string& id, bool request)
         -> std::optional<UploadRecord>
     {
-        std::lock_guard lock(database_.mutex_);
-        auto& db = database_.db_;
+        std::lock_guard lock(database_->mutex_);
+        auto& db = database_->db_;
         SQLite::Statement q(db, select_record + (request ? "WHERE owner=? AND request_id=?"
                                                          : "WHERE owner=? AND s.id=?"));
         q.bind(1, owner);
@@ -53,8 +53,8 @@ namespace netdisk::repository::sqlite
     auto UploadRepository::page(std::int64_t owner, const std::string& state,
                                 const std::string& after, unsigned limit) -> UploadPage
     {
-        std::lock_guard lock(database_.mutex_);
-        auto& db = database_.db_;
+        std::lock_guard lock(database_->mutex_);
+        auto& db = database_->db_;
         SQLite::Statement q(db, select_record +
                                     "WHERE owner=?1 AND (?2='' OR state=?2 OR (?2='ACTIVE' AND "
                                     "state IN ('OPEN','READY'))) AND "
@@ -80,8 +80,8 @@ namespace netdisk::repository::sqlite
 
     auto UploadRepository::pending(bool recovery, std::int64_t now) -> std::vector<UploadRecord>
     {
-        std::lock_guard lock(database_.mutex_);
-        auto& db = database_.db_;
+        std::lock_guard lock(database_->mutex_);
+        auto& db = database_->db_;
         SQLite::Statement q(
             db, select_record + "WHERE state NOT IN ('COMMITTED','ABORTED','EXPIRED','IN_DOUBT') "
                                 "AND (? OR expires<=?)");
@@ -93,26 +93,29 @@ namespace netdisk::repository::sqlite
         return result;
     }
 
-    auto UploadRepository::fits(std::int64_t owner, std::uint64_t bytes) -> bool
+    auto UploadRepository::fits(std::int64_t owner, std::uint64_t bytes, const UploadLimits& limits)
+        -> bool
     {
-        std::lock_guard lock(database_.mutex_);
-        auto& db = database_.db_;
-        constexpr std::uint64_t gib = 1ULL << 30;
+        std::lock_guard lock(database_->mutex_);
+        auto& db = database_->db_;
         SQLite::Statement q(
             db, "SELECT count(*),coalesce(sum(size),0),coalesce(sum(owner=?1),0),"
                 "coalesce(sum(CASE WHEN owner=?1 THEN size ELSE 0 END),0) "
                 "FROM upload_sessions WHERE state NOT IN ('COMMITTED','ABORTED','EXPIRED')");
         q.bind(1, owner);
         q.executeStep();
-        return bytes <= 64 * gib && q.getColumn(0).getInt() < 64 && q.getColumn(2).getInt() < 8 &&
-               static_cast<std::uint64_t>(q.getColumn(1).getInt64()) <= 256 * gib - bytes &&
-               static_cast<std::uint64_t>(q.getColumn(3).getInt64()) <= 64 * gib - bytes;
+        return bytes <= limits.owner_bytes_ && bytes <= limits.total_bytes_ &&
+               q.getColumn(0).getInt64() < limits.total_count_ &&
+               q.getColumn(2).getInt64() < limits.owner_count_ &&
+               static_cast<std::uint64_t>(q.getColumn(1).getInt64()) <=
+                   limits.total_bytes_ - bytes &&
+               static_cast<std::uint64_t>(q.getColumn(3).getInt64()) <= limits.owner_bytes_ - bytes;
     }
 
     void UploadRepository::insert(const UploadRecord& r)
     {
-        std::lock_guard lock(database_.mutex_);
-        auto& db = database_.db_;
+        std::lock_guard lock(database_->mutex_);
+        auto& db = database_->db_;
         SQLite::Statement q(
             db, "INSERT INTO upload_sessions VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
         blob(q, 1, r.id_);
@@ -137,8 +140,8 @@ namespace netdisk::repository::sqlite
 
     void UploadRepository::save(const UploadRecord& r)
     {
-        std::lock_guard lock(database_.mutex_);
-        auto& db = database_.db_;
+        std::lock_guard lock(database_->mutex_);
+        auto& db = database_->db_;
         SQLite::Transaction tx(db);
         SQLite::Statement q(
             db, "UPDATE upload_sessions SET state=?,offset=?,generation=?,prefix=?,"
@@ -168,8 +171,8 @@ namespace netdisk::repository::sqlite
 
     void UploadRepository::purge(std::int64_t now)
     {
-        std::lock_guard lock(database_.mutex_);
-        auto& db = database_.db_;
+        std::lock_guard lock(database_->mutex_);
+        auto& db = database_->db_;
         SQLite::Statement q(db, "DELETE FROM upload_sessions WHERE expires<=? AND state IN "
                                 "('COMMITTED','EXPIRED','ABORTED')");
         q.bind(1, now);

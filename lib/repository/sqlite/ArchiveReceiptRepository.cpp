@@ -1,6 +1,7 @@
 #include "netdisk-cpp/repository/sqlite/ArchiveReceiptRepository.hpp"
 
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace netdisk::repository::sqlite
@@ -40,11 +41,11 @@ namespace netdisk::repository::sqlite
         }
     } // namespace
 
-    ArchiveReceiptRepository::ArchiveReceiptRepository(UploadDatabase& database)
-        : database_(database)
+    ArchiveReceiptRepository::ArchiveReceiptRepository(std::shared_ptr<UploadDatabase> database)
+        : database_(std::move(database))
     {
-        std::lock_guard lock(database_.mutex_);
-        auto& db = database_.db_;
+        std::lock_guard lock(database_->mutex_);
+        auto& db = database_->db_;
         SQLite::Transaction tx(db);
         // The v1 ordinary upload tables remain usable by older releases.
         if (!db.execAndGet("SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN "
@@ -94,9 +95,9 @@ namespace netdisk::repository::sqlite
     auto ArchiveReceiptRepository::find(std::int64_t owner, const std::string& id, std::int64_t now)
         -> std::optional<ArchiveReceiptRecord>
     {
-        std::lock_guard lock(database_.mutex_);
+        std::lock_guard lock(database_->mutex_);
         SQLite::Statement q(
-            database_.db_,
+            database_->db_,
             "SELECT "
             "state,created,finished,archive_size,extracted_size,file_count,directory_count,sha256,"
             "published_files,error_code FROM archive_receipts "
@@ -129,8 +130,8 @@ namespace netdisk::repository::sqlite
     auto ArchiveReceiptRepository::insert(const ArchiveReceiptRecord& r)
         -> std::optional<std::string>
     {
-        std::lock_guard lock(database_.mutex_);
-        auto& db = database_.db_;
+        std::lock_guard lock(database_->mutex_);
+        auto& db = database_->db_;
         SQLite::Transaction tx(db);
         expire(db, r.created_);
         SQLite::Statement existing(
@@ -153,8 +154,8 @@ namespace netdisk::repository::sqlite
 
     void ArchiveReceiptRepository::save(const ArchiveReceiptRecord& r, const std::string& previous)
     {
-        std::lock_guard lock(database_.mutex_);
-        auto& db = database_.db_;
+        std::lock_guard lock(database_->mutex_);
+        auto& db = database_->db_;
         SQLite::Transaction tx(db);
         SQLite::Statement q(
             db, "UPDATE archive_receipts SET "
@@ -194,8 +195,8 @@ namespace netdisk::repository::sqlite
 
     void ArchiveReceiptRepository::recover(std::int64_t now, std::int64_t expires)
     {
-        std::lock_guard lock(database_.mutex_);
-        auto& db = database_.db_;
+        std::lock_guard lock(database_->mutex_);
+        auto& db = database_->db_;
         SQLite::Transaction tx(db);
         expire(db, now);
         SQLite::Statement q(db, "UPDATE archive_receipts SET state=CASE state WHEN 'RECEIVING' "
@@ -222,7 +223,7 @@ namespace netdisk::repository::sqlite
 
     void ArchiveReceiptRepository::purge(std::int64_t now)
     {
-        std::lock_guard lock(database_.mutex_);
-        expire(database_.db_, now);
+        std::lock_guard lock(database_->mutex_);
+        expire(database_->db_, now);
     }
 } // namespace netdisk::repository::sqlite

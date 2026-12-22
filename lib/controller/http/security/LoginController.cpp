@@ -8,10 +8,6 @@
 #include "netdisk-cpp/service/generic/session/SessionService.hpp"
 #include "netdisk-cpp/utils/Config.h"
 
-#ifdef NETDISK_REPOSITORY_DATABASE_SQLITE
-    #include "netdisk-cpp/repository/sqlite/UserRepository.hpp"
-#endif
-
 #include <optional>
 #include <string>
 
@@ -19,13 +15,6 @@
 #include <boost/json.hpp>
 
 #include <spdlog/spdlog.h>
-
-namespace netdisk::repository
-{
-#ifdef NETDISK_REPOSITORY_DATABASE_SQLITE
-    namespace impl = sqlite;
-#endif
-} // namespace netdisk::repository
 
 namespace netdisk::controller::http::security
 {
@@ -74,10 +63,9 @@ namespace netdisk::controller::http::security
             auto authenticate = [username = std::string(user_name_value->c_str()),
                                  password = std::string(password_value->c_str()),
                                  users = config.getUserAuthenticator(),
-                                 database =
-                                     config.getDatabaseConnection()] -> std::optional<std::string>
+                                 store = config.getUserStore()] -> std::optional<std::string>
             {
-                auto user = repository::impl::queryUserByUsername(username, database);
+                auto user = (*store)->findByName(username);
                 if (user.getId() == data::User::invalid_id_)
                 {
                     SPDLOG_LOGGER_INFO(spdlog::get("multi_logger"), "User login: Invalid id \"{}\"",

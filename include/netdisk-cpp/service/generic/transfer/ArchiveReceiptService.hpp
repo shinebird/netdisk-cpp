@@ -4,42 +4,25 @@
 #include "netdisk-cpp/repository/generic/ArchiveReceiptRepository.hpp"
 #include "netdisk-cpp/service/generic/transfer/ArchiveReceipt.hpp"
 
-#include <chrono>
-#include <map>
-#include <mutex>
-#include <utility>
-
 #include <boost/cobalt/task.hpp>
 
 namespace netdisk::service::transfer
 {
     class ArchiveReceiptService
     {
-            using Clock = std::chrono::steady_clock;
-            struct Entry
-            {
-                    ArchiveStatus status_;
-                    std::string fingerprint_;
-                    Clock::time_point ended_{};
-            };
-            using Key = std::pair<std::int64_t, std::string>;
-            std::map<Key, Entry> entries_;
-            std::mutex mutex_;
-            void prune(std::int64_t owner);
             repository::ArchiveReceiptStore store_;
             auto get(std::int64_t owner, const std::string& id) -> ArchiveStatus;
 
         public:
             bool cross_{};
             void initialize(repository::ArchiveReceiptStore store);
-            auto persistent() const -> bool { return static_cast<bool>(store_); }
+            auto persistent() const -> bool { return store_->capabilities().persistent_; }
             void cleanup();
             class Claim
             {
                     ArchiveReceiptService& service_;
-                    std::int64_t owner_;
-                    Entry* entry_{};
-                    std::optional<repository::ArchiveReceiptRecord> record_;
+                    repository::ArchiveReceiptRecord record_;
+                    bool registered_{};
                     void finish(ReceiptState state, std::uint64_t published);
 
                 public:

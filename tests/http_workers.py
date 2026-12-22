@@ -61,15 +61,17 @@ def verify(executable, root, pool):
             assert response.status == status, (response.status, data)
             return data
 
-        def accepted(path):
-            # Wait for this request to reach the single network thread.
+        def wait_for(expected):
             deadline = time.monotonic() + 10
             while True:
                 line = observed.get(timeout=max(0, deadline - time.monotonic()))
-                if line == "Processing " + path.partition("?")[0]:
+                if line == expected:
                     return
                 if line is None:
-                    raise RuntimeError(f"Server exited while waiting for {path.partition('?')[0]}")
+                    raise RuntimeError(f"Server exited while waiting for {expected}")
+
+        def accepted(path):
+            wait_for("Processing " + path.partition("?")[0])
 
         def release():
             server.stdin.write("release\n")
@@ -117,6 +119,8 @@ def verify(executable, root, pool):
             else:
                 pending = send("/login", {"username": "later", "password": "test"})
                 accepted("/login")
+                if pool == "query":
+                    wait_for("query pending")
                 assert read(send("/user/login"))
                 with closing(sqlite3.connect(database)) as db, db:
                     db.execute("INSERT INTO users VALUES(2,'later','test',0)")
@@ -124,7 +128,11 @@ def verify(executable, root, pool):
                 assert json.loads(read(pending))["loginStatus"] == "success"
                 with closing(sqlite3.connect(database)) as db, db:
                     db.execute("DROP TABLE users")
-                assert read(send("/login", {"username": "later", "password": "test"}), 500)
+                failed = send("/login", {"username": "later", "password": "test"})
+                if pool == "query":
+                    wait_for("query pending")
+                    release()
+                assert read(failed, 500)
                 assert read(send("/user/login"))
         finally:
             server.terminate()
@@ -132,7 +140,7 @@ def verify(executable, root, pool):
 
 
 if __name__ == "__main__":
-    for selected in ("file", "login"):
+    for selected in ("file", "login", "query"):
         with tempfile.TemporaryDirectory() as temp:
             verify(Path(sys.argv[1]).resolve(), Path(temp), selected)
         print(f"PASS: single network thread with {selected} workers held")

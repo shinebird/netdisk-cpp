@@ -1,15 +1,13 @@
 #include "netdisk-cpp/service/generic/session/SessionService.hpp"
 #include "netdisk-cpp/core/work/Worker.hpp"
-#include "netdisk-cpp/repository/sqlite/UserRepository.hpp"
 
 #include <utility>
 
 namespace netdisk::service::session
 {
-    SessionService::SessionService(core::work::WorkManager& workers,
-                                   repository::database::sqlite::Connection& database,
+    SessionService::SessionService(core::work::WorkManager& workers, repository::UserStore& users,
                                    Revoke revoke)
-        : workers_(workers), database_(database), revoke_(std::move(revoke))
+        : workers_(workers), users_(users), revoke_(std::move(revoke))
     {
     }
 
@@ -27,7 +25,7 @@ namespace netdisk::service::session
                 co_return std::unexpected(Error::invalid);
             auto check = [&]() -> std::optional<std::string>
             {
-                const auto user = repository::sqlite::queryUserById(owner, &database_);
+                const auto user = users_->findById(owner);
                 if (user.getId() != owner || user.getPassword() != *password)
                     return {};
                 return user.getUsername();

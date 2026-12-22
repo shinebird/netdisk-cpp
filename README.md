@@ -2,6 +2,8 @@
 
 [上传与下载性能调优指南](docs/transfer-performance.md) 记录了 HTTP 流式传输的分块与 TLS 缓冲配置、选型依据、对照实验和回归检查方法。
 
+[数据库访问层](docs/repository.md) 介绍通用存取接口、内存和 SQLite 实现、协程调度及兼容性验证。
+
 ## 服务启动与停止
 
 [Server](include/netdisk-cpp/server/Server.hpp) 统一管理 HTTPS、WSS 和可选的 gRPC 监听。HTTPS 和 WSS 共用端口。gRPC 使用单独的 TLS 端口，提供能力查询、退出登录、文件列表、文件属性、普通文件上传和下载、批量压缩上传和下载及批量下载链接管理以及服务器后台任务管理。批量链接中的文件由 HTTPS 提供。

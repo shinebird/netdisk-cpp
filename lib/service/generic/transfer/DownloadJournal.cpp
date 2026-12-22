@@ -1,6 +1,5 @@
 #include "netdisk-cpp/service/generic/transfer/DownloadJournal.hpp"
 #include "netdisk-cpp/client/DownloadClient.hpp"
-#include "netdisk-cpp/repository/sqlite/DownloadRepository.hpp"
 #include "netdisk-cpp/service/generic/transfer/DownloadSink.hpp"
 
 #include <stdexcept>
@@ -18,7 +17,7 @@ namespace netdisk::service::transfer
 {
     struct DownloadJournal::Impl
     {
-            repository::sqlite::DownloadRepository db_;
+            repository::DownloadStore store_;
             std::string task_;
             std::filesystem::path lock_;
 #ifdef _WIN32
@@ -27,7 +26,8 @@ namespace netdisk::service::transfer
             int fd_;
 #endif
             Impl(const std::filesystem::path& directory, const std::string& task)
-                : db_(directory), task_(task)
+                : store_(repository::openDownloadStore(directory, repository::OpenMode::create)),
+                  task_(task)
             {
                 if (task.size() != 32 ||
                     task.find_first_not_of("0123456789abcdef") != std::string::npos)
@@ -71,19 +71,19 @@ namespace netdisk::service::transfer
     DownloadJournal::~DownloadJournal() = default;
     auto DownloadJournal::load() -> repository::DownloadRecord
     {
-        return impl_->db_.load(impl_->task_);
+        return impl_->store_->load(impl_->task_);
     }
     void DownloadJournal::insert(const repository::DownloadRecord& record)
     {
-        impl_->db_.insert(record);
+        impl_->store_->insert(record);
     }
     void DownloadJournal::save(const repository::DownloadRecord& record)
     {
-        impl_->db_.save(record);
+        impl_->store_->save(record);
     }
     void DownloadJournal::erase()
     {
-        impl_->db_.erase(impl_->task_);
+        impl_->store_->erase(impl_->task_);
 #ifndef _WIN32
         // A deleted ID is never reused.
         ::unlink(impl_->lock_.c_str());
@@ -95,16 +95,18 @@ namespace netdisk::client
 {
     auto downloads(const std::filesystem::path& directory) -> std::vector<DownloadResult>
     {
-        if (!std::filesystem::exists(directory / "downloads.db"))
+        auto store = repository::openDownloadStore(directory, repository::OpenMode::existing);
+        if (!store)
             return {};
-        return repository::sqlite::DownloadRepository(directory).list();
+        return store->list();
     }
     auto downloadStatus(const std::filesystem::path& directory, const std::string& task)
         -> DownloadResult
     {
-        if (!std::filesystem::exists(directory / "downloads.db"))
+        auto store = repository::openDownloadStore(directory, repository::OpenMode::existing);
+        if (!store)
             throw std::runtime_error("Unknown download task");
-        return repository::sqlite::DownloadRepository(directory).load(task);
+        return store->load(task);
     }
     void abortDownload(const std::filesystem::path& directory, const std::string& task)
     {

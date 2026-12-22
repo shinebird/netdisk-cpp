@@ -3,8 +3,24 @@
 #include "netdisk-cpp/repository/generic/DataBaseConnection.hpp"
 #include "netdisk-cpp/repository/generic/User.hpp"
 
+#include <string>
+#include <string_view>
+
+#include <proxy/proxy.h>
+
 namespace netdisk::repository
 {
+    PRO_DEF_MEM_DISPATCH(FindUserById, findById);
+    PRO_DEF_MEM_DISPATCH(FindUserByName, findByName);
+    PRO_DEF_MEM_DISPATCH(UserDatabaseIdentity, identity);
+    struct UserRepository
+        : pro::facade_builder::add_convention<FindUserById, User(std::int64_t)>::add_convention<
+              FindUserByName, User(std::string_view)>::add_convention<UserDatabaseIdentity,
+                                                                      std::string() const>::build
+    {
+    };
+    using UserStore = pro::proxy<UserRepository>;
+
     template <typename Impl, typename RowImpl>
         requires(std::same_as<typename Impl::RowImpl, RowImpl>)
     auto queryUserById(std::int64_t id, database::Connection<Impl, RowImpl>* connection,
@@ -44,7 +60,7 @@ namespace netdisk::repository
                 user.setPassword(row.template getColumn<std::string>(2));
                 user.setAuth(User::Auth(row.template getColumn<int>(3)));
             },
-            username.data());
+            std::string(username));
         return user;
     }
 } // namespace netdisk::repository

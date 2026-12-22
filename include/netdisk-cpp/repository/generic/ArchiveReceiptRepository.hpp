@@ -8,6 +8,12 @@
 
 namespace netdisk::repository
 {
+    struct StoreCapabilities
+    {
+            bool persistent_{};
+            bool inline_access_{};
+    };
+
     // Raw identifiers and digests. No filenames, destination paths or credentials.
     struct ArchiveReceiptRecord
     {
@@ -19,6 +25,7 @@ namespace netdisk::repository
     inline constexpr int archive_owner_limit = 100;
     inline constexpr int archive_total_limit = 1000;
 
+    PRO_DEF_MEM_DISPATCH(ReceiptCapabilities, capabilities);
     PRO_DEF_MEM_DISPATCH(FindArchiveReceipt, find);
     PRO_DEF_MEM_DISPATCH(InsertArchiveReceipt, insert);
     PRO_DEF_MEM_DISPATCH(SaveArchiveReceipt, save);
@@ -26,15 +33,17 @@ namespace netdisk::repository
     PRO_DEF_MEM_DISPATCH(PurgeArchiveReceipts, purge);
 
     struct ArchiveReceiptRepository
-        : pro::facade_builder::add_convention<FindArchiveReceipt,
-                                              std::optional<ArchiveReceiptRecord>(
-                                                  std::int64_t, const std::string&, std::int64_t)>::
-              add_convention<InsertArchiveReceipt,
-                             std::optional<std::string>(const ArchiveReceiptRecord&)>::
-                  add_convention<SaveArchiveReceipt,
-                                 void(const ArchiveReceiptRecord&, const std::string&)>::
-                      add_convention<RecoverArchiveReceipts, void(std::int64_t, std::int64_t)>::
-                          add_convention<PurgeArchiveReceipts, void(std::int64_t)>::build
+        : pro::facade_builder::add_convention<ReceiptCapabilities,
+                                              StoreCapabilities() const noexcept>::
+              add_convention<FindArchiveReceipt,
+                             std::optional<ArchiveReceiptRecord>(std::int64_t, const std::string&,
+                                                                 std::int64_t)>::
+                  add_convention<InsertArchiveReceipt,
+                                 std::optional<std::string>(const ArchiveReceiptRecord&)>::
+                      add_convention<SaveArchiveReceipt,
+                                     void(const ArchiveReceiptRecord&, const std::string&)>::
+                          add_convention<RecoverArchiveReceipts, void(std::int64_t, std::int64_t)>::
+                              add_convention<PurgeArchiveReceipts, void(std::int64_t)>::build
     {
     };
     using ArchiveReceiptStore = pro::proxy<ArchiveReceiptRepository>;

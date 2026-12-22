@@ -15,6 +15,7 @@ add_library(NetdiskRepoistorySQLite STATIC ${generated_sources}
     UploadDatabase.cpp
     UploadRepository.cpp
     DownloadRepository.cpp)
+add_library(Netdisk::Repository::SQLite ALIAS NetdiskRepoistorySQLite)
 add_library(Netdisk::Repoistory::SQLite ALIAS NetdiskRepoistorySQLite)
 target_include_directories(NetdiskRepoistorySQLite PUBLIC ${Boost_INCLUDE_DIRS})
 target_include_directories(NetdiskRepoistorySQLite PUBLIC ${CMAKE_SOURCE_DIR}/include)
@@ -22,4 +23,4 @@ target_include_directories(NetdiskRepoistorySQLite PUBLIC ${CMAKE_BINARY_DIR})
 target_link_directories(NetdiskRepoistorySQLite PUBLIC ${Boost_LIBRARY_DIR})
 target_link_libraries(NetdiskRepoistorySQLite PUBLIC msft_proxy4::proxy)
 target_link_libraries(NetdiskRepoistorySQLite PUBLIC Netdisk::Utils)
-target_link_libraries(NetdiskRepoistorySQLite PUBLIC SQLiteCpp)
+target_link_libraries(NetdiskRepoistorySQLite PUBLIC Netdisk::Repository::Generic SQLiteCpp)

@@ -1,5 +1,5 @@
 #include "netdisk-cpp/server/Server.hpp"
-#include "netdisk-cpp/repository/sqlite/DataBaseConnection.hpp"
+#include "netdisk-cpp/repository/generic/Repository.hpp"
 
 #include <chrono>
 #include <csignal>
@@ -32,7 +32,7 @@ auto main(int argc, char* argv[]) -> int
     {
         options.grpc_port_ = rpc;
     }
-    netdisk::repository::database::sqlite::Connection db("users.db");
+    auto db = netdisk::repository::openUserStore("users.db");
     auto logger = spdlog::default_logger()->clone("multi_logger");
     logger->set_level(spdlog::level::err);
     spdlog::register_logger(logger);
@@ -89,7 +89,7 @@ auto main(int argc, char* argv[]) -> int
                     other.grpc_port_.reset();
                     std::cin >> other.http_port_;
                     other.work_.mode_ = WorkMode::compact;
-                    netdisk::repository::database::sqlite::Connection second_db("peer.db");
+                    auto second_db = netdisk::repository::openUserStore("peer.db");
                     Server peer(other, {second_db, logger});
                     std::jthread thread(
                         [&]

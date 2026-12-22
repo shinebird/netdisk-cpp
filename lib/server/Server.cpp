@@ -5,9 +5,7 @@
 #include "netdisk-cpp/controller/websocket/Controller.hpp"
 #include "netdisk-cpp/core/http/Server.hpp"
 #include "netdisk-cpp/core/work/Worker.hpp"
-#include "netdisk-cpp/repository/sqlite/ArchiveReceiptRepository.hpp"
-#include "netdisk-cpp/repository/sqlite/DataBaseConnection.hpp"
-#include "netdisk-cpp/repository/sqlite/UploadDatabase.hpp"
+#include "netdisk-cpp/repository/generic/Repository.hpp"
 #include "netdisk-cpp/server/Runtime.hpp"
 #include "netdisk-cpp/service/generic/session/SessionService.hpp"
 #include "netdisk-cpp/service/generic/transfer/ArchivePull.hpp"
@@ -20,7 +18,6 @@
 #include "netdisk-cpp/service/http/TransferSession.hpp"
 #include "netdisk-cpp/service/http/UploadClient.hpp"
 #include "netdisk-cpp/utils/Sha256.hpp"
-#include "netdisk-cpp/utils/filesystem/UploadPath.hpp"
 
 #ifdef NETDISK_ENABLE_GRPC
     #include "netdisk-cpp/core/grpc/Server.hpp"
@@ -228,20 +225,18 @@ namespace netdisk::server
             });
         controller::security::UserAuthenticator users;
         controller::http::security::AuthorizationManager authorization;
-        core::http::Config config(options_.http_port_, options_.threads_, &dependencies_.database_,
+        core::http::Config config(options_.http_port_, options_.threads_, &dependencies_.users_,
                                   &users, &authorization, workers, options_.tls_verify_peer_,
                                   options_.trust_);
         const bool persistent = options_.archive_receipts_ == "sqlite";
-        std::unique_ptr<repository::sqlite::UploadDatabase> database;
-        if (persistent || options_.resumable_upload_ != "off")
-            database = std::make_unique<repository::sqlite::UploadDatabase>(
-                utils::filesystem::uploadDatabasePath(),
-                service::transfer::uploadDatabaseIdentity(dependencies_.database_.filename()));
+        auto stores = repository::openTransferStores(
+            dependencies_.users_, {.resumable_ = options_.resumable_upload_ != "off",
+                                   .persistent_receipts_ = persistent});
         std::unique_ptr<service::transfer::UploadService> uploads;
         const bool both = options_.resumable_upload_ == "both";
-        if (options_.resumable_upload_ != "off")
+        if (stores.uploads_)
             uploads = std::make_unique<service::transfer::UploadService>(
-                *database, options_.upload_verification_ == "readback", both);
+                std::move(stores.uploads_), options_.upload_verification_ == "readback", both);
         if (both || options_.resumable_upload_ == "http")
             config.uploads_ = uploads.get();
         service::transfer::BatchDownloadService batches(
@@ -279,14 +274,11 @@ namespace netdisk::server
             io.get_executor(), workers, options_.work_, service::http::taskExecutor(config),
             std::move(grpc_upload), std::move(pull), std::move(grpc_pull),
             std::move(verified_upload));
-        if (persistent)
-            tasks.receipts_.initialize(
-                pro::make_proxy<repository::ArchiveReceiptRepository,
-                                repository::sqlite::ArchiveReceiptRepository>(*database));
+        tasks.receipts_.initialize(std::move(stores.receipts_));
         tasks.receipts_.cross_ = options_.grpc_port_.has_value();
         config.tasks_ = &tasks;
         service::session::SessionService sessions(
-            workers, dependencies_.database_,
+            workers, dependencies_.users_,
             [&users](std::int64_t owner, const std::string& token,
                      const std::optional<std::string>& verified)
             { return users.revoke(owner, token, verified); });

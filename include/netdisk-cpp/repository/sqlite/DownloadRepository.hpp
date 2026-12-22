@@ -15,7 +15,8 @@ namespace netdisk::repository::sqlite
             SQLite::Database db_;
 
         public:
-            explicit DownloadRepository(const std::filesystem::path& directory);
+            static auto exists(const std::filesystem::path& directory) -> bool;
+            DownloadRepository(const std::filesystem::path& directory, OpenMode mode);
             auto load(const std::string& task) -> DownloadRecord;
             auto list() -> std::vector<DownloadRecord>;
             void insert(const DownloadRecord& record);

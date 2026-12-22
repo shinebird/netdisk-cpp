@@ -8,11 +8,6 @@
 #include <stdexcept>
 #include <string_view>
 
-namespace netdisk::repository::sqlite
-{
-    class UploadDatabase;
-}
-
 namespace netdisk::service::transfer
 {
     using repository::UploadPage;
@@ -68,13 +63,12 @@ namespace netdisk::service::transfer
     };
 
     // Blocking calls run on the file workers. No database transaction spans a network await.
-    auto uploadDatabaseIdentity(const std::string& users) -> std::string;
     class UploadService
     {
             std::unique_ptr<Sessions> sessions_;
 
         public:
-            UploadService(repository::sqlite::UploadDatabase& database, bool readback, bool cross);
+            UploadService(repository::UploadStore store, bool readback, bool cross);
             ~UploadService();
             const bool cross_;
             std::counting_semaphore<32> writers_{32};

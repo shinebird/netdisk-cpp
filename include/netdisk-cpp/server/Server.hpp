@@ -1,6 +1,7 @@
 #pragma once
 
 #include "netdisk-cpp/core/work/WorkManager.hpp"
+#include "netdisk-cpp/repository/generic/UserRepository.hpp"
 #include "netdisk-cpp/utils/ssl/TrustStore.hpp"
 
 #include <algorithm>
@@ -21,11 +22,6 @@ namespace spdlog
 {
     class logger;
 }
-namespace netdisk::repository::database::sqlite
-{
-    class Connection;
-}
-
 namespace netdisk::server
 {
     struct ServerOptions
@@ -49,7 +45,7 @@ namespace netdisk::server
 
     struct Dependencies
     {
-            repository::database::sqlite::Connection& database_;
+            repository::UserStore& users_;
             std::shared_ptr<spdlog::logger> logger_;
     };
 
@@ -67,7 +63,7 @@ namespace netdisk::server
                 failed,
             };
             Server(ServerOptions options, Dependencies dependencies);
-            // Single use. Keep the database and logger alive until run() returns.
+            // Single use. Keep the user store and logger alive until run() returns.
             void run();
             void requestStop() noexcept;
             auto trySetWorkMode(core::work::WorkMode mode) -> core::work::ModeChangeResult;

@@ -4,15 +4,12 @@
 
 namespace netdisk::core::http
 {
-    Config::Config(std::uint16_t port, std::uint64_t num_threads,
-#ifdef NETDISK_REPOSITORY_DATABASE_SQLITE
-                   repository::database::sqlite::Connection* database_connection,
-#endif
+    Config::Config(std::uint16_t port, std::uint64_t num_threads, repository::UserStore* user_store,
                    controller::security::UserAuthenticator* user_authenticator,
                    controller::http::security::AuthorizationManager* authorization_manager,
                    work::WorkManager& workers, bool tls_verify_peer,
                    const utils::ssl::TrustStore& trust)
-        : port_(port), num_threads_(num_threads), database_connection_(database_connection),
+        : port_(port), num_threads_(num_threads), user_store_(user_store),
           user_authenticator_(user_authenticator), authorization_manager_(authorization_manager),
           compress_config_(std::make_unique<utils::compression::CompressConfig>()),
           client_tls_(std::make_unique<utils::ssl::ClientTLS>(tls_verify_peer, trust)),
@@ -30,14 +27,7 @@ namespace netdisk::core::http
 
     auto Config::getNumThreads() const -> std::uint64_t { return this->num_threads_; }
 
-    auto Config::getDatabaseConnection() const ->
-#ifdef NETDISK_REPOSITORY_DATABASE_SQLITE
-        repository::database::sqlite::Connection*
-#endif
-
-    {
-        return this->database_connection_;
-    }
+    auto Config::getUserStore() const -> repository::UserStore* { return this->user_store_; }
 
     auto Config::getUserAuthenticator() const -> controller::security::UserAuthenticator*
     {

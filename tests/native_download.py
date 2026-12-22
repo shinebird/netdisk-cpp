@@ -160,6 +160,27 @@ def interrupt(f, src, protocol, graceful=False):
     raise AssertionError("No checkpoint reached")
 
 
+def compatibility(root, executable, previous, protocols):
+    for number, (old, new) in enumerate([(previous, executable), (executable, previous)]):
+        folder = root / str(number)
+        folder.mkdir()
+        f = Downloads(folder, executable, old, len(protocols) > 1)
+        source = folder / "previous.bin"
+        data = secrets.token_bytes(5 * CHECKPOINT + 377)
+        source.write_bytes(data)
+        with process(f.base, f.root):
+            f.login()
+            task = interrupt(f, source, protocols[number % len(protocols)])
+            original, = f.call("status", "--task", task)
+            f.cli = new
+            assert f.call("list") == [original]
+            row, = f.call("resume", "--task", task, protocol=protocols[(number + 1) % len(protocols)])
+            assert row["sha256"] == digest(data)
+            assert (f.destination / source.name).read_bytes() == data
+            f.check_empty()
+        print("PASS downloads.db", "upgrade" if not number else "downgrade")
+
+
 def recovery(f, protocols, signals):
     src = f.root / "恢复.bin"
     data = secrets.token_bytes(5 * CHECKPOINT + 377)
@@ -368,12 +389,16 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("server", type=Path)
     parser.add_argument("--grpc", action="store_true")
+    parser.add_argument("--previous", type=Path, help="previous netdisk executable")
     parser.add_argument("--signals", action="store_true", help="test SIGINT or Windows Ctrl+Break")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as temp:
         exe = args.server.resolve()
         f = Downloads(Path(temp), exe, exe, args.grpc)
         protocols = ["http", "grpc"] if args.grpc else ["http"]
+        assert not f.call("list") and not (f.state / "downloads.db").exists()
+        if args.previous:
+            compatibility(Path(temp), exe, args.previous.resolve(), protocols)
         regular(f, protocols)
         recovery(f, protocols, args.signals)
         https_faults(f)

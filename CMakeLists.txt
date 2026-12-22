@@ -1,4 +1,3 @@
-
 cmake_minimum_required(VERSION 3.13)
 
 project("netdisk-cpp" LANGUAGES C CXX)
@@ -44,18 +43,18 @@ if(NETDISK_BUILD_GRPC_PROBE)
     add_subdirectory(tests/grpc-probe EXCLUDE_FROM_ALL)
 endif()
 
+add_executable(netdisk-repository-test EXCLUDE_FROM_ALL tests/ArchiveReceiptRepository.cpp)
+target_link_libraries(netdisk-repository-test PRIVATE Netdisk::Repository Netdisk::Repository::Memory Netdisk::Repository::SQLite)
+
 add_executable(netdisk-archive-test EXCLUDE_FROM_ALL tests/Archive.cpp)
 target_link_libraries(netdisk-archive-test PRIVATE Netdisk::Utils)
 add_executable(netdisk-download-test EXCLUDE_FROM_ALL tests/Download.cpp)
 target_link_libraries(netdisk-download-test PRIVATE Netdisk::Core::HTTP Netdisk::Utils)
 add_executable(netdisk-http-error-test EXCLUDE_FROM_ALL tests/HttpErrors.cpp)
-target_compile_definitions(netdisk-http-error-test PRIVATE NETDISK_REPOSITORY_DATABASE_${NETDISK_REPOSITORY_DATABASE})
 target_link_libraries(netdisk-http-error-test PRIVATE Netdisk::Core::HTTP)
 add_executable(netdisk-http-workers-test EXCLUDE_FROM_ALL tests/HttpWorkers.cpp)
-target_compile_definitions(netdisk-http-workers-test PRIVATE NETDISK_REPOSITORY_DATABASE_${NETDISK_REPOSITORY_DATABASE})
 target_link_libraries(netdisk-http-workers-test PRIVATE Netdisk::Controller::HTTP Netdisk::Service::HTTP Netdisk::Repository)
 add_executable(netdisk-client-tls-test EXCLUDE_FROM_ALL tests/ClientTLS.cpp)
-target_compile_definitions(netdisk-client-tls-test PRIVATE NETDISK_REPOSITORY_DATABASE_${NETDISK_REPOSITORY_DATABASE})
 target_link_libraries(netdisk-client-tls-test PRIVATE Netdisk::Core::HTTP)
 add_executable(netdisk-batch-receipts-test EXCLUDE_FROM_ALL tests/BatchUploadReceipts.cpp)
 target_link_libraries(netdisk-batch-receipts-test PRIVATE Netdisk::Service::HTTP)

@@ -1,5 +1,4 @@
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
-#include "netdisk-cpp/repository/sqlite/UploadRepository.hpp"
 #include "netdisk-cpp/utils/Sha256.hpp"
 #include "netdisk-cpp/utils/filesystem/TemporaryUpload.hpp"
 
@@ -7,7 +6,6 @@
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
-#include <format>
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
@@ -19,9 +17,7 @@
 #ifdef _WIN32
     #include <io.h>
     #include <share.h>
-    #include <windows.h>
 #else
-    #include <sys/stat.h>
     #include <unistd.h>
 #endif
 
@@ -48,12 +44,6 @@ namespace netdisk::service::transfer
             require(!bytes.contains('\0'));
             return fs::path(std::u8string(bytes.begin(), bytes.end()));
         }
-        auto utf8(const fs::path& p) -> std::string
-        {
-            const auto value = p.u8string();
-            return {value.begin(), value.end()};
-        }
-
         auto stage(const UploadRecord& r) -> fs::path
         {
             require(r.id_.size() == 16);
@@ -64,48 +54,11 @@ namespace netdisk::service::transfer
             return path(r.directory_) / path(r.name_);
         }
 
-        struct Snapshot
+        auto snapshot(const fs::path& p) -> files::UploadSnapshot
         {
-                std::string identity_, stamp_;
-                std::uint64_t size_{};
-                auto version() const -> std::string { return identity_ + ":" + stamp_; }
-        };
-        auto snapshot(const fs::path& p, bool unique = true) -> Snapshot
-        {
-#ifdef _WIN32
-            auto handle =
-                CreateFileW(p.c_str(), FILE_READ_ATTRIBUTES,
-                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                            OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-            if (handle == INVALID_HANDLE_VALUE)
-                throw std::system_error(static_cast<int>(GetLastError()), std::system_category());
-            boost::scope::scope_exit close([&] { CloseHandle(handle); });
-            BY_HANDLE_FILE_INFORMATION info{};
-            if (!GetFileInformationByHandle(handle, &info))
-                throw std::system_error(static_cast<int>(GetLastError()), std::system_category());
-            require(!(info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT |
-                                               FILE_ATTRIBUTE_DEVICE | FILE_ATTRIBUTE_DIRECTORY)) &&
-                        (!unique || info.nNumberOfLinks == 1),
-                    Issue::conflict, "Unsafe file identity");
-            const auto size =
-                (static_cast<std::uint64_t>(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
-            return {std::format("{}:{}:{}:{}:{}", info.dwVolumeSerialNumber, info.nFileIndexHigh,
-                                info.nFileIndexLow, info.ftCreationTime.dwHighDateTime,
-                                info.ftCreationTime.dwLowDateTime),
-                    std::format("{}:{}:{}", size, info.ftLastWriteTime.dwHighDateTime,
-                                info.ftLastWriteTime.dwLowDateTime),
-                    size};
-#else
-            struct stat info{};
-            if (lstat(p.c_str(), &info) != 0)
-                throw std::system_error(errno, std::generic_category());
-            require(S_ISREG(info.st_mode) && (!unique || info.st_nlink == 1), Issue::conflict,
-                    "Unsafe file identity");
-            return {
-                std::format("{}:{}", info.st_dev, info.st_ino),
-                std::format("{}:{}:{}", info.st_size, info.st_mtim.tv_sec, info.st_mtim.tv_nsec),
-                static_cast<std::uint64_t>(info.st_size)};
-#endif
+            auto result = files::uploadSnapshot(p, true);
+            require(result.has_value(), Issue::conflict, "Unsafe file identity");
+            return std::move(*result);
         }
 
         auto original(const fs::path& p) -> std::string
@@ -185,19 +138,19 @@ namespace netdisk::service::transfer
     struct Sessions
     {
             std::mutex mutex_;
-            repository::sqlite::UploadRepository db_;
+            repository::UploadStore store_;
             std::unordered_set<std::string> active_;
             std::unordered_map<std::string, Hash> hashes_;
             bool readback_;
-            Sessions(repository::sqlite::UploadDatabase& database, bool readback)
-                : db_(database), readback_(readback)
+            Sessions(repository::UploadStore store, bool readback)
+                : store_(std::move(store)), readback_(readback)
             {
             }
 
             auto find(std::int64_t owner, const std::string& id) -> UploadRecord
             {
                 require(id.size() == 16);
-                auto r = db_.find(owner, id);
+                auto r = store_->find(owner, id);
                 require(r.has_value(), Issue::missing, "No such upload");
                 return std::move(*r);
             }
@@ -268,21 +221,14 @@ namespace netdisk::service::transfer
                 }
                 else
                     return;
-                db_.save(r);
+                store_->save(r);
             }
     };
 
-    auto uploadDatabaseIdentity(const std::string& users) -> std::string
+    UploadService::UploadService(repository::UploadStore store, bool readback, bool cross)
+        : sessions_(std::make_unique<Sessions>(std::move(store), readback)), cross_(cross)
     {
-        const auto file = fs::canonical(path(users));
-        return utf8(file) + "|" + snapshot(file, false).identity_;
-    }
-
-    UploadService::UploadService(repository::sqlite::UploadDatabase& database, bool readback,
-                                 bool cross)
-        : sessions_(std::make_unique<Sessions>(database, readback)), cross_(cross)
-    {
-        for (auto& r : sessions_->db_.pending(true, now()))
+        for (auto& r : sessions_->store_->pending(true, now()))
             sessions_->recover(r);
         cleanup();
     }
@@ -293,8 +239,8 @@ namespace netdisk::service::transfer
         auto& s = *sessions_;
         std::lock_guard lock(s.mutex_);
         const auto time = now();
-        s.db_.purge(time);
-        for (auto& r : s.db_.pending(false, time))
+        s.store_->purge(time);
+        for (auto& r : s.store_->pending(false, time))
         {
             if (s.active_.contains(r.id_) || r.state_ == "PUBLISHING")
                 continue;
@@ -309,7 +255,7 @@ namespace netdisk::service::transfer
             s.hashes_.erase(r.id_);
             r.state_ = "EXPIRED";
             r.expires_ = time + receipt_seconds * 1000LL;
-            s.db_.save(r);
+            s.store_->save(r);
         }
     }
     auto UploadService::begin(std::int64_t owner, const Begin& b) -> UploadRecord
@@ -322,7 +268,7 @@ namespace netdisk::service::transfer
         cleanup();
         auto& s = *sessions_;
         std::lock_guard lock(s.mutex_);
-        if (auto found = s.db_.find(owner, b.request_, true))
+        if (auto found = s.store_->findByRequest(owner, b.request_))
         {
             require(found->directory_ == b.directory_ && found->name_ == b.name_ &&
                         found->size_ == b.size_ && found->confirmed_ == b.confirmed_ &&
@@ -331,7 +277,8 @@ namespace netdisk::service::transfer
             s.status(*found);
             return *found;
         }
-        require(s.db_.fits(owner, b.size_), Issue::limit, "Upload quota exceeded");
+        require(s.store_->fits(owner, b.size_, repository::UploadLimits{}), Issue::limit,
+                "Upload quota exceeded");
         fs::create_directories(dir);
         auto prior = original(dir / name);
         require(b.confirmed_ || prior.empty(), Issue::exists, "File already exists");
@@ -363,7 +310,7 @@ namespace netdisk::service::transfer
         const auto info = snapshot(p);
         r.identity_ = info.identity_;
         r.stamp_ = info.stamp_;
-        s.db_.insert(r);
+        s.store_->insert(r);
         rollback.set_active(false);
         return r;
     }
@@ -388,7 +335,8 @@ namespace netdisk::service::transfer
             state == "OPEN" || state == "READY" || state == "WRITING" || state == "VERIFYING";
         require(state.empty() || live || state == "COMMITTED" || state == "EXPIRED" ||
                 state == "ABORTED" || state == "PUBLISHING" || state == "IN_DOUBT");
-        auto page = sessions_->db_.page(owner, live ? "ACTIVE" : state, after, live ? 128 : limit);
+        auto page =
+            sessions_->store_->page(owner, live ? "ACTIVE" : state, after, live ? 128 : limit);
         for (auto& item : page.items_)
             sessions_->status(item);
         if (live)
@@ -519,7 +467,7 @@ namespace netdisk::service::transfer
         w.pending_ = 0;
         std::lock_guard lock(w.sessions_.mutex_);
         ++r.generation_;
-        w.sessions_.db_.save(r);
+        w.sessions_.store_->save(r);
         w.confirmed_ = true;
         w.sessions_.hashes_.insert_or_assign(r.id_, std::move(w.prefix_));
     }
@@ -573,7 +521,7 @@ namespace netdisk::service::transfer
         check();
         lock.lock();
         r.state_ = "PUBLISHING";
-        s.db_.save(r);
+        s.store_->save(r);
         try
         {
             check();
@@ -583,13 +531,13 @@ namespace netdisk::service::transfer
         catch (...)
         {
             r.state_ = "READY";
-            s.db_.save(r);
+            s.store_->save(r);
             throw;
         }
         if (!p.empty())
             fs::remove(p);
         complete(r);
-        s.db_.save(r);
+        s.store_->save(r);
         s.hashes_.erase(id);
         return r;
     }
@@ -606,7 +554,7 @@ namespace netdisk::service::transfer
         s.hashes_.erase(id);
         r.state_ = "ABORTED";
         r.expires_ = now() + receipt_seconds * 1000LL;
-        s.db_.save(r);
+        s.store_->save(r);
         return r;
     }
 } // namespace netdisk::service::transfer

@@ -253,7 +253,6 @@ namespace netdisk::service::transfer
             if (target.claim_)
                 target.claim_->beginReceiving();
         };
-        co_await work::run(permit, validate);
         const auto ex = co_await cobalt::this_coro::executor;
         auto buffer = std::make_unique<Extraction>(ex, target, stop);
         auto& job = *buffer;
@@ -263,7 +262,26 @@ namespace netdisk::service::transfer
                                       job.network_.request_stop();
                                       job.input_.cancel();
                                   });
-        auto extraction = start(asio::executor_arg, ex, permit, job);
+        co_await work::run(permit, validate);
+        std::exception_ptr startup_failure;
+        std::optional<cobalt::promise<ArchiveReceipt>> extraction;
+        try
+        {
+            extraction.emplace(start(asio::executor_arg, ex, permit, job));
+        }
+        catch (...)
+        {
+            startup_failure = std::current_exception();
+        }
+        if (startup_failure)
+        {
+            if (target.claim_)
+            {
+                auto finish = [&] { target.claim_->failReceiving(); };
+                co_await work::run(permit, finish);
+            }
+            std::rethrow_exception(startup_failure);
+        }
         ArchiveReceiver receiver(job.input_, job.network_.get_token());
         std::exception_ptr failure;
         try
@@ -282,7 +300,7 @@ namespace netdisk::service::transfer
         ArchiveReceipt result;
         try
         {
-            result = co_await extraction;
+            result = co_await *extraction;
         }
         catch (...)
         {

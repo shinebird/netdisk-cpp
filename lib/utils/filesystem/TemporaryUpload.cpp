@@ -2,21 +2,63 @@
 
 #include <algorithm>
 #include <bit>
+#include <format>
 #include <string_view>
 #include <system_error>
 
 #include <boost/dll/runtime_symbol_info.hpp>
+#include <boost/scope/scope_exit.hpp>
 #include <boost/uuid/random_generator.hpp>
 #include <boost/uuid/uuid_io.hpp>
 
 #ifdef _WIN32
     #include <windows.h>
+#else
+    #include <sys/stat.h>
 #endif
 
 namespace netdisk::utils::filesystem
 {
     namespace asio = boost::asio;
     namespace fs = std::filesystem;
+
+    auto uploadSnapshot(const fs::path& p, bool unique) -> std::optional<UploadSnapshot>
+    {
+#ifdef _WIN32
+        auto handle = CreateFileW(p.c_str(), FILE_READ_ATTRIBUTES,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                  OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (handle == INVALID_HANDLE_VALUE)
+            throw std::system_error(static_cast<int>(GetLastError()), std::system_category());
+        boost::scope::scope_exit close([&] { CloseHandle(handle); });
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (!GetFileInformationByHandle(handle, &info))
+            throw std::system_error(static_cast<int>(GetLastError()), std::system_category());
+        if ((info.dwFileAttributes &
+             (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE | FILE_ATTRIBUTE_DIRECTORY)) ||
+            (unique && info.nNumberOfLinks != 1))
+            return {};
+        const auto size =
+            (static_cast<std::uint64_t>(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
+        return UploadSnapshot{std::format("{}:{}:{}:{}:{}", info.dwVolumeSerialNumber,
+                                          info.nFileIndexHigh, info.nFileIndexLow,
+                                          info.ftCreationTime.dwHighDateTime,
+                                          info.ftCreationTime.dwLowDateTime),
+                              std::format("{}:{}:{}", size, info.ftLastWriteTime.dwHighDateTime,
+                                          info.ftLastWriteTime.dwLowDateTime),
+                              size};
+#else
+        struct stat info{};
+        if (lstat(p.c_str(), &info) != 0)
+            throw std::system_error(errno, std::generic_category());
+        if (!S_ISREG(info.st_mode) || (unique && info.st_nlink != 1))
+            return {};
+        return UploadSnapshot{
+            std::format("{}:{}", info.st_dev, info.st_ino),
+            std::format("{}:{}:{}", info.st_size, info.st_mtim.tv_sec, info.st_mtim.tv_nsec),
+            static_cast<std::uint64_t>(info.st_size)};
+#endif
+    }
 
     auto uploadDatabasePath() -> const fs::path&
     {

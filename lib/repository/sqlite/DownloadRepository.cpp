@@ -6,11 +6,12 @@ namespace netdisk::repository::sqlite
 {
     namespace
     {
-        auto database(const std::filesystem::path& directory) -> std::string
+        auto database(const std::filesystem::path& directory, OpenMode mode) -> std::string
         {
             if (directory.empty())
                 throw std::invalid_argument("Missing download state directory");
-            std::filesystem::create_directories(directory);
+            if (mode == OpenMode::create)
+                std::filesystem::create_directories(directory);
             auto name = (directory / "downloads.db").u8string();
             return {name.begin(), name.end()};
         }
@@ -47,10 +48,19 @@ namespace netdisk::repository::sqlite
         }
     } // namespace
 
-    DownloadRepository::DownloadRepository(const std::filesystem::path& directory)
-        : db_(database(directory), SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE)
+    auto DownloadRepository::exists(const std::filesystem::path& directory) -> bool
+    {
+        return std::filesystem::exists(directory / "downloads.db");
+    }
+
+    DownloadRepository::DownloadRepository(const std::filesystem::path& directory, OpenMode mode)
+        : db_(database(directory, mode), mode == OpenMode::existing
+                                             ? SQLite::OPEN_READONLY
+                                             : SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE)
     {
         db_.exec("PRAGMA busy_timeout=5000");
+        if (mode == OpenMode::existing)
+            return;
         db_.exec("PRAGMA synchronous=FULL");
         db_.exec(
             "CREATE TABLE IF NOT EXISTS download_task("

@@ -1,11 +1,8 @@
 #include "CommandLine.hpp"
 #include "Commands.hpp"
+#include "netdisk-cpp/repository/generic/Repository.hpp"
 #include "netdisk-cpp/server/Server.hpp"
 #include "netdisk-cpp/utils/log/Logger.hpp"
-
-#ifdef NETDISK_REPOSITORY_DATABASE_SQLITE
-    #include "netdisk-cpp/repository/sqlite/DataBaseConnection.hpp"
-#endif
 
 #include <chrono>
 #include <cstdint>
@@ -78,11 +75,8 @@ auto netdisk::tools::runServer(const std::string& program, const std::vector<std
         "Log level of console-logger [trace, debug, info, warn, err, critical, off]")(
         "log-file-path",
         boost::program_options::value<std::string>()->default_value("log.txt", "log.txt"),
-        "Path to log file")
-#ifdef NETDISK_REPOSITORY_DATABASE_SQLITE
-        ("database-path", boost::program_options::value<std::string>(), "Path to sqlite database")
-#endif
-        ;
+        "Path to log file")("database-path", boost::program_options::value<std::string>(),
+                            "Path to sqlite database");
     boost::program_options::command_line_parser command_line_parser{args};
     command_line_parser.options(desc)
         .style(boost::program_options::command_line_style::default_style |
@@ -173,8 +167,7 @@ auto netdisk::tools::runServer(const std::string& program, const std::vector<std
         {
             throw std::invalid_argument("Missing --database-path");
         }
-        netdisk::repository::database::sqlite::Connection database(
-            vm.at("database-path").as<std::string>());
+        auto users = netdisk::repository::openUserStore(vm.at("database-path").as<std::string>());
         netdisk::utils::log::Logger logger;
         logger.setConsoleLogLevel(vm.at("console-logger-level").as<spdlog::level::level_enum>());
         logger.setFileLogLevel(vm.at("file-logger-level").as<spdlog::level::level_enum>());
@@ -182,7 +175,7 @@ auto netdisk::tools::runServer(const std::string& program, const std::vector<std
         logger.init();
         const boost::scope::scope_exit shutdown([]() -> void { spdlog::shutdown(); });
         netdisk::server::Server server(std::move(options),
-                                       {.database_ = database, .logger_ = logger.getLogger()});
+                                       {.users_ = users, .logger_ = logger.getLogger()});
         server.run();
     }
     catch (const std::exception& error)
