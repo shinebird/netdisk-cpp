@@ -99,9 +99,23 @@ namespace netdisk::service::grpc
                 out.peer_protocol_ = tx::PeerProtocol::https;
             else if (item.peer_protocol() != pb::PEER_PROTOCOL_UNSPECIFIED)
                 throw std::runtime_error("Invalid peer protocol");
-            if (item.has_archive_receipt())
+            const auto& pull = item.archive_pull();
+            if (item.has_archive_pull())
             {
-                const auto& r = item.archive_receipt();
+                if (item.has_archive_receipt() || item.has_published_files() ||
+                    item.has_confirmed() || out.peer_protocol_ ||
+                    (pull.protocol() != pb::PEER_HTTPS && pull.protocol() != pb::PEER_GRPC))
+                    throw std::runtime_error("Invalid archive pull response");
+                out.pull_protocol_ = pull.protocol() == pb::PEER_GRPC ? tx::PeerProtocol::grpc
+                                                                      : tx::PeerProtocol::https;
+                out.confirmed_ = pull.confirmed();
+                out.digest_verified_ = pull.digest_verified();
+                if (pull.has_published_files())
+                    out.published_ = pull.published_files();
+            }
+            if (item.has_archive_receipt() || pull.has_receipt())
+            {
+                const auto& r = item.has_archive_pull() ? pull.receipt() : item.archive_receipt();
                 out.receipt_ = tx::ArchiveReceipt{r.archive_size(), r.extracted_size(),
                                                   r.file_count(), r.directory_count(), r.sha256()};
             }
@@ -182,6 +196,8 @@ namespace netdisk::service::grpc
                     caps.upload_ = res.background_batch_upload();
                     caps.grpc_upload_ = res.background_grpc_upload();
                     caps.extract_ = res.background_extraction();
+                    caps.pull_ = res.background_archive_pull();
+                    caps.grpc_pull_ = res.background_grpc_pull();
                     for (const auto& p : res.download())
                         caps.profiles_.push_back(
                             {p.method(), p.codec(), p.min_level(), p.max_level()});
@@ -241,7 +257,27 @@ namespace netdisk::service::grpc
                     {
                         pb::StartDownloadAndExtractRequest req;
                         req.set_task_id(id);
-                        req.set_source(in.source_);
+                        if (in.pull_port_)
+                        {
+                            auto* peer = req.mutable_peer_archive();
+                            peer->set_protocol(in.peer_protocol_ == tx::PeerProtocol::grpc
+                                                   ? pb::PEER_GRPC
+                                                   : pb::PEER_HTTPS);
+                            peer->set_host(in.host_);
+                            peer->set_port(*in.pull_port_);
+                            peer->set_username(in.username_);
+                            peer->set_token(in.token_);
+                            for (const auto& path : in.paths_)
+                                peer->add_paths(path);
+                            peer->set_method(in.method_);
+                            peer->set_codec(in.codec_);
+                            peer->set_level(in.level_);
+                            peer->set_confirmed(in.confirmed_);
+                            if (!in.expected_.empty())
+                                peer->set_sha256(in.expected_);
+                        }
+                        else
+                            req.set_source(in.source_);
                         req.set_destination(in.destination_);
                         if (!in.proxy_type_.empty())
                             setProxy(in, *req.mutable_proxy());

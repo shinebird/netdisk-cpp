@@ -21,7 +21,7 @@ namespace netdisk::client
             std::string source_, directory_;
             TaskProxy proxy_;
     };
-    struct BatchUploadOptions
+    struct PeerArchiveOptions
     {
             std::string peer_, username_, password_, directory_;
             std::vector<std::string> sources_;
@@ -32,6 +32,7 @@ namespace netdisk::client
             bool confirmed_{};
             TaskProxy proxy_;
     };
+    using BatchUploadOptions = PeerArchiveOptions;
     struct UnconfirmedTask : std::runtime_error
     {
             using runtime_error::runtime_error;
@@ -42,6 +43,8 @@ namespace netdisk::client
     {
             struct Impl;
             std::unique_ptr<Impl> impl_;
+            auto startPeer(PeerArchiveOptions request, bool pull, std::string expected)
+                -> boost::cobalt::task<TaskSnapshot>;
 
         public:
             explicit TransferTaskClient(ClientOptions options);
@@ -51,6 +54,8 @@ namespace netdisk::client
 
             auto login(std::string password) -> boost::cobalt::task<void>;
             auto startExtraction(ExtractionOptions request) -> boost::cobalt::task<TaskSnapshot>;
+            auto startPull(PeerArchiveOptions request, std::string expected = {})
+                -> boost::cobalt::task<TaskSnapshot>;
             auto startUpload(BatchUploadOptions request) -> boost::cobalt::task<TaskSnapshot>;
             auto list() -> boost::cobalt::task<std::vector<TaskSnapshot>>;
             auto status(std::string id) -> boost::cobalt::task<TaskSnapshot>;

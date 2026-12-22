@@ -1,4 +1,5 @@
 #include "netdisk-cpp/controller/http/FileController.hpp"
+#include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/http/TaskMessage.hpp"
 
 #include <stdexcept>
@@ -48,6 +49,35 @@ namespace netdisk::controller::http::response
                     in.codec_ = codec->as_string();
                     ++fields;
                 }
+            }
+            else if (auto* archive = obj.if_contains("peerArchive"))
+            {
+                const auto& peer = archive->as_object();
+                const auto& protocol = peer.at("protocol").as_string();
+                if (obj.contains("source") || obj.contains("proxy") ||
+                    (protocol != "http" && protocol != "grpc") ||
+                    peer.size() != 7U + peer.contains("level") + peer.contains("codec") +
+                                       peer.contains("confirmed") + peer.contains("sha256"))
+                    throw std::invalid_argument("Invalid archive source");
+                in.peer_protocol_ =
+                    protocol == "grpc" ? tx::PeerProtocol::grpc : tx::PeerProtocol::https;
+                in.host_ = peer.at("host").as_string();
+                in.pull_port_ = peer.at("port").to_number<std::uint32_t>();
+                in.username_ = peer.at("username").as_string();
+                in.token_ = peer.at("token").as_string();
+                for (const auto& item : peer.at("paths").as_array())
+                    in.paths_.emplace_back(item.as_string());
+                in.method_ = peer.at("method").as_string();
+                if (auto* codec = peer.if_contains("codec"))
+                    in.codec_ = codec->as_string();
+                std::optional<int> level;
+                if (auto* value = peer.if_contains("level"))
+                    level = value->to_number<int>();
+                in.setPullLevel(level);
+                if (auto* confirmed = peer.if_contains("confirmed"))
+                    in.confirmed_ = confirmed->as_bool();
+                if (auto* digest = peer.if_contains("sha256"))
+                    in.expected_ = tx::binary(digest->as_string(), 32);
             }
             else
                 in.source_ = obj.at("source").as_string();

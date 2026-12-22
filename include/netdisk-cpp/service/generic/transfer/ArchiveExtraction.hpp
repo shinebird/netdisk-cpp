@@ -23,6 +23,7 @@ namespace netdisk::client
 
 namespace netdisk::service::transfer
 {
+    struct TaskSession;
     struct PartialPublication : std::runtime_error
     {
             explicit PartialPublication(std::uint64_t count)
@@ -66,7 +67,11 @@ namespace netdisk::service::transfer
                 bool confirmed_;
                 const client::ClientOptions* client_{};
                 std::string format_, filter_;
+                TaskSession* task_{};
         };
+        auto receiveStaged(const core::work::WorkPermit& permit, ExtractionTarget& target,
+                           pro::proxy_view<ArchiveBodySource> source, std::stop_token stop)
+            -> boost::cobalt::task<ArchiveReceipt>;
         auto receiveStaged(core::work::WorkManager& workers, ExtractionTarget& target,
                            pro::proxy_view<ArchiveBodySource> source, std::stop_token stop)
             -> boost::cobalt::task<ArchiveReceipt>;

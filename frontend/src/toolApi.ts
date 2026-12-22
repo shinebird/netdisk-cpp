@@ -33,6 +33,9 @@ export interface Capabilities {
   backgroundBatchUpload?:boolean
   backgroundGrpcUpload?:boolean
   backgroundExtraction?:boolean
+  backgroundArchivePull?:boolean
+  backgroundGrpcPull?:boolean
+  downloadArchive?:boolean
   sessionLogout?:boolean
   logoutAllSessions?:boolean
   listFiles?:boolean

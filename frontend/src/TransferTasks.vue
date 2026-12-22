@@ -32,7 +32,7 @@ defineExpose({follow})
   <p v-else-if="!display.length" class="empty">{{ loading?'正在查询…':'暂无匹配的任务' }}</p>
   <article v-for="t in display" :key="t.taskId" class="card" :class="{watching:t.taskId===focused?.taskId}" :aria-label="kinds[t.kind]+' '+t.taskId">
     <div class="line"><strong>{{ kinds[t.kind] }}</strong><span class="badge" :class="t.state">{{ states[t.state] }}</span></div>
-    <small>{{ date(t.createdAtMs) }} · {{ t.taskId.slice(0,8) }}<template v-if="t.peerProtocol"> · {{ t.peerProtocol==='grpc'?'gRPC':'HTTPS' }}</template></small>
+    <small>{{ date(t.createdAtMs) }} · {{ t.taskId.slice(0,8) }}<template v-if="t.peerProtocol"> · {{ t.peerProtocol==='grpc'?'gRPC':'HTTPS' }}</template><template v-if="t.archivePull"> · 远端拉取 · {{ t.archivePull.protocol==='grpc'?'gRPC':'HTTPS' }}</template></small>
     <p v-if="t.progress.currentFile" class="filename">{{ t.progress.currentFile }}</p>
     <progress v-if="active(t)" aria-label="当前文件进度" :max="Number(t.progress.currentFileSize)||1"
        :value="Number(t.progress.currentFileSize)>0?Number(t.progress.currentFileBytes):undefined"></progress>
@@ -50,6 +50,16 @@ defineExpose({follow})
         <dt>{{ t.kind==='BATCH_UPLOAD'?'已读取':'已解包' }}</dt><dd>{{ bytes(Number(t.progress.processedBytes)) }}</dd>
         <template v-if="t.progress.receivedFiles!==undefined"><dt>对端接收进度</dt><dd>{{ t.progress.receivedFiles }} 个文件</dd></template>
         <template v-if="t.peerProtocol==='grpc'"><dt>同名文件</dt><dd>{{ t.confirmed?'允许覆盖':'不覆盖' }}</dd></template>
+        <template v-if="t.archivePull">
+          <dt>同名文件</dt><dd>{{ t.archivePull.confirmed?'允许覆盖':'不覆盖' }}</dd>
+          <template v-if="t.archivePull.receipt">
+            <dt>解包结果</dt><dd>{{ t.archivePull.receipt.fileCount }} 个文件，{{ t.archivePull.receipt.directoryCount }} 个目录</dd>
+            <dt>归档字节</dt><dd>{{ t.archivePull.receipt.archiveSize }}</dd>
+            <dt>解包字节</dt><dd>{{ t.archivePull.receipt.extractedSize }}</dd>
+            <dt>SHA-256</dt><dd>{{ t.archivePull.receipt.sha256 }}</dd>
+            <dt>摘要校验</dt><dd>{{ t.archivePull.digestVerified?'与预期一致':'仅计算，未提供预期值' }}</dd>
+          </template>
+        </template>
         <template v-if="t.archiveReceipt">
           <dt>归档回执</dt><dd>{{ t.archiveReceipt.fileCount }} 个文件，{{ t.archiveReceipt.directoryCount }} 个目录</dd>
           <dt>归档字节</dt><dd>{{ t.archiveReceipt.archiveSize }}</dd>

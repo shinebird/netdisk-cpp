@@ -583,9 +583,17 @@ namespace netdisk::controller::grpc
                 if (grpc)
                     out.set_confirmed(in.confirmed_);
             }
+            auto* pull = in.pull_protocol_ ? out.mutable_archive_pull() : nullptr;
+            if (pull)
+            {
+                pull->set_protocol(*in.pull_protocol_ == tx::PeerProtocol::grpc ? v1::PEER_GRPC
+                                                                                : v1::PEER_HTTPS);
+                pull->set_confirmed(in.confirmed_);
+                pull->set_digest_verified(in.digest_verified_);
+            }
             if (in.receipt_)
             {
-                auto* r = out.mutable_archive_receipt();
+                auto* r = pull ? pull->mutable_receipt() : out.mutable_archive_receipt();
                 r->set_archive_size(in.receipt_->archive_size_);
                 r->set_extracted_size(in.receipt_->extracted_size_);
                 r->set_file_count(in.receipt_->files_);
@@ -593,7 +601,12 @@ namespace netdisk::controller::grpc
                 r->set_sha256(in.receipt_->digest_);
             }
             if (in.published_)
-                out.set_published_files(*in.published_);
+            {
+                if (pull)
+                    pull->set_published_files(*in.published_);
+                else
+                    out.set_published_files(*in.published_);
+            }
             out.set_kind(in.kind_ == tx::TaskKind::batch_upload ? v1::BATCH_UPLOAD
                                                                 : v1::DOWNLOAD_AND_EXTRACT);
             switch (in.state_)
@@ -832,7 +845,7 @@ namespace netdisk::controller::grpc
                      transfer::v1::GetCapabilitiesResponse* response,
                      security::Authentication& authentication, std::string token, bool ready,
                      tx::UploadService* uploads, bool batches, bool sessions, bool tasks,
-                     bool grpc_upload) -> cobalt::task<void>
+                     bool grpc_upload, bool pull, bool grpc_pull) -> cobalt::task<void>
         {
             ::grpc::Status status;
             try
@@ -846,6 +859,8 @@ namespace netdisk::controller::grpc
                     response->set_background_extraction(tasks);
                     response->set_background_batch_upload(tasks);
                     response->set_background_grpc_upload(grpc_upload);
+                    response->set_background_archive_pull(pull);
+                    response->set_background_grpc_pull(grpc_pull);
                     response->set_session_logout(sessions);
                     response->set_logout_all_sessions(sessions);
                     if (uploads)
@@ -895,13 +910,14 @@ namespace netdisk::controller::grpc
                    [strand, operation = std::move(reactor), response, auth = &authentication_,
                     token = bearer(*context), ready = ready_.load(), uploads = resumable_,
                     batches = batches_ != nullptr, sessions = sessions_ != nullptr,
-                    tasks = tasks_ != nullptr,
-                    grpc_upload = tasks_ && tasks_->supportsGrpcUpload()]() mutable -> void
+                    tasks = tasks_ != nullptr, grpc_upload = tasks_ && tasks_->supportsGrpcUpload(),
+                    pull = tasks_ && tasks_->supportsPull(),
+                    grpc_pull = tasks_ && tasks_->supportsGrpcPull()]() mutable -> void
                    {
                        cobalt::spawn(strand,
                                      respond(std::move(operation), response, *auth,
                                              std::move(token), ready, uploads, batches, sessions,
-                                             tasks, grpc_upload),
+                                             tasks, grpc_upload, pull, grpc_pull),
                                      asio::detached);
                    });
         return result;
@@ -931,6 +947,27 @@ namespace netdisk::controller::grpc
                 in.destination_ = request->destination();
                 setProxy(in, request->proxy());
                 in.source_ = request->source();
+                if (request->has_peer_archive())
+                {
+                    const auto& peer = request->peer_archive();
+                    if (!in.source_.empty() || request->has_proxy() ||
+                        (peer.protocol() != v1::PEER_HTTPS && peer.protocol() != v1::PEER_GRPC) ||
+                        (peer.has_sha256() && peer.sha256().size() != 32))
+                        co_return ::grpc::Status(::grpc::INVALID_ARGUMENT,
+                                                 "Invalid archive source");
+                    in.peer_protocol_ = peer.protocol() == v1::PEER_GRPC ? tx::PeerProtocol::grpc
+                                                                         : tx::PeerProtocol::https;
+                    in.pull_port_ = peer.port();
+                    in.host_ = peer.host();
+                    in.username_ = peer.username();
+                    in.token_ = peer.token();
+                    in.paths_.assign(peer.paths().begin(), peer.paths().end());
+                    in.method_ = peer.method();
+                    in.codec_ = peer.codec();
+                    in.setPullLevel(peer.has_level() ? std::optional(peer.level()) : std::nullopt);
+                    in.confirmed_ = peer.confirmed();
+                    in.expected_ = peer.sha256();
+                }
                 auto result = co_await tasks->start(call.owner_, std::move(in));
                 co_return taskReply(std::move(result), *response);
             });

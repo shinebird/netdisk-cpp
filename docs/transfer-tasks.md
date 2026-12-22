@@ -2,14 +2,14 @@
 
 ## 在网页上使用
 
-1. 在「批量上传」输入目标服务器、目标账号、源路径和保存路径，或在「下载并解压」输入 HTTP(S) 直链或本地归档路径及保存路径。源文件必须能由执行任务的服务器读取。上传目录时由服务器负责遍历、压缩和发送。
+1. 在「批量上传」输入目标服务器、目标账号、源路径和保存路径，或在「下载并解压」选择 HTTP(S) 直链、本机归档或远端网盘，填写来源和保存目录。源文件必须能由读取它的服务器访问。上传目录时由服务器负责遍历、压缩和发送。
 2. 等网页显示「服务器已受理」后即可关闭页面。受理只代表任务已登记。首页或工作区的「后台任务」可以查看排队、运行和结束状态。上传及解包页也显示最近五条同类任务。
 3. 可以按类型、状态筛选，展开「任务详情」查看完整编号、时间和处理量。点击「查看实时进度」可切换当前关注的任务。WebSocket 暂不可用时网页会定期查询 HTTPS 列表。
 4. 需要中止时点击「停止传输」并确认，等待最终状态。停止不会回滚已写入的文件。下载中断、解包失败或上传失败后，先检查目标目录中的完整及部分文件，再决定是否重新发起。
 
 **只有同一账号可管理任务。** 普通用户和管理员均遵循此规则。[退出登录](session-management.md)会关闭关联进度连接，已受理的任务继续执行。在其他标签页或设备上登录同一账号即可重新查看。目标服务器仍然独立校验它收到的请求。
 
-**恢复范围限于当前 Server 实例。** 每项任务都在内存中运行。服务端关闭时停止受理并请求取消后台任务，重启后不保留任务。结束记录最多保留 24 小时，每用户最多 100 条、每实例最多 1,000 条，超限先淘汰最早结束的记录。运行和等待中的任务不占历史配额。历史记录保留任务编号、类型、状态、时间、进度及错误码。上传记录还会注明数据协议，gRPC 上传另保留覆盖选项和已核实的回执或部分发布数量。进度可能包含归档内文件名。原始下载 URL、目标登录令牌和代理凭据不会放入历史记录或进度消息。
+**恢复范围限于当前 Server 实例。** 每项任务都在内存中运行。服务端关闭时停止受理并请求取消后台任务，重启后不保留任务。结束记录最多保留 24 小时，每用户最多 100 条、每实例最多 1,000 条，超限先淘汰最早结束的记录。运行和等待中的任务不占历史配额。历史记录保留任务编号、类型、状态、时间、进度及错误码。远端拉取记录还会注明数据协议、覆盖选项及解包结果。上传记录还会注明数据协议，gRPC 上传另保留覆盖选项和已核实的回执或部分发布数量。进度可能包含归档内文件名。原始下载 URL、目标登录令牌和代理凭据不会放入历史记录或进度消息。
 
 普通文件续传、浏览器保存文件、原生客户端本地任务和批量下载链接仍按各自的接口管理。后台归档任务不支持暂停后按归档字节偏移续传。
 
@@ -67,6 +67,24 @@ netdisk task upload @server --peer https://backup.example.com:8443 `
 
 gRPC 默认拒绝同名文件。明确允许覆盖时加 `--confirmed`，网页需勾选后再次确认。HTTPS 不接受该选项。gRPC 接收端先暂存解包数据，校验和半关闭成功后逐个发布，整个目录没有原子替换保证。正在传输的正文没有总时限。排队到令牌过期时，新请求需要重新登录。生成的归档不支持断点续传。
 
+### 从远端网盘主动拉取
+
+要把源网盘的文件保存到接收网盘，可在接收端启动任务。尤其适合只有接收端能主动建立服务器间连接的场景。浏览器或 CLI 仍需能登录两台网盘。网页在「下载并解压」选择「远端网盘」，填写源网盘的主机名和 HTTPS 端口。每行输入一个文件或目录的绝对路径。分号可作为文件名的一部分。
+
+```powershell
+netdisk task extract --server https://backup.example.com:8443 --username receiver `
+    --peer https://source.example.com:8443 --peer-username user `
+    --source 'D:\照片' --source 'D:\清单.txt' --directory 'E:\备份' `
+    --method zstd --level 4 --wait
+```
+
+- `--server` 是接收并解包的执行端，`--directory` 指它的绝对目录。`--peer` 是源网盘的 HTTPS 登录地址，重复的 `--source` 指源端绝对路径。若两个地址指向同一台机器，请将目标放在源目录树以外。
+- 默认 HTTPS 拉取。增加 `--peer-protocol grpc --peer-grpc-port 8444` 可从同一主机的 gRPC 监听拉取。控制协议仍由 `--protocol` 决定。执行端需编译相应的出站支持，使用 HTTPS 控制时无需打开自身 gRPC 监听。
+- 只允许 TLS 直连，不能与代理或 `--source-stdin` 合用。两端的账号均需具备下载权限，执行端服务账号还需能写入目标。请仅向可信执行端提交任务，它将使用源账号的令牌。自签名证书见[本地信任配置](local-tls.md#从接收端发起下载)。
+- 执行端在获取解包许可后检查源端能力，再请求实时归档。排队到源令牌过期会导致新请求失败。正文无固定总时限。无法拉取时不会切换协议、重放任务或改用旧直链接口。原版 Java 服务器仍可使用原来的直链和本机归档方式。
+- 两种协议默认拒绝同名文件。`--confirmed` 允许替换同名文件，网页需再次确认。接收端使用有界管道解包至目标目录中的临时文件，收到完整归档并通过校验后逐文件发布。不会在磁盘上中转整个压缩包。中断时清理未发布的暂存文件，已创建的目录和已发布文件可能保留。
+- 可选 `--sha256` 接受 64 位十六进制的**整个压缩归档正文**摘要。归档元数据或压缩方式变化都可能改变摘要。未提供时仍计算并返回实际值。任务不支持按归档字节偏移续传。
+
 ### 切换协议和观察任务
 
 ```powershell
@@ -97,7 +115,7 @@ netdisk task stop @server --task $id
 
 ### 凭据和代理
 
-使用 `--password-stdin` 时每项一行，依次输入执行端密码、上传时的接收端密码、启用 SOCKS5 认证时的代理密码、使用 `--source-stdin` 时的来源。跳过不适用的项目。命令不创建本地续传记录，不保存密码或令牌。执行端需受信任，它会在任务中使用接收端令牌和指定的代理凭据。
+使用 `--password-stdin` 时每项一行，依次输入执行端密码、上传时的接收端密码或拉取时的源端密码、启用 SOCKS5 认证时的代理密码、使用 `--source-stdin` 时的来源。跳过不适用的项目。命令不创建本地续传记录，不保存密码或令牌。执行端需受信任，它会在任务中使用对端令牌和指定的代理凭据。
 
 - 使用 `--proxy-type http --proxy-host 127.0.0.1 --proxy-port 8080` 设置执行端使用的 HTTP 代理。HTTPS 数据连接使用 CONNECT。代理地址按执行端网络解释。
 - 改用 `--proxy-type socks5` 选择 SOCKS5，认证时增加 `--proxy-username`。直连和 HTTP 代理模式下，命令行所在计算机需要能直接登录接收端。SOCKS5 模式沿用网页的 HTTPS 登录辅助接口，接收端密码会交给执行端代为登录。
@@ -133,6 +151,30 @@ netdisk task stop @server --task $id
 
 `source` 也可填写服务器上的归档绝对路径。`destination` 是执行解包的服务器上的绝对目录。沿用[归档自动识别](native-archive-download.md)和现有网页解包行为。
 
+### 远端网盘来源
+
+仍使用上面的下载解包接口。提前检查 `backgroundArchivePull`，若选择 gRPC 数据传输，还要检查 `backgroundGrpcPull`。gRPC 能力字段为 `background_archive_pull` 和 `background_grpc_pull`。旧执行端缺少能力时禁止提交。
+
+```json
+{
+  "taskId": "04e2cbbe74f84387826640adf956802b",
+  "destination": "E:\\备份",
+  "peerArchive": {
+    "protocol": "grpc",
+    "host": "source.example.com",
+    "port": 8444,
+    "username": "user",
+    "token": "<源网盘令牌>",
+    "paths": ["D:\\照片", "D:\\清单.txt"],
+    "method": "zstd",
+    "level": 4,
+    "confirmed": false
+  }
+}
+```
+
+`peerArchive` 与顶层 `source`、`proxy` 互斥。填写裸主机和实际数据端口。协议为 `http`（HTTPS）或 `grpc`。可选 `codec`、`level`、`confirmed`、`sha256`。gRPC 对应 `StartDownloadAndExtractRequest.peer_archive`，协议为 `PEER_HTTPS` 或 `PEER_GRPC`，摘要使用原始 32 字节。源端需提供版本 1 的 `downloadArchive` 或 `download_archive` 能力和匹配的压缩配置。
+
 ### 批量上传
 
 ```json
@@ -151,7 +193,7 @@ netdisk task stop @server --task $id
 
 请求头验证发起任务的账号，正文的 `username` 和 `token` 用于目标服务器。`host` 只填主机及可选端口，`paths` 使用源服务器上的绝对路径，`destination` 是目标服务器的保存目录。按双方支持的压缩格式选择 `method`、`codec` 和 `level`。请勿将令牌写入命令行、URL 或日志。
 
-下载解包和 HTTPS 数据上传可选用 `proxy` 对象，如 `{"type":"http","host":"127.0.0.1","port":8080}`。类型为 `socks5` 时还可同时提供代理 `username` 和 `password`。直连时省略整个对象。
+直链下载和 HTTPS 数据上传可选用 `proxy` 对象，如 `{"type":"http","host":"127.0.0.1","port":8080}`。类型为 `socks5` 时还可同时提供代理 `username` 和 `password`。直连时省略整个对象。
 
 使用服务器间 gRPC 传输时，先检查执行端的 `backgroundGrpcUpload` 或 `background_grpc_upload`。缺少该能力时不要提交。请求使用 `grpcTarget` 替换上例的顶层 `host` 字段。
 
@@ -196,6 +238,8 @@ gRPC 控制请求对应 `StartBatchUploadRequest.grpc_target`。目标主机不�
 | `currentFileSize`、`totalFiles` | 已知时返回 | 已知时返回 |
 | `receivedFiles` | 对端报告的接收进度，有回执时返回 | 省略 |
 
+远端拉取的 `archivePull`（gRPC 为 `archive_pull`）包含 `protocol`、`confirmed`、`digestVerified`。成功时 `receipt` 的字段与下方上传回执相同。仅在提交了预期摘要且校验成功时 `digestVerified` 为真。摘要不符时报告 `DIGEST_MISMATCH` 并停止发布。发布过程中失败且已有文件发布时报告 `PARTIAL_EXTRACTION` 和 `archivePull.publishedFiles`。这些字段不用于旧直链或本地解包任务。
+
 上传快照标明 `peerProtocol`（`http` 或 `grpc`）。旧版缺少该字段时按 HTTPS 处理。gRPC 快照的 `confirmed` 表示是否允许覆盖。发送期间只有本地归档和发送进度，收到并核对回执后才给出 `receivedFiles`，包括零文件的归档。
 
 - 成功的 `archiveReceipt` 包含 `archiveSize`、`extractedSize`、`fileCount`、`directoryCount` 的十进制字符串和归档正文的 `sha256` 小写十六进制摘要。gRPC 的 `archive_receipt` 使用 `UploadArchiveResponse`，数字为 uint64，摘要为原始 32 字节。
@@ -218,6 +262,12 @@ gRPC 控制请求对应 `StartBatchUploadRequest.grpc_target`。目标主机不�
 旧网页仍可使用 `/service/util/downloadAndExtract`、`/service/util/batchUploadFiles`、`/service/util/stopTransfer` 以及原数字会话编号。旧同步传输不登记为新后台任务。连接未声明后台能力的服务时，网页沿用同步控制流程。
 
 ## 本机验证
+
+[远端拉取测试](../tests/server_archive_pull.py)使用独立账号、进程和临时证书。关闭 gRPC 时去掉 `--grpc`，可用 `--http-cli` 指定只编译了 HTTPS 的客户端来控制支持 gRPC 出站的执行端。加 `--profiles` 覆盖公布的全部压缩配置，`--legacy` 可指定 P18 程序检查新旧任务兼容性。`--short-source` 仅用于独立的短令牌测试程序（有效期 3～10 秒），验证在途传输与排队任务跨过期时间的行为。
+
+```sh
+python -B tests/server_archive_pull.py build/grpc-functional/tools/netdisk/netdisk --grpc --browser --lifecycle build/grpc-functional/netdisk-server-test
+```
 
 服务器间 gRPC 上传可用以下命令验证。可选 `--http-cli` 指向关闭 gRPC 的 CLI，用来验证控制端与发送端可独立构建。关闭 gRPC 的发送端可去掉 `--grpc`、`--profiles` 和 `--lifecycle` 验证拒绝路径。
 

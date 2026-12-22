@@ -8,8 +8,10 @@
 #include "netdisk-cpp/repository/sqlite/DataBaseConnection.hpp"
 #include "netdisk-cpp/server/Runtime.hpp"
 #include "netdisk-cpp/service/generic/session/SessionService.hpp"
+#include "netdisk-cpp/service/generic/transfer/ArchivePull.hpp"
 #include "netdisk-cpp/service/generic/transfer/BatchDownloadService.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
+#include "netdisk-cpp/service/http/ArchiveClient.hpp"
 #include "netdisk-cpp/service/http/BatchUploadReceipts.hpp"
 #include "netdisk-cpp/service/http/TaskExecutor.hpp"
 #include "netdisk-cpp/service/http/TransferSession.hpp"
@@ -17,6 +19,7 @@
 
 #ifdef NETDISK_ENABLE_GRPC
     #include "netdisk-cpp/core/grpc/Server.hpp"
+    #include "netdisk-cpp/service/grpc/ArchiveClient.hpp"
     #include "netdisk-cpp/service/grpc/TaskExecutor.hpp"
 #endif
 
@@ -238,14 +241,20 @@ namespace netdisk::server
             },
             workers.drainToken());
         config.batches_ = &batches;
-        service::transfer::TransferTaskService::Prepare grpc_upload;
+        service::transfer::TransferTaskService::Prepare grpc_upload, pull, grpc_pull;
+        if (options_.tls_verify_peer_)
+            pull = service::transfer::pullExecutor(workers, options_.trust_,
+                                                   service::http::readTaskArchive);
 #ifdef NETDISK_ENABLE_GRPC
+        if (options_.tls_verify_peer_)
+            grpc_pull = service::transfer::pullExecutor(workers, options_.trust_,
+                                                        service::grpc::readTaskArchive);
         grpc_upload = [trust = options_.trust_](service::transfer::TaskRequest request)
         { return service::grpc::prepareGrpcUpload(std::move(request), trust); };
 #endif
-        service::transfer::TransferTaskService tasks(io.get_executor(), workers, options_.work_,
-                                                     service::http::taskExecutor(config),
-                                                     std::move(grpc_upload));
+        service::transfer::TransferTaskService tasks(
+            io.get_executor(), workers, options_.work_, service::http::taskExecutor(config),
+            std::move(grpc_upload), std::move(pull), std::move(grpc_pull));
         config.tasks_ = &tasks;
         service::session::SessionService sessions(
             workers, dependencies_.database_,

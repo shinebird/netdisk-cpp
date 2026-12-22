@@ -57,6 +57,18 @@ netdisk task upload --server https://b.home.arpa:8443 --username user `
 
 去掉 `--peer-protocol grpc --peer-grpc-port 8444` 即使用 HTTPS 上传。两条路径的覆盖规则见[后台任务说明](transfer-tasks.md#服务器间-grpc-批量上传)。
 
+### 从接收端发起下载
+
+若 B 上有文件，C 能连接 B，可以在 C 发起[远端拉取](transfer-tasks.md#从远端网盘主动拉取)。C 启动时指定 `--tls-ca-file b.pem`，B 只接收入站请求时无需配置出站信任。A 上的命令仍需信任两台服务器。
+
+```powershell
+netdisk task extract --server https://c.home.arpa:8443 --username receiver `
+    --peer https://b.home.arpa:8443 --peer-username user --tls-ca-file peers.pem `
+    --peer-protocol grpc --peer-grpc-port 8444 --source 'D:\照片' --directory 'E:\备份' --wait
+```
+
+使用网页时，浏览器也要能访问并信任两个 HTTPS 登录地址。执行端独立校验证书链和主机名。若执行端关闭了对端验证，远端拉取入口不可用。
+
 ## 信任范围与排查
 
 - 指定 `--tls-ca-file` 时，当前程序实例的所有出站 HTTPS 和 gRPC 连接仅信任该 PEM 中的证书。这也影响 HTTPS 登录、代理隧道内的 TLS 和归档直链。如需访问公共网站，证书集也要包含所需的公共根证书。

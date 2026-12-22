@@ -1,6 +1,7 @@
 #include "Commands.hpp"
 #include "TransferCommand.hpp"
 #include "netdisk-cpp/client/TransferTaskClient.hpp"
+#include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/http/TaskMessage.hpp"
 
 #include <chrono>
@@ -42,13 +43,15 @@ namespace
         const auto kind = item.kind_;
         const auto created = item.created_;
         const auto protocol = item.peer_protocol_;
+        const auto pull = item.pull_protocol_;
         const bool confirmed = item.confirmed_;
         auto last = Clock::now();
         auto previous = item.transferred_;
         for (;;)
         {
             if (item.kind_ != kind || item.created_ != created || item.transferred_ < previous ||
-                item.peer_protocol_ != protocol || item.confirmed_ != confirmed)
+                item.peer_protocol_ != protocol || item.pull_protocol_ != pull ||
+                item.confirmed_ != confirmed)
                 throw std::runtime_error("Inconsistent task update");
             const auto now = Clock::now();
             auto report = taskMessage(item);
@@ -79,7 +82,8 @@ namespace
     {
             std::string action_, id_, password_;
             client::ExtractionOptions extraction_;
-            client::BatchUploadOptions upload_;
+            client::PeerArchiveOptions peer_;
+            std::string expected_;
             bool wait_{};
     };
 
@@ -96,7 +100,9 @@ namespace
         }
         client::TaskSnapshot item;
         if (cmd.action_ == "upload")
-            item = co_await api.startUpload(std::move(cmd.upload_));
+            item = co_await api.startUpload(std::move(cmd.peer_));
+        else if (cmd.action_ == "extract" && !cmd.peer_.peer_.empty())
+            item = co_await api.startPull(std::move(cmd.peer_), std::move(cmd.expected_));
         else if (cmd.action_ == "extract")
             item = co_await api.startExtraction(std::move(cmd.extraction_));
         else if (cmd.action_ == "stop")
@@ -130,7 +136,7 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
     if (!create && !reference && cmd.action_ != "list")
         throw std::invalid_argument("Unknown task command");
     client::ClientOptions options;
-    auto& peer = cmd.upload_;
+    auto& peer = cmd.peer_;
     auto& proxy = upload ? peer.proxy_ : cmd.extraction_.proxy_;
     std::string protocol = "http", mode = "auto";
     std::string peer_protocol = "http";
@@ -140,8 +146,7 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
     desc.add_options()("help,h", "Show usage")("server", po::value(&options.server_),
                                                "Executing server HTTPS origin")(
         "username", po::value(&options.username_), "Executing server account")(
-        "password-stdin",
-        "Read passwords in order: server, upload peer, authenticated SOCKS5 proxy")(
+        "password-stdin", "Read passwords in order: server, peer, authenticated SOCKS5 proxy")(
         "tls-ca-file", po::value<std::string>(), "Trusted PEM certificates for HTTPS and gRPC")(
         "protocol", po::value(&protocol), "Control protocol: http (default) or grpc")(
         "grpc-port", po::value(&port), "gRPC TLS port on --server")(
@@ -159,22 +164,22 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
             "Proxy host")("proxy-port", po::value(&proxy_port),
                           "Proxy port")("proxy-username", po::value(&proxy.username_),
                                         "SOCKS5 username (also read proxy password)");
-        if (upload)
-            desc.add_options()("source", po::value(&peer.sources_)->composing(),
-                               "File or directory on --server (repeatable)")(
-                "peer", po::value(&peer.peer_), "Receiving server HTTPS origin")(
-                "peer-username", po::value(&peer.username_), "Receiving account")(
-                "peer-protocol", po::value(&peer_protocol),
-                "Server-to-server data protocol: http (HTTPS, default) or grpc")(
-                "peer-grpc-port", po::value(&peer_port),
-                "Receiving server gRPC TLS port (direct only)")(
-                "confirmed", "Allow replacement of existing files on the gRPC peer")(
-                "method", po::value(&peer.method_), "Archive method (default zip)")(
-                "codec", po::value(&peer.codec_), "Archive codec")("level", po::value(&level),
-                                                                   "Compression level");
-        else
-            desc.add_options()("source", po::value(&cmd.extraction_.source_),
-                               "Archive on --server or public HTTP(S) URL")(
+        desc.add_options()(
+            "source", po::value(&peer.sources_)->composing(),
+            upload ? "File or directory on --server (repeatable)"
+                   : "Local archive, HTTP(S) URL or path on --peer (repeatable with --peer)")(
+            "peer", po::value(&peer.peer_), "Peer server HTTPS origin")(
+            "peer-username", po::value(&peer.username_),
+            "Peer account")("peer-protocol", po::value(&peer_protocol),
+                            "Server-to-server data protocol: http (HTTPS, default) or grpc")(
+            "peer-grpc-port", po::value(&peer_port), "Peer gRPC TLS port (direct only)")(
+            "confirmed", "Allow replacement on gRPC upload or peer extraction")(
+            "method", po::value(&peer.method_), "Archive method (default zip)")(
+            "codec", po::value(&peer.codec_), "Archive codec")("level", po::value(&level),
+                                                               "Compression level");
+        if (!upload)
+            desc.add_options()("sha256", po::value<std::string>(),
+                               "Expected SHA-256 of the archive from --peer")(
                 "source-stdin", "Read one source line after passwords, e.g. a private URL");
     }
     po::variables_map vm;
@@ -216,8 +221,30 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
             throw std::invalid_argument("Specify --directory");
         if (vm.count("source") + vm.count("source-stdin") != 1)
             throw std::invalid_argument("Specify one source option");
-        if (upload && (peer.peer_.empty() || peer.username_.empty()))
+        const bool pull = !upload && vm.count("peer");
+        if ((upload || pull) && (peer.peer_.empty() || peer.username_.empty()))
             throw std::invalid_argument("Specify --peer and --peer-username");
+        if (pull)
+        {
+            if (vm.count("source-stdin") || vm.count("proxy-type") || vm.count("proxy-host") ||
+                vm.count("proxy-port") || vm.count("proxy-username"))
+                throw std::invalid_argument(
+                    "Archive pull requires --source and a direct connection");
+            peer.directory_ = std::move(cmd.extraction_.directory_);
+            peer.confirmed_ = vm.count("confirmed") != 0;
+            if (vm.count("sha256"))
+                cmd.expected_ = tx::binary(vm.at("sha256").as<std::string>(), 32);
+        }
+        else if (!upload)
+        {
+            if (vm.count("peer-username") || vm.count("peer-protocol") ||
+                vm.count("peer-grpc-port") || vm.count("method") || vm.count("codec") ||
+                vm.count("level") || vm.count("confirmed") || vm.count("sha256") ||
+                peer.sources_.size() > 1)
+                throw std::invalid_argument("Multiple paths and archive options require --peer");
+            if (!peer.sources_.empty())
+                cmd.extraction_.source_ = std::move(peer.sources_.front());
+        }
         if (vm.count("level"))
             peer.level_ = level;
         if (vm.count("proxy-type") || vm.count("proxy-host") || vm.count("proxy-port") ||
@@ -236,7 +263,8 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
             peer.peer_grpc_port_ = static_cast<std::uint16_t>(peer_port);
             peer.confirmed_ = vm.count("confirmed") != 0;
         }
-        else if (peer_protocol != "http" || vm.count("peer-grpc-port") || vm.count("confirmed"))
+        else if (peer_protocol != "http" || vm.count("peer-grpc-port") ||
+                 (!pull && vm.count("confirmed")))
             throw std::invalid_argument(
                 "Check --peer-protocol, --peer-grpc-port, --confirmed and proxy options");
         cmd.wait_ = vm.count("wait") != 0;
@@ -257,10 +285,10 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
     if (!pipe)
         std::cerr << "Executing server ";
     cmd.password_ = password(pipe);
-    if (upload)
+    if (upload || !peer.peer_.empty())
     {
         if (!pipe)
-            std::cerr << "Receiving server ";
+            std::cerr << (upload ? "Receiving server " : "Source server ");
         peer.password_ = password(pipe);
     }
     if (!proxy.username_.empty())

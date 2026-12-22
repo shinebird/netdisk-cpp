@@ -75,12 +75,27 @@ namespace netdisk::service::http
                 else
                     throw std::runtime_error("Unknown task peer protocol");
             }
-            if (auto p = doc.if_contains("archiveReceipt"))
+            const auto* detail = &doc;
+            if (auto* pull = doc.if_contains("archivePull"))
+            {
+                if (doc.contains("archiveReceipt") || doc.contains("publishedFiles") ||
+                    doc.contains("confirmed") || doc.contains("peerProtocol"))
+                    throw std::runtime_error("Mixed task receipts");
+                detail = &pull->as_object();
+                const auto& protocol = detail->at("protocol").as_string();
+                if (protocol != "grpc" && protocol != "http")
+                    throw std::runtime_error("Unknown archive source protocol");
+                out.pull_protocol_ =
+                    protocol == "grpc" ? tx::PeerProtocol::grpc : tx::PeerProtocol::https;
+                out.confirmed_ = detail->at("confirmed").as_bool();
+                out.digest_verified_ = detail->at("digestVerified").as_bool();
+            }
+            if (auto p = detail->if_contains(out.pull_protocol_ ? "receipt" : "archiveReceipt"))
                 out.receipt_ =
                     tx::ArchiveReceipt{bytes(p->at("archiveSize")), bytes(p->at("extractedSize")),
                                        bytes(p->at("fileCount")), bytes(p->at("directoryCount")),
                                        tx::binary(p->at("sha256").as_string(), 32)};
-            if (auto p = doc.if_contains("publishedFiles"))
+            if (auto p = detail->if_contains("publishedFiles"))
                 out.published_ = bytes(*p);
             out.created_ = doc.at("createdAtMs").to_number<std::int64_t>();
             if (auto p = doc.if_contains("startedAtMs"))
@@ -126,6 +141,22 @@ namespace netdisk::service::http
                 doc["method"] = in.method_;
                 doc["codec"] = in.codec_;
                 doc["level"] = in.level_;
+            }
+            else if (in.pull_port_)
+            {
+                auto& peer = doc["peerArchive"].emplace_object();
+                peer["protocol"] = in.peer_protocol_ == tx::PeerProtocol::grpc ? "grpc" : "http";
+                peer["host"] = in.host_;
+                peer["port"] = *in.pull_port_;
+                peer["username"] = in.username_;
+                peer["token"] = in.token_;
+                peer["paths"] = json::value_from(in.paths_);
+                peer["method"] = in.method_;
+                peer["codec"] = in.codec_;
+                peer["level"] = in.level_;
+                peer["confirmed"] = in.confirmed_;
+                if (!in.expected_.empty())
+                    peer["sha256"] = tx::hex(in.expected_);
             }
             else
                 doc["source"] = in.source_;
@@ -264,7 +295,11 @@ namespace netdisk::service::http
                                       doc.at("backgroundExtraction") == true;
                     result.grpc_upload_ = doc.try_at("backgroundGrpcUpload") &&
                                           doc.at("backgroundGrpcUpload") == true;
-                    if (result.upload_)
+                    result.pull_ = doc.try_at("backgroundArchivePull") &&
+                                   doc.at("backgroundArchivePull") == true;
+                    result.grpc_pull_ =
+                        doc.try_at("backgroundGrpcPull") && doc.at("backgroundGrpcPull") == true;
+                    if (result.upload_ || result.pull_)
                         for (const auto& p : doc.at("download").as_array())
                             result.profiles_.push_back({std::string(p.at("method").as_string()),
                                                         std::string(p.at("codec").as_string()),
@@ -302,6 +337,33 @@ namespace netdisk::service::http
                 }
         };
     } // namespace
+
+    auto supportsArchiveDownload(const client::ClientOptions& options, const std::string& token,
+                                 std::string_view method, std::string_view codec, int level)
+        -> cobalt::task<bool>
+    {
+        Channel remote(options, token);
+        json::value caps;
+        try
+        {
+            caps = co_await remote.request("/service/capabilities", {});
+        }
+        catch (const TaskRefused&)
+        {
+            // A definitive rejection by the source is distinct from a transport failure.
+            co_return false;
+        }
+        if (caps.at("version") != 1 || !caps.try_at("downloadArchive") ||
+            caps.at("downloadArchive") != true)
+            co_return false;
+        for (const auto& p : caps.at("download").as_array())
+            if (std::string_view(p.at("method").as_string()) == method &&
+                std::string_view(p.at("codec").as_string()) == codec &&
+                p.at("minLevel").to_number<int>() <= level &&
+                level <= p.at("maxLevel").to_number<int>())
+                co_return true;
+        co_return false;
+    }
 
     auto taskChannel(const client::ClientOptions& options, const std::string& token)
         -> transfer::TaskChannel

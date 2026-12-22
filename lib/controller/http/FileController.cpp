@@ -456,6 +456,8 @@ namespace netdisk::controller::http
                     {    "batchDownloadLinks",                           config.batches_ != nullptr},
                     {         "transferTasks",                             config.tasks_ != nullptr},
                     { "backgroundBatchUpload",                             config.tasks_ != nullptr},
+                    { "backgroundArchivePull",       config.tasks_ && config.tasks_->supportsPull()},
+                    {    "backgroundGrpcPull",   config.tasks_ && config.tasks_->supportsGrpcPull()},
                     {  "backgroundGrpcUpload", config.tasks_ && config.tasks_->supportsGrpcUpload()},
                     {  "backgroundExtraction",                             config.tasks_ != nullptr},
                     {         "sessionLogout",                          config.sessions_ != nullptr},

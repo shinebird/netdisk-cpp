@@ -2,6 +2,7 @@
 #include "ArchiveUrl.hpp"
 #include "TransferConnection.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
+#include "netdisk-cpp/service/http/TaskClient.hpp"
 
 #include <array>
 #include <limits>
@@ -57,6 +58,7 @@ namespace netdisk::service::http
         {
                 const std::string& token_;
                 utils::ssl::ClientTLS tls_;
+                tx::TaskSession* task_{};
                 auto receive(tx::ArchiveTransfer& x) -> cobalt::task<void>
                 {
                     const auto ex = co_await cobalt::this_coro::executor;
@@ -79,6 +81,9 @@ namespace netdisk::service::http
                     wire::response_parser<wire::buffer_body> parser;
                     parser.body_limit(std::numeric_limits<std::uint64_t>::max());
                     co_await wire::async_read_header(socket, input, parser, cobalt::use_op);
+                    if (task_ && parser.get().result_int() >= 400 &&
+                        parser.get().result_int() < 500)
+                        task_->rejected_ = true;
                     validate(parser.get(), x);
                     std::vector<char> block(tx::chunk_bytes);
                     auto& body = parser.get().body();
@@ -128,6 +133,20 @@ namespace netdisk::service::http
         DirectSource source{request.source_, utils::ssl::ClientTLS(true, options.trust_)};
         co_return co_await tx::extractDownload(
             options, workers, request, {}, pro::make_proxy_view<tx::ArchiveDownloadSource>(source));
+    }
+
+    auto readTaskArchive(tx::ArchiveTransfer& x, const std::string& token, tx::TaskSession& session)
+        -> cobalt::task<void>
+    {
+        const auto& profile = *x.plan_.profile_;
+        if (!co_await supportsArchiveDownload(x.options_, token, profile.method_, profile.codec_,
+                                              x.plan_.level_))
+        {
+            session.rejected_ = true;
+            throw std::runtime_error("Unsupported archive download");
+        }
+        ArchivePeer peer{token, utils::ssl::ClientTLS(true, x.options_.trust_), &session};
+        co_await peer.receive(x);
     }
 
     auto extractArchive(tx::ArchiveTransfer& x, const std::string& token)

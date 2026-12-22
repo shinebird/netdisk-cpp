@@ -55,6 +55,8 @@ message GetCapabilitiesResponse {
   bool background_batch_upload = 14;
   bool background_extraction = 15;
   bool background_grpc_upload = 16;
+  bool background_archive_pull = 17;
+  bool background_grpc_pull = 18;
 }
 
 // The caller supplies a random 16-byte task_id. IDs are scoped to this user and server.
@@ -66,11 +68,27 @@ message TransferProxy {
   string password = 5;
 }
 
+message PeerArchiveSource {
+  PeerProtocol protocol = 1;
+  string host = 2;
+  uint32 port = 3;
+  string username = 4;
+  string token = 5;
+  repeated string paths = 6;
+  string method = 7;
+  string codec = 8;
+  optional int32 level = 9;
+  bool confirmed = 10;
+  optional bytes sha256 = 11;
+}
+
 message StartDownloadAndExtractRequest {
   bytes task_id = 1;
   string source = 2;
   string destination = 3;
   TransferProxy proxy = 4;
+  // Mutually exclusive with source and proxy.
+  PeerArchiveSource peer_archive = 5;
 }
 
 message GrpcBatchUploadTarget {
@@ -132,6 +150,14 @@ enum PeerProtocol {
   PEER_GRPC = 2;
 }
 
+message ArchivePullInfo {
+  PeerProtocol protocol = 1;
+  bool confirmed = 2;
+  bool digest_verified = 3;
+  UploadArchiveResponse receipt = 4;
+  optional uint64 published_files = 5;
+}
+
 message TransferTask {
   bytes task_id = 1;
   TransferTaskKind kind = 2;
@@ -145,6 +171,7 @@ message TransferTask {
   optional bool confirmed = 10;
   UploadArchiveResponse archive_receipt = 11;
   optional uint64 published_files = 12;
+  ArchivePullInfo archive_pull = 13;
 }
 
 enum LogoutScope {

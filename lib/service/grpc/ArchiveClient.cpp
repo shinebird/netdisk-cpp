@@ -1,6 +1,8 @@
 #include "netdisk-cpp/service/grpc/ArchiveClient.hpp"
+#include "netdisk-cpp/service/generic/transfer/TransferTask.hpp"
 #include "netdisk/transfer/v1/transfer.grpc.pb.h"
 
+#include <chrono>
 #include <exception>
 #include <stop_token>
 
@@ -27,13 +29,46 @@ namespace netdisk::service::grpc
         struct ArchivePeer
         {
                 const std::string& token_;
+                tx::TaskSession* task_{};
+
+                auto checkCapabilities(Stub& stub, tx::ArchiveTransfer& x) -> cobalt::task<void>
+                {
+                    pb::GetCapabilitiesRequest request;
+                    pb::GetCapabilitiesResponse response;
+                    auto ex = asio::make_strand(co_await cobalt::this_coro::executor);
+                    auto op = agrpc::make_reactor<agrpc::ClientUnaryReactor>(ex);
+                    op->context().AddMetadata("authorization", "Bearer " + token_);
+                    op->context().set_deadline(std::chrono::system_clock::now() +
+                                               std::chrono::seconds(60));
+                    op->start(&Stub::async::GetCapabilities, stub.async(), request, response);
+                    std::stop_callback cancel(x.stop(), [&] { op->context().TryCancel(); });
+                    const auto status = co_await op->wait_for_finish(cobalt::use_op);
+                    if (status.ok() && response.version() == 1 && response.download_archive())
+                    {
+                        for (const auto& p : response.download())
+                            if (p.method() == x.plan_.profile_->method_ &&
+                                p.codec() == x.plan_.profile_->codec_ &&
+                                p.min_level() <= x.plan_.level_ && x.plan_.level_ <= p.max_level())
+                                co_return;
+                    }
+                    task_->rejected_ = status.ok() ||
+                                       status.error_code() == ::grpc::UNAUTHENTICATED ||
+                                       status.error_code() == ::grpc::PERMISSION_DENIED;
+                    throw std::runtime_error("Archive capability check failed");
+                }
+
                 auto receive(tx::ArchiveTransfer& x) -> cobalt::task<void>
                 {
                     const auto url = boost::urls::parse_uri(x.options_.server_).value();
                     const auto target = std::string(url.encoded_host()) + ":" +
                                         std::to_string(x.options_.grpc_port_);
-                    auto stub = pb::Transfer::NewStub(::grpc::CreateChannel(
-                        target, ::grpc::SslCredentials({x.options_.trust_.pem(), {}, {}})));
+                    ::grpc::ChannelArguments args;
+                    if (task_)
+                        args.SetInt(GRPC_ARG_ENABLE_HTTP_PROXY, 0);
+                    auto stub = pb::Transfer::NewStub(::grpc::CreateCustomChannel(
+                        target, ::grpc::SslCredentials({x.options_.trust_.pem(), {}, {}}), args));
+                    if (task_)
+                        co_await checkCapabilities(*stub, x);
                     pb::DownloadArchiveRequest request;
                     for (const auto& path : x.request_.paths_)
                         request.add_paths(path);
@@ -83,12 +118,24 @@ namespace netdisk::service::grpc
                     if (failure)
                         std::rethrow_exception(failure);
 
+                    if (task_ && (status.error_code() == ::grpc::UNAUTHENTICATED ||
+                                  status.error_code() == ::grpc::PERMISSION_DENIED ||
+                                  status.error_code() == ::grpc::NOT_FOUND ||
+                                  status.error_code() == ::grpc::INVALID_ARGUMENT))
+                        task_->rejected_ = true;
                     if (!status.ok())
                         throw std::runtime_error("Archive download failed with gRPC status " +
                                                  std::to_string(status.error_code()));
                 }
         };
     } // namespace
+    auto readTaskArchive(tx::ArchiveTransfer& x, const std::string& token, tx::TaskSession& session)
+        -> cobalt::task<void>
+    {
+        ArchivePeer peer{token, &session};
+        co_await peer.receive(x);
+    }
+
     auto extractArchive(tx::ArchiveTransfer& x, const std::string& token)
         -> cobalt::task<client::ExtractionResult>
     {

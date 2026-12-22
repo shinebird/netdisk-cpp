@@ -29,17 +29,21 @@ namespace netdisk::client
         {
             const bool grpc = item.peer_protocol_ == tx::PeerProtocol::grpc;
             const bool success = item.state_ == tx::TaskState::succeeded;
-            if ((item.peer_protocol_ && item.kind_ != tx::TaskKind::batch_upload) ||
-                (grpc && success) != item.receipt_.has_value() ||
+            const bool pull = item.pull_protocol_.has_value();
+            if ((pull && (item.kind_ != tx::TaskKind::download_and_extract || item.received_ ||
+                          (item.digest_verified_ && !success))) ||
+                (item.peer_protocol_ && item.kind_ != tx::TaskKind::batch_upload) ||
+                ((grpc || pull) && success) != item.receipt_.has_value() ||
                 (item.published_ &&
-                 (!grpc || item.state_ != tx::TaskState::failed ||
-                  item.error_ != "PARTIAL_PUBLICATION" || *item.published_ > item.files_)))
+                 ((!grpc && !pull) || item.state_ != tx::TaskState::failed ||
+                  item.error_ != (pull ? "PARTIAL_EXTRACTION" : "PARTIAL_PUBLICATION") ||
+                  *item.published_ > item.files_)))
                 throw std::runtime_error("Invalid task receipt");
             if (const auto& r = item.receipt_;
                 r &&
                 (r->digest_.size() != 32 || !r->archive_size_ ||
                  r->archive_size_ != item.transferred_ || r->extracted_size_ != item.processed_ ||
-                 r->files_ != item.files_ || item.received_ != r->files_))
+                 r->files_ != item.files_ || (!pull && item.received_ != r->files_)))
                 throw std::runtime_error("Inconsistent task receipt");
         }
     } // namespace
@@ -175,8 +179,12 @@ namespace netdisk::client
         auto matches = [&](const TaskSnapshot& item)
         {
             return item.kind_ == request.kind_ &&
-                   item.peer_protocol_.value_or(tx::PeerProtocol::https) ==
-                       request.peer_protocol_ &&
+                   item.pull_protocol_.has_value() == request.pull_port_.has_value() &&
+                   item.pull_protocol_.value_or(item.peer_protocol_.value_or(
+                       tx::PeerProtocol::https)) == request.peer_protocol_ &&
+                   (!item.pull_protocol_ || !item.receipt_ ||
+                    (item.digest_verified_ == !request.expected_.empty() &&
+                     (!item.digest_verified_ || item.receipt_->digest_ == request.expected_))) &&
                    item.confirmed_ == request.confirmed_;
         };
         if (options_.progress_)
@@ -233,10 +241,24 @@ namespace netdisk::client
 
     auto TransferTaskClient::startUpload(BatchUploadOptions request) -> cobalt::task<TaskSnapshot>
     {
+        return startPeer(std::move(request), false, {});
+    }
+
+    auto TransferTaskClient::startPull(PeerArchiveOptions request, std::string expected)
+        -> cobalt::task<TaskSnapshot>
+    {
+        return startPeer(std::move(request), true, std::move(expected));
+    }
+
+    auto TransferTaskClient::startPeer(PeerArchiveOptions request, bool pull, std::string expected)
+        -> cobalt::task<TaskSnapshot>
+    {
         auto& x = *impl_;
         x.begin();
         boost::scope::scope_exit release([&] { x.busy_ = false; });
-        if (!x.features_.upload_)
+        if (pull && (!x.features_.pull_ || !x.features_.extract_))
+            throw std::runtime_error("Server does not support background archive pull");
+        if (!pull && !x.features_.upload_)
             throw std::runtime_error("Server does not support background upload");
         if (request.sources_.empty() || request.directory_.empty() || request.username_.empty() ||
             request.username_.find_first_of("\r\n") != std::string::npos)
@@ -245,13 +267,30 @@ namespace netdisk::client
         peer.server_ = std::move(request.peer_);
         validateOptions(peer);
         tx::TaskRequest in;
-        in.kind_ = tx::TaskKind::batch_upload;
+        in.kind_ = pull ? tx::TaskKind::download_and_extract : tx::TaskKind::batch_upload;
         in.paths_ = std::move(request.sources_);
         in.destination_ = std::move(request.directory_);
         in.host_ = boost::urls::parse_uri(peer.server_).value().encoded_authority();
         in.username_ = std::move(request.username_);
         setProxy(in, std::move(request.proxy_));
-        if (request.peer_protocol_ == tx::PeerProtocol::grpc)
+        if (pull)
+        {
+            if (!in.proxy_type_.empty() || (!expected.empty() && expected.size() != 32))
+                throw std::invalid_argument("Invalid archive pull options");
+            if (request.peer_protocol_ == tx::PeerProtocol::grpc && !x.features_.grpc_pull_)
+                throw std::runtime_error("Server does not support background gRPC pull");
+            if ((request.peer_protocol_ == tx::PeerProtocol::grpc) !=
+                (request.peer_grpc_port_ != 0))
+                throw std::invalid_argument("Check peer protocol and port");
+            const auto url = boost::urls::parse_uri(peer.server_).value();
+            in.peer_protocol_ = request.peer_protocol_;
+            in.host_ = url.encoded_host();
+            in.pull_port_ = request.peer_grpc_port_ ? request.peer_grpc_port_
+                                                    : (url.has_port() ? url.port_number() : 443);
+            in.confirmed_ = request.confirmed_;
+            in.expected_ = std::move(expected);
+        }
+        else if (request.peer_protocol_ == tx::PeerProtocol::grpc)
         {
             if (!x.features_.grpc_upload_)
                 throw std::runtime_error("Server does not support background gRPC upload");
@@ -275,11 +314,19 @@ namespace netdisk::client
                                      return p.method_ == in.method_ && p.codec_ == in.codec_ &&
                                             in.level_ >= p.min_ && in.level_ <= p.max_;
                                  }))
-            throw std::invalid_argument("Archive format or level unsupported by sending server");
-        in.token_ =
-            co_await service::http::loginTaskPeer(x.options_, x.token_, in, request.password_);
+            throw std::invalid_argument("Archive format or level unsupported by executing server");
+        if (pull)
+        {
+            peer.username_ = in.username_;
+            peer.trust_ = x.options_.trust_;
+            peer.stop_ = x.options_.stop_;
+            in.token_ = co_await service::http::login(peer, request.password_);
+        }
+        else
+            in.token_ =
+                co_await service::http::loginTaskPeer(x.options_, x.token_, in, request.password_);
         request.password_.clear();
-        if (in.peer_protocol_ == tx::PeerProtocol::grpc)
+        if (!pull && in.peer_protocol_ == tx::PeerProtocol::grpc)
             in.host_ = boost::urls::parse_uri(peer.server_).value().encoded_host();
         co_return co_await x.start(in);
     }

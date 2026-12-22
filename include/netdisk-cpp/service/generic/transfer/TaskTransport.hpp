@@ -24,7 +24,7 @@ namespace netdisk::service::transfer
                     std::string method_, codec_;
                     int min_, max_;
             };
-            bool upload_{}, extract_{}, grpc_upload_{};
+            bool upload_{}, extract_{}, grpc_upload_{}, pull_{}, grpc_pull_{};
             std::vector<Profile> profiles_;
     };
     // A definitive refusal differs from a lost reply after a start request.

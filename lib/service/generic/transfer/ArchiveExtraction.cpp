@@ -2,6 +2,7 @@
 #include "netdisk-cpp/client/DownloadClient.hpp"
 #include "netdisk-cpp/core/work/Worker.hpp"
 #include "netdisk-cpp/service/generic/transfer/ArchiveBuffer.hpp"
+#include "netdisk-cpp/service/generic/transfer/TransferTask.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadSource.hpp"
 #include "netdisk-cpp/utils/Sha256.hpp"
@@ -99,12 +100,34 @@ namespace netdisk::service::transfer
                         {
                             hash.add({output.data(), n});
                             bytes += n;
+                            if (target_.task_)
+                                target_.task_->extra_bytes_ = bytes;
                             report(current_.empty() ? "receiving" : "extracting", bytes, stage);
                         }
                         return n;
                     };
                     compression::ExtractionProgress progress{.stop_ = stop_, .stage_ = &stage};
-                    if (target_.client_)
+                    std::shared_ptr<TransferFile> current;
+                    if (auto* task = target_.task_)
+                    {
+                        progress.update_ = [&, task](const std::filesystem::path& path,
+                                                     std::int64_t size, std::uint64_t done)
+                        {
+                            check();
+                            if (!done)
+                            {
+                                current = std::make_shared<TransferFile>();
+                                current->name_ = pathText(path);
+                                current->size_ = size;
+                                current->id_ = task->completed_.load() + 1;
+                                task->file_.write(current);
+                            }
+                            current->written_ = done;
+                            task->total_ = stage.bytes();
+                        };
+                        progress.completed_ = [task] { ++task->completed_; };
+                    }
+                    else if (target_.client_)
                     {
                         progress.update_ =
                             [&](const std::filesystem::path& path, std::int64_t, std::uint64_t done)
@@ -197,9 +220,16 @@ namespace netdisk::service::transfer
         -> cobalt::task<ArchiveReceipt>
     {
         const auto active = workers.trackTransfer();
-        const auto& root = target.root_;
         auto permit = co_await workers.acquire(
             target.client_ ? work::WorkKind::extraction : work::WorkKind::stream_input, stop);
+        co_return co_await receiveStaged(permit, target, source, stop);
+    }
+
+    auto detail::receiveStaged(const work::WorkPermit& permit, ExtractionTarget& target,
+                               pro::proxy_view<ArchiveBodySource> source, std::stop_token stop)
+        -> cobalt::task<ArchiveReceipt>
+    {
+        const auto& root = target.root_;
         auto validate = [&]
         {
             for (const auto& part : root.relative_path())

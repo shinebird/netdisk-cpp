@@ -91,10 +91,20 @@ namespace netdisk::service::http
             if (grpc)
                 out["confirmed"] = item.confirmed_;
         }
+        auto* details = &out;
+        if (item.pull_protocol_)
+        {
+            auto& pull = out["archivePull"].emplace_object();
+            pull["protocol"] =
+                *item.pull_protocol_ == transfer::PeerProtocol::grpc ? "grpc" : "http";
+            pull["confirmed"] = item.confirmed_;
+            pull["digestVerified"] = item.digest_verified_;
+            details = &pull;
+        }
         if (item.receipt_)
         {
             const auto& r = *item.receipt_;
-            out["archiveReceipt"] = boost::json::object{
+            (*details)[item.pull_protocol_ ? "receipt" : "archiveReceipt"] = boost::json::object{
                 {   "archiveSize",   std::to_string(r.archive_size_)},
                 { "extractedSize", std::to_string(r.extracted_size_)},
                 {     "fileCount",          std::to_string(r.files_)},
@@ -103,7 +113,7 @@ namespace netdisk::service::http
             };
         }
         if (item.published_)
-            out["publishedFiles"] = std::to_string(*item.published_);
+            (*details)["publishedFiles"] = std::to_string(*item.published_);
         if (item.started_)
             out["startedAtMs"] = item.started_;
         if (item.finished_)

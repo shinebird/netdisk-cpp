@@ -49,6 +49,9 @@ namespace netdisk::service::transfer
             int level_{};
             PeerProtocol peer_protocol_{PeerProtocol::https};
             std::uint32_t peer_grpc_port_{};
+            std::optional<std::uint32_t> pull_port_;
+            std::string expected_;
+            void setPullLevel(std::optional<int> level);
             bool confirmed_{};
             std::string proxy_type_, proxy_host_, proxy_username_, proxy_password_;
             std::uint32_t proxy_port_{};
@@ -75,6 +78,7 @@ namespace netdisk::service::transfer
             std::atomic_int64_t received_{};
             // Accessed by the task's execution strand, including the final response reader.
             bool sending_end_{}, confirmed_{}, rejected_{};
+            bool digest_verified_{}, digest_mismatch_{};
             std::optional<ArchiveReceipt> receipt_;
             std::optional<std::uint64_t> published_;
     };
@@ -88,7 +92,8 @@ namespace netdisk::service::transfer
             std::string error_, file_;
             std::uint64_t written_{}, files_{}, transferred_{}, processed_{};
             std::optional<std::uint64_t> size_, count_, received_;
-            std::optional<PeerProtocol> peer_protocol_;
+            std::optional<PeerProtocol> peer_protocol_, pull_protocol_;
+            bool digest_verified_{};
             bool confirmed_{};
             std::optional<ArchiveReceipt> receipt_;
             std::optional<std::uint64_t> published_;
