@@ -317,6 +317,9 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
     options.progress_ = std::ref(display);
     if (vm.count("tls-ca-file"))
         options.trust_ = netdisk::utils::ssl::TrustStore(vm.at("tls-ca-file").as<std::string>());
+    netdisk::tools::PreflightDisplay preflight_display;
+    if (vm.count("preflight"))
+        options.preflight_progress_ = std::ref(preflight_display);
     TransferRuntime runtime(options, mode);
     if (vm.count("preflight"))
     {

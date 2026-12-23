@@ -33,7 +33,7 @@ export interface Capabilities {
   backgroundArchiveLinks?:Capabilities['archiveLinks']
   archiveTree?:{version:number;maxSelections:number;maxRequestBytes:number}
   backgroundArchiveTree?:Capabilities['archiveTree']
-  archivePreflight?:{version:number;source:boolean;destination:boolean;peer:boolean}
+  archivePreflight?:{version:number;source:boolean;destination:boolean;peer:boolean;sessionVersion?:number;cancellation?:boolean;progressWebSocket?:boolean}
   fileLinks?:{version:number;inspect:boolean;compare:boolean}
   fileSearch?:{version:number;maxResults:number;maxDepth:number;maxScanned:number}
   transferTasks?:boolean

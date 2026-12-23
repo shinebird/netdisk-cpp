@@ -17,6 +17,9 @@ namespace netdisk::service::grpc
         auto& check = *response.mutable_archive_preflight();
         check.set_version(1);
         check.set_source(true);
+        check.set_session_version(1);
+        check.set_progress_web_socket(true);
+        check.set_cancellation(true);
         check.set_destination(true);
         check.set_max_issues(100);
         check.set_max_batch_entries(256);

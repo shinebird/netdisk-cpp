@@ -53,6 +53,7 @@ namespace netdisk::service::transfer
     using ManifestSink = std::function<boost::cobalt::task<void>(const Manifest&)>;
     struct RemotePreflight
     {
+            std::string session_id_;
             virtual ~RemotePreflight() = default;
             virtual auto scan(const ArchiveRequest&, const ManifestSink&)
                 -> boost::cobalt::task<PreflightReport> = 0;
@@ -62,9 +63,11 @@ namespace netdisk::service::transfer
     auto unavailablePreflight(std::string code) -> PreflightReport;
     auto linkMode(utils::compression::ArchiveLinks mode) -> std::string;
     auto linkMode(std::string_view name) -> utils::compression::ArchiveLinks;
+    class PreflightSession;
     class PreflightScan
     {
             ArchiveRequest selection_;
+            PreflightSession* progress_;
             std::optional<ArchivePlan> plan_;
             std::optional<utils::compression::ArchiveEnumeration> cursor_;
             std::unordered_set<std::string> ids_;
@@ -77,7 +80,10 @@ namespace netdisk::service::transfer
                 -> std::optional<ManifestEntry>;
 
         public:
-            explicit PreflightScan(ArchiveRequest selection) : selection_(std::move(selection)) {}
+            explicit PreflightScan(ArchiveRequest selection, PreflightSession* progress = nullptr)
+                : selection_(std::move(selection)), progress_(progress)
+            {
+            }
             PreflightScan(const PreflightScan&) = delete;
             PreflightScan& operator=(const PreflightScan&) = delete;
             auto next(std::stop_token stop) -> PreflightBatch;

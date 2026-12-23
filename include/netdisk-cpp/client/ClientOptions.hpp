@@ -11,6 +11,10 @@
 #include <string>
 #include <vector>
 
+namespace netdisk::service::transfer
+{
+    struct PreflightProgress;
+}
 namespace netdisk::client
 {
     enum class Protocol
@@ -52,6 +56,7 @@ namespace netdisk::client
             std::stop_token stop_;
             std::function<void(const Progress&)> progress_;
             utils::ssl::TrustStore trust_;
+            std::function<void(const service::transfer::PreflightProgress&)> preflight_progress_;
     };
     struct ArchiveUploadRequest
     {

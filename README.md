@@ -205,7 +205,7 @@ netdisk download resume --task TASK --protocol grpc --grpc-port 8444
 
 ### 归档传输预检
 
-执行 `upload --archive`、`download --archive`、`task upload` 或 `task extract` 前，可加 `--preflight` 查看源文件、链接节省量、目标冲突与可用空间。网页在文件列表或批量传输页点击「归档预检」。预检只查元数据，不发送文件正文，也不创建后台任务。直链和 Java 兼容模式只能检查部分内容。详见[预检结果和检查范围](docs/archive-preflight.md)。
+执行 `upload --archive`、`download --archive`、`task upload` 或 `task extract` 前，可加 `--preflight` 查看源文件、链接节省量、目标冲突与可用空间。网页在文件列表或批量传输页点击「归档预检」，查看扫描阶段和计数，或点击「取消预检」。原生命令把进度写入标准错误，标准输出保留最终 JSON，可按 Ctrl+C 中断。预检只查元数据，不发送文件正文，也不创建后台任务。直链和 Java 兼容模式只能检查部分内容。详见[预检结果和检查范围](docs/archive-preflight.md)。
 
 ### 批量压缩上传
 

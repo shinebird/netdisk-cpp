@@ -12,6 +12,7 @@ PRO_DEF_MEM_DISPATCH(MemHttpRequestTarget, target);
 PRO_DEF_MEM_DISPATCH(MemHttpRequestMethod, method);
 PRO_DEF_MEM_DISPATCH(MemHttpRequestSwap, swap);
 PRO_DEF_MEM_DISPATCH(MemHttpRequestAt, at);
+PRO_DEF_MEM_DISPATCH(MemHttpRequestCount, count);
 PRO_DEF_MEM_DISPATCH(MemHttpRequestParserGet, get);
 
 namespace netdisk::core::http
@@ -21,9 +22,11 @@ namespace netdisk::core::http
         struct Request
             : public pro::facade_builder::add_convention<MemHttpRequestVersion,
                                                          std::uint32_t() const noexcept>::
-                  add_convention<MemHttpRequestKeepAlive, bool() const>::add_convention<
-                      MemHttpRequestTarget, boost::core::string_view()>::
-                      add_convention<MemHttpRequestMethod, boost::beast::http::verb()>::
+                  add_convention<MemHttpRequestCount, std::size_t(boost::core::string_view) const>::
+                      add_convention<MemHttpRequestKeepAlive, bool() const>::add_convention<
+                          MemHttpRequestTarget,
+                          boost::core::string_view()>::add_convention<MemHttpRequestMethod,
+                                                                      boost::beast::http::verb()>::
                           add_convention<MemHttpRequestSwap, void(boost::beast::http::fields&)>::
                               add_convention<
                                   MemHttpRequestAt,

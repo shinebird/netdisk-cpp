@@ -1,8 +1,9 @@
 <script setup lang="ts">
+import PreflightProgress from './PreflightProgress.vue'
 import {bytes} from '../toolApi'
 import type {usePreflight} from './preflight'
 const props=defineProps<{check:ReturnType<typeof usePreflight>}>()
-const {report,running,scanned,failure,reset}=props.check
+const {report,running,notice,failure}=props.check
 const labels={READY:'预检通过',WARNING:'预检有提醒',BLOCKED:'发现阻塞项',INCOMPLETE:'仅完成部分检查'}
 const issues:Record<string,string>={
   DESTINATION_EXISTS:'目标文件已存在',DESTINATION_TYPE_CONFLICT:'目标类型冲突或经过链接',
@@ -18,8 +19,9 @@ const issues:Record<string,string>={
 }
 </script>
 <template>
-<section v-if="running||report||failure" class="inspection" aria-label="归档预检">
-  <p v-if="running" role="status">正在预检{{scanned?'，已扫描 '+scanned+' 项':'…'}} <button type="button" @click="reset">取消预检</button></p>
+<section v-if="running||report||failure||notice" class="inspection" aria-label="归档预检">
+  <PreflightProgress v-if="running" :check="props.check"/>
+  <p v-if="notice" role="status">{{notice}}</p>
   <p v-if="failure" role="alert">{{failure}}</p>
   <template v-if="report">
     <strong role="status">{{labels[report.status]}} · {{report.errors}} 个错误，{{report.warnings}} 个提醒</strong>

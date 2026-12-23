@@ -11,6 +11,7 @@
 #include <expected>
 #include <utility>
 
+#include <boost/asio/post.hpp>
 #include <boost/json.hpp>
 
 namespace netdisk::controller::http::response
@@ -182,6 +183,31 @@ namespace netdisk::controller::http::response
         try
         {
             auto& obj = value.as_object();
+            auto& header = connection.getRequestProxy();
+            const auto id = service::http::preflightId(header->operator[]("Netdisk-Preflight-Id"),
+                                                       header->count("Netdisk-Preflight-Id"));
+            if (target.ends_with("/open") || target.ends_with("/status") ||
+                target.ends_with("/cancel"))
+            {
+                if (!id.empty() || obj.size() != 1)
+                    throw std::invalid_argument("Invalid preflight request");
+                tx::PreflightProgress snapshot;
+                if (target.ends_with("/open"))
+                    snapshot =
+                        tasks->sessions_.open(connection.user_id_, obj.at("kind").as_string());
+                else
+                {
+                    auto session = tasks->sessions_.find(
+                        connection.user_id_, std::string(obj.at("preflightId").as_string()));
+                    if (target.ends_with("/cancel"))
+                        session->cancel();
+                    snapshot = session->snapshot();
+                }
+                auto body = json::serialize(service::http::encodeProgress(snapshot));
+                streaming = true;
+                co_return co_await connection.staticBodyReply(wire::status::ok, body, body.size(),
+                                                              "application/json", config);
+            }
             if (target == "/service/file/archive/preflight/source")
             {
                 auto request = parseArchive(obj.at("selection"));
@@ -189,8 +215,25 @@ namespace netdisk::controller::http::response
                     throw std::invalid_argument("Invalid selection");
                 const bool manifest =
                     obj.contains("includeManifest") && obj.at("includeManifest").as_bool();
-                tx::PreflightPermit permit(tasks->preflight_, connection.user_id_);
-                tx::PreflightScan scan(std::move(*request));
+                tx::PreflightRun session(tasks->sessions_, tasks->preflight_, connection.user_id_,
+                                         "source", id, stop);
+                stop = session.token();
+                tx::PreflightScan scan(std::move(*request), &session.progress());
+                // Keep the interruption scoped to this reply, even if a late post runs on a reused
+                // connection.
+                auto lifetime = std::make_shared<int>(0);
+                std::stop_callback interrupt(stop,
+                                             [ex = co_await cobalt::this_coro::executor,
+                                              weak = std::weak_ptr(lifetime), &connection]
+                                             {
+                                                 boost::asio::post(
+                                                     ex,
+                                                     [weak, &connection]
+                                                     {
+                                                         if (weak.lock())
+                                                             connection.interruptStream();
+                                                     });
+                                             });
                 bool done = false;
                 auto next = [&]() -> cobalt::task<std::optional<std::string>>
                 {
@@ -204,6 +247,7 @@ namespace netdisk::controller::http::response
                         };
                         if (batch.summary_)
                         {
+                            session.complete(*batch.summary_);
                             line["summary"] = service::http::encodeReport(*batch.summary_);
                             done = true;
                         }
@@ -220,7 +264,9 @@ namespace netdisk::controller::http::response
             }
             if (target == "/service/file/archive/preflight/destination")
             {
-                tx::PreflightPermit permit(tasks->preflight_);
+                tx::PreflightRun session(tasks->sessions_, tasks->preflight_, connection.user_id_,
+                                         "destination", id, stop);
+                stop = session.token();
                 auto run = [&]
                 {
                     tx::DestinationCheck check;
@@ -238,11 +284,17 @@ namespace netdisk::controller::http::response
                                                   tasks->allow_archive_links_, stop);
                 };
                 auto report = co_await work::run(config.workers(), work::WorkKind::file, run, stop);
+                session.progress().checking(obj.at("entries").as_array().size());
+                session.complete(report);
                 auto body = json::serialize(service::http::encodeReport(report));
                 streaming = true;
                 co_return co_await connection.staticBodyReply(wire::status::ok, body, body.size(),
                                                               "application/json", config);
             }
+        }
+        catch (const tx::SessionError& error)
+        {
+            status = error.missing_ ? wire::status::not_found : wire::status::conflict;
         }
         catch (const work::WorkException&)
         {

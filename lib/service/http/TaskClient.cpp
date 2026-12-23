@@ -293,7 +293,7 @@ namespace netdisk::service::http
                 }
 
                 auto request(std::string_view path, const json::object& data,
-                             unsigned expected = 200, bool legacy = false)
+                             unsigned expected = 200, bool legacy = false, std::string_view id = {})
                     -> cobalt::task<json::value>
                 {
                     if (options_.stop_.stop_requested())
@@ -306,6 +306,8 @@ namespace netdisk::service::http
                     req.set(wire::field::host, authority.buffer());
                     req.set("username", options_.username_);
                     req.set("Token", token_);
+                    if (!id.empty())
+                        req.set("Netdisk-Preflight-Id", id);
                     if (!get)
                     {
                         req.set(wire::field::content_type, "application/json");
@@ -452,14 +454,15 @@ namespace netdisk::service::http
                     co_return results;
                 }
 
-                auto preflight(const tx::TaskRequest& in) -> cobalt::task<tx::PreflightReport>
+                auto preflight(const tx::TaskRequest& in, const std::string& id)
+                    -> cobalt::task<tx::PreflightReport>
                 {
                     const auto path = in.kind_ == tx::TaskKind::batch_upload
                                           ? "/service/transfer/preflight/upload"
                                           : "/service/transfer/preflight/extract";
                     auto body = encode(in);
                     body.erase("taskId");
-                    auto doc = co_await request(path, body);
+                    auto doc = co_await request(path, body, 200, false, id);
                     co_return decodeReport(doc.as_object());
                 }
                 auto call(TaskAction action, const tx::TaskRequest& in)

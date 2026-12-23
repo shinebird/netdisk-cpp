@@ -47,8 +47,10 @@ namespace netdisk::controller::http
         server.addResponseHandler(get, "/user/batchUploadFiles", response::batchUploadFilesPage);
 
         server.getConfig().searches_ = std::make_shared<service::files::SearchBudget>();
-        for (const auto route : {"/service/file/archive/preflight/source",
-                                 "/service/file/archive/preflight/destination"})
+        for (const auto route :
+             {"/service/file/archive/preflight/open", "/service/file/archive/preflight/status",
+              "/service/file/archive/preflight/cancel", "/service/file/archive/preflight/source",
+              "/service/file/archive/preflight/destination"})
         {
             server.addRequestHandler(post, route, request::transferJson, 1024U * 1024U);
             server.addResponseHandler(post, route, response::archivePreflight);

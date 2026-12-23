@@ -31,8 +31,51 @@ try{
     await page.getByText('列表设置').tap()
     await page.getByLabel('选择 '+basename(first),{exact:true}).check()
     if(checking){
-      await page.getByRole('button',{name:'归档预检'}).tap()
+      const inspect=page.getByRole('button',{name:'归档预检'})
+      // Delay just the response to open. Cancelling must release its reservation, never start a scan.
+      const controls='**/service/file/archive/preflight/'
+      let release,ready,opened,sources=0
+      const gate=new Promise(resolve=>{release=resolve})
+      const waiting=new Promise(resolve=>{ready=resolve})
+      page.on('request',r=>{if(r.url().endsWith('/archive/preflight/source'))sources++})
+      await page.route(controls+'open',async route=>{
+        const response=await route.fetch()
+        opened=(await response.json()).preflightId
+        ready()
+        await gate
+        await route.fulfill({response})
+      },{times:1})
+      await inspect.tap()
+      await waiting
+      await page.getByRole('button',{name:'取消预检'}).tap()
+      await page.getByText('正在取消预检…').waitFor()
+      const cancelled=page.waitForResponse(controls+'cancel')
+      release()
+      assert.equal((await (await cancelled).json()).preflightId,opened)
+      await page.getByText('预检已取消。').waitFor()
+      assert.equal(sources,0)
+      // Lose WSS and hold the source request until the fallback has observed this same ID.
+      await page.route('**/service/websocket/ticket',r=>r.fulfill({status:503,body:''}))
+      let resume,sourceId
+      const pending=new Promise(resolve=>{resume=resolve})
+      const polled=page.waitForResponse(controls+'status')
+      await page.route(controls+'source',async route=>{
+        const id=sourceId=route.request().headers()['netdisk-preflight-id']
+        assert(id&&id!==opened)
+        await pending
+        await route.continue()
+      })
+      await inspect.tap()
+      try{
+        const observed=await (await polled).json()
+        assert.equal(observed.state,'RESERVED')
+        assert.notEqual(observed.preflightId,opened)
+      }finally{resume()}
       await page.getByText(/预检通过/).waitFor()
+      assert.equal(sources,1)
+      await page.unroute(controls+'source')
+      await page.unroute('**/service/websocket/ticket')
+      assert.equal(sourceId,(await polled).request().postDataJSON().preflightId)
       await page.getByText(/硬链接 1 · 软链接 2/).waitFor()
       await page.getByLabel('选择 '+basename(first),{exact:true}).uncheck()
       await page.getByText(/预检通过/).waitFor({state:'hidden'})

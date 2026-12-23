@@ -1,15 +1,18 @@
 #include "netdisk-cpp/controller/websocket/TransferTasks.hpp"
 #include "netdisk-cpp/core/websocket/Message.hpp"
+#include "netdisk-cpp/service/http/ArchivePreflight.hpp"
 #include "netdisk-cpp/service/http/TaskMessage.hpp"
 
 #include <chrono>
 #include <memory>
 
 #include <boost/asio/as_tuple.hpp>
+#include <boost/asio/steady_timer.hpp>
 #include <boost/beast/core/buffers_to_string.hpp>
 #include <boost/beast/websocket/ssl.hpp>
 #include <boost/cobalt/race.hpp>
 #include <boost/json.hpp>
+#include <boost/scope/scope_exit.hpp>
 
 namespace netdisk::controller::websocket
 {
@@ -21,19 +24,86 @@ namespace netdisk::controller::websocket
 
     namespace
     {
+        auto watchPreflight(service::transfer::PreflightRegistry& sessions,
+                            core::websocket::Socket& socket,
+                            const core::websocket::Identity& identity, const std::string& id)
+            -> cobalt::task<void>
+        {
+            using namespace std::chrono_literals;
+            if (!sessions.subscribe(identity.owner_))
+                co_return co_await socket.async_close(ws::close_code::try_again_later,
+                                                      cobalt::use_op);
+            boost::scope::scope_exit detach([&] { sessions.unsubscribe(identity.owner_); });
+            auto read = [&]() -> cobalt::task<void>
+            {
+                beast::flat_buffer buffer;
+                static_cast<void>(
+                    co_await socket.async_read(buffer, asio::as_tuple(cobalt::use_op)));
+            };
+            auto write = [&]() -> cobalt::task<void>
+            {
+                asio::steady_timer timer(co_await cobalt::this_coro::executor);
+                std::uint64_t sequence{};
+                auto heartbeat = std::chrono::steady_clock::now();
+                for (;;)
+                {
+                    if (identity.logout_.stop_requested() ||
+                        std::chrono::system_clock::now() >= identity.expires_)
+                        co_return;
+                    service::transfer::PreflightProgress p;
+                    try
+                    {
+                        p = sessions.find(identity.owner_, id)->snapshot();
+                    }
+                    catch (const std::exception&)
+                    {
+                        co_return;
+                    }
+                    auto now = std::chrono::steady_clock::now();
+                    if (p.sequence_ != sequence || now >= heartbeat)
+                    {
+                        json::object message;
+                        if (p.sequence_ == sequence)
+                            message["type"] = "heartbeat";
+                        else
+                        {
+                            message = service::http::encodeProgress(p);
+                            message["type"] = "preflight";
+                            sequence = p.sequence_;
+                        }
+                        auto text = json::serialize(message);
+                        auto [error, n] = co_await socket.async_write(
+                            asio::buffer(text), asio::as_tuple(cobalt::use_op));
+                        if (error || p.terminal())
+                            co_return;
+                        heartbeat = now + 10s;
+                    }
+                    timer.expires_after(500ms);
+                    auto [error] = co_await timer.async_wait(asio::as_tuple(cobalt::use_op));
+                    if (error)
+                        co_return;
+                }
+            };
+            co_await cobalt::left_race(read(), write());
+        }
         auto validRequest(const json::value& value, const core::websocket::Identity& identity)
             -> bool
         {
             if (!value.is_object() || !value.as_object().contains("version") ||
                 value.at("version") != 1 || !value.as_object().contains("action") ||
-                value.at("action") != "subscribe")
+                (value.at("action") != "subscribe" && value.at("action") != "subscribePreflight"))
+                return false;
+            const bool preflight = value.at("action") == "subscribePreflight";
+            if (preflight && (!value.as_object().contains("preflightId") ||
+                              !value.at("preflightId").is_string() ||
+                              value.at("preflightId").as_string().size() != 32))
                 return false;
             // A ticket cookie may have been replaced by a concurrent login in another tab.
             if (!identity.browser_user_.empty())
-                return value.as_object().size() == 3 && value.as_object().contains("username") &&
-                       value.at("username").is_string() &&
+                return value.as_object().size() == (preflight ? 4U : 3U) &&
+                       value.as_object().contains("username") && value.at("username").is_string() &&
                        value.at("username").as_string() == identity.browser_user_;
-            return value.as_object().size() == 2;
+            return value.as_object().size() == (preflight ? 3U : 2U);
         }
     } // namespace
 
@@ -57,6 +127,11 @@ namespace netdisk::controller::websocket
         if (!socket.got_text() || ec || !validRequest(command, identity))
             co_return co_await socket.async_close(ws::close_code::policy_error, cobalt::use_op);
         socket.set_option(ws::stream_base::timeout::suggested(beast::role_type::server));
+        if (command.at("action") == "subscribePreflight")
+        {
+            const std::string id(command.at("preflightId").as_string());
+            co_return co_await watchPreflight(tasks->sessions_, socket, identity, id);
+        }
         auto subscription = co_await tasks->subscribe(identity.owner_);
         if (!subscription)
             co_return co_await socket.async_close(ws::close_code::try_again_later, cobalt::use_op);

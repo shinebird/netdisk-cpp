@@ -16,6 +16,56 @@ namespace netdisk::service::http
             throw std::invalid_argument("Invalid count");
         return n;
     }
+    auto preflightId(std::string_view id, std::size_t count) -> std::string
+    {
+        if (count > 1 || (count && id.empty()))
+            throw std::invalid_argument("Invalid preflight header");
+        return std::string(id);
+    }
+    auto encodeProgress(const transfer::PreflightProgress& r) -> boost::json::object
+    {
+        json::object o;
+        o["preflightId"] = r.id_;
+        o["kind"] = r.kind_;
+        o["state"] = r.state_;
+        o["phase"] = r.phase_;
+        o["sequence"] = std::to_string(r.sequence_);
+        o["enumerated"] = std::to_string(r.enumerated_);
+        o["scanned"] = std::to_string(r.scanned_);
+        o["checked"] = std::to_string(r.checked_);
+        o["directories"] = std::to_string(r.directories_);
+        o["files"] = std::to_string(r.files_);
+        o["symbolicLinks"] = std::to_string(r.symbolic_);
+        o["hardLinks"] = std::to_string(r.hard_);
+        o["logicalBytes"] = std::to_string(r.logical_);
+        o["payloadBytes"] = std::to_string(r.payload_);
+        o["errors"] = std::to_string(r.errors_);
+        o["warnings"] = std::to_string(r.warnings_);
+        o["remoteUnconfirmed"] = r.remote_unconfirmed_;
+        return o;
+    }
+    auto decodeProgress(const boost::json::object& o) -> transfer::PreflightProgress
+    {
+        transfer::PreflightProgress r;
+        r.id_ = o.at("preflightId").as_string();
+        r.kind_ = o.at("kind").as_string();
+        r.state_ = o.at("state").as_string();
+        r.phase_ = o.at("phase").as_string();
+        r.sequence_ = number(o.at("sequence"));
+        r.enumerated_ = number(o.at("enumerated"));
+        r.scanned_ = number(o.at("scanned"));
+        r.checked_ = number(o.at("checked"));
+        r.directories_ = number(o.at("directories"));
+        r.files_ = number(o.at("files"));
+        r.symbolic_ = number(o.at("symbolicLinks"));
+        r.hard_ = number(o.at("hardLinks"));
+        r.logical_ = number(o.at("logicalBytes"));
+        r.payload_ = number(o.at("payloadBytes"));
+        r.errors_ = number(o.at("errors"));
+        r.warnings_ = number(o.at("warnings"));
+        r.remote_unconfirmed_ = o.at("remoteUnconfirmed").as_bool();
+        return r;
+    }
     auto encodeReport(const transfer::PreflightReport& r) -> boost::json::object
     {
         boost::json::object o;

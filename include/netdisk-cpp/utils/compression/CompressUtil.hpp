@@ -76,7 +76,9 @@ namespace netdisk::utils::compression
             std::uint64_t linked_size_{};
     };
 
-    auto planLinkedArchive(std::span<const ArchiveInput> roots, std::stop_token stop)
+    using ArchivePlanningObserver = std::function<void(bool, std::size_t)>;
+    auto planLinkedArchive(std::span<const ArchiveInput> roots, std::stop_token stop,
+                           const ArchivePlanningObserver& observer = {})
         -> std::vector<ArchiveInput>;
     auto archiveSourceVersion(const std::filesystem::path& source) -> std::string;
     auto archiveTemporaryRoot() -> const std::filesystem::path&;

@@ -1,5 +1,6 @@
 #include "netdisk-cpp/service/generic/transfer/ArchivePreflight.hpp"
 #include "netdisk-cpp/core/work/WorkManager.hpp"
+#include "netdisk-cpp/service/generic/transfer/PreflightSession.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadSource.hpp"
 #include "netdisk-cpp/utils/compression/StagedExtraction.hpp"
 #include "netdisk-cpp/utils/filesystem/FileLinks.hpp"
@@ -160,6 +161,7 @@ namespace netdisk::service::transfer
         }
         for (const auto& path : paths)
         {
+            check(stop);
             for (auto parent = path.parent_path(); parent != path;)
             {
                 if (paths.contains(parent))
@@ -174,7 +176,13 @@ namespace netdisk::service::transfer
         }
         if (report_.errors_)
             return;
-        auto plan = prepareArchive(selection_, stop, true);
+        auto plan = prepareArchive(selection_, stop, true,
+                                   [this](bool resolving, std::size_t count)
+                                   {
+                                       if (progress_)
+                                           progress_->planning(resolving, count);
+                                   });
+        check(stop);
         if (!plan)
         {
             switch (plan.error())
@@ -302,6 +310,8 @@ namespace netdisk::service::transfer
                     if (r.scanned_ == 1000000)
                         throw archive::ArchiveLimit("Entries");
                     ++r.scanned_;
+                    if (progress_ && r.scanned_ % 128 == 0)
+                        progress_->scan(r);
                     try
                     {
                         pending_ = inspect(*entry);
@@ -346,7 +356,10 @@ namespace netdisk::service::transfer
             r.issue("SOURCE_UNREADABLE");
             done_ = true;
         }
+        check(stop);
         batch.scanned_ = r.scanned_;
+        if (progress_)
+            progress_->scan(r);
         if (done_ && batch.entries_.empty())
         {
             if (r.skipped_)

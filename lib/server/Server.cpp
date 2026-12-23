@@ -288,11 +288,13 @@ namespace netdisk::server
         lookups.grpc_ = service::grpc::lookupArchive;
 #endif
         tasks.allow_archive_links_ = options_.allow_archive_links_;
-        tasks.inspect_peer_ =
-            [this, &workers](service::transfer::TaskRequest input, std::stop_token stop)
+        tasks.inspect_peer_ = [this, &workers](service::transfer::TaskRequest input,
+                                               std::stop_token stop,
+                                               service::transfer::PreflightSession& progress)
         {
             return client::inspectPeer(workers, options_.trust_, options_.tls_verify_peer_,
-                                       options_.allow_archive_links_, std::move(input), stop);
+                                       options_.allow_archive_links_, std::move(input), stop,
+                                       progress);
         };
         tasks.initialize(std::move(stores.tasks_), std::move(lookups));
         tasks.receipts_.initialize(std::move(stores.receipts_));

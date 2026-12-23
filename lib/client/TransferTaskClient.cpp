@@ -1,5 +1,6 @@
 #include "netdisk-cpp/client/TransferTaskClient.hpp"
 #include "ClientValidation.hpp"
+#include "PreflightControl.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/http/TaskClient.hpp"
 #include "netdisk-cpp/service/http/UploadClient.hpp"
@@ -699,7 +700,9 @@ namespace netdisk::client
         tx::TaskRequest in;
         in.source_ = std::move(request.source_);
         in.destination_ = std::move(request.directory_);
-        co_return co_await x.channel_->preflight(in);
+        co_return co_await controlledPreflight(
+            x.options_, x.token_, in.kind_ == tx::TaskKind::batch_upload ? "upload" : "extract",
+            [&](const std::string& id) { return x.channel_->preflight(in, id); });
     }
     auto TransferTaskClient::inspectArchive(PeerArchiveOptions request, bool pull,
                                             std::string expected)
@@ -709,7 +712,9 @@ namespace netdisk::client
         x.begin();
         boost::scope::scope_exit release([&] { x.busy_ = false; });
         auto in = co_await x.preparePeer(std::move(request), pull, std::move(expected), true);
-        co_return co_await x.channel_->preflight(in);
+        co_return co_await controlledPreflight(
+            x.options_, x.token_, in.kind_ == tx::TaskKind::batch_upload ? "upload" : "extract",
+            [&](const std::string& id) { return x.channel_->preflight(in, id); });
     }
     auto TransferTaskClient::startPeer(PeerArchiveOptions request, bool pull, std::string expected)
         -> cobalt::task<TaskSnapshot>

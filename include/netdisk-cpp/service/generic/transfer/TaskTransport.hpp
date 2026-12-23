@@ -60,8 +60,8 @@ namespace netdisk::service::transfer
                              boost::cobalt::task<TaskSnapshot>(const RenameTaskRequest&)>::
                   add_convention<ManageTasks, boost::cobalt::task<TaskManagementResults>(
                                                   const TaskManagementRequest&)>::
-                      add_convention<PreflightTask,
-                                     boost::cobalt::task<PreflightReport>(const TaskRequest&)>::
+                      add_convention<PreflightTask, boost::cobalt::task<PreflightReport>(
+                                                        const TaskRequest&, const std::string&)>::
                           add_convention<CallTask, boost::cobalt::task<TaskList>(
                                                        TaskAction, const TaskRequest&)>::build
     {

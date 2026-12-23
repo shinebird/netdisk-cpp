@@ -187,8 +187,8 @@ namespace netdisk::utils::compression
         return {nullptr, &std::fclose};
     }
 
-    auto planLinkedArchive(std::span<const ArchiveInput> roots, std::stop_token stop)
-        -> std::vector<ArchiveInput>
+    auto planLinkedArchive(std::span<const ArchiveInput> roots, std::stop_token stop,
+                           const ArchivePlanningObserver& observer) -> std::vector<ArchiveInput>
     {
         std::vector<ArchiveInput> entries;
         std::map<std::string, std::size_t> identities;
@@ -224,6 +224,8 @@ namespace netdisk::utils::compression
             if (entries.size() >= 1000000 || budget > 256UZ * 1024 * 1024)
                 throw ArchiveLimit("Link index limit");
             const auto index = entries.size();
+            if (observer && index % 128 == 0)
+                observer(false, index);
             if (!names.emplace(path, index).second)
                 invalid();
             auto& e = entries.emplace_back(path, name, layout);
@@ -296,6 +298,8 @@ namespace netdisk::utils::compression
                     it.disable_recursion_pending();
             }
         }
+        if (observer)
+            observer(true, entries.size());
         // Validate the complete graph before translating source paths to archive paths.
         for (auto& e : entries)
         {
@@ -320,6 +324,7 @@ namespace netdisk::utils::compression
         }
         for (auto& e : entries)
         {
+            check();
             if (e.member_ != Kind::symbolic)
                 continue;
             const auto& dest = entries[names.at(e.target_)].entry_name_;

@@ -1,11 +1,18 @@
 #pragma once
 
 #include "netdisk-cpp/client/ClientOptions.hpp"
-#include "netdisk-cpp/service/generic/transfer/ArchivePreflight.hpp"
+#include "netdisk-cpp/service/generic/transfer/PreflightSession.hpp"
 #include "netdisk/transfer/v1/transfer.pb.h"
 
 namespace netdisk::service::grpc
 {
+    void encodeProgress(const transfer::PreflightProgress& r,
+                        netdisk::transfer::v1::ArchivePreflightStatus& o);
+    auto decodeProgress(const netdisk::transfer::v1::ArchivePreflightStatus& o)
+        -> transfer::PreflightProgress;
+    auto preflightControl(const client::ClientOptions& options, const std::string& token,
+                          std::string_view action, const std::string& value)
+        -> boost::cobalt::task<std::optional<transfer::PreflightProgress>>;
     auto preflightClient(const client::ClientOptions& options, const std::string& token)
         -> std::unique_ptr<transfer::RemotePreflight>;
     void encodeReport(const transfer::PreflightReport& r,

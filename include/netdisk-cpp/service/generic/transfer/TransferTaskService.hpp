@@ -1,6 +1,6 @@
 #pragma once
 
-#include "netdisk-cpp/service/generic/transfer/ArchivePreflight.hpp"
+#include "netdisk-cpp/service/generic/transfer/PreflightSession.hpp"
 
 #include "netdisk-cpp/core/work/WorkManager.hpp"
 #include "netdisk-cpp/repository/generic/TransferTaskRepository.hpp"
@@ -44,7 +44,9 @@ namespace netdisk::service::transfer
         public:
             ArchiveReceiptService receipts_;
             PreflightBudget preflight_;
-            std::function<boost::cobalt::task<PreflightReport>(TaskRequest, std::stop_token)>
+            PreflightRegistry sessions_;
+            std::function<boost::cobalt::task<PreflightReport>(TaskRequest, std::stop_token,
+                                                               PreflightSession&)>
                 inspect_peer_;
             bool allow_archive_links_{};
             using Operation = std::function<boost::cobalt::task<void>(std::shared_ptr<TaskSession>,

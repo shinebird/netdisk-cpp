@@ -1,3 +1,4 @@
+#include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/grpc/ArchiveLinks.hpp"
 #include "netdisk-cpp/service/grpc/ArchivePreflight.hpp"
 #include "netdisk/transfer/v1/transfer.grpc.pb.h"
@@ -59,6 +60,8 @@ namespace netdisk::service::grpc
                         agrpc::make_reactor<agrpc::ClientReadReactor<pb::ArchivePreflightEvent>>(
                             ex);
                     op->context().AddMetadata("authorization", "Bearer " + token_);
+                    if (!session_id_.empty())
+                        op->context().AddMetadata("netdisk-preflight-id", session_id_);
                     op->start(&Stub::async::PreflightArchiveSource, stub_->async(), request);
                     std::stop_callback cancel(options_.stop_, [&] { op->context().TryCancel(); });
                     std::exception_ptr error;
@@ -126,6 +129,41 @@ namespace netdisk::service::grpc
                 }
         };
     } // namespace
+    auto preflightControl(const client::ClientOptions& options, const std::string& token,
+                          std::string_view action, const std::string& value)
+        -> cobalt::task<std::optional<tx::PreflightProgress>>
+    {
+        Peer peer(options, token);
+        auto ex = boost::asio::make_strand(co_await cobalt::this_coro::executor);
+        auto op = agrpc::make_reactor<agrpc::ClientUnaryReactor>(ex);
+        op->context().AddMetadata("authorization", "Bearer " + token);
+        op->context().set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(3));
+        pb::ArchivePreflightStatus response;
+        pb::OpenArchivePreflightRequest open;
+        pb::ArchivePreflightReference reference;
+        if (action == "open")
+        {
+            open.set_kind(value);
+            op->start(&Stub::async::OpenArchivePreflight, peer.stub_->async(), open, response);
+        }
+        else
+        {
+            reference.set_preflight_id(tx::binary(value, 16));
+            if (action == "status")
+                op->start(&Stub::async::GetArchivePreflightStatus, peer.stub_->async(), reference,
+                          response);
+            else
+                op->start(&Stub::async::CancelArchivePreflight, peer.stub_->async(), reference,
+                          response);
+        }
+        std::stop_callback cancel(options.stop_, [&] { op->context().TryCancel(); });
+        auto status = co_await op->wait_for_finish(cobalt::use_op);
+        if (action == "open" && status.error_code() == ::grpc::UNIMPLEMENTED)
+            co_return std::nullopt;
+        if (!status.ok())
+            throw std::runtime_error("Preflight control failed");
+        co_return decodeProgress(response);
+    }
     auto preflightClient(const client::ClientOptions& options, const std::string& token)
         -> std::unique_ptr<transfer::RemotePreflight>
     {

@@ -61,7 +61,8 @@ namespace netdisk::service::transfer
         }
     } // namespace
 
-    auto linkedInputs(const ArchiveRequest& request, std::stop_token stop)
+    auto linkedInputs(const ArchiveRequest& request, std::stop_token stop,
+                      const utils::compression::ArchivePlanningObserver& observer)
         -> std::expected<std::vector<compression::ArchiveInput>, ArchiveError>
     {
         if (request.paths_.size() > archive_tree_selections)
@@ -108,7 +109,7 @@ namespace netdisk::service::transfer
         }
         try
         {
-            return compression::planLinkedArchive(roots, stop);
+            return compression::planLinkedArchive(roots, stop, observer);
         }
         catch (const compression::ArchiveLimit&)
         {

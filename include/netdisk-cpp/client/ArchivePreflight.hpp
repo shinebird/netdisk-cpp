@@ -1,7 +1,7 @@
 #pragma once
 
 #include "netdisk-cpp/client/DownloadClient.hpp"
-#include "netdisk-cpp/service/generic/transfer/ArchivePreflight.hpp"
+#include "netdisk-cpp/service/generic/transfer/PreflightSession.hpp"
 #include "netdisk-cpp/service/generic/transfer/TransferTask.hpp"
 
 namespace netdisk::client
@@ -14,6 +14,6 @@ namespace netdisk::client
         -> boost::cobalt::task<service::transfer::PreflightReport>;
     auto inspectPeer(core::work::WorkManager& workers, const utils::ssl::TrustStore& trust,
                      bool verify, bool allow, service::transfer::TaskRequest input,
-                     std::stop_token stop)
+                     std::stop_token stop, service::transfer::PreflightSession& progress)
         -> boost::cobalt::task<service::transfer::PreflightReport>;
 } // namespace netdisk::client

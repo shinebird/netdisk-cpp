@@ -620,6 +620,7 @@ namespace netdisk::service::transfer
 
     void TransferTaskService::beginDrain()
     {
+        sessions_.drain();
         draining_ = true;
         asio::post(registry_,
                    [this]

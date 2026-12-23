@@ -41,6 +41,7 @@ const directory=useDirectory(uploads.signal,caps=>{
   const search=caps?.fileSearch
   searchEnabled.value=search?.version===1&&search.maxResults>=1000&&search.maxDepth>=32&&search.maxScanned===1000000
   linksEnabled.value=caps?.batchDownloadLinks===true
+  check.configure(caps?.archivePreflight)
   preflight.value=caps?.archivePreflight?.version===1&&caps.archivePreflight.source
   archives.value=caps?.browserArchiveDownload===true
   methods.value=archives.value?linkMethods(caps?.archiveLinks):[]

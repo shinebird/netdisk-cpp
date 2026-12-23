@@ -1,5 +1,6 @@
 #include "netdisk-cpp/client/ArchivePreflight.hpp"
 #include "ClientValidation.hpp"
+#include "PreflightControl.hpp"
 #include "netdisk-cpp/core/work/Worker.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadSource.hpp"
 #include "netdisk-cpp/service/http/ArchivePreflight.hpp"
@@ -39,13 +40,30 @@ namespace netdisk::client
                 std::stop_token stop_;
                 tx::ArchiveRequest source_;
                 tx::DestinationCheck target_;
+                tx::PreflightSession* progress_{};
+                std::uint64_t checked_{};
+                auto inspect(tx::RemotePreflight& peer, const tx::Manifest& entries)
+                    -> cobalt::task<tx::PreflightReport>
+                {
+                    try
+                    {
+                        co_return co_await peer.inspect(target_, entries);
+                    }
+                    catch (...)
+                    {
+                        // Individual target batches have no long-running source session to query.
+                        if (progress_ && stop_.stop_requested())
+                            progress_->unconfirmed();
+                        throw;
+                    }
+                }
                 auto upload(tx::RemotePreflight* peer) -> cobalt::task<tx::PreflightReport>
                 {
-                    tx::PreflightScan scan(std::move(source_));
+                    tx::PreflightScan scan(std::move(source_), progress_);
                     tx::PreflightReport dest;
                     tx::Manifest empty;
                     if (peer)
-                        dest = co_await peer->inspect(target_, empty);
+                        dest = co_await inspect(*peer, empty);
                     else
                         dest = tx::unavailablePreflight("DESTINATION_UNCHECKED");
                     for (;;)
@@ -63,8 +81,10 @@ namespace netdisk::client
                         if (peer && dest.destination_ && !dest.incomplete_ &&
                             !batch.entries_.empty())
                         {
-                            auto r = co_await peer->inspect(target_, batch.entries_);
+                            auto r = co_await inspect(*peer, batch.entries_);
                             dest.merge(r);
+                            if (progress_)
+                                progress_->checking(batch.entries_.size());
                         }
                     }
                 }
@@ -72,15 +92,17 @@ namespace netdisk::client
                     -> cobalt::task<tx::PreflightReport>
                 {
                     tx::PreflightReport dest;
-                    std::uint64_t checked{};
+
                     auto local = [&](const tx::Manifest& entries) -> cobalt::task<void>
                     {
                         auto run = [&]
                         { return tx::inspectDestination(target_, entries, allow, stop_); };
                         auto r = co_await work::run(workers_, work::WorkKind::file, run, stop_);
                         dest.merge(r);
-                        checked += entries.size();
-                        if (checked > 1000000)
+                        checked_ += entries.size();
+                        if (progress_)
+                            progress_->checking(entries.size());
+                        if (checked_ > 1000000)
                             throw std::runtime_error("Manifest entry limit exceeded");
                     };
                     tx::Manifest entries;
@@ -106,7 +128,7 @@ namespace netdisk::client
                         report = co_await peer->scan(source_, sink);
                     if (sink && report.source_ &&
                         (report.scanned_ > 1000000 ||
-                         checked !=
+                         checked_ !=
                              report.files_ + report.directories_ + report.hard_ + report.symbolic_))
                     {
                         report.incomplete_ = true;
@@ -129,6 +151,9 @@ namespace netdisk::client
     {
         validateOptions(options);
         Check check{workers, options.stop_};
+        tx::PreflightSession local(options.preflight_progress_);
+        check.progress_ = &local;
+        local.checking(0);
         check.source_ = {{}, in.method_, in.codec_, in.level_, {}, in.links_};
         for (auto& path : in.sources_)
             check.source_.paths_.push_back(absoluteText(path));
@@ -159,16 +184,31 @@ namespace netdisk::client
                          !extract};
         auto token = co_await service::http::login(options, secret);
         auto peer = remote(options, token);
-        co_return co_await check.download(peer.get(), true, in.archive_->name_);
+        // Only the local consumer can count completed destination checks.
+        auto observed = options;
+        if (options.preflight_progress_)
+            observed.preflight_progress_ = [&](tx::PreflightProgress p)
+            {
+                p.checked_ = check.checked_;
+                options.preflight_progress_(p);
+            };
+        co_return co_await controlledPreflight(observed, token, "source",
+                                               [&](const std::string& id)
+                                               {
+                                                   peer->session_id_ = id;
+                                                   return check.download(peer.get(), true,
+                                                                         in.archive_->name_);
+                                               });
     }
     auto inspectPeer(work::WorkManager& workers, const utils::ssl::TrustStore& trust, bool verify,
-                     bool allow, tx::TaskRequest in, std::stop_token stop)
-        -> cobalt::task<tx::PreflightReport>
+                     bool allow, tx::TaskRequest in, std::stop_token stop,
+                     tx::PreflightSession& progress) -> cobalt::task<tx::PreflightReport>
     {
         if (!in.validArchiveTree() || !tx::localPath(in.destination_).is_absolute())
             throw std::invalid_argument("Invalid peer request");
         const bool pull = in.kind_ != tx::TaskKind::batch_upload;
         Check check{workers, stop};
+        check.progress_ = &progress;
         check.target_ = {in.destination_, in.method_, in.codec_,
                          in.level_,       in.links_,  in.confirmed_};
         if (pull && !in.pull_port_)
@@ -207,7 +247,14 @@ namespace netdisk::client
         }
         auto peer = remote(options, in.token_);
         if (pull)
-            co_return co_await check.download(peer.get(), allow);
+            co_return co_await controlledPreflight(
+                options, in.token_, "source",
+                [&](const std::string& id)
+                {
+                    peer->session_id_ = id;
+                    return check.download(peer.get(), allow);
+                },
+                &progress);
         co_return co_await check.upload(peer.get());
     }
 } // namespace netdisk::client

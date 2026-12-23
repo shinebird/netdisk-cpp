@@ -113,7 +113,8 @@ namespace netdisk::service::transfer
         return ArchivePlan{{}, profile, level, links};
     }
 
-    auto prepareArchive(const ArchiveRequest& request, std::stop_token stop, bool diagnostics)
+    auto prepareArchive(const ArchiveRequest& request, std::stop_token stop, bool diagnostics,
+                        const utils::compression::ArchivePlanningObserver& observer)
         -> std::expected<ArchivePlan, ArchiveError>
     {
         auto plan = selectArchive(request);
@@ -123,7 +124,7 @@ namespace netdisk::service::transfer
         {
             if (plan->links_)
             {
-                auto inputs = linkedInputs(request, stop);
+                auto inputs = linkedInputs(request, stop, observer);
                 if (!inputs)
                     return std::unexpected(inputs.error());
                 plan->inputs_ = std::move(*inputs);

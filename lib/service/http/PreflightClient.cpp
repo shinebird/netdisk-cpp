@@ -51,6 +51,8 @@ namespace netdisk::service::http
                     req.set(wire::field::content_type, "application/json");
                     req.set("username", options_.username_);
                     req.set("Token", token_);
+                    if (source && !session_id_.empty())
+                        req.set("Netdisk-Preflight-Id", session_id_);
                     req.body() = json::serialize(body);
                     req.prepare_payload();
                     req.keep_alive(!source);
@@ -168,6 +170,50 @@ namespace netdisk::service::http
                 }
         };
     } // namespace
+    auto preflightControl(const client::ClientOptions& options, const std::string& token,
+                          std::string_view action, const std::string& value)
+        -> cobalt::task<std::optional<tx::PreflightProgress>>
+    {
+        auto ex = co_await cobalt::this_coro::executor;
+        auto origin = boost::urls::parse_uri(options.server_).value().authority();
+        std::stop_source stop;
+        std::stop_callback cancel(options.stop_, [&] { stop.request_stop(); });
+        boost::asio::steady_timer timeout(ex, std::chrono::seconds(3));
+        timeout.async_wait(
+            [stop](boost::system::error_code ec) mutable
+            {
+                if (!ec)
+                    stop.request_stop();
+            });
+        utils::ssl::ClientTLS tls(true, options.trust_);
+        TransferConnection connection(ex, tls, origin, stop.get_token());
+        co_await connection.connect(true, {});
+        std::string path = "/service/file/archive/preflight/";
+        path += action;
+        wire::request<wire::string_body> req(wire::verb::post, path, 11);
+        req.set(wire::field::host, origin.buffer());
+        req.set(wire::field::content_type, "application/json");
+        req.set("username", options.username_);
+        req.set("Token", token);
+        req.body() = json::serialize(json::object{
+            {action == "open" ? "kind" : "preflightId", value}
+        });
+        req.prepare_payload();
+        req.keep_alive(false);
+        auto& socket = connection.stream();
+        co_await wire::async_write(socket, req, cobalt::use_op);
+        boost::beast::flat_buffer buffer;
+        wire::response_parser<wire::string_body> parser;
+        parser.body_limit(16384);
+        co_await wire::async_read(socket, buffer, parser, cobalt::use_op);
+        auto& response = parser.get();
+        auto code = response.result_int();
+        if (action == "open" && (code == 404 || code == 405 || code == 501))
+            co_return std::nullopt;
+        if (code != 200 || response[wire::field::content_type] != "application/json")
+            throw std::runtime_error("Preflight control failed");
+        co_return decodeProgress(json::parse(response.body()).as_object());
+    }
     auto preflightClient(const client::ClientOptions& options, const std::string& token)
         -> std::unique_ptr<transfer::RemotePreflight>
     {

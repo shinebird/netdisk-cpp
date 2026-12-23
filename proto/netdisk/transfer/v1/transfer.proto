@@ -13,6 +13,9 @@ service Transfer {
   // One header, then contiguous chunks. Only a final OK confirms completion.
   rpc DownloadFile(DownloadFileRequest) returns (stream DownloadFileResponse);
   // Generated on demand. Only a final OK completes the archive.
+  rpc OpenArchivePreflight(OpenArchivePreflightRequest) returns (ArchivePreflightStatus);
+  rpc GetArchivePreflightStatus(ArchivePreflightReference) returns (ArchivePreflightStatus);
+  rpc CancelArchivePreflight(ArchivePreflightReference) returns (ArchivePreflightStatus);
   rpc PreflightArchiveSource(PreflightArchiveSourceRequest) returns (stream ArchivePreflightEvent);
   rpc PreflightArchiveDestination(PreflightArchiveDestinationRequest) returns (ArchivePreflightReport);
   rpc PreflightBatchUpload(StartBatchUploadRequest) returns (ArchivePreflightReport);
@@ -759,6 +762,32 @@ message ArchivePreflightCapabilities {
   uint32 max_batch_entries = 5;
   uint32 max_batch_bytes = 6;
   bool peer = 7;
+  uint32 session_version = 8;
+  bool progress_web_socket = 9;
+  bool cancellation = 10;
+}
+
+message OpenArchivePreflightRequest { string kind = 1; }
+message ArchivePreflightReference { bytes preflight_id = 1; }
+
+message ArchivePreflightStatus {
+  bytes preflight_id = 1;
+  string kind = 2;
+  string state = 3;
+  string phase = 4;
+  uint64 sequence = 5;
+  uint64 enumerated = 6;
+  uint64 scanned = 7;
+  uint64 checked = 8;
+  uint64 directories = 9;
+  uint64 files = 10;
+  uint64 symbolic = 11;
+  uint64 hard = 12;
+  uint64 logical = 13;
+  uint64 payload = 14;
+  uint64 errors = 15;
+  uint64 warnings = 16;
+  bool remote_unconfirmed = 17;
 }
 
 message PreflightArchiveSourceRequest {

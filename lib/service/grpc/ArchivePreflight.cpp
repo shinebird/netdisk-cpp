@@ -1,10 +1,55 @@
 #include "netdisk-cpp/service/grpc/ArchivePreflight.hpp"
+#include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 
 #include <stdexcept>
 
 namespace netdisk::service::grpc
 {
     namespace tx = transfer;
+    void encodeProgress(const transfer::PreflightProgress& r,
+                        netdisk::transfer::v1::ArchivePreflightStatus& o)
+    {
+        o.set_preflight_id(tx::binary(r.id_, 16));
+        o.set_kind(r.kind_);
+        o.set_state(r.state_);
+        o.set_phase(r.phase_);
+        o.set_sequence(r.sequence_);
+        o.set_enumerated(r.enumerated_);
+        o.set_scanned(r.scanned_);
+        o.set_checked(r.checked_);
+        o.set_directories(r.directories_);
+        o.set_files(r.files_);
+        o.set_symbolic(r.symbolic_);
+        o.set_hard(r.hard_);
+        o.set_logical(r.logical_);
+        o.set_payload(r.payload_);
+        o.set_errors(r.errors_);
+        o.set_warnings(r.warnings_);
+        o.set_remote_unconfirmed(r.remote_unconfirmed_);
+    }
+    auto decodeProgress(const netdisk::transfer::v1::ArchivePreflightStatus& o)
+        -> transfer::PreflightProgress
+    {
+        transfer::PreflightProgress r;
+        r.id_ = tx::hex(o.preflight_id());
+        r.kind_ = o.kind();
+        r.state_ = o.state();
+        r.phase_ = o.phase();
+        r.sequence_ = o.sequence();
+        r.enumerated_ = o.enumerated();
+        r.scanned_ = o.scanned();
+        r.checked_ = o.checked();
+        r.directories_ = o.directories();
+        r.files_ = o.files();
+        r.symbolic_ = o.symbolic();
+        r.hard_ = o.hard();
+        r.logical_ = o.logical();
+        r.payload_ = o.payload();
+        r.errors_ = o.errors();
+        r.warnings_ = o.warnings();
+        r.remote_unconfirmed_ = o.remote_unconfirmed();
+        return r;
+    }
     void encodeReport(const transfer::PreflightReport& r,
                       netdisk::transfer::v1::ArchivePreflightReport& o)
     {

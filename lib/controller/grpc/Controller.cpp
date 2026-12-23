@@ -45,6 +45,15 @@ namespace netdisk::controller::grpc
         namespace work = core::work;
         namespace tx = service::transfer;
 
+        auto preflightId(const ::grpc::CallbackServerContext& context) -> std::string
+        {
+            auto [first, last] = context.client_metadata().equal_range("netdisk-preflight-id");
+            if (first == last)
+                return {};
+            if (std::next(first) != last || first->second.size() != 32)
+                throw std::invalid_argument("Invalid preflight ID");
+            return {first->second.data(), first->second.size()};
+        }
         auto bearer(const ::grpc::CallbackServerContext& context) -> std::string
         {
             const auto& metadata = context.client_metadata();
@@ -106,6 +115,10 @@ namespace netdisk::controller::grpc
             try
             {
                 throw;
+            }
+            catch (const tx::SessionError& error)
+            {
+                return {error.missing_ ? NOT_FOUND : FAILED_PRECONDITION, error.what()};
             }
             catch (const tx::BatchBusy&)
             {
@@ -1409,6 +1422,77 @@ namespace netdisk::controller::grpc
             });
     }
 
+    auto TransferController::OpenArchivePreflight(
+        ::grpc::CallbackServerContext* context,
+        const transfer::v1::OpenArchivePreflightRequest* request,
+        transfer::v1::ArchivePreflightStatus* response) -> ::grpc::ServerUnaryReactor*
+    {
+        return startCall<agrpc::ServerUnaryReactor>(
+            executor_,
+            {*context, authentication_, workers_, ready_.load(), bearer(*context),
+             Permission::query_files},
+            [tasks = tasks_, request,
+             response](agrpc::ServerUnaryReactor&, Request& call,
+                       std::stop_token stop) -> cobalt::task<::grpc::Status>
+            {
+                if (!tasks)
+                    co_return ::grpc::Status(::grpc::UNAVAILABLE, "Preflight unavailable");
+                call.check(stop);
+                service::grpc::encodeProgress(tasks->sessions_.open(call.owner_, request->kind()),
+                                              *response);
+                co_return ::grpc::Status::OK;
+            });
+    }
+    auto TransferController::GetArchivePreflightStatus(
+        ::grpc::CallbackServerContext* context,
+        const transfer::v1::ArchivePreflightReference* request,
+        transfer::v1::ArchivePreflightStatus* response) -> ::grpc::ServerUnaryReactor*
+    {
+        return startCall<agrpc::ServerUnaryReactor>(
+            executor_,
+            {*context, authentication_, workers_, ready_.load(), bearer(*context),
+             Permission::query_files},
+            [tasks = tasks_, request,
+             response](agrpc::ServerUnaryReactor&, Request& call,
+                       std::stop_token stop) -> cobalt::task<::grpc::Status>
+            {
+                if (!tasks)
+                    co_return ::grpc::Status(::grpc::UNAVAILABLE, "Preflight unavailable");
+                call.check(stop);
+
+                if (request->preflight_id().size() != 16)
+                    co_return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Invalid preflight ID");
+                auto session = tasks->sessions_.find(call.owner_, tx::hex(request->preflight_id()));
+
+                service::grpc::encodeProgress(session->snapshot(), *response);
+                co_return ::grpc::Status::OK;
+            });
+    }
+    auto TransferController::CancelArchivePreflight(
+        ::grpc::CallbackServerContext* context,
+        const transfer::v1::ArchivePreflightReference* request,
+        transfer::v1::ArchivePreflightStatus* response) -> ::grpc::ServerUnaryReactor*
+    {
+        return startCall<agrpc::ServerUnaryReactor>(
+            executor_,
+            {*context, authentication_, workers_, ready_.load(), bearer(*context),
+             Permission::query_files},
+            [tasks = tasks_, request,
+             response](agrpc::ServerUnaryReactor&, Request& call,
+                       std::stop_token stop) -> cobalt::task<::grpc::Status>
+            {
+                if (!tasks)
+                    co_return ::grpc::Status(::grpc::UNAVAILABLE, "Preflight unavailable");
+                call.check(stop);
+
+                if (request->preflight_id().size() != 16)
+                    co_return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Invalid preflight ID");
+                auto session = tasks->sessions_.find(call.owner_, tx::hex(request->preflight_id()));
+                session->cancel();
+                service::grpc::encodeProgress(session->snapshot(), *response);
+                co_return ::grpc::Status::OK;
+            });
+    }
     auto TransferController::PreflightDownloadAndExtract(
         ::grpc::CallbackServerContext* context,
         const transfer::v1::StartDownloadAndExtractRequest* request,
@@ -1429,8 +1513,12 @@ namespace netdisk::controller::grpc
                 auto valid = readTask(request, in, false);
                 if (!valid.ok())
                     co_return valid;
-                tx::PreflightPermit permit(tasks->preflight_, call.owner_);
-                auto report = co_await tasks->inspect_peer_(std::move(in), stop);
+                tx::PreflightRun session(tasks->sessions_, tasks->preflight_, call.owner_,
+                                         "extract", preflightId(call.context_), stop);
+                stop = session.token();
+                auto report =
+                    co_await tasks->inspect_peer_(std::move(in), stop, session.progress());
+                session.complete(report);
                 service::grpc::encodeReport(report, *response);
                 co_return ::grpc::Status::OK;
             });
@@ -1456,8 +1544,12 @@ namespace netdisk::controller::grpc
                 auto valid = readTask(request, in, false);
                 if (!valid.ok())
                     co_return valid;
-                tx::PreflightPermit permit(tasks->preflight_, call.owner_);
-                auto report = co_await tasks->inspect_peer_(std::move(in), stop);
+                tx::PreflightRun session(tasks->sessions_, tasks->preflight_, call.owner_, "upload",
+                                         preflightId(call.context_), stop);
+                stop = session.token();
+                auto report =
+                    co_await tasks->inspect_peer_(std::move(in), stop, session.progress());
+                session.complete(report);
                 service::grpc::encodeReport(report, *response);
                 co_return ::grpc::Status::OK;
             });
@@ -1477,7 +1569,9 @@ namespace netdisk::controller::grpc
             {
                 if (!tasks)
                     co_return ::grpc::Status(::grpc::UNAVAILABLE, "Preflight unavailable");
-                tx::PreflightPermit permit(tasks->preflight_, call.owner_);
+                tx::PreflightRun session(tasks->sessions_, tasks->preflight_, call.owner_, "source",
+                                         preflightId(call.context_), stop);
+                stop = session.token();
                 const auto& input = request->selection();
                 tx::ArchiveRequest options;
                 if (input.ByteSizeLong() > tx::archive_request_bytes ||
@@ -1489,7 +1583,8 @@ namespace netdisk::controller::grpc
                 options.codec_ = input.codec();
                 if (input.has_level())
                     options.level_ = input.level();
-                tx::PreflightScan scan(std::move(options));
+                tx::PreflightScan scan(std::move(options), &session.progress());
+                std::stop_callback interrupt(stop, [&] { call.context_.TryCancel(); });
                 for (;;)
                 {
                     call.check(stop);
@@ -1498,7 +1593,10 @@ namespace netdisk::controller::grpc
                     v1::ArchivePreflightEvent message;
                     message.set_scanned(batch.scanned_);
                     if (batch.summary_)
+                    {
+                        session.complete(*batch.summary_);
                         service::grpc::encodeReport(*batch.summary_, *message.mutable_summary());
+                    }
                     else if (request->include_manifest())
                         service::grpc::encodeEntries(batch.entries_, *message.mutable_entries());
                     reactor.initiate_write(message);
@@ -1524,7 +1622,9 @@ namespace netdisk::controller::grpc
             {
                 if (!tasks)
                     co_return ::grpc::Status(::grpc::UNAVAILABLE, "Preflight unavailable");
-                tx::PreflightPermit permit(tasks->preflight_);
+                tx::PreflightRun session(tasks->sessions_, tasks->preflight_, call.owner_,
+                                         "destination", preflightId(call.context_), stop);
+                stop = session.token();
                 auto run = [&]
                 {
                     if (request->ByteSizeLong() > 1024U * 1024U ||
@@ -1541,6 +1641,8 @@ namespace netdisk::controller::grpc
                                                   tasks->allow_archive_links_, stop);
                 };
                 auto result = co_await work::run(call.workers_, work::WorkKind::file, run, stop);
+                session.progress().checking(request->entries_size());
+                session.complete(result);
                 service::grpc::encodeReport(result, *response);
                 co_return ::grpc::Status::OK;
             });

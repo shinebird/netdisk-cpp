@@ -487,13 +487,16 @@ namespace netdisk::controller::http
                     {"maxRequestBytes",   service::transfer::archive_request_bytes}
                 };
                 result["archivePreflight"] = boost::json::object{
-                    {        "version",                        1},
-                    {         "source",                     true},
-                    {    "destination",                     true},
-                    {           "peer", config.tasks_ != nullptr},
-                    {      "maxIssues",                      100},
-                    {"maxBatchEntries",                      256},
-                    {  "maxBatchBytes",                   262144}
+                    {          "version",                        1},
+                    {           "source",                     true},
+                    {      "destination",                     true},
+                    {             "peer", config.tasks_ != nullptr},
+                    {        "maxIssues",                      100},
+                    {   "sessionVersion",                        1},
+                    {"progressWebSocket",                     true},
+                    {     "cancellation",                     true},
+                    {  "maxBatchEntries",                      256},
+                    {    "maxBatchBytes",                   262144}
                 };
                 result["fileLinks"] = boost::json::object{
                     {"version",    1},

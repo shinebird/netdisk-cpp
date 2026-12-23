@@ -624,6 +624,9 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
     };
     if (vm.count("tls-ca-file"))
         options.trust_ = netdisk::utils::ssl::TrustStore(vm.at("tls-ca-file").as<std::string>());
+    netdisk::tools::PreflightDisplay preflight_display;
+    if (vm.count("preflight"))
+        options.preflight_progress_ = std::ref(preflight_display);
     TransferRuntime runtime(options, mode);
     client::TransferTaskClient api(options);
     const bool pipe = vm.count("password-stdin") != 0;

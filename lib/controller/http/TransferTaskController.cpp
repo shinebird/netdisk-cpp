@@ -222,14 +222,25 @@ namespace netdisk::controller::http::response
                     auto input = parseTask(*obj, target.ends_with("/upload"), true);
                     if (tasks->inspect_peer_)
                     {
-                        tx::PreflightPermit permit(tasks->preflight_, owner);
-                        auto report = co_await tasks->inspect_peer_(std::move(input),
-                                                                    config.workers().stopToken());
+                        auto& header = connection.getRequestProxy();
+                        const auto id =
+                            service::http::preflightId(header->operator[]("Netdisk-Preflight-Id"),
+                                                       header->count("Netdisk-Preflight-Id"));
+                        tx::PreflightRun session(tasks->sessions_, tasks->preflight_, owner,
+                                                 target.ends_with("/upload") ? "upload" : "extract",
+                                                 id, config.workers().stopToken());
+                        auto report = co_await tasks->inspect_peer_(
+                            std::move(input), session.token(), session.progress());
+                        session.complete(report);
                         result = service::http::encodeReport(report);
                         status = ok;
                     }
                     else
                         status = service_unavailable;
+                }
+                catch (const tx::SessionError& error)
+                {
+                    status = error.missing_ ? not_found : conflict;
                 }
                 catch (const core::work::WorkException&)
                 {

@@ -86,6 +86,18 @@ namespace netdisk::controller::grpc
                         const transfer::v1::LogoutRequest* request,
                         transfer::v1::LogoutResponse* response)
                 -> ::grpc::ServerUnaryReactor* override;
+            auto OpenArchivePreflight(::grpc::CallbackServerContext* context,
+                                      const transfer::v1::OpenArchivePreflightRequest* request,
+                                      transfer::v1::ArchivePreflightStatus* response)
+                -> ::grpc::ServerUnaryReactor* override;
+            auto GetArchivePreflightStatus(::grpc::CallbackServerContext* context,
+                                           const transfer::v1::ArchivePreflightReference* request,
+                                           transfer::v1::ArchivePreflightStatus* response)
+                -> ::grpc::ServerUnaryReactor* override;
+            auto CancelArchivePreflight(::grpc::CallbackServerContext* context,
+                                        const transfer::v1::ArchivePreflightReference* request,
+                                        transfer::v1::ArchivePreflightStatus* response)
+                -> ::grpc::ServerUnaryReactor* override;
             auto
             PreflightDownloadAndExtract(::grpc::CallbackServerContext* context,
                                         const transfer::v1::StartDownloadAndExtractRequest* request,

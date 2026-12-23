@@ -187,7 +187,7 @@ namespace netdisk::service::grpc
                 template <class In, class Out>
                 auto unary(void (Stub::async::*method)(::grpc::ClientContext*, const In*, Out*,
                                                        ::grpc::ClientUnaryReactor*),
-                           const In& in, Out& out) -> cobalt::task<void>
+                           const In& in, Out& out, std::string_view id = {}) -> cobalt::task<void>
                 {
                     if (stop_.stop_requested())
                         throw TaskRefused("Task command cancelled");
@@ -196,6 +196,8 @@ namespace netdisk::service::grpc
                     auto ex = boost::asio::make_strand(co_await cobalt::this_coro::executor);
                     auto op = agrpc::make_reactor<agrpc::ClientUnaryReactor>(ex);
                     op->context().AddMetadata("authorization", "Bearer " + token_);
+                    if (!id.empty())
+                        op->context().AddMetadata("netdisk-preflight-id", std::string(id));
                     if constexpr (!std::is_same_v<Out, pb::ArchivePreflightReport>)
                         op->context().set_deadline(std::chrono::system_clock::now() +
                                                    std::chrono::seconds(60));
@@ -352,18 +354,19 @@ namespace netdisk::service::grpc
                         setProxy(in, *req.mutable_proxy());
                     return req;
                 }
-                auto preflight(const tx::TaskRequest& in) -> cobalt::task<tx::PreflightReport>
+                auto preflight(const tx::TaskRequest& in, const std::string& id)
+                    -> cobalt::task<tx::PreflightReport>
                 {
                     pb::ArchivePreflightReport res;
                     if (in.kind_ == tx::TaskKind::batch_upload)
                     {
                         auto req = uploadRequest(in, {});
-                        co_await unary(&Stub::async::PreflightBatchUpload, req, res);
+                        co_await unary(&Stub::async::PreflightBatchUpload, req, res, id);
                     }
                     else
                     {
                         auto req = extractionRequest(in, {});
-                        co_await unary(&Stub::async::PreflightDownloadAndExtract, req, res);
+                        co_await unary(&Stub::async::PreflightDownloadAndExtract, req, res, id);
                     }
                     co_return decodeReport(res);
                 }
