@@ -89,6 +89,8 @@ namespace netdisk::core::http
         {
             beast_http::response<beast_http::string_body> response{status, version};
             response.keep_alive(false);
+            if (status == beast_http::status::too_many_requests)
+                response.set(beast_http::field::retry_after, "1");
             response.set(beast_http::field::content_type, "text/plain");
             const auto reason = response.reason();
             response.content_length(reason.size());
@@ -495,6 +497,10 @@ namespace netdisk::core::http
                     co_return;
                 }
                 continue;
+            }
+            catch (const TransferBusy&)
+            {
+                status = http::status::too_many_requests;
             }
             catch (const work::WorkException& error)
             {

@@ -25,6 +25,8 @@ namespace netdisk::client
             UploadClient(ClientOptions options, core::work::WorkManager& workers);
             UploadClient(const UploadClient&) = delete;
             auto operator=(const UploadClient&) -> UploadClient& = delete;
+            auto fork(std::function<void(const Progress&)> progress) const
+                -> std::unique_ptr<UploadClient>;
             auto login(std::string password) -> boost::cobalt::task<void>;
             auto uploadArchive(ArchiveUploadRequest request)
                 -> boost::cobalt::task<ArchiveUploadResult>;

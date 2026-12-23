@@ -1,5 +1,7 @@
 # 普通文件断点续传与幂等回执
 
+原生命令可使用 `--jobs` 和 `--limit-rate`。网页普通上传可在 1～4 个并行文件之间调整。速率与并发不会改变检查点和摘要规则。详见[传输限速与并发控制](transfer-limits.md)。
+
 ## 启用和发现
 
 服务端默认关闭续传。仅启用 HTTPS 时使用 `--resumable-upload http`。要通过 gRPC 续传，配置 `--grpc-port`、TLS 证书和私钥，并指定 `--resumable-upload grpc` 或 `--resumable-upload both`。启动示例见 [README](../README.md)。每个协议沿用已有登录鉴权，普通用户和管理员只能操作自己名下的会话。切换协议、换连接或重新登录都不改变归属。

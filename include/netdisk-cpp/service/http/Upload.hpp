@@ -21,7 +21,7 @@ namespace netdisk::service::http
     auto uploadFile(const UploadOptions& options,
                     boost::beast::http::request_parser<boost::beast::http::empty_body>& header,
                     core::http::SSLSocketType& stream, boost::beast::flat_buffer& buffer,
-                    core::work::WorkManager& workers)
+                    core::work::WorkManager& workers, std::int64_t owner)
         -> boost::cobalt::task<std::pair<core::http::Request, bool>>;
 
     auto receiveBatchArchive(core::http::StreamSource source, std::filesystem::path destination,

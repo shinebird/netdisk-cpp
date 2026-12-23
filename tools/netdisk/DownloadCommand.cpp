@@ -6,6 +6,7 @@
 #include "netdisk-cpp/client/ArchivePreflight.hpp"
 #include "netdisk-cpp/client/DeltaPreflight.hpp"
 #include "netdisk-cpp/client/DownloadClient.hpp"
+#include "netdisk-cpp/service/generic/transfer/TransferLimits.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadSource.hpp"
 #include "netdisk-cpp/service/http/ArchiveConflict.hpp"
@@ -152,7 +153,11 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
     int level{};
     std::vector<std::string> sources;
     po::options_description desc("netdisk download [resume|status|abort|list] [options]");
-    desc.add_options()("help,h", "Show usage")("command", po::value(&command), "Operation")(
+    desc.add_options()("jobs", po::value<int>()->default_value(1),
+                       "Concurrent ordinary files (1-16)")(
+        "limit-rate", po::value<std::string>(),
+        "Shared data rate (B/s, KiB/s, MiB/s, GiB/s, Mbps or Gbps, 0 unlimited)")(
+        "help,h", "Show usage")("command", po::value(&command), "Operation")(
         "server", po::value(&server), "HTTPS origin for login, e.g. https://localhost:8443")(
         "username", po::value(&username), "Account")("password-stdin",
                                                      "Read one password line from stdin")(
@@ -327,6 +332,7 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
         if (task.empty())
             throw std::invalid_argument("Specify --task");
         auto local = client::downloadStatus(options.state_dir_, task);
+        options.limit_ = local.limit_;
         if ((!server.empty() && server != local.server_) ||
             (!username.empty() && username != local.username_))
             throw std::invalid_argument("Task belongs to another server or account");
@@ -380,7 +386,11 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
     netdisk::tools::PreflightDisplay preflight_display;
     if (vm.count("preflight"))
         options.preflight_progress_ = std::ref(preflight_display);
-    TransferRuntime runtime(options, mode);
+    const auto jobs = netdisk::tools::jobCount(
+        vm, !batch && command == "download" && !vm.count("preflight"), sources);
+    if (vm.count("limit-rate"))
+        options.limit_ = tx::parseRate(vm.at("limit-rate").as<std::string>());
+    TransferRuntime runtime(options, mode, true);
     if (auto rc = recovery.start(options, runtime, vm))
         return *rc;
     if (vm.count("preflight"))
@@ -422,7 +432,19 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
     auto run = [&]() -> cobalt::task<void>
     {
         client::DownloadClient api(options, runtime.workers_);
-        co_await process(api, std::move(secret), extract, options.protocol_, queue, display);
+        if (jobs > 1)
+        {
+            co_await api.login(std::move(secret));
+            auto job = [&](std::size_t i) -> cobalt::task<void>
+            {
+                Display progress;
+                auto child = api.fork(std::ref(progress));
+                output(co_await child->execute(queue[i]));
+            };
+            co_await runtime.runJobs(jobs, queue.size(), job);
+        }
+        else
+            co_await process(api, std::move(secret), extract, options.protocol_, queue, display);
     };
     return recovery.finish(options, runtime.run(run()));
 }

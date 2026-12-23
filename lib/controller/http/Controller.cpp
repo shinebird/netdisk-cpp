@@ -157,7 +157,7 @@ namespace netdisk::controller::http
                                  std::nullopt, true);
         server.addResponseHandler(post, "/service/file/uploads/delta/write",
                                   response::resumableUpload);
-        server.addRequestHandler(post, "/service/file/upload", request::upload, std::nullopt);
+        server.addRequestHandler(post, "/service/file/upload", request::upload, std::nullopt, true);
         server.addResponseHandler(post, "/service/file/upload", response::upload);
         server.addRequestHandler(post, "/service/file/upload/archive", request::uploadArchive,
                                  std::nullopt, true);
@@ -167,15 +167,16 @@ namespace netdisk::controller::http
                                   response::archiveReceipt);
         server.addResponseHandler(post, "/service/file/upload/archive", response::uploadArchive);
         server.addRequestHandler(post, "/service/file/batchUploadFiles",
-                                 std::bind_front(request::batchUploadFiles, receipts),
-                                 std::nullopt);
+                                 std::bind_front(request::batchUploadFiles, receipts), std::nullopt,
+                                 true);
         server.addResponseHandler(post, "/service/file/batchUploadFiles",
                                   response::batchUploadFiles);
         for (const auto route :
              {"/service/transfer/preflight/upload", "/service/transfer/preflight/extract",
               "/service/transfer/extract", "/service/transfer/upload", "/service/transfer/list",
               "/service/transfer/status", "/service/transfer/stop", "/service/transfer/verify",
-              "/service/transfer/manage", "/service/transfer/rename"})
+              "/service/transfer/limited/upload", "/service/transfer/limited/extract",
+              "/service/transfer/limit", "/service/transfer/manage", "/service/transfer/rename"})
         {
             server.addRequestHandler(post, route, request::transferJson, 1024U * 1024U);
             server.addResponseHandler(post, route, response::transferTask);

@@ -6,6 +6,7 @@
 #include "netdisk-cpp/service/generic/transfer/BatchDownloadService.hpp"
 #include "netdisk-cpp/service/generic/transfer/ContentPreflight.hpp"
 #include "netdisk-cpp/service/generic/transfer/FileDelta.hpp"
+#include "netdisk-cpp/service/generic/transfer/TransferResourceManager.hpp"
 #include "netdisk-cpp/service/generic/transfer/TransferTaskService.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/grpc/ArchiveConflict.hpp"
@@ -331,6 +332,9 @@ namespace netdisk::controller::grpc
             if (!downloads.try_acquire())
                 throw work::WorkException(work::WorkError::busy);
             boost::scope::scope_exit release([&] { downloads.release(); });
+            auto flow = tx::admit(call.workers_.transfers_, call.owner_, tx::Direction::send);
+            if (!flow)
+                throw work::WorkException(work::WorkError::busy);
             const auto active = call.workers_.trackTransfer();
             auto prepare = [&]() -> std::expected<tx::ArchivePlan, tx::ArchiveError>
             {
@@ -395,8 +399,13 @@ namespace netdisk::controller::grpc
                 call.check(stop);
                 auto* chunk = message.mutable_chunk();
                 auto& bytes = *chunk->mutable_data();
-                bytes.resize(tx::chunk_bytes);
+                std::optional<tx::RateGrant> grant;
+                if (flow->limited())
+                    grant.emplace(co_await flow->acquire(tx::chunk_bytes, stop));
+                bytes.resize(grant ? grant->size() : tx::chunk_bytes);
                 const auto n = co_await archive.read(bytes);
+                if (grant)
+                    grant->commit(n);
                 if (!n)
                     break;
                 bytes.resize(n);
@@ -414,6 +423,9 @@ namespace netdisk::controller::grpc
             if (!downloads.try_acquire())
                 throw work::WorkException(work::WorkError::busy);
             boost::scope::scope_exit release([&] { downloads.release(); });
+            auto flow = tx::admit(call.workers_.transfers_, call.owner_, tx::Direction::send);
+            if (!flow)
+                throw work::WorkException(work::WorkError::busy);
             const auto active = call.workers_.trackTransfer();
             const auto executor = co_await cobalt::this_coro::executor;
             auto file = std::make_shared<service::grpc::Download>(executor);
@@ -451,7 +463,13 @@ namespace netdisk::controller::grpc
 
                     // Replace the header or reuse the last payload only after OnWriteDone.
                     call.check(stop);
-                    status = co_await file->read(*message.mutable_chunk());
+                    std::optional<tx::RateGrant> grant;
+                    if (flow->limited())
+                        grant.emplace(co_await flow->acquire(tx::chunk_bytes, stop));
+                    status = co_await file->read(*message.mutable_chunk(),
+                                                 grant ? grant->size() : tx::chunk_bytes);
+                    if (grant && status.ok())
+                        grant->commit(message.chunk().data().size());
                     if (!status.ok())
                         co_return status;
                 }
@@ -469,6 +487,7 @@ namespace netdisk::controller::grpc
         struct ArchiveSource
         {
                 ArchiveUploadReader& reactor_;
+                tx::TransferFlow& flow_;
                 Request& call_;
                 std::stop_token stop_;
                 auto receive(tx::ArchiveReceiver& receiver) -> cobalt::task<std::string>
@@ -490,6 +509,8 @@ namespace netdisk::controller::grpc
                         if (message.has_chunk())
                         {
                             const auto& chunk = message.chunk();
+                            if (flow_.limited())
+                                co_await flow_.consume(chunk.data().size(), stop_);
                             if (!co_await receiver.append(chunk.offset(), std::span(chunk.data())))
                                 co_return std::string{};
                         }
@@ -581,7 +602,10 @@ namespace netdisk::controller::grpc
                 if (tasks)
                     header.receipts_ = &tasks->receipts_;
             }
-            ArchiveSource source{reactor, call, stop};
+            auto flow = tx::admit(call.workers_.transfers_, call.owner_, tx::Direction::receive);
+            if (!flow)
+                throw work::WorkException(work::WorkError::busy);
+            ArchiveSource source{reactor, *flow, call, stop};
             auto receipt = co_await tx::receiveArchive(
                 call.workers_, header, pro::make_proxy_view<tx::ArchiveUploadSource>(source), stop);
             describeArchive(receipt, response);
@@ -599,6 +623,9 @@ namespace netdisk::controller::grpc
             if (!uploads.try_acquire())
                 throw work::WorkException(work::WorkError::busy);
             boost::scope::scope_exit release([&] { uploads.release(); });
+            auto flow = tx::admit(call.workers_.transfers_, call.owner_, tx::Direction::receive);
+            if (!flow)
+                throw work::WorkException(work::WorkError::busy);
             const auto active = call.workers_.trackTransfer();
             const auto executor = co_await cobalt::this_coro::executor;
             v1::UploadFileRequest message;
@@ -631,6 +658,9 @@ namespace netdisk::controller::grpc
                     call.check(stop);
                     if (!read)
                         break;
+                    if (flow->limited() && message.has_chunk() &&
+                        message.chunk().data().size() <= tx::chunk_bytes)
+                        co_await flow->consume(message.chunk().data().size(), stop);
                     status = co_await upload->accept(message);
                 }
             }
@@ -736,6 +766,11 @@ namespace netdisk::controller::grpc
             out.set_hidden(in.hidden_);
             out.set_display_name(in.display_name_);
             out.set_name_version(in.name_version_);
+            out.set_limit_bytes_per_second(in.limit_);
+            out.set_effective_limit_bytes_per_second(in.effective_limit_);
+            out.set_rate_limited(in.rate_limited_);
+            out.set_throttle_wait_ms(in.throttle_wait_ms_);
+            out.set_limit_version(in.limit_version_);
             out.set_proxy_type(in.proxy_type_);
             out.set_delta_phase(in.delta_phase_);
             out.set_resume_id(in.resume_id_);
@@ -992,6 +1027,9 @@ namespace netdisk::controller::grpc
             if (!uploads->writers_.try_acquire())
                 throw work::WorkException(work::WorkError::busy);
             boost::scope::scope_exit release([&] { uploads->writers_.release(); });
+            auto flow = tx::admit(call.workers_.transfers_, call.owner_, tx::Direction::receive);
+            if (!flow)
+                throw work::WorkException(work::WorkError::busy);
             const auto active = call.workers_.trackTransfer();
             std::unique_ptr<tx::UploadWriter> writer;
             ::grpc::Status result;
@@ -1009,6 +1047,8 @@ namespace netdisk::controller::grpc
                     check();
                     if (!ok)
                         break;
+                    if (flow->limited() && (input.has_copy() || input.has_literal()))
+                        co_await flow->consume(16 + input.literal().data().size(), stop);
                     auto accept = [&]
                     {
                         check();
@@ -1060,6 +1100,9 @@ namespace netdisk::controller::grpc
             if (!uploads->writers_.try_acquire())
                 throw work::WorkException(work::WorkError::busy);
             boost::scope::scope_exit release([&] { uploads->writers_.release(); });
+            auto flow = tx::admit(call.workers_.transfers_, call.owner_, tx::Direction::receive);
+            if (!flow)
+                throw work::WorkException(work::WorkError::busy);
             const auto active = call.workers_.trackTransfer();
             v1::WriteUploadRequest input;
             std::unique_ptr<tx::UploadWriter> writer;
@@ -1074,6 +1117,8 @@ namespace netdisk::controller::grpc
                     call.check(stop);
                     if (!read)
                         break;
+                    if (flow->limited() && input.has_chunk())
+                        co_await flow->consume(input.chunk().data().size(), stop);
                     auto accept = [&]
                     {
                         call.check(stop);
@@ -1136,6 +1181,7 @@ namespace netdisk::controller::grpc
                         response->mutable_archive_links()->set_extract_archive(restore_links);
                         *response->mutable_background_archive_links() = response->archive_links();
                         *response->mutable_background_archive_tree() = response->archive_tree();
+                        response->set_task_rate_limit(true);
                         auto* naming = response->mutable_task_naming();
                         naming->set_version(1);
                         naming->set_max_code_points(tx::task_name_points);
@@ -1379,6 +1425,8 @@ namespace netdisk::controller::grpc
                 auto valid = readTask(request, in, true);
                 if (!valid.ok())
                     co_return valid;
+                if (request->has_limit_bytes_per_second())
+                    in.limit_ = request->limit_bytes_per_second();
                 auto result = co_await tasks->start(call.owner_, std::move(in));
                 co_return taskReply(std::move(result), *response);
             });
@@ -1498,6 +1546,8 @@ namespace netdisk::controller::grpc
                 auto valid = readTask(request, in, true);
                 if (!valid.ok())
                     co_return valid;
+                if (request->has_limit_bytes_per_second())
+                    in.limit_ = request->limit_bytes_per_second();
                 auto result = co_await tasks->start(call.owner_, std::move(in));
                 co_return taskReply(std::move(result), *response);
             });
@@ -1585,6 +1635,51 @@ namespace netdisk::controller::grpc
             });
     }
 
+    auto
+    TransferController::SetTransferTaskRate(::grpc::CallbackServerContext* context,
+                                            const transfer::v1::SetTransferTaskRateRequest* request,
+                                            transfer::v1::TransferTask* response)
+        -> ::grpc::ServerUnaryReactor*
+    {
+        return startCall<agrpc::ServerUnaryReactor>(
+            executor_,
+            {*context, authentication_, workers_, ready_.load(), bearer(*context),
+             Permission::query_files},
+            [tasks = tasks_, request,
+             response](agrpc::ServerUnaryReactor&, Request& call,
+                       std::stop_token stop) -> cobalt::task<::grpc::Status>
+            {
+                if (!tasks)
+                    co_return ::grpc::Status(::grpc::UNAVAILABLE, "Task service unavailable");
+                call.check(stop);
+                const auto& ref = request->task();
+                if (ref.task_id().size() != 16 || ref.instance_id().size() != 16 ||
+                    !request->has_limit_version() || !request->has_limit_bytes_per_second() ||
+                    request->ByteSizeLong() > 1024U * 1024U)
+                    co_return taskFailure(tx::TaskError::invalid);
+                tx::TaskRateRequest input{
+                    {tx::hex(ref.task_id()), tx::hex(ref.instance_id())},
+                    request->limit_bytes_per_second(),
+                    request->limit_version()
+                };
+                co_return taskReply(co_await tasks->setRate(call.owner_, std::move(input)),
+                                    *response);
+            });
+    }
+    auto TransferController::StartLimitedBatchUpload(
+        ::grpc::CallbackServerContext* context,
+        const transfer::v1::StartBatchUploadRequest* request, transfer::v1::TransferTask* response)
+        -> ::grpc::ServerUnaryReactor*
+    {
+        return StartBatchUpload(context, request, response);
+    }
+    auto TransferController::StartLimitedDownloadAndExtract(
+        ::grpc::CallbackServerContext* context,
+        const transfer::v1::StartDownloadAndExtractRequest* request,
+        transfer::v1::TransferTask* response) -> ::grpc::ServerUnaryReactor*
+    {
+        return StartDownloadAndExtract(context, request, response);
+    }
     auto
     TransferController::RenameTransferTask(::grpc::CallbackServerContext* context,
                                            const transfer::v1::RenameTransferTaskRequest* request,
@@ -2312,7 +2407,13 @@ namespace netdisk::controller::grpc
                     response->set_fallback_reason(r.reason_);
                     response->set_instructions(std::move(r.instructions_));
                 };
+                if (auto& resources = call.workers_.transfers_)
+                    co_await resources->charge(call.owner_, tx::Direction::receive,
+                                               request->signatures().size(), stop);
                 co_await work::run(call.workers_, work::WorkKind::file, plan, stop);
+                if (auto& resources = call.workers_.transfers_)
+                    co_await resources->charge(call.owner_, tx::Direction::send,
+                                               response->instructions().size(), stop);
                 co_return ::grpc::Status::OK;
             });
     }
@@ -2394,21 +2495,26 @@ namespace netdisk::controller::grpc
             executor_,
             {*context, authentication_, workers_, ready_.load(), bearer(*context),
              Permission::upload_file},
-            [uploads = resumable_, response, request](agrpc::ServerUnaryReactor&, Request& call,
-                                                      std::stop_token stop)
+            [uploads = resumable_, response,
+             request](agrpc::ServerUnaryReactor&, Request& call,
+                      std::stop_token stop) -> cobalt::task<::grpc::Status>
             {
-                return control(call, stop, uploads,
-                               [request, response, stop](tx::UploadService& service,
-                                                         std::int64_t owner,
-                                                         const std::function<void()>& check)
-                               {
-                                   auto page = service.signatures(owner, request->upload_id(),
-                                                                  request->first_block(), stop);
-                                   check();
-                                   response->set_first_block(request->first_block());
-                                   response->set_basis_size(page.size_);
-                                   response->set_signatures(std::move(page.bytes_));
-                               });
+                auto status = co_await control(
+                    call, stop, uploads,
+                    [request, response, stop](tx::UploadService& service, std::int64_t owner,
+                                              const std::function<void()>& check)
+                    {
+                        auto page = service.signatures(owner, request->upload_id(),
+                                                       request->first_block(), stop);
+                        check();
+                        response->set_first_block(request->first_block());
+                        response->set_basis_size(page.size_);
+                        response->set_signatures(std::move(page.bytes_));
+                    });
+                if (status.ok() && call.workers_.transfers_)
+                    co_await call.workers_.transfers_->charge(call.owner_, tx::Direction::send,
+                                                              response->signatures().size(), stop);
+                co_return status;
             });
     }
     auto TransferController::WriteUploadDelta(::grpc::CallbackServerContext* context,

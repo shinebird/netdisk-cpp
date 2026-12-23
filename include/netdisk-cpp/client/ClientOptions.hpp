@@ -4,6 +4,7 @@
 #include "netdisk-cpp/repository/generic/FileDeltaRecord.hpp"
 
 #include "netdisk-cpp/service/generic/network/tcp/OutboundOptions.hpp"
+#include "netdisk-cpp/service/generic/transfer/TransferLimiter.hpp"
 #include "netdisk-cpp/utils/compression/ArchiveConflict.hpp"
 #include "netdisk-cpp/utils/compression/ArchiveLinks.hpp"
 #include "netdisk-cpp/utils/ssl/TrustStore.hpp"
@@ -75,6 +76,8 @@ namespace netdisk::client
             bool recovering_{};
             repository::ArchiveResumeStore archive_store_;
             std::int64_t resume_owner_{};
+            std::optional<std::uint64_t> limit_;
+            service::transfer::TransferFlow flow_;
     };
     struct ArchiveUploadRequest
     {

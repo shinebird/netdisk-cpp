@@ -6,6 +6,7 @@
 #include "netdisk-cpp/client/ArchivePreflight.hpp"
 #include "netdisk-cpp/client/DeltaPreflight.hpp"
 #include "netdisk-cpp/client/UploadClient.hpp"
+#include "netdisk-cpp/service/generic/transfer/TransferLimits.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadJournal.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadSource.hpp"
@@ -145,7 +146,11 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
     po::options_description desc(
         legacy ? "netdisk-upload upload|resume|status|abort|list|receipt|pause [options]"
                : "netdisk upload [resume|status|abort|list|receipt|pause] [options]");
-    desc.add_options()("help,h", "Show usage")("command", po::value(&command), "Operation")(
+    desc.add_options()("jobs", po::value<int>()->default_value(1),
+                       "Concurrent ordinary files (1-16)")(
+        "limit-rate", po::value<std::string>(),
+        "Shared data rate (B/s, KiB/s, MiB/s, GiB/s, Mbps or Gbps, 0 unlimited)")(
+        "help,h", "Show usage")("command", po::value(&command), "Operation")(
         "server", po::value(&server), "HTTPS origin for login, e.g. https://localhost:8443")(
         "username", po::value(&username), "Account")("password-stdin",
                                                      "Read one password line from stdin")(
@@ -309,6 +314,7 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
         if (!task.empty())
         {
             auto local = tx::UploadJournal(options.state_dir_).load(task);
+            options.limit_ = local.limit_;
             if (server.empty())
                 server = local.server_;
             if (username.empty())
@@ -358,6 +364,10 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
     netdisk::tools::PreflightDisplay preflight_display;
     if (vm.count("preflight"))
         options.preflight_progress_ = std::ref(preflight_display);
+    const auto jobs = netdisk::tools::jobCount(
+        vm, !batch && command == "upload" && !vm.count("preflight"), sources);
+    if (vm.count("limit-rate"))
+        options.limit_ = tx::parseRate(vm.at("limit-rate").as<std::string>());
     TransferRuntime runtime(options, mode);
     if (auto rc = recovery.start(options, runtime, vm))
         return *rc;
@@ -394,6 +404,17 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
             co_await queryReceipt(api, std::move(secret), std::move(receipt_id));
         else if (batch)
             co_await processArchive(api, std::move(secret), archive, options.protocol_);
+        else if (jobs > 1)
+        {
+            co_await api.login(std::move(secret));
+            auto job = [&](std::size_t i) -> cobalt::task<void>
+            {
+                Display progress;
+                auto child = api.fork(std::ref(progress));
+                output(co_await child->execute(queue[i]));
+            };
+            co_await runtime.runJobs(jobs, queue.size(), job);
+        }
         else
             co_await process(api, std::move(secret), queue, display);
     };

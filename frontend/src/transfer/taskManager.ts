@@ -1,6 +1,6 @@
 import {computed,onBeforeUnmount,onMounted,ref,watch} from 'vue'
 import {active,type Kind,type Task} from './taskTypes'
-import {list,stop,rename,manage,outcomes,type ManagementAction} from './taskApi'
+import {list,stop,rename,changeRate,manage,outcomes,type ManagementAction} from './taskApi'
 import {observe} from './taskProgress'
 import {observeList} from './taskListProgress'
 import {capabilities} from '../toolApi'
@@ -9,7 +9,7 @@ type Row=Task&{rate?:number;sampled:number}
 export function useTasks(kind?:Kind){
   const rows=ref<Row[]>([]),selected=ref(''),loading=ref(false),error=ref(''),live=ref(false)
   const multi=ref<boolean>(),persistent=ref<boolean>()
-  const naming=ref(false)
+  const naming=ref(false),rateControl=ref(false)
   const batchSize=ref(0),managing=ref(false),notice=ref('')
   const controller=new AbortController(),signal=controller.signal
   const channel=typeof BroadcastChannel!=='undefined'?new BroadcastChannel('netdisk-tasks'):undefined
@@ -20,6 +20,12 @@ export function useTasks(kind?:Kind){
   function merge(task:Task,prev?:Row):Row{
     const now=performance.now()
     if(prev&&prev.createdAtMs===task.createdAtMs&&prev.instanceId===task.instanceId){
+      if((task.limitVersion??0)<(prev.limitVersion??0))
+        task={...task,limitVersion:prev.limitVersion,limitBytesPerSecond:prev.limitBytesPerSecond,
+          effectiveLimitBytesPerSecond:prev.effectiveLimitBytesPerSecond}
+      else if((task.limitVersion??0)>(prev.limitVersion??0))
+        prev={...prev,limitVersion:task.limitVersion,limitBytesPerSecond:task.limitBytesPerSecond,
+          effectiveLimitBytesPerSecond:task.effectiveLimitBytesPerSecond}
       // Name updates are independent of execution progress and can arrive out of order.
       if((task.nameVersion??0)<(prev.nameVersion??0))
         task={...task,displayName:prev.displayName,nameVersion:prev.nameVersion}
@@ -46,6 +52,18 @@ export function useTasks(kind?:Kind){
     const i=rows.value.findIndex(t=>t.taskId===task.taskId)
     if(i>=0)rows.value[i]=merge(task,rows.value[i])
     else rows.value.unshift(merge(task))
+  }
+  async function saveRate(task:Task,rate:number){
+    try{
+      const result=await changeRate(task,rate,signal)
+      if(!signal.aborted){
+        update(result)
+        channel?.postMessage('refresh')
+      }
+    }catch(e){
+      if(!signal.aborted)void refresh()
+      throw e
+    }
   }
   async function saveName(task:Task,text:string){
     try{
@@ -168,6 +186,7 @@ export function useTasks(kind?:Kind){
     if(signal.aborted)return
     if(caps)persistent.value=caps.taskHistory?.persistent??false
     const capsManagement=caps?.taskManagement
+    rateControl.value=caps?.transferLimits?.version===1&&caps.transferLimits.dynamicTaskRate
     naming.value=caps?.taskNaming?.version===1&&caps.taskNaming.rename
     if(capsManagement?.version===1&&capsManagement.batchStop&&capsManagement.historyVisibility&&
        Number.isSafeInteger(capsManagement.maxItems)&&capsManagement.maxItems>0)
@@ -184,5 +203,5 @@ export function useTasks(kind?:Kind){
     })
   })
   onBeforeUnmount(()=>{controller.abort();clearTimeout(timer);channel?.close()})
-  return {naming,saveName,batchSize,managing,notice,manageTasks,rows,multi,expired,persistent,live,selected,loading,error,follow,refresh,requestStop,focused}
+  return {rateControl,saveRate,naming,saveName,batchSize,managing,notice,manageTasks,rows,multi,expired,persistent,live,selected,loading,error,follow,refresh,requestStop,focused}
 }

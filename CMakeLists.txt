@@ -52,6 +52,9 @@ target_link_libraries(netdisk-task-repository-test PRIVATE Netdisk::Repository::
 add_executable(netdisk-file-delta-test EXCLUDE_FROM_ALL tests/FileDelta.cpp)
 target_link_libraries(netdisk-file-delta-test PRIVATE Netdisk::Service::Generic Netdisk::Utils)
 
+add_executable(netdisk-limits-test EXCLUDE_FROM_ALL tests/TransferLimits.cpp)
+target_link_libraries(netdisk-limits-test PRIVATE Netdisk::Service::Generic)
+
 add_executable(netdisk-delta-test EXCLUDE_FROM_ALL tests/ArchiveDelta.cpp)
 target_link_libraries(netdisk-delta-test PRIVATE Netdisk::Utils)
 

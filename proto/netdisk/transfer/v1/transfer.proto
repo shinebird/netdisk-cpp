@@ -43,6 +43,9 @@ service Transfer {
   rpc ListTransferTasks(ListTransferTasksRequest) returns (ListTransferTasksResponse);
   rpc GetTransferTask(TransferTaskReference) returns (TransferTask);
   rpc ManageTransferTasks(ManageTransferTasksRequest) returns (ManageTransferTasksResponse);
+  rpc StartLimitedBatchUpload(StartBatchUploadRequest) returns (TransferTask);
+  rpc StartLimitedDownloadAndExtract(StartDownloadAndExtractRequest) returns (TransferTask);
+  rpc SetTransferTaskRate(SetTransferTaskRateRequest) returns (TransferTask);
   rpc RenameTransferTask(RenameTransferTaskRequest) returns (TransferTask);
   rpc StopTransferTask(TransferTaskReference) returns (TransferTask);
 
@@ -110,6 +113,7 @@ message GetCapabilitiesResponse {
   FileDeltaCapabilities file_delta = 35;
   DeltaPreflightCapabilities delta_preflight = 36;
   ArchiveResumeCapabilities archive_resume = 37;
+  bool task_rate_limit = 38;
 }
 
 message ArchiveDeltaCapabilities {
@@ -356,6 +360,7 @@ message StartDownloadAndExtractRequest {
   OutboundOptions outbound = 12;
   IncrementalDestination delta = 13;
   ResumeDestination recovery = 14;
+  optional uint64 limit_bytes_per_second = 15;
 }
 
 message GrpcBatchUploadTarget {
@@ -400,6 +405,7 @@ message StartBatchUploadRequest {
   OutboundOptions outbound = 22;
   IncrementalDestination delta = 23;
   ResumeDestination recovery = 24;
+  optional uint64 limit_bytes_per_second = 25;
 }
 
 message TaskNamingCapabilities {
@@ -407,6 +413,12 @@ message TaskNamingCapabilities {
   uint32 max_code_points = 2;
   uint32 max_bytes = 3;
   bool rename = 4;
+}
+
+message SetTransferTaskRateRequest {
+  ManagedTaskReference task = 1;
+  optional uint64 limit_bytes_per_second = 2;
+  optional uint32 limit_version = 3;
 }
 
 message RenameTransferTaskRequest {
@@ -557,6 +569,11 @@ message TransferTask {
   uint64 retained_files = 33;
   uint64 retained_bytes = 34;
   bool can_resume = 35;
+  optional uint64 limit_bytes_per_second = 36;
+  optional uint64 effective_limit_bytes_per_second = 37;
+  bool rate_limited = 38;
+  uint64 throttle_wait_ms = 39;
+  uint32 limit_version = 40;
 }
 
 enum LogoutScope {

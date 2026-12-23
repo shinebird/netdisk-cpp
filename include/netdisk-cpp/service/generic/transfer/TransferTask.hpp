@@ -2,6 +2,7 @@
 
 #include "netdisk-cpp/repository/generic/ArchiveResumeRepository.hpp"
 #include "netdisk-cpp/service/generic/network/tcp/OutboundOptions.hpp"
+#include "netdisk-cpp/service/generic/transfer/TransferLimiter.hpp"
 
 #include "netdisk-cpp/repository/generic/TransferTaskRecord.hpp"
 #include "netdisk-cpp/utils/compression/ArchiveConflict.hpp"
@@ -45,6 +46,7 @@ namespace netdisk::service::transfer
 
     struct TaskRequest
     {
+            std::optional<std::uint64_t> limit_;
             TaskKind kind_{};
             std::string id_, destination_, source_, receipt_id_;
             std::string display_name_;
@@ -105,6 +107,9 @@ namespace netdisk::service::transfer
                     }
             }
             std::stop_source stop_;
+            TransferFlow flow_;
+            std::shared_ptr<RatePolicy> policy_ = std::make_shared<RatePolicy>();
+            bool local_{};
             // Only the owning registry strand samples this single-producer channel.
             boost::lockfree::spsc_value<std::shared_ptr<TransferFile>,
                                         boost::lockfree::allow_multiple_reads<true>>

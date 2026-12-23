@@ -152,6 +152,7 @@ namespace netdisk::service::http
         {
                 const std::string& url_;
                 const TransferProxy& direct;
+                const tx::TransferFlow& flow_;
                 utils::ssl::ClientTLS tls_;
                 auto receive(tx::ArchiveReceiver& receiver) -> cobalt::task<void>
                 {
@@ -160,6 +161,8 @@ namespace netdisk::service::http
                         std::array<char, 64 * 1024> bytes;
                         while (auto n = co_await source(bytes))
                         {
+                            if (flow_.limited())
+                                co_await flow_.consume(n, receiver.stop());
                             if (!co_await receiver.append(receiver.received(),
                                                           std::span(bytes).first(n)))
                                 throw std::runtime_error("Extraction stopped");
@@ -175,7 +178,7 @@ namespace netdisk::service::http
                     const client::DownloadRequest& request)
         -> cobalt::task<client::ExtractionResult>
     {
-        DirectSource source{request.source_, options.outbound_,
+        DirectSource source{request.source_, options.outbound_, options.flow_,
                             utils::ssl::ClientTLS(true, options.trust_)};
         co_return co_await tx::extractDownload(
             options, workers, request, {}, pro::make_proxy_view<tx::ArchiveDownloadSource>(source));

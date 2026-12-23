@@ -1,5 +1,6 @@
 #include "netdisk-cpp/service/generic/transfer/TransferTaskService.hpp"
 #include "netdisk-cpp/core/work/Worker.hpp"
+#include "netdisk-cpp/service/generic/transfer/TransferResourceManager.hpp"
 #include "netdisk-cpp/utils/Sha256.hpp"
 
 #include <algorithm>
@@ -126,6 +127,9 @@ namespace netdisk::service::transfer
         if (!record.session_)
             return;
         auto& in = *record.session_;
+        record.info_.rate_limited_ = in.policy_->waiting_;
+        record.info_.throttle_wait_ms_ = in.policy_->wait_ms_;
+        record.info_.effective_limit_ = in.policy_->ceiling_;
         auto& out = record.info_;
         out.retained_files_ = in.held_files_;
         out.retained_bytes_ = in.held_bytes_;
@@ -205,6 +209,8 @@ namespace netdisk::service::transfer
                      row->info_.state_ != TaskState::failed) ||
                     row->info_.published_.value_or(0))
                     throw std::invalid_argument("Invalid archive resume task");
+                if (!r.limit_)
+                    r.limit_ = row->info_.limit_;
                 return row->info_.resume_id_;
             };
             r.resume_id_ = co_await work::run(workers_, work::WorkKind::file, check);
@@ -230,6 +236,8 @@ namespace netdisk::service::transfer
         const auto conflict = request.conflict_;
         const bool grpc = protocol == PeerProtocol::grpc;
         const bool pull = request.pull_port_.has_value();
+        const bool local = kind == TaskKind::download_and_extract && !pull &&
+                           request.source_.find("://") == std::string::npos;
         const auto proxy_type = request.proxy_type_;
         const auto hello = request.hello_bytes_.value_or(hello_bytes_);
         const bool routed = !proxy_type.empty() || request.hello_bytes_ || hello;
@@ -269,6 +277,9 @@ namespace netdisk::service::transfer
         }
         const auto resumeId = request.resume_id_, previousTask = request.previous_task_,
                    fingerprint = request.resume_fingerprint_;
+        const auto rate = request.limit_.value_or(0);
+        if (rate > max_rate || (rate && local))
+            co_return std::unexpected(TaskError::invalid);
         Operation op;
         try
         {
@@ -301,6 +312,8 @@ namespace netdisk::service::transfer
             co_return std::unexpected(TaskError::invalid);
         const auto instance_id = repository::newTaskInstance();
         auto session = std::make_shared<TaskSession>();
+        session->local_ = local;
+        session->policy_->rate_ = rate;
         auto accept = [&]() -> TaskResult
         {
             if (draining_)
@@ -319,6 +332,8 @@ namespace netdisk::service::transfer
             auto& record = entries_[key];
             record.session_ = session;
             record.info_.id_ = key.second;
+            record.info_.limit_ = rate;
+            record.info_.limit_version_ = rate ? 1 : 0;
             record.info_.resume_id_ = resumeId;
             record.info_.previous_task_ = previousTask;
             record.info_.resume_fingerprint_ = fingerprint;
@@ -403,6 +418,16 @@ namespace netdisk::service::transfer
                                                         ? work::WorkKind::upload
                                                         : work::WorkKind::extraction,
                                                     session->stop_.get_token());
+            if (!session->local_)
+            {
+                auto flow =
+                    admit(workers_.transfers_, row.owner_,
+                          kind == TaskKind::batch_upload ? Direction::send : Direction::receive,
+                          session->policy_);
+                if (!flow)
+                    throw work::WorkException(work::WorkError::busy);
+                session->flow_ = std::move(*flow);
+            }
             row.info_.started_ = timestamp();
             row.info_.state_ = running;
             row.phase_ = repository::TaskPhase::executing;
@@ -496,6 +521,9 @@ namespace netdisk::service::transfer
             }
             info.published_ = session->published_;
             info.delta_phase_.clear();
+            info.rate_limited_ = false;
+            info.effective_limit_ = 0;
+            info.throttle_wait_ms_ = 0;
             info.finished_ = timestamp();
             info.skipping_.reset();
             info.compared_.reset();
@@ -553,6 +581,8 @@ namespace netdisk::service::transfer
                 auto out = it->second.info_;
                 out.display_name_ = info.display_name_;
                 out.name_version_ = info.name_version_;
+                out.limit_ = info.limit_;
+                out.limit_version_ = info.limit_version_;
                 return out;
             }
             // A terminal transaction failed. Do not expose the earlier active row as live.

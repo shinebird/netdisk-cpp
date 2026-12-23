@@ -75,6 +75,15 @@ namespace netdisk::service::http
                 out.delta_phase_ = phase->as_string();
             if (auto* n = doc.if_contains("tlsHelloRecordBytes"))
                 out.hello_bytes_ = n->to_number<unsigned>();
+            if (doc.contains("limitVersion"))
+            {
+                out.limit_ = doc.at("limitBytesPerSecond").to_number<std::uint64_t>();
+                out.limit_version_ = doc.at("limitVersion").to_number<std::uint32_t>();
+                out.effective_limit_ =
+                    doc.at("effectiveLimitBytesPerSecond").to_number<std::uint64_t>();
+                out.rate_limited_ = doc.at("rateLimited").as_bool();
+                out.throttle_wait_ms_ = doc.at("throttleWaitMs").to_number<std::uint64_t>();
+            }
             if (doc.contains("displayName") || doc.contains("nameVersion"))
             {
                 out.display_name_ = doc.at("displayName").as_string();
@@ -458,6 +467,9 @@ namespace netdisk::service::http
                     result.archive_tree_ =
                         supportsTree(doc.as_object().if_contains("backgroundArchiveTree"),
                                      tx::archive_tree_selections, tx::archive_request_bytes);
+                    if (auto n = doc.try_at("transferLimits"); n && n->is_object())
+                        result.rate_limit_ = n->at("version") == 1 && n->at("taskRate") == true &&
+                                             n->at("dynamicTaskRate") == true;
                     if (auto n = doc.try_at("taskNaming"); n && n->is_object())
                         result.naming_ = n->at("version") == 1 && n->at("rename") == true &&
                                          n->at("maxBytes") == tx::task_name_bytes &&
@@ -490,6 +502,17 @@ namespace netdisk::service::http
                                                         p.at("minLevel").to_number<int>(),
                                                         p.at("maxLevel").to_number<int>()});
                     co_return result;
+                }
+                auto setRate(const tx::TaskRateRequest& in) -> cobalt::task<tx::TaskSnapshot>
+                {
+                    json::object body{
+                        {             "taskId",          in.task_.id_},
+                        {         "instanceId", in.task_.instance_id_},
+                        {"limitBytesPerSecond",              in.rate_},
+                        {       "limitVersion",  in.expected_version_}
+                    };
+                    auto doc = co_await request("/service/transfer/limit", body);
+                    co_return decode(doc);
                 }
                 auto rename(const tx::RenameTaskRequest& in) -> cobalt::task<tx::TaskSnapshot>
                 {
@@ -583,11 +606,17 @@ namespace netdisk::service::http
                                          : "/service/transfer/extract")
                                   : (action == TaskAction::status ? "/service/transfer/status"
                                                                   : "/service/transfer/stop");
-                        const auto body = start ? encode(in)
-                                                : json::object{
-                                                      {"taskId", in.id_}
+                        auto body = start ? encode(in)
+                                          : json::object{
+                                                {"taskId", in.id_}
                         };
-                        auto doc = co_await request(path, body, start ? 202 : 200);
+                        if (start && in.limit_)
+                            body["limitBytesPerSecond"] = *in.limit_;
+                        const auto limited = in.kind_ == tx::TaskKind::batch_upload
+                                                 ? "/service/transfer/limited/upload"
+                                                 : "/service/transfer/limited/extract";
+                        auto doc = co_await request(start && in.limit_ ? limited : path, body,
+                                                    start ? 202 : 200);
                         result.push_back(decode(doc));
                     }
                     co_return result;

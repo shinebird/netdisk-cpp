@@ -1,5 +1,6 @@
 #include "netdisk-cpp/controller/http/FileController.hpp"
 #include "netdisk-cpp/service/generic/transfer/ArchiveDownload.hpp"
+#include "netdisk-cpp/service/generic/transfer/TransferLimits.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/http/ArchiveConflict.hpp"
 #include "netdisk-cpp/service/http/ArchivePreflight.hpp"
@@ -358,21 +359,52 @@ namespace netdisk::controller::http::response
             }
             else
             {
-                const bool upload = target == "/service/transfer/upload";
-                const bool start = upload || target == "/service/transfer/extract";
+                const bool limited = target.starts_with("/service/transfer/limited/");
+                const bool upload = target == "/service/transfer/upload" ||
+                                    target == "/service/transfer/limited/upload";
+                const bool start = upload || target == "/service/transfer/extract" ||
+                                   target == "/service/transfer/limited/extract";
                 tx::TaskResult task = std::unexpected(tx::TaskError::invalid);
                 if (start)
                 {
                     std::optional<tx::TaskRequest> input;
                     try
                     {
-                        input = parseTask(*obj, upload);
+                        if (limited)
+                        {
+                            auto body = *obj;
+                            const auto n = body.at("limitBytesPerSecond").as_int64();
+                            if (n < 0 || n > tx::max_rate)
+                                throw std::invalid_argument("Invalid rate");
+                            body.erase("limitBytesPerSecond");
+                            input = parseTask(body, upload);
+                            input->limit_ = n;
+                        }
+                        else if (!obj->contains("limitBytesPerSecond"))
+                            input = parseTask(*obj, upload);
                     }
                     catch (const std::exception&)
                     {
                     }
                     if (input)
                         task = co_await tasks->start(owner, std::move(*input));
+                }
+                else if (target == "/service/transfer/limit" && obj->size() == 4)
+                {
+                    auto id = obj->if_contains("taskId"), instance = obj->if_contains("instanceId"),
+                         rate = obj->if_contains("limitBytesPerSecond"),
+                         version = obj->if_contains("limitVersion");
+                    if (id && id->is_string() && instance && instance->is_string() && rate &&
+                        rate->is_int64() && rate->as_int64() >= 0 && version &&
+                        version->is_int64() && std::in_range<std::uint32_t>(version->as_int64()))
+                    {
+                        tx::TaskRateRequest input{
+                            {std::string(id->as_string()), std::string(instance->as_string())},
+                            static_cast<std::uint64_t>(rate->as_int64()),
+                            static_cast<std::uint32_t>(version->as_int64())
+                        };
+                        task = co_await tasks->setRate(owner, std::move(input));
+                    }
                 }
                 else if (target == "/service/transfer/rename" && obj->size() == 4)
                 {

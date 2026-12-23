@@ -207,6 +207,8 @@ try{
   await phase(guarded,'另一个标签页正在上传，请稍后重试')
   assert.equal(starts.length,before)
   await other.close()
+  // Closing a renderer can finish before the browser process releases its lock.
+  await page.evaluate(()=>navigator.locks.request('netdisk-upload:'+localStorage.getItem('username'),()=>{}))
   await page.route('**/service/file/uploads/commit',async route=>{
     const r=await route.fetch()
     const receipt=await r.json()
@@ -220,6 +222,25 @@ try{
   await phase(guarded,'已核实上传回执')
   assert.equal(writes.length,sent)
   assert.equal(sha(await readFile(join(root,guarded.name))),sha(guarded.buffer))
+  const slots=page.getByLabel('同时上传文件数')
+  assert.equal(await slots.inputValue(),'1')
+  await slots.selectOption('2')
+  const pair=[file('并行一.bin',randomBytes(16473)),file('并行二.bin',randomBytes(377))]
+  let unlock,first
+  const barrier=new Promise(resolve=>{unlock=resolve})
+  const pending=page.waitForRequest(r=>r.url().endsWith('/uploads/begin'))
+  await page.route('**/service/file/uploads/begin',async route=>{
+    await barrier
+    await route.fallback()
+  },{times:1})
+  try{
+    await select(pair)
+    first=(await pending).postDataJSON().fileName
+    assert.ok(pair.some(f=>f.name===first))
+    await check(pair.find(f=>f.name!==first))
+  }finally{unlock()}
+  await check(pair.find(f=>f.name===first))
+  console.log('PASS two upload slots with independent progress and SHA-256')
   assert.equal(ordinary,0)
   assert.deepEqual(errors,[])
   console.log('PASS tab lock, rejection of altered receipt, recovery without repost or legacy fallback')

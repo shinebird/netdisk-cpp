@@ -21,7 +21,7 @@ namespace netdisk::service::grpc
             auto open(const ::netdisk::transfer::v1::DownloadFileRequest& request,
                       ::netdisk::transfer::v1::DownloadHeader& header) -> ::grpc::Status;
             [[nodiscard]] auto done() const noexcept -> bool { return remaining_ == 0; }
-            auto read(::netdisk::transfer::v1::DownloadChunk& chunk)
+            auto read(::netdisk::transfer::v1::DownloadChunk& chunk, std::size_t capacity)
                 -> boost::cobalt::task<::grpc::Status>;
             void cancel() noexcept;
             auto verify() -> ::grpc::Status;

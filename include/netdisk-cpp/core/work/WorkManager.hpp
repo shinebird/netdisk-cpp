@@ -13,6 +13,11 @@
 #include <boost/asio/any_io_executor.hpp>
 #include <boost/cobalt/task.hpp>
 
+namespace netdisk::service::transfer
+{
+    class TransferResourceManager;
+}
+
 namespace netdisk::core::work
 {
     enum class WorkMode : std::uint8_t
@@ -161,6 +166,8 @@ namespace netdisk::core::work
             auto operator=(const WorkManager&) -> WorkManager& = delete;
             ~WorkManager();
 
+            // Installed before serving. Shared by inbound handlers and outbound jobs.
+            std::shared_ptr<service::transfer::TransferResourceManager> transfers_;
             void start(std::function<void(const WorkStatistics&)> observer = {});
             auto trySetMode(WorkMode mode) -> ModeChangeResult;
             auto acquire(WorkKind kind, std::stop_token stop = {},

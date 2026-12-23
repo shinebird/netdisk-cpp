@@ -41,6 +41,7 @@ namespace netdisk::client
             std::string source_, directory_;
             TaskProxy proxy_;
             std::string display_name_;
+            std::optional<std::uint64_t> limit_;
     };
     struct PeerArchiveOptions
     {
@@ -55,6 +56,7 @@ namespace netdisk::client
             bool verified_https_{};
             bool java_compatible_{};
             std::string display_name_;
+            std::optional<std::uint64_t> limit_;
             std::optional<std::string> base_path_;
             utils::compression::ArchiveLinks links_{};
             bool incremental_{}, delta_{};
@@ -93,6 +95,8 @@ namespace netdisk::client
                 -> boost::cobalt::task<TaskSnapshot>;
             auto startUpload(BatchUploadOptions request) -> boost::cobalt::task<TaskSnapshot>;
             auto list() -> boost::cobalt::task<std::vector<TaskSnapshot>>;
+            auto setRate(service::transfer::TaskRateRequest request)
+                -> boost::cobalt::task<TaskSnapshot>;
             auto rename(service::transfer::RenameTaskRequest request)
                 -> boost::cobalt::task<TaskSnapshot>;
             auto managementLimit() const -> std::size_t;

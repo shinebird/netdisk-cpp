@@ -7,6 +7,7 @@
 #include "netdisk-cpp/service/http/ArchiveDigest.hpp"
 #include "netdisk-cpp/service/http/ArchiveLinks.hpp"
 #include "netdisk-cpp/service/http/ArchivePreflight.hpp"
+#include "netdisk-cpp/service/http/TransferFlow.hpp"
 #include "netdisk-cpp/utils/url/HTTPParamEncodings.hpp"
 
 #include <array>
@@ -137,6 +138,8 @@ namespace netdisk::controller::http
                 core::http::SSLSocketType& stream_;
                 boost::beast::flat_buffer& buffer_;
                 Parser& body_;
+                tx::TransferFlow flow_;
+                std::stop_token stop_;
                 auto receive(tx::ArchiveReceiver& receiver) -> cobalt::task<std::string>
                 {
                     if (body_.get().count(Field::expect))
@@ -145,7 +148,8 @@ namespace netdisk::controller::http
                         co_await http::async_write(stream_, interim, cobalt::use_op);
                     }
                     buffer_.reserve(64U * 1024U);
-                    auto source = core::http::fromHttpBody(stream_, buffer_, body_);
+                    auto source = service::http::pacedSource(
+                        core::http::fromHttpBody(stream_, buffer_, body_), flow_, stop_);
                     std::array<char, 64 * 1024> block;
                     while (auto n = co_await source(block))
                     {
@@ -263,6 +267,9 @@ namespace netdisk::controller::http
     {
         NETDISK_CONTROLLER_REQUEST(uploadArchive)
         {
+            auto flow =
+                service::http::bodyFlow(config.workers(), std::any_cast<std::int64_t>(extra_data),
+                                        service::transfer::Direction::receive);
             Parser body{std::move(parser)};
             try
             {
@@ -273,7 +280,7 @@ namespace netdisk::controller::http
                 header.owner_ = std::any_cast<std::int64_t>(extra_data);
                 if (config.tasks_)
                     header.receipts_ = &config.tasks_->receipts_;
-                Source source{stream, buffer, body};
+                Source source{stream, buffer, body, flow, config.workers().stopToken()};
                 const auto result = co_await tx::receiveArchive(
                     config.workers(), header, pro::make_proxy_view<tx::ArchiveUploadSource>(source),
                     config.workers().stopToken());

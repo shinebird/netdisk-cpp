@@ -76,6 +76,11 @@ namespace netdisk::service::grpc
             out.hidden_ = item.hidden();
             out.display_name_ = item.display_name();
             out.name_version_ = item.name_version();
+            out.limit_ = item.limit_bytes_per_second();
+            out.effective_limit_ = item.effective_limit_bytes_per_second();
+            out.rate_limited_ = item.rate_limited();
+            out.throttle_wait_ms_ = item.throttle_wait_ms();
+            out.limit_version_ = item.limit_version();
             out.proxy_type_ = item.proxy_type();
             out.delta_phase_ = item.delta_phase();
             out.resume_id_ = item.resume_id();
@@ -272,6 +277,7 @@ namespace netdisk::service::grpc
                     caps.archive_tree_ = tree.version() == tx::archive_tree_version &&
                                          tree.max_selections() >= tx::archive_tree_selections &&
                                          tree.max_request_bytes() >= tx::archive_request_bytes;
+                    caps.rate_limit_ = res.task_rate_limit();
                     const auto& naming = res.task_naming();
                     caps.naming_ = naming.version() == 1 && naming.rename() &&
                                    naming.max_bytes() == tx::task_name_bytes &&
@@ -293,6 +299,17 @@ namespace netdisk::service::grpc
                     co_return caps;
                 }
 
+                auto setRate(const tx::TaskRateRequest& in) -> cobalt::task<tx::TaskSnapshot>
+                {
+                    pb::SetTransferTaskRateRequest req;
+                    req.mutable_task()->set_task_id(tx::binary(in.task_.id_, 16));
+                    req.mutable_task()->set_instance_id(tx::binary(in.task_.instance_id_, 16));
+                    req.set_limit_bytes_per_second(in.rate_);
+                    req.set_limit_version(in.expected_version_);
+                    pb::TransferTask res;
+                    co_await unary(&Stub::async::SetTransferTaskRate, req, res);
+                    co_return decode(res);
+                }
                 auto rename(const tx::RenameTaskRequest& in) -> cobalt::task<tx::TaskSnapshot>
                 {
                     pb::RenameTransferTaskRequest req;
@@ -524,12 +541,24 @@ namespace netdisk::service::grpc
                     else if (in.kind_ == tx::TaskKind::batch_upload)
                     {
                         auto req = uploadRequest(in, id);
-                        co_await unary(&Stub::async::StartBatchUpload, req, res);
+                        if (in.limit_)
+                        {
+                            req.set_limit_bytes_per_second(*in.limit_);
+                            co_await unary(&Stub::async::StartLimitedBatchUpload, req, res);
+                        }
+                        else
+                            co_await unary(&Stub::async::StartBatchUpload, req, res);
                     }
                     else
                     {
                         auto req = extractionRequest(in, id);
-                        co_await unary(&Stub::async::StartDownloadAndExtract, req, res);
+                        if (in.limit_)
+                        {
+                            req.set_limit_bytes_per_second(*in.limit_);
+                            co_await unary(&Stub::async::StartLimitedDownloadAndExtract, req, res);
+                        }
+                        else
+                            co_await unary(&Stub::async::StartDownloadAndExtract, req, res);
                     }
                     result.push_back(decode(res));
                     co_return result;

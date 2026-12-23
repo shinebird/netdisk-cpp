@@ -47,6 +47,30 @@ namespace netdisk::repository
         return info.name_version_ == std::numeric_limits<std::uint32_t>::max() ? conflict : changed;
     }
 
+    auto TaskIndex::planRate(const Key& key, const TaskRateChange& change, std::int64_t now) const
+        -> TaskNameResult
+    {
+        using enum TaskNameResult;
+        const auto it = rows_.find(key);
+        if (it == rows_.end() || expired(it->second, now))
+            return missing;
+        if (it->second.sequence_ != change.sequence_)
+            return stale;
+        const auto& info = it->second.info_;
+        if ((info.state_ != TaskState::queued && info.state_ != TaskState::running) ||
+            info.limit_version_ != change.expected_version_ || change.rate_ > 9007199254740991ULL)
+            return conflict;
+        if (info.limit_ == change.rate_)
+            return unchanged;
+        return info.limit_version_ == UINT32_MAX ? conflict : changed;
+    }
+    void TaskIndex::publishRate(const Key& key, const TaskRateChange& change)
+    {
+        auto& info = rows_.at(key).info_;
+        info.limit_ = change.rate_;
+        ++info.limit_version_;
+    }
+
     void TaskIndex::publishName(const Key& key, TaskNameChange& change)
     {
         auto& info = rows_.at(key).info_;
@@ -61,6 +85,8 @@ namespace netdisk::repository
         auto next = row;
         next.info_.display_name_ = std::move(stored.info_.display_name_);
         next.info_.name_version_ = stored.info_.name_version_;
+        next.info_.limit_ = stored.info_.limit_;
+        next.info_.limit_version_ = stored.info_.limit_version_;
         next.info_.hidden_ = stored.info_.hidden_;
         stored = std::move(next);
     }

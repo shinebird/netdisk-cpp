@@ -9,6 +9,12 @@ namespace netdisk::service::transfer
     inline constexpr std::size_t task_name_points = 64;
     inline constexpr std::size_t task_name_bytes = 256;
 
+    struct TaskRateRequest
+    {
+            TaskReference task_;
+            std::uint64_t rate_{};
+            std::uint32_t expected_version_{};
+    };
     struct RenameTaskRequest
     {
             TaskReference task_;

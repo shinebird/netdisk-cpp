@@ -42,6 +42,7 @@ export interface Capabilities {
   fileLinks?:{version:number;inspect:boolean;compare:boolean}
   fileSearch?:{version:number;maxResults:number;maxDepth:number;maxScanned:number}
   transferTasks?:boolean
+  transferLimits?:{version:number;taskRate:boolean;dynamicTaskRate:boolean}
   taskNaming?:{version:number;maxCodePoints:number;maxBytes:number;rename:boolean}
   taskManagement?:{version:number;maxItems:number;batchStop:boolean;historyVisibility:boolean}
   taskListWebSocket?:{version:number;sampleIntervalMs:number}

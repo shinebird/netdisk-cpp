@@ -1,6 +1,7 @@
 #include "netdisk-cpp/controller/http/FileController.hpp"
 #include "netdisk-cpp/service/http/DownloadAndExtract.hpp"
 #include "netdisk-cpp/service/http/SendBatchUpload.hpp"
+#include "netdisk-cpp/service/http/TransferFlow.hpp"
 
 #include "netdisk-cpp/utils/compression/CompressUtil.hpp"
 #include "netdisk-cpp/utils/url/HTTPParamEncodings.hpp"
@@ -129,7 +130,15 @@ namespace netdisk::controller::http
                                                          connection.user_id_, id, true);
             if (!session)
                 co_return co_await reply(connection, config, "running");
-            const boost::scope::scope_exit clear([&] { session->running_ = false; });
+            const boost::scope::scope_exit clear(
+                [&]
+                {
+                    session->flow_ = {};
+                    session->running_ = false;
+                });
+            if (input.source_.find("://") != std::string::npos)
+                session->flow_ = svc::bodyFlow(config.workers(), connection.user_id_,
+                                               service::transfer::Direction::receive);
             std::string reason;
             try
             {
@@ -268,7 +277,14 @@ namespace netdisk::controller::http
                                                          connection.user_id_, id, true);
             if (!session)
                 co_return co_await reply(connection, config, "running");
-            const boost::scope::scope_exit clear([&] { session->running_ = false; });
+            const boost::scope::scope_exit clear(
+                [&]
+                {
+                    session->flow_ = {};
+                    session->running_ = false;
+                });
+            session->flow_ = svc::bodyFlow(config.workers(), connection.user_id_,
+                                           service::transfer::Direction::send);
             std::string reason;
             try
             {

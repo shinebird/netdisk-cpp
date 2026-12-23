@@ -42,6 +42,19 @@ export async function manage(action:ManagementAction,items:Task[],signal:AbortSi
     return r.result as keyof typeof outcomes
   })
 }
+export async function changeRate(task:Task,rate:number,signal:AbortSignal){
+  const {taskId,instanceId,limitVersion}=task
+  if(!instanceId||limitVersion===undefined)throw new Error('请刷新任务列表。')
+  try{
+    const result=checkTask(await request('limit',{taskId,instanceId,limitVersion,limitBytesPerSecond:rate},signal),taskId)
+    if(result.instanceId!==instanceId||result.limitBytesPerSecond!==rate||
+       result.limitVersion!==limitVersion+Number(rate!==task.limitBytesPerSecond))throw new Error()
+    return result
+  }catch(e){
+    if(e instanceof RequestError&&e.status===409)throw new Error('任务或限速已变化，请重新确认。')
+    throw new Error('未能确认限速是否已保存，请刷新核对。')
+  }
+}
 export async function rename(task:Task,displayName:string,signal:AbortSignal){
   const {taskId,instanceId,nameVersion}=task
   if(!instanceId||nameVersion===undefined)throw new Error('请刷新任务列表。')
@@ -75,7 +88,7 @@ export async function startTask(kind:Kind,input:Record<string,unknown>,signal:Ab
   const pull=input.peerArchive as {protocol:string;confirmed:boolean;sha256?:string}|undefined
   function accepted(value:unknown,recovered=false){
     const task=checkTask(value,taskId)
-    if(task.conflictPolicy!==requestedComparison(input)||Boolean(task.skipExisting)!==(input.skipExistingDestination!==undefined||!!task.conflictPolicy)||task.kind!==kind||((task.displayName??'')!==(input.displayName??'')&&!(recovered&&(task.nameVersion??0)>1))||(task.peerProtocol??'http')!==(target?'grpc':'http')||
+    if(input.limitBytesPerSecond!==undefined&&task.limitBytesPerSecond!==input.limitBytesPerSecond||task.conflictPolicy!==requestedComparison(input)||Boolean(task.skipExisting)!==(input.skipExistingDestination!==undefined||!!task.conflictPolicy)||task.kind!==kind||((task.displayName??'')!==(input.displayName??'')&&!(recovered&&(task.nameVersion??0)>1))||(task.peerProtocol??'http')!==(target?'grpc':'http')||
       Boolean(task.verifiedHttpsUpload)!==Boolean(verified)||
       verified&&task.verifiedHttpsUpload?.confirmed!==verified.confirmed||
       Boolean(task.archivePull)!==Boolean(pull)||
@@ -90,7 +103,8 @@ export async function startTask(kind:Kind,input:Record<string,unknown>,signal:Ab
   if(new TextEncoder().encode(JSON.stringify(body)).length>1024*1024)
     throw new Error('任务请求超过 1 MiB，请分批提交。')
   try{
-    const result=await request(kind==='BATCH_UPLOAD'?'upload':'extract',body,signal)
+    const prefix=input.limitBytesPerSecond===undefined?'':'limited/'
+    const result=await request(prefix+(kind==='BATCH_UPLOAD'?'upload':'extract'),body,signal)
     return accepted(result)
   }catch(e){
     if(signal.aborted)throw e

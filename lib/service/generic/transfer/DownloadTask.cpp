@@ -58,6 +58,8 @@ namespace netdisk::service::transfer
     {
         if (!header_ || (range_end_ && (offset > range_end_ || bytes.size() > range_end_ - offset)))
             throw std::runtime_error("Missing download header");
+        if (options_.flow_.limited())
+            co_await options_.flow_.consume(bytes.size(), options_.stop_);
         auto append = [&] { sink_.append(offset, bytes); };
         co_await work::run(workers_, work::WorkKind::file, append, options_.stop_);
         progress("receiving");
@@ -71,7 +73,11 @@ namespace netdisk::service::transfer
         auto sign = [&] { return x.sink_.signatures(); };
         auto query = co_await work::run(x.workers_, work::WorkKind::file, sign, stop);
         x.progress("matching");
+        if (x.options_.flow_.limited())
+            co_await x.options_.flow_.consume(query.signatures_.size(), stop);
         auto reply = co_await transport->plan(x, query);
+        if (x.options_.flow_.limited())
+            co_await x.options_.flow_.consume(reply.instructions_.size(), stop);
         auto prepare = [&] { return x.sink_.plan(query, reply); };
         auto plan = co_await work::run(x.workers_, work::WorkKind::file, prepare, stop);
         if (plan.ops_.empty())

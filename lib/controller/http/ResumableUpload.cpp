@@ -3,6 +3,7 @@
 #include "netdisk-cpp/core/work/Worker.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/http/FileDelta.hpp"
+#include "netdisk-cpp/service/http/TransferFlow.hpp"
 
 #include <charconv>
 #include <span>
@@ -138,7 +139,7 @@ namespace netdisk::controller::http
             return result;
         }
         auto control(core::http::Config& config, std::int64_t owner, std::string_view op,
-                     const json::value& body) -> json::object
+                     const json::value& body, std::size_t& signatures) -> json::object
         {
             auto& service = *config.uploads_;
             require(body.is_object());
@@ -226,6 +227,7 @@ namespace netdisk::controller::http
                 require(first < 65536);
                 auto page = service.signatures(owner, id, static_cast<unsigned>(first),
                                                config.workers().stopToken());
+                signatures = page.bytes_.size();
                 return {
                     {"firstBlock",      std::to_string(first)},
                     { "basisSize", std::to_string(page.size_)},
@@ -262,6 +264,9 @@ namespace netdisk::controller::http
         {
             const auto owner = std::any_cast<std::int64_t>(extra_data);
             http::request_parser<http::buffer_body> body{std::move(parser)};
+            auto flow =
+                service::http::bodyFlow(config.workers(), std::any_cast<std::int64_t>(extra_data),
+                                        service::transfer::Direction::receive);
             std::unique_ptr<tx::UploadWriter> writer;
             try
             {
@@ -314,7 +319,9 @@ namespace netdisk::controller::http
                     co_await http::async_write(stream, interim, boost::cobalt::use_op);
                 }
                 buffer.reserve(64U * 1024U);
-                auto source = core::http::fromHttpBody(stream, buffer, body);
+                auto source =
+                    service::http::pacedSource(core::http::fromHttpBody(stream, buffer, body), flow,
+                                               config.workers().stopToken());
                 auto storage = std::make_unique_for_overwrite<char[]>(tx::chunk_bytes);
                 std::span<char> block(storage.get(), tx::chunk_bytes);
                 std::uint64_t used{};
@@ -426,13 +433,19 @@ namespace netdisk::controller::http
             {
                 auto active = config.workers().trackTransfer();
                 boost::asio::random_access_file file(co_await boost::cobalt::this_coro::executor);
+                std::size_t signatures{}, instructions{};
                 auto invoke = [&]
                 {
                     namespace delta = service::http::delta;
                     const auto& [preview, input] =
                         std::any_cast<const std::pair<bool, std::string>&>(extra_data);
-                    auto result =
-                        tx::planDownload(file, delta::query(input), config.workers().stopToken());
+                    auto query = delta::query(input);
+                    auto result = tx::planDownload(file, query, config.workers().stopToken());
+                    if (!preview)
+                    {
+                        signatures = query.signatures_.size();
+                        instructions = result.instructions_.size();
+                    }
                     std::string out;
                     if (preview)
                     {
@@ -443,6 +456,15 @@ namespace netdisk::controller::http
                     return out + delta::encode(result);
                 };
                 reply.body_ = co_await work::run(config.workers(), work::WorkKind::file, invoke);
+                if (auto& resources = config.workers().transfers_)
+                {
+                    if (signatures)
+                        co_await resources->charge(connection.user_id_, tx::Direction::receive,
+                                                   signatures, config.workers().stopToken());
+                    if (instructions)
+                        co_await resources->charge(connection.user_id_, tx::Direction::send,
+                                                   instructions, config.workers().stopToken());
+                }
                 reply.status_ = Status::ok;
             }
             catch (const std::invalid_argument&)
@@ -476,10 +498,18 @@ namespace netdisk::controller::http
                         url.path() == "/service/file/uploads/delta/preflight/signatures"
                             ? std::string("inspectPage")
                             : std::string(url.segments().back());
+                    std::size_t signatures{};
                     auto invoke = [&]
-                    { return json::serialize(control(config, connection.user_id_, action, body)); };
+                    {
+                        return json::serialize(
+                            control(config, connection.user_id_, action, body, signatures));
+                    };
                     reply.body_ =
                         co_await work::run(config.workers(), work::WorkKind::file, invoke);
+                    if (signatures && config.workers().transfers_)
+                        co_await config.workers().transfers_->charge(
+                            connection.user_id_, tx::Direction::send, signatures,
+                            config.workers().stopToken());
                     reply.status_ = Status::ok;
                 }
                 catch (...)

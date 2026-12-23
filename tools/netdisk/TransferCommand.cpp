@@ -1,6 +1,9 @@
 #include "TransferCommand.hpp"
+#include "netdisk-cpp/service/generic/transfer/TransferResourceManager.hpp"
 #include "netdisk-cpp/service/http/ArchiveConflict.hpp"
 #include "netdisk-cpp/utils/ssl/HelloRecord.hpp"
+#include <boost/algorithm/string/predicate.hpp>
+#include <boost/asio/experimental/concurrent_channel.hpp>
 
 #include <chrono>
 #include <csignal>
@@ -220,10 +223,78 @@ namespace netdisk::tools
             info["etaSeconds"] = (p.size_ - p.sent_) / rate;
         std::cerr << json::serialize(info) << '\n';
     }
-    TransferRuntime::TransferRuntime(client::ClientOptions& options, const std::string& mode)
-        : workers_(io_.get_executor(), work::WorkOptions{.mode_ = work::parseWorkMode(mode)})
+    TransferRuntime::TransferRuntime(client::ClientOptions& options, const std::string& mode,
+                                     bool download)
+        : options_(options),
+          workers_(io_.get_executor(), work::WorkOptions{.mode_ = work::parseWorkMode(mode)})
     {
         options.stop_ = stop_.get_token();
+        if (auto rate = options.limit_.value_or(0))
+        {
+            workers_.transfers_ = std::make_shared<service::transfer::TransferResourceManager>(
+                io_.get_executor(), service::transfer::TransferLimits{rate, rate}, options.stop_);
+            options.flow_ =
+                *workers_.transfers_->open(0, download ? service::transfer::Direction::receive
+                                                       : service::transfer::Direction::send);
+        }
+    }
+    TransferRuntime::~TransferRuntime() { options_.flow_ = {}; }
+
+    auto jobCount(const po::variables_map& vm, bool ordinary,
+                  const std::vector<std::string>& sources) -> unsigned
+    {
+        auto count = vm.at("jobs").as<int>();
+        if (count < 1 || count > 16 || (count != 1 && !ordinary))
+            throw std::invalid_argument("--jobs requires 1 to 16 ordinary file transfers");
+        if (count > 1)
+        {
+            std::vector<std::string_view> names;
+            for (const auto& source : sources)
+            {
+                auto name = std::string_view(source).substr(source.find_last_of("/\\") + 1);
+                if (name.empty() ||
+                    std::ranges::any_of(names, [&](auto n) { return boost::iequals(n, name); }))
+                    throw std::invalid_argument(
+                        "Duplicate or invalid destination for parallel transfer");
+                names.push_back(name);
+            }
+        }
+        return static_cast<unsigned>(count);
+    }
+
+    auto TransferRuntime::runJobs(unsigned count, std::size_t size,
+                                  std::function<cobalt::task<void>(std::size_t)> job)
+        -> cobalt::task<void>
+    {
+        // All lanes execute on this runtime's single application thread.
+        asio::experimental::concurrent_channel<void(boost::system::error_code, unsigned)> done(
+            io_, count);
+        std::size_t next = 0;
+        std::exception_ptr failed;
+        auto lane = [&]() -> cobalt::task<void>
+        {
+            while (!failed && !stop_.stop_requested() && next < size)
+            {
+                auto index = next++;
+                co_await job(index);
+            }
+        };
+        for (unsigned i = 0; i < count; ++i)
+        {
+            auto ex = asio::make_strand(io_);
+            cobalt::spawn(ex, lane(),
+                          asio::bind_executor(ex,
+                                              [&, i](std::exception_ptr error)
+                                              {
+                                                  if (error && !failed)
+                                                      failed = error;
+                                                  done.try_send(boost::system::error_code{}, i);
+                                              }));
+        }
+        for (unsigned i = 0; i < count; ++i)
+            co_await done.async_receive(cobalt::use_op);
+        if (failed)
+            std::rethrow_exception(failed);
     }
     auto TransferRuntime::run(cobalt::task<void> task) -> int
     {

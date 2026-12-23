@@ -3,6 +3,7 @@
 #include "netdisk-cpp/controller/http/security/VerifyUserToken.hpp"
 #include "netdisk-cpp/data/User.hpp"
 #include "netdisk-cpp/service/http/BatchUploadReceipts.hpp"
+#include "netdisk-cpp/service/http/TransferFlow.hpp"
 #include "netdisk-cpp/service/http/Upload.hpp"
 #include "netdisk-cpp/utils/filesystem/TemporaryUpload.hpp"
 #include "netdisk-cpp/utils/url/HTTPParamEncodings.hpp"
@@ -141,6 +142,9 @@ namespace netdisk::controller::http
             {
                 invalidInfo();
             }
+            auto flow =
+                service::http::bodyFlow(config.workers(), std::any_cast<std::int64_t>(extra_data),
+                                        service::transfer::Direction::receive);
             auto permit = co_await config.workers().acquire(core::work::WorkKind::stream_input);
             http::request_parser<http::buffer_body> body{std::move(parser)};
             if (!body.is_done() &&
@@ -169,8 +173,9 @@ namespace netdisk::controller::http
             }
             buffer.reserve(64U * 1024U);
             extra_data = co_await service::http::receiveBatchArchive(
-                core::http::fromHttpBody(stream, buffer, body), std::move(destination),
-                std::move(method), permit, std::move(file_started),
+                service::http::pacedSource(core::http::fromHttpBody(stream, buffer, body), flow,
+                                           config.workers().stopToken()),
+                std::move(destination), std::move(method), permit, std::move(file_started),
                 {.stop_ = config.workers().stopToken()});
             body.get().body() = {};
             co_return pro::make_proxy<core::http::proxy::Request>(std::move(body.get()));
@@ -179,8 +184,9 @@ namespace netdisk::controller::http
         NETDISK_CONTROLLER_REQUEST(upload)
         {
             const auto options = parseUploadInfo(parser.get()["info"]);
-            auto [request, stored] = co_await service::http::uploadFile(options, parser, stream,
-                                                                        buffer, config.workers());
+            auto [request, stored] = co_await service::http::uploadFile(
+                options, parser, stream, buffer, config.workers(),
+                std::any_cast<std::int64_t>(extra_data));
             extra_data = stored;
             co_return std::move(request);
         }

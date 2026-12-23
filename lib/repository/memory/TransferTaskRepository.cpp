@@ -29,6 +29,17 @@ namespace netdisk::repository::memory
             trim(row.owner_);
     }
 
+    auto TransferTaskRepository::setRate(std::int64_t owner, TaskRateChange change,
+                                         std::int64_t now) -> TaskNameResult
+    {
+        std::lock_guard lock(mutex_);
+        const Key key{owner, change.id_};
+        const auto result = planRate(key, change, now);
+        if (result == TaskNameResult::changed)
+            publishRate(key, change);
+        return result;
+    }
+
     auto TransferTaskRepository::renameTask(std::int64_t owner, TaskNameChange change,
                                             std::int64_t now) -> TaskNameResult
     {

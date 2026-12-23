@@ -18,6 +18,8 @@ namespace netdisk::tools
     void readProxyPassword(client::ClientOptions& options, bool pipe);
     auto stateDirectory(const char* name) -> std::filesystem::path;
     auto password(bool pipe) -> std::string;
+    auto jobCount(const boost::program_options::variables_map& vm, bool ordinary,
+                  const std::vector<std::string>& sources) -> unsigned;
     class Display
     {
             using Clock = std::chrono::steady_clock;
@@ -32,10 +34,16 @@ namespace netdisk::tools
     {
             boost::asio::io_context io_{1};
             std::stop_source stop_;
+            client::ClientOptions& options_;
 
         public:
             core::work::WorkManager workers_;
-            TransferRuntime(client::ClientOptions& options, const std::string& mode);
+            TransferRuntime(client::ClientOptions& options, const std::string& mode,
+                            bool download = false);
+            ~TransferRuntime();
             auto run(boost::cobalt::task<void> task) -> int;
+            auto runJobs(unsigned count, std::size_t size,
+                         std::function<boost::cobalt::task<void>(std::size_t)> job)
+                -> boost::cobalt::task<void>;
     };
 } // namespace netdisk::tools

@@ -1,5 +1,7 @@
 # netdisk-cpp
 
+[传输限速与并发控制](docs/transfer-limits.md) 说明 HTTPS 与 gRPC 共用的服务端上限、原生命令 `--limit-rate` 和 `--jobs`、网页并发及后台任务调速。默认不限速，普通文件客户端默认串行。
+
 [上传与下载性能调优指南](docs/transfer-performance.md) 记录了 HTTP 流式传输的分块与 TLS 缓冲配置、选型依据、对照实验和回归检查方法。
 
 [数据库访问层](docs/repository.md) 介绍通用存取接口、内存和 SQLite 实现、协程调度及兼容性验证。

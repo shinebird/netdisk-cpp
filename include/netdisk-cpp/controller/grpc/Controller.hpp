@@ -70,6 +70,18 @@ namespace netdisk::controller::grpc
                                  const transfer::v1::TransferTaskReference* request,
                                  transfer::v1::TransferTask* response)
                 -> ::grpc::ServerUnaryReactor* override;
+            auto StartLimitedBatchUpload(::grpc::CallbackServerContext* context,
+                                         const transfer::v1::StartBatchUploadRequest* request,
+                                         transfer::v1::TransferTask* response)
+                -> ::grpc::ServerUnaryReactor* override;
+            auto StartLimitedDownloadAndExtract(
+                ::grpc::CallbackServerContext* context,
+                const transfer::v1::StartDownloadAndExtractRequest* request,
+                transfer::v1::TransferTask* response) -> ::grpc::ServerUnaryReactor* override;
+            auto SetTransferTaskRate(::grpc::CallbackServerContext* context,
+                                     const transfer::v1::SetTransferTaskRateRequest* request,
+                                     transfer::v1::TransferTask* response)
+                -> ::grpc::ServerUnaryReactor* override;
             auto RenameTransferTask(::grpc::CallbackServerContext* context,
                                     const transfer::v1::RenameTransferTaskRequest* request,
                                     transfer::v1::TransferTask* response)

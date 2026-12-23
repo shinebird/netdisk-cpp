@@ -86,6 +86,9 @@ namespace netdisk::service::transfer
                                                             blocks - x.first_block_) *
                                         delta::signature_bytes,
                                 "Invalid signature page");
+                        if (x.options_.flow_.limited())
+                            co_await x.options_.flow_.consume(page.signatures_.size(),
+                                                              x.options_.stop_);
                         signatures += page.signatures_;
                     }
                     while (signatures.size() < blocks * delta::signature_bytes);
@@ -176,6 +179,12 @@ namespace netdisk::service::transfer
                 t.grpc_port_ = options.grpc_port_;
                 if (external)
                     t.id_ = binary(request.upload_id_, 16);
+            }
+            if (sending && options.limit_ && *options.limit_ != t.limit_)
+            {
+                t.limit_ = *options.limit_;
+                if (!request.task_.empty())
+                    journal.save(t);
             }
             if (fresh)
             {

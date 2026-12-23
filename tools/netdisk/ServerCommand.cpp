@@ -3,6 +3,7 @@
 #include "netdisk-cpp/repository/generic/Repository.hpp"
 #include "netdisk-cpp/server/Server.hpp"
 #include "netdisk-cpp/utils/log/Logger.hpp"
+#include <charconv>
 
 #include <chrono>
 #include <cstdint>
@@ -64,6 +65,20 @@ auto netdisk::tools::runServer(const std::string& program, const std::vector<std
         "PEM private key for incoming TLS")("shutdown-timeout",
                                             boost::program_options::value<int>()->default_value(30),
                                             "Graceful network shutdown timeout in seconds")(
+        "max-send-rate", boost::program_options::value<std::string>()->default_value("0"),
+        "max send rate (0 disables this limit)")(
+        "max-receive-rate", boost::program_options::value<std::string>()->default_value("0"),
+        "max receive rate (0 disables this limit)")(
+        "max-user-send-rate", boost::program_options::value<std::string>()->default_value("0"),
+        "max user send rate (0 disables this limit)")(
+        "max-user-receive-rate", boost::program_options::value<std::string>()->default_value("0"),
+        "max user receive rate (0 disables this limit)")(
+        "max-sending-transfers", boost::program_options::value<std::string>()->default_value("0"),
+        "max sending transfers (0 disables this limit)")(
+        "max-receiving-transfers", boost::program_options::value<std::string>()->default_value("0"),
+        "max receiving transfers (0 disables this limit)")(
+        "max-user-transfers", boost::program_options::value<std::string>()->default_value("0"),
+        "max user transfers (0 disables this limit)")(
         "work-mode", boost::program_options::value<std::string>()->default_value("auto"),
         "General task scheduling (auto, dedicated, compact, shared)")(
         "threads,j",
@@ -172,6 +187,25 @@ auto netdisk::tools::runServer(const std::string& program, const std::vector<std
             throw std::invalid_argument("--threads must be positive");
         }
         options.threads_ = static_cast<unsigned>(threads);
+        auto count = [](const std::string& text)
+        {
+            unsigned n{};
+            const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), n);
+            if (ec != std::errc{} || end != text.data() + text.size())
+                throw std::invalid_argument("Invalid transfer count");
+            return n;
+        };
+        options.limits_.send_ =
+            netdisk::service::transfer::parseRate(vm.at("max-send-rate").as<std::string>());
+        options.limits_.receive_ =
+            netdisk::service::transfer::parseRate(vm.at("max-receive-rate").as<std::string>());
+        options.limits_.user_send_ =
+            netdisk::service::transfer::parseRate(vm.at("max-user-send-rate").as<std::string>());
+        options.limits_.user_receive_ =
+            netdisk::service::transfer::parseRate(vm.at("max-user-receive-rate").as<std::string>());
+        options.limits_.sending_ = count(vm.at("max-sending-transfers").as<std::string>());
+        options.limits_.receiving_ = count(vm.at("max-receiving-transfers").as<std::string>());
+        options.limits_.per_user_ = count(vm.at("max-user-transfers").as<std::string>());
         options.work_.mode_ =
             netdisk::core::work::parseWorkMode(vm.at("work-mode").as<std::string>());
         options.validate();

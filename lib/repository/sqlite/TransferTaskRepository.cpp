@@ -241,7 +241,8 @@ namespace netdisk::repository::sqlite
                 digest_verified,receipt_id,receipt_recovered,t.archive_size,t.extracted_size,t.file_count,
                 t.directory_count,t.sha256,incomplete,c.peer_port,c.peer_fingerprint,c.archive_size,
                 c.extracted_size,c.file_count,c.directory_count,c.sha256,h.sequence,n.display_name,n.name_version,
-l.symbolic,l.hard,l.copied_symbolic,l.copied_hard,l.copied_bytes,l.allow_copy,s.sequence,s.skipped_files,s.skipped_bytes,b.policy,b.created_files,b.created_bytes,b.replaced_files,b.replaced_bytes,i.selected_files,i.selected_bytes,i.hashed_bytes,i.plan_digest,r.proxy_type,r.hello_bytes,d.destination_read,d.patched_files,d.reused_blocks,d.reused_bytes,d.literal_bytes,d.signature_bytes,d.instruction_bytes,d.fallback_files,z.resume_id,z.previous_task,z.fingerprint,z.held_files,z.held_bytes FROM transfer_tasks t
+l.symbolic,l.hard,l.copied_symbolic,l.copied_hard,l.copied_bytes,l.allow_copy,s.sequence,s.skipped_files,s.skipped_bytes,b.policy,b.created_files,b.created_bytes,b.replaced_files,b.replaced_bytes,i.selected_files,i.selected_bytes,i.hashed_bytes,i.plan_digest,r.proxy_type,r.hello_bytes,d.destination_read,d.patched_files,d.reused_blocks,d.reused_bytes,d.literal_bytes,d.signature_bytes,d.instruction_bytes,d.fallback_files,z.resume_id,z.previous_task,z.fingerprint,z.held_files,z.held_bytes,limits.bytes_per_second,limits.version FROM transfer_tasks t
+LEFT JOIN transfer_task_limits limits ON limits.sequence=t.sequence
 LEFT JOIN transfer_task_recovery z ON z.sequence=t.sequence
 LEFT JOIN transfer_task_delta d ON d.sequence=t.sequence
 LEFT JOIN transfer_task_network r ON r.sequence=t.sequence
@@ -379,6 +380,15 @@ LEFT JOIN transfer_task_links l ON l.sequence=t.sequence
                     info.name_version_ = static_cast<std::uint32_t>(version);
                 }
 
+                if (!q.isColumnNull(74))
+                {
+                    const auto version = number(75);
+                    info.limit_ = number(74);
+                    if (!std::in_range<std::uint32_t>(version) || !version ||
+                        info.limit_ > 9007199254740991ULL)
+                        throw std::runtime_error("Invalid transfer limit");
+                    info.limit_version_ = static_cast<std::uint32_t>(version);
+                }
                 if (!q.isColumnNull(69))
                 {
                     info.resume_id_ = text(69);
@@ -451,6 +461,10 @@ resume_id TEXT NOT NULL,previous_task TEXT NOT NULL,fingerprint BLOB NOT NULL,he
 sequence INTEGER PRIMARY KEY REFERENCES transfer_tasks(sequence) ON DELETE CASCADE,
 proxy_type TEXT NOT NULL CHECK(proxy_type IN ('','http','socks5')),
 hello_bytes INTEGER NOT NULL CHECK(hello_bytes=0 OR hello_bytes BETWEEN 64 AND 16384));
+CREATE TABLE IF NOT EXISTS transfer_task_limits(
+    sequence INTEGER PRIMARY KEY REFERENCES transfer_tasks(sequence) ON DELETE CASCADE,
+    bytes_per_second INTEGER NOT NULL CHECK(bytes_per_second BETWEEN 0 AND 9007199254740991),
+    version INTEGER NOT NULL CHECK(version BETWEEN 1 AND 4294967295));
 CREATE TABLE IF NOT EXISTS transfer_task_names(
                 sequence INTEGER PRIMARY KEY REFERENCES transfer_tasks(sequence) ON DELETE CASCADE,
                 display_name TEXT NOT NULL,
@@ -551,6 +565,17 @@ PRIMARY KEY(sequence),FOREIGN KEY(sequence) REFERENCES transfer_task_incremental
             if (route.exec() != 1)
                 throw std::runtime_error("Failed to store task network settings");
         }
+        if (info.limit_version_)
+        {
+            SQLite::Statement rate(
+                db, "INSERT INTO transfer_task_limits(sequence,bytes_per_second,version) "
+                    "VALUES(?,?,?)");
+            rate.bind(1, row.sequence_);
+            rate.bind(2, static_cast<std::int64_t>(info.limit_));
+            rate.bind(3, static_cast<std::int64_t>(info.limit_version_));
+            if (rate.exec() != 1)
+                throw std::runtime_error("Failed to store transfer limit");
+        }
         if (!info.display_name_.empty())
         {
             SQLite::Statement name(
@@ -615,6 +640,38 @@ PRIMARY KEY(sequence),FOREIGN KEY(sequence) REFERENCES transfer_task_incremental
         for (auto& row : rows)
             rows_.emplace(Key{row.owner_, row.info_.id_}, std::move(row));
     }
+    auto TransferTaskRepository::setRate(std::int64_t owner, TaskRateChange change,
+                                         std::int64_t now) -> TaskNameResult
+    {
+        std::lock_guard database_lock(database_->mutex_);
+        const Key key{owner, change.id_};
+        {
+            std::lock_guard lock(mutex_);
+            const auto result = planRate(key, change, now);
+            if (result != TaskNameResult::changed)
+                return result;
+        }
+
+        auto& db = database_->db_;
+        SQLite::Transaction tx(db);
+        SQLite::Statement q(
+            db, change.expected_version_
+                    ? "UPDATE transfer_task_limits SET bytes_per_second=?,version=version+1 "
+                      "WHERE sequence=? AND version=?"
+                    : "INSERT INTO transfer_task_limits(bytes_per_second,sequence,version) "
+                      "VALUES(?,?,1) ON CONFLICT(sequence) DO NOTHING");
+        q.bind(1, static_cast<std::int64_t>(change.rate_));
+        q.bind(2, change.sequence_);
+        if (change.expected_version_)
+            q.bind(3, static_cast<std::int64_t>(change.expected_version_));
+        if (q.exec() != 1)
+            return TaskNameResult::conflict;
+        tx.commit();
+        std::lock_guard lock(mutex_);
+        publishRate(key, change);
+        return TaskNameResult::changed;
+    }
+
     auto TransferTaskRepository::renameTask(std::int64_t owner, TaskNameChange change,
                                             std::int64_t now) -> TaskNameResult
     {

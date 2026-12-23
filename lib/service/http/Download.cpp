@@ -10,6 +10,7 @@
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/http/BrowserDownload.hpp"
 #include "netdisk-cpp/service/http/FileService.hpp"
+#include "netdisk-cpp/service/http/TransferFlow.hpp"
 #include "netdisk-cpp/utils/Config.h"
 #include "netdisk-cpp/utils/compression/CompressConfig.hpp"
 #include "netdisk-cpp/utils/filesystem/UploadPath.hpp"
@@ -73,8 +74,8 @@ namespace netdisk::service::http
 
         auto sendArchive(transfer::ArchivePlan plan, std::string name,
                          core::http::Connection& connection, core::http::Config& config,
-                         bool native = false, std::string_view clear_cookie = {})
-            -> cobalt::task<void>
+                         const transfer::TransferFlow& flow, bool native = false,
+                         std::string_view clear_cookie = {}) -> cobalt::task<void>
         {
             const auto* profile = plan.profile_;
             name += profile->extension_;
@@ -108,8 +109,10 @@ namespace netdisk::service::http
             const auto type =
                 contentType(std::string("download") + std::string(profile->extension_));
             co_await connection.streamReply(
-                http::status::ok, [&archive](std::span<char> block) -> cobalt::task<std::size_t>
-                { return archive.read(block); }, std::nullopt, type, config, fields);
+                http::status::ok,
+                pacedSource([&archive](std::span<char> block) -> cobalt::task<std::size_t>
+                            { return archive.read(block); }, flow, stop),
+                std::nullopt, type, config, fields);
         }
 
     } // namespace
@@ -118,6 +121,7 @@ namespace netdisk::service::http
                          core::http::Connection& connection, core::http::Config& config,
                          std::string clear_cookie) -> cobalt::task<void>
     {
+        auto flow = downloadFlow(connection, config);
         const auto active = config.workers().trackTransfer();
         const auto stop = config.workers().stopToken();
         auto prepare = [&]
@@ -130,12 +134,14 @@ namespace netdisk::service::http
         if (!plan)
             co_return co_await connection.errorReply(archiveStatus(plan.error()),
                                                      "Cannot prepare archive", config);
-        co_await sendArchive(std::move(*plan), "files", connection, config, true, clear_cookie);
+        co_await sendArchive(std::move(*plan), "files", connection, config, flow, true,
+                             clear_cookie);
     }
 
     auto downloadFile(const DownloadOptions& options, core::http::Connection& connection,
                       core::http::Config& config, const FileClaim* claim) -> cobalt::task<void>
     {
+        auto flow = downloadFlow(connection, config);
         const auto active = config.workers().trackTransfer();
         const auto stop = config.workers().stopToken();
         if (const auto* paths = std::get_if<std::vector<fs::path>>(&options.source_))
@@ -155,7 +161,7 @@ namespace netdisk::service::http
             transfer::ArchivePlan plan{std::move(*inputs), options.profile_, options.level_};
             co_return co_await sendArchive(std::move(plan),
                                            options.alias_.empty() ? "files" : options.alias_,
-                                           connection, config);
+                                           connection, config, flow);
         }
         std::error_code error;
         fs::path path;
@@ -214,7 +220,8 @@ namespace netdisk::service::http
                 {.source_ = path, .entry_name_ = {}},
             };
             transfer::ArchivePlan plan{std::move(inputs), options.profile_, options.level_};
-            co_return co_await sendArchive(std::move(plan), std::move(name), connection, config);
+            co_return co_await sendArchive(std::move(plan), std::move(name), connection, config,
+                                           flow);
         }
         std::optional<compression::CachedArchive> archive;
         if (directory)
@@ -316,7 +323,7 @@ namespace netdisk::service::http
             timer->async_wait(
                 [timer, drain, keep = std::move(*archive)](boost::system::error_code) {});
         };
-        auto source = core::http::fromFile(file, range->offset_);
+        auto source = pacedSource(core::http::fromFile(file, range->offset_), flow, stop);
         if (options.versioned_)
         {
             // Do not release the last bytes until the open file has been checked again.

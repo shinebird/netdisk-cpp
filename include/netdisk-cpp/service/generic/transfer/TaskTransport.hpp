@@ -29,7 +29,7 @@ namespace netdisk::service::transfer
                     int min_, max_;
             };
             bool task_list_websocket_{};
-            bool naming_{};
+            bool naming_{}, rate_limit_{};
             bool archive_tree_{};
             bool linked_push_{}, linked_pull_{};
             bool skip_push_{}, skip_pull_{}, skip_identical_{}, overwrite_if_different_{};
@@ -51,20 +51,24 @@ namespace netdisk::service::transfer
 
     PRO_DEF_MEM_DISPATCH(QueryTaskFeatures, features);
     PRO_DEF_MEM_DISPATCH(RenameTask, rename);
+    PRO_DEF_MEM_DISPATCH(SetTaskRate, setRate);
     PRO_DEF_MEM_DISPATCH(ManageTasks, manage);
     PRO_DEF_MEM_DISPATCH(PreflightTask, preflight);
     PRO_DEF_MEM_DISPATCH(CallTask, call);
     struct TaskTransport
         : pro::facade_builder::add_convention<QueryTaskFeatures,
                                               boost::cobalt::task<TaskCapabilities>()>::
-              add_convention<RenameTask,
-                             boost::cobalt::task<TaskSnapshot>(const RenameTaskRequest&)>::
-                  add_convention<ManageTasks, boost::cobalt::task<TaskManagementResults>(
-                                                  const TaskManagementRequest&)>::
-                      add_convention<PreflightTask, boost::cobalt::task<PreflightReport>(
-                                                        const TaskRequest&, const std::string&)>::
-                          add_convention<CallTask, boost::cobalt::task<TaskList>(
-                                                       TaskAction, const TaskRequest&)>::build
+              add_convention<SetTaskRate,
+                             boost::cobalt::task<TaskSnapshot>(const TaskRateRequest&)>::
+                  add_convention<RenameTask,
+                                 boost::cobalt::task<TaskSnapshot>(const RenameTaskRequest&)>::
+                      add_convention<ManageTasks, boost::cobalt::task<TaskManagementResults>(
+                                                      const TaskManagementRequest&)>::
+                          add_convention<PreflightTask,
+                                         boost::cobalt::task<PreflightReport>(const TaskRequest&,
+                                                                              const std::string&)>::
+                              add_convention<CallTask, boost::cobalt::task<TaskList>(
+                                                           TaskAction, const TaskRequest&)>::build
     {
     };
     using TaskChannel = pro::proxy<TaskTransport>;

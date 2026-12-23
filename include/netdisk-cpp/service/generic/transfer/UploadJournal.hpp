@@ -16,6 +16,7 @@ namespace netdisk::service::transfer
             client::Protocol protocol_ = client::Protocol::http;
             std::uint16_t grpc_port_{};
             bool delta_{};
+            std::uint64_t limit_{};
     };
     auto newTaskId() -> std::string;
     class UploadJournal

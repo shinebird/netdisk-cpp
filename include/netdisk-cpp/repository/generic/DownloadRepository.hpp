@@ -19,6 +19,7 @@ namespace netdisk::repository
             std::uint16_t grpc_port_{};
             bool overwrite_{};
             FileDeltaRecord delta_;
+            std::uint64_t limit_{};
     };
 
     PRO_DEF_MEM_DISPATCH(LoadDownload, load);

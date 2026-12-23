@@ -176,9 +176,9 @@ namespace netdisk::service::http
                     std::stop_callback cancel(user_stop_, [source = stop_]() mutable
                                               { source.request_stop(); });
                     asio::steady_timer deadline(executor_);
-                    if (!x)
+                    // A signature page shares the server's outgoing data budget.
+                    if (!x && header.target() != "/service/file/uploads/delta/signatures")
                     {
-                        // Limit control requests only. File bodies may take arbitrarily long.
                         deadline.expires_after(std::chrono::seconds(60));
                         deadline.async_wait(
                             [source = stop_](boost::system::error_code ec) mutable
@@ -201,12 +201,23 @@ namespace netdisk::service::http
                         {
                             if (x)
                                 x->check();
-                            constexpr std::size_t block = 1024 * 1024;
+                            std::size_t block = 1024 * 1024;
+                            std::optional<tx::RateGrant> grant;
+                            if (x && options_.flow_.limited())
+                            {
+                                grant.emplace(co_await options_.flow_.acquire(
+                                    std::min<std::uint64_t>(
+                                        block, (ordinary ? x->task_.size_ : body.size()) - sent),
+                                    options_.stop_));
+                                block = grant->size();
+                            }
                             std::string_view bytes;
                             if (ordinary)
                                 bytes = co_await x->read(block);
                             else
                                 bytes = body.substr(static_cast<std::size_t>(sent), block);
+                            if (grant)
+                                grant->commit(bytes.size());
                             sent += co_await asio::async_write(
                                 socket, asio::buffer(bytes),
                                 core::http::detail::WriteRemaining(bytes.size()), cobalt::use_op);

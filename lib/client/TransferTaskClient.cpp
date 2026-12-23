@@ -1,6 +1,7 @@
 #include "netdisk-cpp/client/TransferTaskClient.hpp"
 #include "ClientValidation.hpp"
 #include "PreflightControl.hpp"
+#include "netdisk-cpp/service/generic/transfer/TransferLimits.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/http/TaskClient.hpp"
 #include "netdisk-cpp/service/http/UploadClient.hpp"
@@ -179,6 +180,38 @@ namespace netdisk::client
         x.channel_ = std::move(channel);
     }
 
+    auto TransferTaskClient::setRate(tx::TaskRateRequest request) -> cobalt::task<TaskSnapshot>
+    {
+        auto& x = *impl_;
+        x.begin();
+        boost::scope::scope_exit release([&] { x.busy_ = false; });
+        if (!x.features_.rate_limit_)
+            throw std::runtime_error("Server does not support rate control");
+        const auto& ref = request.task_;
+
+        if (!tx::validTaskId(ref.id_) || !tx::validTaskId(ref.instance_id_) ||
+            request.rate_ > tx::max_rate)
+            throw std::invalid_argument("Invalid task rate change request");
+
+        try
+        {
+            auto item = co_await x.channel_->setRate(request);
+            checkReceipt(item);
+            if (item.id_ != ref.id_ || item.instance_id_ != ref.instance_id_ ||
+                item.limit_ != request.rate_ || item.limit_version_ < request.expected_version_ ||
+                item.limit_version_ - request.expected_version_ > 1)
+                throw std::runtime_error("Invalid rate change response");
+            co_return item;
+        }
+        catch (const tx::TaskRefused&)
+        {
+            throw;
+        }
+        catch (const std::exception&)
+        {
+            throw UnconfirmedTask("Rate change unconfirmed. Check task status before retrying.");
+        }
+    }
     auto TransferTaskClient::rename(tx::RenameTaskRequest request) -> cobalt::task<TaskSnapshot>
     {
         auto& x = *impl_;
@@ -594,13 +627,16 @@ namespace netdisk::client
         auto name = tx::normalizedTaskName(request.display_name_);
         if (!name)
             throw std::invalid_argument("Invalid task name");
+        if (request.limit_ && !features_.rate_limit_)
+            throw std::runtime_error("Executor lacks task rate control");
         if (!name->empty() && !features_.naming_)
             throw std::runtime_error("Server does not support task naming");
         request.display_name_ = std::move(*name);
         request.id_ = identifier();
         auto matches = [&](const TaskSnapshot& item)
         {
-            return item.kind_ == request.kind_ &&
+            return (!request.limit_ || item.limit_ == *request.limit_) &&
+                   item.kind_ == request.kind_ &&
                    item.verified_https_ == request.verified_https_port_.has_value() &&
                    item.pull_protocol_.has_value() == request.pull_port_.has_value() &&
                    item.pull_protocol_.value_or(item.peer_protocol_.value_or(
@@ -661,6 +697,7 @@ namespace netdisk::client
         in.source_ = std::move(request.source_);
         in.destination_ = std::move(request.directory_);
         in.display_name_ = std::move(request.display_name_);
+        in.limit_ = request.limit_;
         setProxy(in, std::move(request.proxy_));
         if (in.hello_bytes_ && !x.features_.outbound_)
             throw std::runtime_error("Executor lacks outbound options");
@@ -808,6 +845,7 @@ namespace netdisk::client
         in.links_ = request.links_;
         in.destination_ = std::move(request.directory_);
         in.display_name_ = std::move(request.display_name_);
+        in.limit_ = request.limit_;
         in.host_ = boost::urls::parse_uri(peer.server_).value().encoded_authority();
         in.username_ = std::move(request.username_);
         setProxy(in, std::move(request.proxy_));

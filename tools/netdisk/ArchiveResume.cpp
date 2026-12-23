@@ -37,7 +37,7 @@ namespace netdisk::tools
                 throw std::invalid_argument("Expected https://host[:port]");
             json::object rec;
             for (auto key : {"server", "username", "method", "codec", "on-conflict", "destination",
-                             "relative-to", "protocol", "proxy-type"})
+                             "relative-to", "protocol", "proxy-type", "limit-rate"})
             {
                 if (!vm.count(key))
                     continue;
@@ -82,7 +82,7 @@ namespace netdisk::tools
                     if (vm.count(name) && vm.at(name).as<std::string>() == v.as_string())
                         continue;
                 }
-                if ((name == "protocol" || name == "grpc-port" ||
+                if ((name == "limit-rate" || name == "protocol" || name == "grpc-port" ||
                      name == "tls-hello-record-bytes") &&
                     vm.count(name))
                     continue;
@@ -236,6 +236,13 @@ namespace netdisk::tools
     {
         if (opt.resume_id_.empty() || preview_)
             return {};
+        if (!fresh_ && action_.empty() && opt.limit_)
+        {
+            auto rec = json::parse(row_.recipe_).as_object();
+            rec["limit-rate"] = std::to_string(*opt.limit_);
+            row_.recipe_ = json::serialize(rec);
+            (*opt.archive_store_)->save(row_, {}, false);
+        }
         if (fresh_)
         {
             row_.recipe_ = recipe(vm, upload_);

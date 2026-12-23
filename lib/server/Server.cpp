@@ -1,5 +1,6 @@
 #include "netdisk-cpp/server/Server.hpp"
 #include "netdisk-cpp/client/ArchivePreflight.hpp"
+#include "netdisk-cpp/service/generic/transfer/TransferResourceManager.hpp"
 #include "netdisk-cpp/utils/ssl/HelloRecord.hpp"
 
 #include "netdisk-cpp/controller/generic/security/UserAuthenticator.hpp"
@@ -219,12 +220,23 @@ namespace netdisk::server
         }
     }
 
+    auto Server::trySetTransferLimits(service::transfer::TransferLimits limits) -> bool
+    {
+        std::lock_guard lock(mutex_);
+        if (!workers_ || stop_ || state_ != State::running)
+            return false;
+        workers_->transfers_->update(limits);
+        return true;
+    }
+
     void Server::serve()
     {
         auto report = [this](std::exception_ptr error) { fail(std::move(error)); };
         Runtime runtime(report);
         auto& io = runtime.context();
         core::work::WorkManager workers(io.get_executor(), options_.work_);
+        workers.transfers_ = std::make_shared<service::transfer::TransferResourceManager>(
+            io.get_executor(), options_.limits_, workers.stopToken());
         const boost::scope::scope_exit detach(
             [&]
             {

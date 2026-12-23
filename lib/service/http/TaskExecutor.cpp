@@ -67,6 +67,11 @@ namespace netdisk::service::http
             out["hidden"] = item.hidden_;
             out["displayName"] = item.display_name_;
             out["nameVersion"] = item.name_version_;
+            out["limitBytesPerSecond"] = item.limit_;
+            out["effectiveLimitBytesPerSecond"] = item.effective_limit_;
+            out["rateLimited"] = item.rate_limited_;
+            out["throttleWaitMs"] = item.throttle_wait_ms_;
+            out["limitVersion"] = item.limit_version_;
         }
         if (item.restored_)
             out["restored"] = true;

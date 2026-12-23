@@ -54,6 +54,9 @@ namespace netdisk::repository
             bool hidden_{};
             std::string display_name_;
             std::uint32_t name_version_{};
+            std::uint64_t limit_{}, effective_limit_{}, throttle_wait_ms_{};
+            std::uint32_t limit_version_{};
+            bool rate_limited_{};
             std::string proxy_type_, delta_phase_;
             std::string resume_id_, previous_task_, resume_fingerprint_;
             std::uint64_t retained_files_{}, retained_bytes_{};

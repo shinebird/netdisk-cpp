@@ -599,6 +599,11 @@ namespace netdisk::controller::http
                         {         "version",   1},
                         {"sampleIntervalMs", 500}
                     };
+                    result["transferLimits"] = boost::json::object{
+                        {        "version",    1},
+                        {       "taskRate", true},
+                        {"dynamicTaskRate", true}
+                    };
                     result["taskNaming"] = boost::json::object{
                         {      "version",                                   1},
                         {"maxCodePoints", service::transfer::task_name_points},

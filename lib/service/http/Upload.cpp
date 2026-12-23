@@ -1,5 +1,6 @@
 #include "netdisk-cpp/service/http/Upload.hpp"
 #include "netdisk-cpp/core/work/Worker.hpp"
+#include "netdisk-cpp/service/http/TransferFlow.hpp"
 #include "netdisk-cpp/utils/filesystem/TemporaryUpload.hpp"
 
 #include <optional>
@@ -52,7 +53,7 @@ namespace netdisk::service::http
 
     auto uploadFile(const UploadOptions& options, http::request_parser<http::empty_body>& header,
                     core::http::SSLSocketType& stream, beast::flat_buffer& buffer,
-                    core::work::WorkManager& workers)
+                    core::work::WorkManager& workers, std::int64_t owner)
         -> boost::cobalt::task<std::pair<core::http::Request, bool>>
     {
         if (!header.chunked() &&
@@ -60,6 +61,7 @@ namespace netdisk::service::http
         {
             throw boost::system::system_error(http::error::bad_content_length);
         }
+        auto flow = bodyFlow(workers, owner, transfer::Direction::receive);
         header.body_limit(options.size_);
         http::request_parser<BorrowedBody> parser{std::move(header)};
         // One body view per put(), including when multiple chunks are buffered.
@@ -113,6 +115,8 @@ namespace netdisk::service::http
                 const auto payload = std::exchange(parser.get().body(), {});
                 if (payload.size() != 0)
                 {
+                    if (flow.limited())
+                        co_await flow.consume(payload.size(), stop);
                     if (temporary)
                     {
                         co_await asio::async_write(temporary->file(), payload,

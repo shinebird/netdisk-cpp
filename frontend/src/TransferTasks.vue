@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import {computed,ref,watch} from 'vue'
+import TaskRateEditor from './transfer/TaskRateEditor.vue'
 import TaskNameEditor from './transfer/TaskNameEditor.vue'
 import TaskBatchActions from './transfer/TaskBatchActions.vue'
 import type {ManagementAction} from './transfer/taskApi'
@@ -9,7 +10,7 @@ import {useTasks} from './transfer/taskManager'
 import {states,kinds,active,matchesSearch,explanation,type Kind,type State,type Task} from './transfer/taskTypes'
 
 const props=defineProps<{kind?:Kind}>()
-const {naming,saveName,batchSize,managing,notice,manageTasks,rows,multi,expired,persistent,selected,focused,loading,live,error,refresh,requestStop,follow}=useTasks(props.kind)
+const {rateControl,saveRate,naming,saveName,batchSize,managing,notice,manageTasks,rows,multi,expired,persistent,selected,focused,loading,live,error,refresh,requestStop,follow}=useTasks(props.kind)
 const deltaPhases:Record<string,string>={scanning:'扫描文件',comparing:'比较文件内容',signing:'生成旧文件块签名',matching:'计算文件内部差异',sealing:'确认差异计划',sending:'传输新增数据',rebuilding:'重建目标文件',verifying:'校验归档',publishing:'发布文件'}
 const filter=ref<State|''>(''),direction=ref<Kind|''>('')
 const controls=computed(()=>!props.kind&&!!batchSize.value&&!expired.value)
@@ -92,6 +93,8 @@ defineExpose({follow})
       <small v-if="t.hidden">已隐藏</small><span class="badge" :class="t.state">{{ states[t.state] }}</span></div>
     <small><template v-if="t.displayName">{{ kinds[t.kind] }} · </template><template v-if="t.restored">重启后恢复的记录 · </template>{{ date(t.createdAtMs) }} · {{ t.taskId.slice(0,8) }}<template v-if="t.peerProtocol"> · {{ t.peerProtocol==='grpc'?'gRPC':t.verifiedHttpsUpload?'HTTPS 校验上传':'HTTPS 兼容上传' }}</template><template v-if="t.archivePull"> · 远端拉取 · {{ t.archivePull.protocol==='grpc'?'gRPC':'HTTPS' }}</template></small>
     <small v-if="!t.matched">此任务已移出筛选结果，仅在编辑期间保留。</small>
+    <TaskRateEditor v-if="rateControl&&!expired&&t.instanceId&&t.limitVersion!==undefined&&(t.state==='RUNNING'||t.state==='QUEUED')"
+      :task="t" :save="saveRate" :disabled="managing"/>
     <TaskNameEditor v-if="!kind&&naming&&!expired&&t.instanceId&&t.nameVersion!==undefined"
       :task="t" :save="saveName" :disabled="managing" @editing="markEditing(t.instanceId,$event)"/>
     <p v-if="t.progress.currentFile" class="filename">{{ t.progress.currentFile }}</p>
@@ -101,6 +104,9 @@ defineExpose({follow})
     <div v-else class="metrics">
       <span>已处理 {{ t.progress.processedFiles }}<template v-if="t.progress.totalFiles!==undefined"> / {{ t.progress.totalFiles }}</template> 个文件</span>
       <span>传输 {{ bytes(Number(t.progress.transferredBytes)) }}</span>
+      <span v-if="t.limitBytesPerSecond">任务限速 {{ bytes(t.limitBytesPerSecond) }}/s</span>
+      <span v-if="active(t)&&t.effectiveLimitBytesPerSecond&&t.effectiveLimitBytesPerSecond!==t.limitBytesPerSecond">本机上限 {{ bytes(t.effectiveLimitBytesPerSecond) }}/s</span>
+      <span v-if="t.rateLimited">正在限速</span>
       <span v-if="t.rate!==undefined&&t.state==='RUNNING'">{{ bytes(t.rate) }}/s</span>
     </div>
     <p v-if="t.deltaPhase&&t.state==='RUNNING'" class="hint">{{ deltaPhases[t.deltaPhase] }}</p>

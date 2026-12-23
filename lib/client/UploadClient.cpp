@@ -1,6 +1,7 @@
 #include "netdisk-cpp/client/UploadClient.hpp"
 #include "ClientValidation.hpp"
 #include "netdisk-cpp/client/ArchivePreflight.hpp"
+#include "netdisk-cpp/service/generic/transfer/TransferResourceManager.hpp"
 #include "netdisk-cpp/service/http/UploadClient.hpp"
 #ifdef NETDISK_ENABLE_GRPC
     #include "netdisk-cpp/service/grpc/UploadClient.hpp"
@@ -17,6 +18,25 @@ namespace netdisk::client
         : options_(std::move(options)), workers_(workers)
     {
         validateOptions(options_);
+    }
+    auto UploadClient::fork(std::function<void(const Progress&)> progress) const
+        -> std::unique_ptr<UploadClient>
+    {
+        if (busy_ || token_.empty())
+            throw std::logic_error("Login required before parallel transfer");
+        auto options = options_;
+        options.progress_ = std::move(progress);
+        if (workers_.transfers_)
+        {
+            auto flow = service::transfer::admit(workers_.transfers_, 0,
+                                                 service::transfer::Direction::send);
+            if (!flow)
+                throw std::runtime_error("Transfer busy");
+            options.flow_ = std::move(*flow);
+        }
+        auto result = std::make_unique<UploadClient>(std::move(options), workers_);
+        result->token_ = token_;
+        return result;
     }
     auto UploadClient::login(std::string password) -> boost::cobalt::task<void>
     {

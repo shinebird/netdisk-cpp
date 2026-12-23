@@ -173,8 +173,10 @@ namespace netdisk::service::grpc
                     auto ex = asio::make_strand(co_await cobalt::this_coro::executor);
                     auto op = agrpc::make_reactor<agrpc::ClientUnaryReactor>(ex);
                     authenticate(op->context());
-                    op->context().set_deadline(std::chrono::system_clock::now() +
-                                               std::chrono::seconds(60));
+                    // A signature page shares the server's outgoing data budget.
+                    if constexpr (!std::is_same_v<Out, pb::FileSignatures>)
+                        op->context().set_deadline(std::chrono::system_clock::now() +
+                                                   std::chrono::seconds(60));
                     op->start(method, stub_->async(), input, output);
                     std::stop_callback cancel(stop_, [&] { op->context().TryCancel(); });
                     auto status = co_await op->wait_for_finish(cobalt::use_op);
@@ -228,6 +230,9 @@ namespace netdisk::service::grpc
                                 if (!ok)
                                     break;
                                 x.check();
+                                if (x.options_.flow_.limited())
+                                    co_await x.options_.flow_.consume(
+                                        16 + (s.copy_ ? 0 : s.length_), x.options_.stop_);
                                 if (s.copy_)
                                 {
                                     auto& op = *msg.mutable_copy();
@@ -254,11 +259,22 @@ namespace netdisk::service::grpc
                             {
                                 x.check();
                                 std::string_view bytes;
+                                auto capacity = plain ? tx::chunk_bytes : x.chunk_;
+                                std::optional<tx::RateGrant> grant;
+                                if (x.options_.flow_.limited())
+                                {
+                                    grant.emplace(co_await x.options_.flow_.acquire(
+                                        std::min<std::uint64_t>(length - sent, capacity),
+                                        x.options_.stop_));
+                                    capacity = grant->size();
+                                }
                                 if constexpr (plain)
-                                    bytes = co_await x.read(tx::chunk_bytes);
+                                    bytes = co_await x.read(capacity);
                                 else
                                     bytes = x.source_->data().substr(static_cast<std::size_t>(sent),
-                                                                     x.chunk_);
+                                                                     capacity);
+                                if (grant)
+                                    grant->commit(bytes.size());
                                 auto* chunk = msg.mutable_chunk();
                                 chunk->set_offset(start + sent);
                                 chunk->set_data(bytes.data(), bytes.size());

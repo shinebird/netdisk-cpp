@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import {computed,nextTick,onMounted,onBeforeUnmount,reactive,ref,watch} from 'vue'
+import RateInput from './transfer/RateInput.vue'
 import TransferTasks from './TransferTasks.vue'
 import {taskName} from './transfer/taskTypes'
 import {usePreflight} from './transfer/preflight'
@@ -13,7 +14,7 @@ const emit=defineEmits<{tasks:[supported:boolean]}>()
 const tasks=ref<InstanceType<typeof TransferTasks>>()
 const check=usePreflight(),preflight=ref(false)
 const background=ref(false),checking=ref(true)
-const naming=ref(false),name=ref('')
+const naming=ref(false),name=ref(''),rateControl=ref(false),rate=ref<number>()
 const canPull=ref(false),pull=ref(false),paths=ref(''),digest=ref('')
 const grpcSupported=ref(false), verifiedSupported=ref(false), peerProtocol=ref<'http'|'grpc'|'verified'|'java'>('http')
 const grpcPort=ref<number>(), conflict=ref<'error'|'overwrite'|'skip'|'skip-identical'|'overwrite-if-different'>('error')
@@ -24,6 +25,7 @@ const kind=props.upload?'BATCH_UPLOAD':'DOWNLOAD_AND_EXTRACT'
 const page=new AbortController()
 const tool=props.upload?'batchUploadFiles':'downloadAndExtract'
 const fields=reactive({host:'',username:'',password:'',source:'',dest:''})
+const canLimit=computed(()=>rateControl.value&&(props.upload||pull.value||/^https?:\/\//i.test(fields.source.trim())))
 const proxy=reactive(saved('proxyOptions',{useProxy:false,proxy:{hostname:'',port:-1}}))
 const socksSupported=ref(false)
 const proxyType=ref(saved<'http'|'socks5'>('transferProxyType','http'))
@@ -173,6 +175,10 @@ async function submitBackground(inspect=false){
     const input:Record<string,unknown>=resume
       ?{resumeDestination:{directory:fields.dest,policy:conflict.value,delta,previousTask:previous}}:reduce
       ?{[delta?'deltaDestination':'incrementalDestination']:{directory:fields.dest,policy:conflict.value}}:{[key]:fields.dest}
+    if(!inspect&&canLimit.value&&rate.value!==undefined){
+      if(!Number.isSafeInteger(rate.value))throw new Error('请填写有效的传输限速。')
+      input.limitBytesPerSecond=rate.value
+    }
     if(naming.value){
       const label=taskName(name.value)
       if(label===undefined)throw new Error('请使用不超过 64 个字符的单行任务名称。')
@@ -367,6 +373,7 @@ onMounted(async()=>{
   methods.value=linkMethods(info?.backgroundArchiveLinks,!props.upload)
   const tree=info?.backgroundArchiveTree
   treeSupported.value=background.value&&tree?.version===1&&tree.maxSelections>=10000&&tree.maxRequestBytes>=1024*1024
+  rateControl.value=background.value&&info?.transferLimits?.version===1&&info.transferLimits.taskRate
   naming.value=background.value&&info?.taskNaming?.version===1&&info.taskNaming.rename
   emit('tasks',info?.transferTasks===true)
   checking.value=false
@@ -471,6 +478,7 @@ onBeforeUnmount(()=>{page.abort();generation++;probeVersion++;busy.value=false;d
   <small id="nameHint" class="hint">同一账号的其他设备可见，请勿填写密码或令牌。{{ [...(taskName(name)??name)].length }} / 64</small>
 </template>
 <details><summary>传输设置</summary><div class="options">
+<RateInput v-if="rateControl" v-show="canLimit" v-model="rate" :resume="!!previousTask"/>
 <label v-if="canPreserve||preserveLinks"><input type="checkbox" v-model="preserveLinks"> 保留文件软链接和硬链接</label>
 <small v-if="preserveLinks&&!canPreserve" role="alert">当前传输方式或压缩配置不支持链接，请更换设置或取消保留。</small>
 <template v-if="preserveLinks&&canPreserve">

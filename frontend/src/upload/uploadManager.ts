@@ -1,4 +1,4 @@
-import {computed,onUnmounted,reactive,ref,shallowReactive} from 'vue'
+import {computed,onUnmounted,reactive,ref,shallowReactive,watch} from 'vue'
 import {auth,type Capabilities} from '../toolApi'
 import {checkpointSize,control,UploadError,validate} from './uploadApi'
 import {HashClient,SourceError} from './hashClient'
@@ -18,10 +18,15 @@ export function useUploads(refresh:(dir:string)=>void) {
   const tasks=shallowReactive<Task[]>([])
   const error=ref(''),ready=ref(false),step=ref(0)
   const page=new AbortController()
-  let current:{task:Task;controller:AbortController}|undefined
-  let cached:{file:File;hash:HashClient}|undefined
-  const release=()=>{cached?.hash.close();cached=undefined}
-  const stop=()=>{current?.controller.abort();release()}
+  const jobs=ref(1)
+  const current=new Map<Task,AbortController>()
+  const hashes=new Map<Task,{file:File;hash:HashClient}>()
+  const release=(t:Task)=>{hashes.get(t)?.hash.close();hashes.delete(t)}
+  const stop=()=>{
+    for(const controller of current.values())controller.abort()
+    for(const task of hashes.keys())release(task)
+  }
+  watch(jobs,()=>void pump())
   onUnmounted(()=>{page.abort();stop()})
   const busy=computed(()=>tasks.some(t=>t.state==='running'||t.state==='queued'))
 
@@ -105,26 +110,58 @@ export function useUploads(refresh:(dir:string)=>void) {
       t.phase='普通上传中'
       return await legacyUpload(owner,d.directory,t.file,signal,n=>{t.sent=n})?'done':'skipped'
     }
-    const execute=()=>transfer(t,step.value,signal,()=>{
+    return transfer(t,step.value,signal,()=>{
       const file=t.file!
-      if(cached?.file!==file){release();cached={file,hash:new HashClient()}}
-      return cached.hash
-    })
-    if(!navigator.locks)return execute()
-    return navigator.locks.request('netdisk-upload:'+owner,{ifAvailable:true},lock=>{
-      if(!lock)throw new Error('另一个标签页正在上传，请稍后重试')
-      return execute()
+      const cached=hashes.get(t)
+      if(cached?.file===file)return cached.hash
+      release(t)
+      if(hashes.size>=jobs.value){
+        const idle=[...hashes.keys()].find(row=>!current.has(row))
+        if(idle)release(idle)
+      }
+      const hash=new HashClient()
+      hashes.set(t,{file,hash})
+      return hash
     })
   }
 
+  // A single exclusive page lock protects every concurrent upload in this tab.
+  let pumping=false
+  let wake:(()=>void)|undefined
   async function pump(){
-    if(current||page.signal.aborted)return
-    for(;;){
-      const t=tasks.find(t=>t.state==='queued')
-      if(!t||page.signal.aborted)return
-      const controller=new AbortController()
-      current={task:t,controller}
-      t.state='running'
+    wake?.()
+    if(pumping||page.signal.aborted)return
+    pumping=true
+    async function drain(){
+      while(!page.signal.aborted){
+        const t=tasks.find(row=>row.state==='queued'&&![...current.keys()].some(
+          other=>other.data.directory===row.data.directory&&
+            other.data.fileName.toLowerCase()===row.data.fileName.toLowerCase()))
+        if(t&&current.size<jobs.value){
+          const controller=new AbortController()
+          current.set(t,controller)
+          t.state='running'
+          void perform(t,controller)
+        }else if(current.size)await new Promise<void>(resolve=>{wake=resolve})
+        else break
+      }
+    }
+    try{
+      if(navigator.locks)await navigator.locks.request('netdisk-upload:'+owner,{ifAvailable:true},lock=>{
+        if(!lock)throw new Error('另一个标签页正在上传，请稍后重试')
+        return drain()
+      })
+      else await drain()
+    }catch(e){
+      for(const t of tasks)if(t.state==='queued')fail(t,e)
+    }finally{
+      pumping=false
+      wake=undefined
+      if(!page.signal.aborted&&tasks.some(t=>t.state==='queued'))void pump()
+    }
+  }
+
+  async function perform(t:Task,controller:AbortController){
       try{
         const result=await run(t,controller.signal)
         t.state=result
@@ -140,17 +177,17 @@ export function useUploads(refresh:(dir:string)=>void) {
           t.phase=t.cancel?'等待取消':'已暂停'
         }else fail(t,e)
       }finally{
-        if(t.state!=='paused'||cached?.hash.interrupted)release()
+        if(t.state!=='paused'||hashes.get(t)?.hash.interrupted)release(t)
         if(finished(t))t.file=undefined
         t.rate=0
-        current=undefined
+        current.delete(t)
+        wake?.()
       }
-    }
   }
 
   function pause(t:Task) {
     if(t.cancel)return
-    if(current?.task===t)current.controller.abort()
+    if(current.has(t))current.get(t)!.abort()
     else if(t.state==='queued'){t.state='paused';t.phase='已暂停'}
   }
   function resume(t:Task,file?:File){
@@ -172,12 +209,12 @@ export function useUploads(refresh:(dir:string)=>void) {
   }
   function cancel(t:Task){
     if(!confirm('取消上传“'+t.data.fileName+'”？未发布的数据将被放弃，已发布文件会保留。'))return
-    if(!t.data.requestId&&!t.data.uploadId&&current?.task!==t){
-      t.state='canceled';t.phase='已取消';t.file=undefined
+    if(!t.data.requestId&&!t.data.uploadId&&!current.has(t)){
+      release(t);t.state='canceled';t.phase='已取消';t.file=undefined
       return
     }
     t.cancel=true
-    if(current?.task===t)current.controller.abort()
+    if(current.has(t))current.get(t)!.abort()
     else {t.state='queued';t.phase='等待取消';void pump()}
   }
   function clear(){
@@ -194,5 +231,5 @@ export function useUploads(refresh:(dir:string)=>void) {
     return (left?'待处理 '+left+' · ':count('error')?'上传中断：':'上传完成：')+'成功 '+count('done')+'，跳过 '+count('skipped')+
       '，失败 '+(count('error')+count('expired'))+(count('canceled')?'，取消 '+count('canceled'):'')
   })
-  return {tasks,busy,error,ready,step,initialize,enqueue,pause,resume,cancel,clear,summary,signal:page.signal}
+  return {tasks,jobs,busy,error,ready,step,initialize,enqueue,pause,resume,cancel,clear,summary,signal:page.signal}
 }

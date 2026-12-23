@@ -46,8 +46,23 @@ namespace netdisk::repository::sqlite
         {
             q.bind(index, bytes.data(), static_cast<int>(bytes.size()));
         }
-        void saveDelta(SQLite::Database& db, const DownloadRecord& r)
+        void saveOptions(SQLite::Database& db, const DownloadRecord& r)
         {
+            if (r.limit_)
+            {
+                SQLite::Statement rate(
+                    db, "INSERT INTO download_limits VALUES(?,?) ON CONFLICT(task_id) DO UPDATE "
+                        "SET rate=excluded.rate WHERE rate<>excluded.rate");
+                rate.bind(1, r.task_);
+                rate.bind(2, static_cast<std::int64_t>(r.limit_));
+                rate.exec();
+            }
+            else
+            {
+                SQLite::Statement clear(db, "DELETE FROM download_limits WHERE task_id=?");
+                clear.bind(1, r.task_);
+                clear.exec();
+            }
             const auto& d = r.delta_;
             if (!d.enabled_)
                 return;
@@ -63,6 +78,17 @@ namespace netdisk::repository::sqlite
         }
         auto loadDelta(SQLite::Database& db, DownloadRecord r, bool supported) -> DownloadRecord
         {
+            if (db.tableExists("download_limits"))
+            {
+                SQLite::Statement rate(db, "SELECT rate FROM download_limits WHERE task_id=?");
+                rate.bind(1, r.task_);
+                if (rate.executeStep())
+                {
+                    r.limit_ = rate.getColumn(0).getInt64();
+                    if (r.limit_ > 9007199254740991ULL)
+                        throw std::runtime_error("Invalid download rate");
+                }
+            }
             if (!supported)
                 return r;
             SQLite::Statement q(db, "SELECT fallback,reused,literal,signatures,source_digest,basis "
@@ -122,6 +148,9 @@ namespace netdisk::repository::sqlite
             "download_task(task_id) ON DELETE CASCADE,"
             "fallback INTEGER NOT NULL,reused INTEGER NOT NULL,literal INTEGER NOT NULL,signatures "
             "INTEGER NOT NULL,source_digest BLOB NOT NULL,basis TEXT NOT NULL)");
+        db_.exec("CREATE TABLE IF NOT EXISTS download_limits(task_id TEXT PRIMARY KEY REFERENCES "
+                 "download_task(task_id) ON DELETE CASCADE,rate INTEGER NOT NULL CHECK(rate "
+                 "BETWEEN 1 AND 9007199254740991))");
         delta_ = true;
     }
 
@@ -160,7 +189,7 @@ namespace netdisk::repository::sqlite
         q.bind(15, static_cast<int>(r.grpc_port_));
         q.bind(16, static_cast<int>(r.overwrite_));
         q.exec();
-        saveDelta(db_, r);
+        saveOptions(db_, r);
         tx.commit();
     }
     void DownloadRepository::save(const DownloadRecord& r)
@@ -181,7 +210,7 @@ namespace netdisk::repository::sqlite
         q.bind(8, r.identity_);
         if (q.exec() != 1)
             throw std::runtime_error("Download record changed");
-        saveDelta(db_, r);
+        saveOptions(db_, r);
         tx.commit();
     }
     void DownloadRepository::erase(const std::string& task)

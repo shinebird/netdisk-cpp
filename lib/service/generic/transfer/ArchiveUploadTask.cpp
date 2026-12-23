@@ -117,7 +117,12 @@ namespace netdisk::service::transfer
     {
         if (producer_.stop_requested())
             throw std::runtime_error("Archive stopped");
-        auto n = co_await stream_->read(output);
+        std::optional<RateGrant> grant;
+        if (options_.flow_.limited())
+            grant.emplace(co_await options_.flow_.acquire(output.size(), producer_.get_token()));
+        auto n = co_await stream_->read(grant ? output.first(grant->size()) : output);
+        if (grant)
+            grant->commit(n);
         if (!n)
         {
             // ArchiveStream joins the producer's completion future before EOF.
@@ -178,6 +183,7 @@ namespace netdisk::service::transfer
     {
         check_ = std::make_shared<ArchiveCheck>();
         check_->peer_ = options_;
+        check_->peer_.flow_ = {};
         check_->peer_.progress_ = {};
         check_->peer_.stop_ = {};
         check_->lookup_ = lookup;

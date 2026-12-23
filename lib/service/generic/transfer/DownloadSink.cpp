@@ -273,6 +273,8 @@ namespace netdisk::service::transfer
         checkTarget(r);
         r.protocol_ = options_.protocol_ == client::Protocol::grpc ? "grpc" : "http";
         r.grpc_port_ = options_.grpc_port_;
+        if (options_.limit_)
+            r.limit_ = *options_.limit_;
     }
 
     void DownloadSink::beginArchive(const std::string& filename)
@@ -360,6 +362,8 @@ namespace netdisk::service::transfer
         }
         r.protocol_ = options_.protocol_ == client::Protocol::grpc ? "grpc" : "http";
         r.grpc_port_ = options_.grpc_port_;
+        if (options_.limit_)
+            r.limit_ = *options_.limit_;
     }
 
     auto DownloadSink::signatures() -> FileDeltaQuery

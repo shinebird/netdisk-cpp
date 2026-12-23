@@ -63,9 +63,10 @@ namespace netdisk::service::grpc
         return ::grpc::Status::OK;
     }
 
-    auto Download::read(v1::DownloadChunk& chunk) -> cobalt::task<::grpc::Status>
+    auto Download::read(v1::DownloadChunk& chunk, std::size_t capacity)
+        -> cobalt::task<::grpc::Status>
     {
-        constexpr std::uint64_t block_size = 256U * 1024U;
+        const std::uint64_t block_size = capacity;
         auto& data = *chunk.mutable_data();
         data.resize(static_cast<std::size_t>(std::min(remaining_, block_size)));
         auto [error, count] = co_await file_.async_read_some_at(offset_, asio::buffer(data),

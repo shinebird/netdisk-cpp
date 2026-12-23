@@ -101,3 +101,9 @@ python -B tests/native_download.py <build>/tools/netdisk/netdisk --grpc --previo
 ```
 
 关闭 gRPC 时移除 `--grpc`。`<previous>` 为同配置的上一版本程序，下载测试验证两个方向的检查点恢复。单线程 HTTP 测试分别阻塞文件池、登录池和已进入的用户查询，同时验证其他请求可以完成。归档发布的中断验证使用[独立故障版](native-archive-upload.md#故障测试)。
+
+## 传输限速
+
+任务历史通过通用接口提交限速和预期限速版本。Memory 与 SQLite 共用版本、所有者及状态检查。SQLite 的 `transfer_task_limits` 以任务序号关联主记录，删除主记录时级联清理。没有附表记录的旧任务按速率 0、版本 0 加载。内存中的令牌、等待队列和并发许可随进程结束释放。
+
+原生下载在本地 `download_limits` 附表中保存非零速率，普通上传使用已有 JSON 快照，原生归档使用恢复记录。参数、版本冲突和跨协议恢复见[传输限速与并发控制](transfer-limits.md)。

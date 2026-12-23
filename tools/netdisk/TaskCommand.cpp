@@ -3,6 +3,7 @@
 #include "Preflight.hpp"
 #include "TransferCommand.hpp"
 #include "netdisk-cpp/client/TransferTaskClient.hpp"
+#include "netdisk-cpp/service/generic/transfer/TransferLimits.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/http/TaskMessage.hpp"
 
@@ -276,7 +277,16 @@ namespace
             co_return;
         }
         client::TaskSnapshot item;
-        if (cmd.action_ == "rename")
+        if (cmd.action_ == "limit")
+        {
+            const auto current = co_await api.status(cmd.id_);
+            tx::TaskRateRequest request{
+                {cmd.id_, current.instance_id_},
+                *cmd.peer_.limit_, current.limit_version_
+            };
+            item = co_await api.setRate(std::move(request));
+        }
+        else if (cmd.action_ == "rename")
         {
             if (cmd.instance_.empty())
             {
@@ -320,7 +330,7 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
     if (args.empty() || args.front() == "--help" || args.front() == "-h")
     {
         std::cout << "Usage: netdisk task "
-                     "upload|extract|list|status|watch|stop|verify|manage|rename [options]\n"
+                     "upload|extract|list|status|watch|stop|verify|manage|rename|limit [options]\n"
                      "Use netdisk task COMMAND --help for details. Paths belong to the servers.\n"
                      "Ctrl+C exits the local command only. Use stop to cancel a remote task.\n";
         return args.empty() ? 1 : 0;
@@ -331,7 +341,8 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
     const bool upload = cmd.action_ == "upload";
     const bool create = upload || cmd.action_ == "extract";
     const bool rename = cmd.action_ == "rename";
-    const bool reference = rename || cmd.action_ == "verify" || cmd.action_ == "watch" ||
+    const bool limit = cmd.action_ == "limit";
+    const bool reference = limit || rename || cmd.action_ == "verify" || cmd.action_ == "watch" ||
                            cmd.action_ == "status" || cmd.action_ == "stop";
     if (!create && !reference && cmd.action_ != "list" && cmd.action_ != "manage")
         throw std::invalid_argument("Unknown task command");
@@ -351,6 +362,8 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
         "protocol", po::value(&protocol), "Control protocol: http (default) or grpc")(
         "grpc-port", po::value(&port), "gRPC TLS port on --server")(
         "work-mode", po::value(&mode), "auto, compact, dedicated or shared");
+    if (create || limit)
+        desc.add_options()("limit-rate", po::value<std::string>(), "Task rate (0 clears)");
     if (create || rename)
         desc.add_options()("name", po::value(&cmd.name_),
                            "Display name for the task (up to 64 Unicode code points)");
@@ -456,6 +469,14 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
     {
         std::cout << desc << '\n';
         return 0;
+    }
+    if (limit && !vm.count("limit-rate"))
+        throw std::invalid_argument("Specify --limit-rate");
+    if (vm.count("limit-rate"))
+    {
+        const auto rate = tx::parseRate(vm.at("limit-rate").as<std::string>());
+        peer.limit_ = rate;
+        cmd.extraction_.limit_ = rate;
     }
     if (rename)
     {

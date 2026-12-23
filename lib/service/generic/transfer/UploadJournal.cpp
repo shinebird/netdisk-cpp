@@ -1,4 +1,5 @@
 #include "netdisk-cpp/service/generic/transfer/UploadJournal.hpp"
+#include "netdisk-cpp/service/generic/transfer/TransferLimits.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadSource.hpp"
 
@@ -86,6 +87,12 @@ namespace netdisk::service::transfer
             throw std::runtime_error("Invalid task metadata");
         LocalUpload t;
         t.task_ = key;
+        if (data.try_at("limitBytesPerSecond"))
+        {
+            t.limit_ = data.at("limitBytesPerSecond").to_number<std::uint64_t>();
+            if (t.limit_ > max_rate)
+                throw std::runtime_error("Invalid saved rate");
+        }
         t.server_ = field("server");
         t.username_ = field("username");
         t.confirmed_ = data.at("confirmed").as_bool();
@@ -133,22 +140,23 @@ namespace netdisk::service::transfer
         const auto paths = snapshots(path(t.task_));
         const auto& dest = !t.digest_.empty() ? paths[2] : !t.id_.empty() ? paths[1] : paths[0];
         auto text = json::serialize(json::object{
-            {   "version",                                                       1},
-            { "requestId",                                                 t.task_},
-            {  "uploadId",                                              hex(t.id_)},
-            {    "server",                                               t.server_},
-            {  "username",                                             t.username_},
-            {  "protocol", t.protocol_ == client::Protocol::grpc ? "grpc" : "http"},
-            {  "grpcPort",                                            t.grpc_port_},
-            { "directory",                                            t.directory_},
-            {  "fileName",                                                 t.name_},
-            {    "source",                                               t.source_},
-            {  "fileSize",                                                 t.size_},
-            {  "identity",                                             t.identity_},
-            {     "delta",                                                t.delta_},
-            { "confirmed",                                            t.confirmed_},
-            {    "sha256",                                          hex(t.digest_)},
-            {"digestMode",                                             "STREAMING"}
+            {"limitBytesPerSecond",                                                t.limit_},
+            {            "version",                                                       1},
+            {          "requestId",                                                 t.task_},
+            {           "uploadId",                                              hex(t.id_)},
+            {             "server",                                               t.server_},
+            {           "username",                                             t.username_},
+            {           "protocol", t.protocol_ == client::Protocol::grpc ? "grpc" : "http"},
+            {           "grpcPort",                                            t.grpc_port_},
+            {          "directory",                                            t.directory_},
+            {           "fileName",                                                 t.name_},
+            {             "source",                                               t.source_},
+            {           "fileSize",                                                 t.size_},
+            {           "identity",                                             t.identity_},
+            {              "delta",                                                t.delta_},
+            {          "confirmed",                                            t.confirmed_},
+            {             "sha256",                                          hex(t.digest_)},
+            {         "digestMode",                                             "STREAMING"}
         });
         if (text.size() > 512 * 1024)
             throw std::runtime_error("Task metadata too large");

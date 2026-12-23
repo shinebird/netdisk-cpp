@@ -70,6 +70,8 @@ namespace netdisk::service::transfer
             auto prepareResume(std::int64_t, TaskRequest&) -> boost::cobalt::task<void>;
             auto start(std::int64_t owner, TaskRequest request) -> boost::cobalt::task<TaskResult>;
             auto list(std::int64_t owner) -> boost::cobalt::task<std::vector<TaskSnapshot>>;
+            auto setRate(std::int64_t owner, TaskRateRequest request)
+                -> boost::cobalt::task<TaskResult>;
             auto rename(std::int64_t owner, RenameTaskRequest request)
                 -> boost::cobalt::task<TaskResult>;
             auto manage(std::int64_t owner, TaskManagementRequest request)

@@ -86,6 +86,7 @@ namespace netdisk::service::transfer
                        core::work::WorkPermit& permit) mutable -> boost::cobalt::task<void>
             {
                 options.stop_ = session->stop_.get_token();
+                options.flow_ = session->flow_;
                 if (input.delta_)
                     options.progress_ = [ptr = session.get()](const client::Progress& p)
                     { ptr->deltaProgress(p.phase_); };

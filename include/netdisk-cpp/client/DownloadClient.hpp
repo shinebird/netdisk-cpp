@@ -76,6 +76,8 @@ namespace netdisk::client
             DownloadClient(ClientOptions options, core::work::WorkManager& workers);
             DownloadClient(const DownloadClient&) = delete;
             DownloadClient& operator=(const DownloadClient&) = delete;
+            auto fork(std::function<void(const Progress&)> progress) const
+                -> std::unique_ptr<DownloadClient>;
             auto login(std::string password) -> boost::cobalt::task<void>;
             auto extract(DownloadRequest request) -> boost::cobalt::task<ExtractionResult>;
             auto execute(DownloadRequest request) -> boost::cobalt::task<DownloadResult>;

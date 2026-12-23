@@ -346,7 +346,14 @@ namespace netdisk::service::http
             http_detail::ChunkBuffer buffer(capacity);
             for (;;)
             {
-                const auto size = co_await source.read(buffer.payload());
+                std::optional<transfer::RateGrant> grant;
+                if (session->flow_.limited())
+                    grant.emplace(co_await session->flow_.acquire(buffer.payload().size(),
+                                                                  session->stop_.get_token()));
+                const auto size = co_await source.read(grant ? buffer.payload().first(grant->size())
+                                                             : buffer.payload());
+                if (grant)
+                    grant->commit(size);
                 if (size == 0)
                     session->sending_end_ = true;
                 co_await writeArchiveFrame(peer.stream(), buffer, size);

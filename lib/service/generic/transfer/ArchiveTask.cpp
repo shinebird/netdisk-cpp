@@ -56,6 +56,8 @@ namespace netdisk::service::transfer
     {
         if (!header_)
             throw std::runtime_error("Missing archive header");
+        if (options_.flow_.limited())
+            co_await options_.flow_.consume(data.size(), stop());
         if (receiver_)
         {
             if (!co_await receiver_->append(offset, std::span(data)))

@@ -27,6 +27,11 @@ export interface Task {
   instanceId?:string
   displayName?:string
   nameVersion?:number
+  limitVersion?:number
+  limitBytesPerSecond?:number
+  effectiveLimitBytesPerSecond?:number
+  throttleWaitMs?:number
+  rateLimited?:boolean
   deltaPhase?:string
   archiveResume?:{id:string;previousTask:string;canResume:boolean;retainedFiles:number;retainedBytes:number}
   proxyType?:"http"|"socks5"
@@ -84,6 +89,10 @@ export function checkTask(value:any,id?:string):Task{
   if(value.instanceId!==undefined&&(typeof value.instanceId!=='string'||!/^[a-f0-9]{32}$/.test(value.instanceId))||
      value.hidden!==undefined&&(typeof value.hidden!=='boolean'||!value.instanceId)||
      value.hidden&&(active(value)||value.state==='UNCERTAIN'))throw new Error('任务管理信息无效，请刷新。')
+  if(value.limitVersion!==undefined&&(
+    ![value.limitVersion,value.limitBytesPerSecond,value.effectiveLimitBytesPerSecond,value.throttleWaitMs].every(
+      n=>Number.isSafeInteger(n)&&n>=0)||value.limitVersion>0xffffffff||typeof value.rateLimited!=='boolean'
+  ))throw new Error('任务限速信息无效，请刷新。')
   if((value.displayName!==undefined||value.nameVersion!==undefined)&&
      (!value.instanceId||typeof value.displayName!=='string'||taskName(value.displayName)!==value.displayName||
       !Number.isSafeInteger(value.nameVersion)||value.nameVersion<0||value.nameVersion>0xffffffff||

@@ -185,6 +185,11 @@ function upload(event:Event){
   <input ref="input" type="file" hidden multiple @change="upload">
 </div>
 <p v-if="uploadError" role="alert">{{ uploadError }}</p>
+<label class="upload-slots">同时上传文件数
+  <select v-model.number="uploads.jobs.value" aria-label="同时上传文件数">
+    <option v-for="n in 4" :key="n" :value="n">{{ n }}</option>
+  </select>
+</label>
 <UploadTasks :uploads="uploads"/>
 <section class="card">
   <form class="pathbar" @submit.prevent="list(target.trim()||'root')">
@@ -390,4 +395,10 @@ function upload(event:Event){
   .list-controls button,.list-controls input {padding:6px}
   .fileline>span {overflow-wrap:anywhere}
 }
+</style>
+
+<style scoped>
+.upload-slots{display:inline-flex;align-items:center;gap:.6rem;margin:.6rem 0;color:#275486}
+.upload-slots select{font:inherit;color:#174d86;background:white;border:1px solid #b6cfea;border-radius:.45rem;padding:.4rem .7rem}
+.upload-slots select:focus-visible{outline:2px solid #2673cf}
 </style>

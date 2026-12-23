@@ -2,6 +2,7 @@
 
 #include "netdisk-cpp/core/work/WorkManager.hpp"
 #include "netdisk-cpp/repository/generic/UserRepository.hpp"
+#include "netdisk-cpp/service/generic/transfer/TransferLimits.hpp"
 #include "netdisk-cpp/utils/ssl/TrustStore.hpp"
 
 #include <algorithm>
@@ -33,6 +34,7 @@ namespace netdisk::server
             unsigned threads_ = std::max(1U, std::thread::hardware_concurrency());
             std::chrono::seconds shutdown_timeout_{30};
             core::work::WorkOptions work_;
+            service::transfer::TransferLimits limits_;
             unsigned hello_bytes_{};
             bool tls_verify_peer_ = true;
             std::filesystem::path tls_cert_chain_;
@@ -70,6 +72,7 @@ namespace netdisk::server
             // Single use. Keep the user store and logger alive until run() returns.
             void run();
             void requestStop() noexcept;
+            auto trySetTransferLimits(service::transfer::TransferLimits limits) -> bool;
             auto trySetWorkMode(core::work::WorkMode mode) -> core::work::ModeChangeResult;
             [[nodiscard]] auto workStatistics() const -> core::work::WorkStatistics;
             [[nodiscard]] auto state() const noexcept -> State { return state_.load(); }

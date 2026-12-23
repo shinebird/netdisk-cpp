@@ -19,6 +19,9 @@
 
 namespace netdisk::core::http
 {
+    struct TransferBusy
+    {
+    };
     class Connection
     {
         public:

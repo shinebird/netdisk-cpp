@@ -168,6 +168,8 @@ namespace netdisk::service::http
                                std::span<char> buffer) mutable -> cobalt::task<std::size_t>
             {
                 auto size = co_await source(buffer);
+                if (session->flow_.limited())
+                    co_await session->flow_.consume(size, session->stop_.get_token());
                 session->extra_bytes_ += size;
                 co_return size;
             };

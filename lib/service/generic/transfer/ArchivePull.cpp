@@ -34,6 +34,7 @@ namespace netdisk::service::transfer
                                 core::work::WorkPermit& permit) -> cobalt::task<void>
                 {
                     options_.stop_ = session->stop_.get_token();
+                    options_.flow_ = session->flow_;
                     if (request_.delta_)
                         options_.progress_ = [ptr = session.get()](const client::Progress& p)
                         { ptr->deltaProgress(p.phase_); };
