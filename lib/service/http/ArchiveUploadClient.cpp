@@ -52,6 +52,13 @@ namespace netdisk::service::http
             // A server error after the final chunk gives no evidence of rollback.
             if (task && response.result_int() >= 400 && response.result_int() < 500)
                 task->rejected_ = true;
+            if (!ec && doc.is_object())
+            {
+                if (auto* p = doc.as_object().if_contains("error");
+                    p && p->is_string() &&
+                    utils::compression::comparisonError(std::string_view(p->as_string())))
+                    throw std::runtime_error(std::string(p->as_string()));
+            }
             throw std::runtime_error("Archive upload HTTP " +
                                      std::to_string(response.result_int()));
         }
@@ -103,12 +110,18 @@ namespace netdisk::service::http
                                         ? "copy"
                                         : "error");
                     }
-                    request.set(x.request_.conflict_ ==
-                                        utils::compression::ArchiveConflictPolicy::skip
-                                    ? "Netdisk-Archive-Skip-Existing-Directory"
-                                : x.plan_.links_ ? "Netdisk-Archive-Linked-Directory"
-                                                 : "Netdisk-Archive-Directory",
-                                utils::url::encodeBase64(x.request_.directory_).value());
+                    request.set(
+                        x.request_.conflict_ ==
+                                utils::compression::ArchiveConflictPolicy::skip_identical
+                            ? "Netdisk-Archive-Skip-Identical-Directory"
+                        : x.request_.conflict_ ==
+                                utils::compression::ArchiveConflictPolicy::overwrite_if_different
+                            ? "Netdisk-Archive-Overwrite-If-Different-Directory"
+                        : x.request_.conflict_ == utils::compression::ArchiveConflictPolicy::skip
+                            ? "Netdisk-Archive-Skip-Existing-Directory"
+                        : x.plan_.links_ ? "Netdisk-Archive-Linked-Directory"
+                                         : "Netdisk-Archive-Directory",
+                        utils::url::encodeBase64(x.request_.directory_).value());
                     request.set("Netdisk-Archive-Method", profile.method_);
                     if (!profile.codec_.empty())
                         request.set("Netdisk-Archive-Codec", profile.codec_);
@@ -205,8 +218,8 @@ namespace netdisk::service::http
                         catch (...)
                         {
                         }
-                        if (lost && terminating && !response_complete)
-                            if (auto restored = co_await x.recover(token_))
+                        if (lost && !response_complete)
+                            if (auto restored = co_await x.recover(token_, terminating))
                                 co_return *restored;
                         std::rethrow_exception(failure);
                     }

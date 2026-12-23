@@ -71,6 +71,8 @@ namespace netdisk::service::transfer
                                               .source_bytes_ = stage.bytes(),
                                               .extracting_ = true,
                                               .skipping_ = stage.skipped()};
+                    if (snapshot.skipping_ && comparesExisting(snapshot.skipping_->policy_))
+                        snapshot.compared_ = stage.compared();
                     // Only the network strand calls the user's progress handler.
                     asio::post(executor_, [notify = target_.client_->progress_,
                                            p = std::move(snapshot)] { notify(p); });
@@ -126,13 +128,23 @@ namespace netdisk::service::transfer
                             }
                             current->written_ = done;
                             task->total_ = stage.bytes();
+                            task->compared_ = stage.compared();
                             if (auto skipped = stage.skipped())
                             {
                                 task->skipped_files_ = skipped->files_;
                                 task->skipped_bytes_ = skipped->bytes_;
                             }
                         };
-                        progress.completed_ = [task] { ++task->completed_; };
+                        progress.completed_ = [task, &stage]
+                        {
+                            task->compared_ = stage.compared();
+                            if (auto skipped = stage.skipped())
+                            {
+                                task->skipped_files_ = skipped->files_;
+                                task->skipped_bytes_ = skipped->bytes_;
+                            }
+                            ++task->completed_;
+                        };
                     }
                     else if (target_.client_)
                     {
@@ -177,6 +189,14 @@ namespace netdisk::service::transfer
                         report("publishing", bytes, stage, true);
                         stage.publish([&] { check(); });
                     }
+                    catch (const compression::ComparisonFailure& e)
+                    {
+                        if (target_.claim_)
+                            target_.claim_->fail(stage.published(), e.what());
+                        if (stage.published())
+                            throw PartialPublication(stage.published());
+                        throw;
+                    }
                     catch (...)
                     {
                         if (target_.claim_)
@@ -212,6 +232,15 @@ namespace netdisk::service::transfer
                 try
                 {
                     return job.unpack();
+                }
+                catch (const compression::ComparisonFailure& e)
+                {
+                    if (job.target_.claim_)
+                        job.target_.claim_->failReceiving(e.what());
+                    throw UploadError(std::string_view(e.what()) == "DESTINATION_COMPARE_FAILED"
+                                          ? Issue::denied
+                                          : Issue::exists,
+                                      e.what());
                 }
                 catch (const compression::InvalidArchive&)
                 {

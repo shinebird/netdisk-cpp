@@ -102,7 +102,7 @@ namespace netdisk::repository::sqlite
             q.bind(25, row.revision_);
             if (q.exec() != 1)
                 throw std::runtime_error("Stale transfer task");
-            if (info.conflict_ == utils::compression::ArchiveConflictPolicy::skip && info.receipt_)
+            if (skipsExisting(info.conflict_) && info.receipt_)
             {
                 const auto& skipped = info.receipt_->skipped_.value();
                 SQLite::Statement save(db, "UPDATE transfer_task_skips SET "
@@ -112,6 +112,20 @@ namespace netdisk::repository::sqlite
                 save.bind(3, row.sequence_);
                 if (save.exec() != 1)
                     throw std::runtime_error("Missing skip policy");
+                if (comparesExisting(info.conflict_))
+                {
+                    SQLite::Statement counts(db, "UPDATE transfer_task_comparisons SET "
+                                                 "created_files=?,created_bytes=?,replaced_files=?,"
+                                                 "replaced_bytes=? WHERE sequence=? AND policy=?");
+                    counts.bind(1, static_cast<std::int64_t>(skipped.created_.files_));
+                    counts.bind(2, static_cast<std::int64_t>(skipped.created_.bytes_));
+                    counts.bind(3, static_cast<std::int64_t>(skipped.replaced_.files_));
+                    counts.bind(4, static_cast<std::int64_t>(skipped.replaced_.bytes_));
+                    counts.bind(5, row.sequence_);
+                    counts.bind(6, std::string(comparisonName(skipped.policy_)));
+                    if (counts.exec() != 1)
+                        throw std::runtime_error("Missing comparison policy");
+                }
             }
             const auto* result = row.check_      ? &row.check_->expected_
                                  : info.receipt_ ? &*info.receipt_
@@ -191,7 +205,8 @@ namespace netdisk::repository::sqlite
                 digest_verified,receipt_id,receipt_recovered,t.archive_size,t.extracted_size,t.file_count,
                 t.directory_count,t.sha256,incomplete,c.peer_port,c.peer_fingerprint,c.archive_size,
                 c.extracted_size,c.file_count,c.directory_count,c.sha256,h.sequence,n.display_name,n.name_version,
-l.symbolic,l.hard,l.copied_symbolic,l.copied_hard,l.copied_bytes,l.allow_copy,s.sequence,s.skipped_files,s.skipped_bytes FROM transfer_tasks t
+l.symbolic,l.hard,l.copied_symbolic,l.copied_hard,l.copied_bytes,l.allow_copy,s.sequence,s.skipped_files,s.skipped_bytes,b.policy,b.created_files,b.created_bytes,b.replaced_files,b.replaced_bytes FROM transfer_tasks t
+LEFT JOIN transfer_task_comparisons b ON b.sequence=t.sequence
 LEFT JOIN transfer_task_skips s ON s.sequence=t.sequence
 LEFT JOIN transfer_task_links l ON l.sequence=t.sequence
                 LEFT JOIN transfer_task_names n ON n.sequence=t.sequence
@@ -227,6 +242,12 @@ LEFT JOIN transfer_task_links l ON l.sequence=t.sequence
                 info.verified_https_ = number(14);
                 info.conflict_ =
                     utils::compression::archiveConflict(number(15) != 0, !q.isColumnNull(47));
+                if (!q.isColumnNull(50))
+                {
+                    if (!skipsExisting(info.conflict_))
+                        throw std::runtime_error("Missing skip flag");
+                    info.conflict_ = utils::compression::comparisonPolicy(text(50));
+                }
                 info.transferred_ = number(16);
                 info.processed_ = number(17);
                 info.files_ = number(18);
@@ -257,10 +278,10 @@ LEFT JOIN transfer_task_links l ON l.sequence=t.sequence
                         result->allow_copy_ = number(46) != 0;
                     }
                 }
-                if (info.conflict_ == utils::compression::ArchiveConflictPolicy::skip)
+                if (skipsExisting(info.conflict_))
                 {
                     if (row.check_)
-                        row.check_->expected_.expect_skip_ = true;
+                        row.check_->expected_.expected_policy_ = info.conflict_;
                     if (info.receipt_.has_value() == q.isColumnNull(48))
                         throw std::runtime_error("Inconsistent skip statistics");
                     if (info.receipt_)
@@ -269,6 +290,17 @@ LEFT JOIN transfer_task_links l ON l.sequence=t.sequence
                         receipt.skipped_ = utils::compression::ArchiveSkipStats{
                             static_cast<std::uint64_t>(number(48)),
                             static_cast<std::uint64_t>(number(49))};
+                        if (comparesExisting(info.conflict_))
+                        {
+                            if (q.isColumnNull(51))
+                                throw std::runtime_error("Missing comparison result");
+                            auto& stats = *receipt.skipped_;
+                            stats.policy_ = info.conflict_;
+                            stats.created_ = {static_cast<std::uint64_t>(number(51)),
+                                              static_cast<std::uint64_t>(number(52))};
+                            stats.replaced_ = {static_cast<std::uint64_t>(number(53)),
+                                               static_cast<std::uint64_t>(number(54))};
+                        }
                         if (receipt.links_ ||
                             !receipt.skipped_->valid(receipt.files_, receipt.extracted_size_))
                             throw std::runtime_error("Invalid skip statistics");
@@ -350,6 +382,10 @@ LEFT JOIN transfer_task_links l ON l.sequence=t.sequence
  sequence INTEGER PRIMARY KEY REFERENCES transfer_tasks(sequence) ON DELETE CASCADE,
  skipped_files INTEGER CHECK(skipped_files>=0),skipped_bytes INTEGER CHECK(skipped_bytes>=0),
  CHECK((skipped_files IS NULL)=(skipped_bytes IS NULL))))sql");
+        db.exec(R"sql(CREATE TABLE IF NOT EXISTS transfer_task_comparisons(
+ sequence INTEGER PRIMARY KEY REFERENCES transfer_tasks(sequence) ON DELETE CASCADE,
+ policy TEXT NOT NULL CHECK(policy IN ('skip-identical','overwrite-if-different')),
+ created_files INTEGER  CHECK(created_files>=0), created_bytes INTEGER  CHECK(created_bytes>=0), replaced_files INTEGER  CHECK(replaced_files>=0), replaced_bytes INTEGER  CHECK(replaced_bytes>=0),CHECK((created_files IS NULL)=(created_bytes IS NULL) AND (created_files IS NULL)=(replaced_files IS NULL) AND (created_files IS NULL)=(replaced_bytes IS NULL))))sql");
         db.exec(R"sql(CREATE TABLE IF NOT EXISTS transfer_task_links(
              sequence INTEGER PRIMARY KEY REFERENCES transfer_tasks(sequence) ON DELETE CASCADE,
              symbolic INTEGER NOT NULL,hard INTEGER NOT NULL,copied_symbolic INTEGER NOT NULL,copied_hard INTEGER NOT NULL,copied_bytes INTEGER NOT NULL,
@@ -382,11 +418,19 @@ LEFT JOIN transfer_task_links l ON l.sequence=t.sequence
         if (!q.exec())
             return false;
         row.sequence_ = db.getLastInsertRowid();
-        if (info.conflict_ == utils::compression::ArchiveConflictPolicy::skip)
+        if (skipsExisting(info.conflict_))
         {
             SQLite::Statement skip(db, "INSERT INTO transfer_task_skips(sequence) VALUES(?)");
             skip.bind(1, row.sequence_);
             skip.exec();
+            if (comparesExisting(info.conflict_))
+            {
+                SQLite::Statement policy(
+                    db, "INSERT INTO transfer_task_comparisons(sequence,policy) VALUES(?,?)");
+                policy.bind(1, row.sequence_);
+                policy.bind(2, std::string(comparisonName(info.conflict_)));
+                policy.exec();
+            }
         }
         if (!info.display_name_.empty())
         {

@@ -16,8 +16,10 @@ const background=ref(false),checking=ref(true)
 const naming=ref(false),name=ref('')
 const canPull=ref(false),pull=ref(false),paths=ref(''),digest=ref('')
 const grpcSupported=ref(false), verifiedSupported=ref(false), peerProtocol=ref<'http'|'grpc'|'verified'|'java'>('http')
-const grpcPort=ref<number>(), conflict=ref<'error'|'overwrite'|'skip'>('error')
+const grpcPort=ref<number>(), conflict=ref<'error'|'overwrite'|'skip'|'skip-identical'|'overwrite-if-different'>('error')
 const confirmed=computed(()=>conflict.value==='overwrite'),skipSupported=ref(false)
+const identicalSupported=ref(false),differentSupported=ref(false)
+const comparing=computed(()=>conflict.value==='skip-identical'||conflict.value==='overwrite-if-different')
 const kind=props.upload?'BATCH_UPLOAD':'DOWNLOAD_AND_EXTRACT'
 const page=new AbortController()
 const tool=props.upload?'batchUploadFiles':'downloadAndExtract'
@@ -137,7 +139,9 @@ watch([fields,archive,keepTree,paths,basePath,peerProtocol,grpcPort,pull,conflic
 async function submitBackground(inspect=false){
   try{
     const skip=conflict.value==='skip'
-    const input:Record<string,unknown>=skip?{skipExistingDestination:fields.dest}:{destination:fields.dest}
+    const key=conflict.value==='skip-identical'?'skipIdenticalDestination':
+      conflict.value==='overwrite-if-different'?'overwriteIfDifferentDestination':skip?'skipExistingDestination':'destination'
+    const input:Record<string,unknown>={[key]:fields.dest}
     if(naming.value){
       const label=taskName(name.value)
       if(label===undefined)throw new Error('请使用不超过 64 个字符的单行任务名称。')
@@ -159,6 +163,10 @@ async function submitBackground(inspect=false){
       if(page.signal.aborted)return
       if(verified&&!inspect){
         const {method,codec,level}=archive.value
+        const policy=remote?.archiveConflicts
+        if(comparing.value&&(policy?.version!==1||
+          (conflict.value==='skip-identical'?policy.skipIdentical:policy.overwriteIfDifferent)!==true))
+          throw new Error('目标网盘不支持所选的内容比较策略。')
         if(skip&&(remote?.archiveConflicts?.version!==1||remote.archiveConflicts.skipExisting!==true))
           throw new Error('目标网盘不支持跳过已有文件。')
         if(preserveLinks.value&&(!linkMethods(remote?.archiveLinks,true).includes(method)||copyLinks.value&&!remote?.archiveLinks?.copyFallback))
@@ -261,11 +269,11 @@ function start(inspect=false){
       error.value='基目录和源路径不能包含上级跳转。';return
     }
   }
-  if(conflict.value==='skip'&&(!background.value||!skipSupported.value||!checkedTransfer.value||preserveLinks.value)){
+  if((conflict.value==='skip'||comparing.value)&&(!background.value||!skipSupported.value||!checkedTransfer.value||preserveLinks.value)){
     error.value='跳过同名文件需要校验传输，并且不能保留链接。';return
   }
-  if(!inspect&&confirmed.value&&checkedTransfer.value&&
-    !window.confirm('允许覆盖 '+(pull.value?'当前网盘':fields.host)+' 的 '+fields.dest+' 下的同名文件？'))return
+  if(!inspect&&(confirmed.value||conflict.value==='overwrite-if-different')&&checkedTransfer.value&&
+    !window.confirm((confirmed.value?'允许覆盖 ':'仅在内容不同时覆盖 ')+(pull.value?'当前网盘':fields.host)+' 的 '+fields.dest+' 下的同名文件？'))return
   if(!pull.value&&proxy.useProxy&&(!proxy.proxy.hostname.trim()||!Number.isInteger(proxy.proxy.port)||proxy.proxy.port<1||proxy.proxy.port>65535)){
     error.value='请在传输设置中填写代理地址和有效端口';return
   }
@@ -295,6 +303,8 @@ onMounted(async()=>{
   const policy=info?.archiveConflicts
   skipSupported.value=policy?.version===1&&policy.skipExisting===true&&
     (props.upload?policy.backgroundPush:policy.backgroundPull)===true
+  identicalSupported.value=skipSupported.value&&policy?.skipIdentical===true
+  differentSupported.value=skipSupported.value&&policy?.overwriteIfDifferent===true
   check.configure(info?.archivePreflight)
   preflight.value=info?.archivePreflight?.version===1&&info.archivePreflight.peer
   background.value=info?.transferTasks===true&&
@@ -349,6 +359,9 @@ onBeforeUnmount(()=>{page.abort();generation++;probeVersion++;busy.value=false;d
     <label><input v-model="conflict" type="radio" value="error"> 遇到同名文件时停止</label>
     <label><input v-model="conflict" type="radio" value="overwrite"> 允许覆盖目标目录中的同名文件</label>
     <label v-if="skipSupported"><input v-model="conflict" type="radio" value="skip" :disabled="preserveLinks"> 跳过已有的同名普通文件</label>
+    <label v-if="identicalSupported"><input v-model="conflict" type="radio" value="skip-identical" :disabled="preserveLinks"> 内容相同则跳过，不同则停止</label>
+    <label v-if="differentSupported"><input v-model="conflict" type="radio" value="overwrite-if-different" :disabled="preserveLinks"> 内容相同则跳过，不同则覆盖</label>
+    <small v-if="comparing">目标端逐字节比较同名普通文件。内容相同时保留原文件，仍需传输完整归档。</small>
     <small v-if="skipSupported&&preserveLinks">保留链接时无法跳过同名文件。</small>
     <small v-if="conflict==='skip'">仅按路径判断，不比较文件内容。仍会传输和校验完整归档。</small>
   </div>

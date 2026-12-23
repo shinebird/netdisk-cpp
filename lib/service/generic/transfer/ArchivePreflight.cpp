@@ -102,10 +102,31 @@ namespace netdisk::service::transfer
                 throw std::invalid_argument("Invalid skip estimate");
             estimated_write_ = payload_ - estimated_skipped_->bytes_;
         }
+        if (comparison_ && source_ && destination_ && !incomplete_ && !errors_)
+        {
+            const auto& c = *comparison_;
+            if (c.candidates_ > files_ || c.replaced_ > files_ - c.candidates_ ||
+                c.bytes_ > payload_)
+                throw std::invalid_argument("Invalid comparison counts");
+            created_files_ = files_ - c.candidates_ - c.replaced_;
+            if (c.policy_ == utils::compression::ArchiveConflictPolicy::overwrite_if_different)
+            {
+                minimum_write_ = payload_ - c.bytes_;
+                maximum_write_ = payload_;
+            }
+            else
+                matched_write_ = payload_ - c.bytes_;
+            validateEstimate();
+        }
         if (!available_)
             return;
-        if (estimated_write_.value_or(payload_) > *available_)
+        if (comparison_ && !created_files_)
+            return;
+        if (estimated_write_.value_or(minimum_write_.value_or(matched_write_.value_or(payload_))) >
+            *available_)
             issue(IssueOrigin::destination, "INSUFFICIENT_SPACE", {}, true);
+        else if (maximum_write_ && *maximum_write_ > *available_)
+            issue(IssueOrigin::destination, "POSSIBLE_INSUFFICIENT_SPACE", {}, true);
         else if (copy && fallback_ > *available_ - payload_)
             issue(IssueOrigin::destination, "FALLBACK_SPACE", {}, true);
     }
@@ -355,10 +376,12 @@ namespace netdisk::service::transfer
         using Kind = disk::EntryKind;
         PreflightReport report;
         if (!utils::compression::validConflictPolicy(request.conflict_, request.links_) ||
-            (request.save_ && request.conflict_ == utils::compression::ArchiveConflictPolicy::skip))
+            (request.save_ && skipsExisting(request.conflict_)))
             throw std::invalid_argument("Invalid skip policy");
         if (request.conflict_ == utils::compression::ArchiveConflictPolicy::skip)
             report.estimated_skipped_.emplace();
+        if (comparesExisting(request.conflict_))
+            report.comparison_.emplace().policy_ = request.conflict_;
         if (entries.size() > manifest_batch)
             throw std::invalid_argument("Manifest too large");
         const auto directory = localPath(request.directory_);
@@ -371,11 +394,15 @@ namespace netdisk::service::transfer
         if (!request.save_ && request.links_ != archive::ArchiveLinks::off && !restore)
             report.issue(IssueOrigin::destination, "UNSUPPORTED_LINK_RESTORE");
         report.capabilities_ = true;
-        auto probe = [](const fs::path& p) -> std::optional<Kind>
+        auto probe = [](const fs::path& p,
+                        std::optional<std::uint64_t>* size = nullptr) -> std::optional<Kind>
         {
             try
             {
-                return disk::inspectEntry(p).links_.kind_;
+                const auto entry = disk::inspectEntry(p);
+                if (size)
+                    *size = entry.size_;
+                return entry.links_.kind_;
             }
             catch (const std::system_error& e)
             {
@@ -473,7 +500,8 @@ namespace netdisk::service::transfer
                 {
                     check(stop);
                     current /= *it;
-                    const auto kind = probe(current);
+                    std::optional<std::uint64_t> size;
+                    const auto kind = probe(current, &size);
                     if (!kind)
                         break;
                     if (std::next(it) != name.end() || e.kind_ == "DIRECTORY")
@@ -486,6 +514,29 @@ namespace netdisk::service::transfer
                     }
                     const auto expected = symbolic ? Kind::symbolic_link : Kind::regular;
                     const bool replaceable = *kind == Kind::regular;
+                    if (replaceable && report.comparison_)
+                    {
+                        auto& estimate = *report.comparison_;
+                        const bool different = size && *size != e.size_;
+                        if (different)
+                            ++estimate.replaced_;
+                        else
+                        {
+                            ++estimate.candidates_;
+                            add(estimate.bytes_, e.size_);
+                        }
+                        report.issue(
+                            {different &&
+                                     request.conflict_ ==
+                                         utils::compression::ArchiveConflictPolicy::skip_identical
+                                 ? "ERROR"
+                                 : "WARNING",
+                             different ? "DESTINATION_SIZE_MISMATCH"
+                             : size    ? "DESTINATION_COMPARE_REQUIRED"
+                                       : "DESTINATION_SIZE_UNKNOWN",
+                             e.name_, IssueOrigin::destination, expected, *kind, segment});
+                        break;
+                    }
                     const bool skip =
                         replaceable &&
                         request.conflict_ == utils::compression::ArchiveConflictPolicy::skip;

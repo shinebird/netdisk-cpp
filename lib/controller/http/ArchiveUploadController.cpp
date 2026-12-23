@@ -63,16 +63,33 @@ namespace netdisk::controller::http
             else
                 require(!req.count("Netdisk-Archive-Linked-Directory") &&
                         !req.count("Netdisk-Archive-Link-Fallback"));
-            const bool skip = req.count("Netdisk-Archive-Skip-Existing-Directory");
-            if (skip)
+            constexpr auto existing = "Netdisk-Archive-Skip-Existing-Directory";
+            constexpr auto identical = "Netdisk-Archive-Skip-Identical-Directory";
+            constexpr auto different = "Netdisk-Archive-Overwrite-If-Different-Directory";
+            constexpr auto directory = "Netdisk-Archive-Directory";
+            constexpr auto linked = "Netdisk-Archive-Linked-Directory";
+            require(req.count(existing) + req.count(identical) + req.count(different) +
+                        req.count(directory) + req.count(linked) ==
+                    1);
+            using Policy = utils::compression::ArchiveConflictPolicy;
+            const char* field = h.links_ == Mode::off ? directory : linked;
+            if (req.count(existing))
             {
-                require(!req.count("Netdisk-Archive-Directory") && h.links_ == Mode::off);
-                h.conflict_ = utils::compression::ArchiveConflictPolicy::skip;
+                field = existing;
+                h.conflict_ = Policy::skip;
             }
-            auto dest = utils::url::decodeBase64(
-                one(skip                    ? "Netdisk-Archive-Skip-Existing-Directory"
-                    : h.links_ == Mode::off ? "Netdisk-Archive-Directory"
-                                            : "Netdisk-Archive-Linked-Directory"));
+            if (req.count(identical))
+            {
+                field = identical;
+                h.conflict_ = Policy::skip_identical;
+            }
+            if (req.count(different))
+            {
+                field = different;
+                h.conflict_ = Policy::overwrite_if_different;
+            }
+            require(utils::compression::validConflictPolicy(h.conflict_, h.links_));
+            auto dest = utils::url::decodeBase64(one(field));
             require(dest.has_value());
             h.directory_ = std::move(*dest);
             h.method_ = one("Netdisk-Archive-Method");
@@ -90,8 +107,9 @@ namespace netdisk::controller::http
             {
                 auto flag = one("Netdisk-Archive-Confirmed");
                 require(flag == "true" || flag == "false");
-                require(!skip || flag == "false");
-                h.conflict_ = utils::compression::archiveConflict(flag == "true", skip);
+                require(!skipsExisting(h.conflict_) || flag == "false");
+                if (flag == "true")
+                    h.conflict_ = Policy::overwrite;
             }
             if (req.count("Netdisk-Archive-Receipt-Id"))
                 h.receipt_id_ = tx::binary(one("Netdisk-Archive-Receipt-Id"), 16);
@@ -147,7 +165,9 @@ namespace netdisk::controller::http
                 out["finishedAtMs"] = status.finished_;
             if (status.published_)
                 out["publishedFiles"] = std::to_string(status.published_);
-            if (auto code = tx::receiptError(status.state_); !code.empty())
+            if (auto code = status.failure_.empty() ? tx::receiptError(status.state_)
+                                                    : std::string_view(status.failure_);
+                !code.empty())
                 out["errorCode"] = code;
             return out;
         }

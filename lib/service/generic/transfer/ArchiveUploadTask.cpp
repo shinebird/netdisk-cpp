@@ -197,7 +197,7 @@ namespace netdisk::service::transfer
                 stats_->links_,
                 {},
                 request_.links_ == compression::ArchiveLinks::copy,
-                request_.conflict_ == compression::ArchiveConflictPolicy::skip};
+                request_.conflict_};
     }
 
     void ArchiveUploadTransfer::freeze()
@@ -256,6 +256,11 @@ namespace netdisk::service::transfer
                     break;
                 if (!status.finished_)
                     continue;
+                // A receiver may reject an early entry before the producer reaches EOF.
+                // Never accept a positive or partial receipt without the frozen manifest.
+                if (status.state_ == ReceiptState::failed &&
+                    compression::comparisonError(status.failure_))
+                    co_return status;
                 if (!expected_ || (status.receipt_ && !expected_->matches(*status.receipt_)) ||
                     status.published_ > expected_->files_)
                     break;
@@ -273,15 +278,16 @@ namespace netdisk::service::transfer
         co_return std::nullopt;
     }
 
-    auto ArchiveUploadTransfer::recover(const std::string& token)
+    auto ArchiveUploadTransfer::recover(const std::string& token, bool committing)
         -> cobalt::task<std::optional<ArchiveReceipt>>
     {
-        if (!check_ || !check_->expected_ || options_.stop_.stop_requested() ||
-            (task_ && (task_->published_ || task_->rejected_)))
+        if (!check_ || (committing ? !check_->expected_ : !comparesExisting(request_.conflict_)) ||
+            options_.stop_.stop_requested() || (task_ && (task_->published_ || task_->rejected_)))
             co_return std::nullopt;
         progress("recovering");
         auto status = co_await check_->query(token, options_.stop_, true);
-        if (!status)
+        if (!status || (!committing && (status->state_ != ReceiptState::failed ||
+                                        !compression::comparisonError(status->failure_))))
             co_return std::nullopt;
         if (status->state_ == ReceiptState::in_doubt)
         {
@@ -304,6 +310,8 @@ namespace netdisk::service::transfer
         }
         if (task_)
             task_->rejected_ = true;
+        if (!status->failure_.empty())
+            throw std::runtime_error(status->failure_);
         throw std::runtime_error("Receiver confirmed archive upload failure");
     }
 

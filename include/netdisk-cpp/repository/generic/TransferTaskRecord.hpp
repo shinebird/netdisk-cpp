@@ -46,6 +46,7 @@ namespace netdisk::repository
             utils::compression::ArchiveConflictPolicy conflict_{};
             std::optional<ArchiveReceipt> receipt_;
             std::optional<utils::compression::ArchiveSkipStats> skipping_;
+            std::optional<std::uint64_t> compared_;
             std::optional<std::uint64_t> published_;
             bool restored_{}, progress_incomplete_{};
             std::optional<bool> can_verify_;

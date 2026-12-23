@@ -100,7 +100,10 @@ namespace
                 const bool skip = i == 1 || i == 101;
                 if (skip)
                 {
-                    r.info_.conflict_ = netdisk::utils::compression::ArchiveConflictPolicy::skip;
+                    r.info_.conflict_ =
+                        i == 1 ? netdisk::utils::compression::ArchiveConflictPolicy::skip
+                               : netdisk::utils::compression::ArchiveConflictPolicy::
+                                     overwrite_if_different;
                     r.info_.pull_protocol_ = repo::PeerProtocol::https;
                 }
                 check(store->insert(r));
@@ -111,6 +114,12 @@ namespace
                     r.info_.receipt_ = repo::ArchiveReceipt{8192, 4096, 2, 0, std::string(32, 'a')};
                     r.info_.receipt_->skipped_ =
                         netdisk::utils::compression::ArchiveSkipStats{1, 377};
+                    if (i == 101)
+                    {
+                        auto& stats = *r.info_.receipt_->skipped_;
+                        stats.policy_ = r.info_.conflict_;
+                        stats.replaced_ = {1, 3719};
+                    }
                 }
                 r.phase_ = repo::TaskPhase::finished;
                 r.info_.state_ = repo::TaskState::succeeded;

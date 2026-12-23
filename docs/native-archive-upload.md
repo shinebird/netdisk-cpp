@@ -27,7 +27,7 @@ netdisk upload --server https://localhost:8443 --username user --protocol grpc -
 | `--destination` | 服务端绝对目录。按需创建缺失的目录，合并已有目录，保留未涉及的其他内容。 |
 | `--method` | 默认 `zip`。选择 `tar` 仅打包，选择 `zstd` 生成压缩的 tar 流。 |
 | `--codec`、`--level` | 选择方法允许的编码器与整数压缩等级，省略时使用配置默认值。 |
-| `--on-conflict` | `error`（默认）、`overwrite` 或 `skip`。见[同名文件处理](#同名文件处理)。 |
+| `--on-conflict` | `error`（默认）、`overwrite`、`skip`、`skip-identical` 或 `overwrite-if-different`。见[同名文件处理](#同名文件处理)。 |
 | `--confirmed` | 明确允许替换同名普通文件。默认拒绝覆盖，文件与目录类型冲突时始终拒绝。 |
 | `--resume-mode` | `auto` 和 `off` 均发起一次实时归档。`required`、任务 ID 和续传操作不能与归档上传组合。 |
 
@@ -78,12 +78,32 @@ netdisk upload --archive --server https://localhost:8443 --username user --sourc
 | `--on-conflict error` 或省略 | 拒绝此次解包，发布前的冲突不写入新文件 |
 | `--on-conflict overwrite` | 全部校验成功后允许替换，等同原 `--confirmed` |
 | `--on-conflict skip` | 保留已有文件及修改时间，仍解包缺少的文件和目录 |
+| `--on-conflict skip-identical` | 内容相同就保留。出现差异时停止，丢弃未发布的暂存文件 |
+| `--on-conflict overwrite-if-different` | 内容相同就保留，内容不同才替换 |
 
-`--confirmed` 与 `--on-conflict` 互斥。可搭配 `--relative-to`。跳过与 `--preserve-links` 互斥。目录和目录可以合并，文件与目录重名、目标是符号链接或重解析点、归档内路径重复等情况仍然失败。
+`--confirmed` 与 `--on-conflict` 互斥。可搭配 `--relative-to`。`skip` 和两种内容比较策略均与 `--preserve-links` 互斥。目录和目录可以合并，文件与目录重名、目标是符号链接或重解析点、归档内路径重复等情况仍然失败。
 
-**skip 只看相对路径和普通文件类型。** 即使文件大小、内容或修改时间不同也会保留原文件。它适合补齐缺失项。若要同步已有文件的更新，请先核对内容，再决定是否覆盖。接收端不读取原文件正文做比较，不为跳过项创建 `.part`。仍会读取完整归档、解码每个条目并计入解包上限。网络流量、解压工作和格式需要的整包暂存不会因此省去。
+**skip 只看相对路径和普通文件类型。** 即使文件大小、内容或修改时间不同也会保留原文件。它适合补齐缺失项。接收端不读取原文件正文做比较，不为跳过项创建 `.part`。仍会读取完整归档、解码每个条目并计入解包上限。网络流量、解压工作和格式需要的整包暂存不会因此省去。
 
 接收端打开条目时记录已有目标的文件身份，发布前和处理该项时复查。目标被删除、换成另一个文件，或本来缺失的目标在发布前出现，均按冲突处理。原文件被原地编辑不一定改变身份。即使全部文件都跳过，也必须完成正常收尾和原有校验才算成功。
+
+### 按内容比较
+
+两种比较模式都新建缺少的文件，不删除归档外的文件。原生客户端显式指定条件覆盖即授权替换，网页还会要求确认。预检不读取文件正文。建议先检查目标和预计写入范围，再用同一组选项移去 `--preflight` 执行。
+
+```powershell
+netdisk upload --archive --server https://localhost:8443 --username user --source "D:\资料\项目" --destination "E:\收件" --on-conflict overwrite-if-different --preflight
+```
+
+接收端在解包工作线程复用 64 KiB 比较缓冲。若已知条目大小不同，可以直接判定内容不同。否则逐块读取目标并比较字节，最后检查两侧是否同时结束。内容相同会保留原文件及修改时间，不创建该项的 `.part`。即使文件名、大小和修改时间都相同，也不能据此推断内容相同。
+
+条件覆盖直到发现差异才创建暂存文件。接收端从已打开的原文件重新读取相同前缀，复制时用 SHA-256 核对已比较过的字节，然后写入出现差异的块和余下正文。末尾才出现差异时，原文件可能接近读两遍。比较可以节省相同文件的写入，不会减少完整归档的传输量。只需补齐缺失文件且允许保留不同内容时，`skip` 的读取成本更低。
+
+比较时和发布前复查文件身份、大小、修改时间与变更时间。比较期间请避免其他程序修改目标目录。这些检查不提供文件系统快照或整批原子替换。失败时清理未发布的暂存文件，已创建的目录可能保留。若发布过程中已有文件落盘，按原部分发布规则报告。
+
+- `DESTINATION_CONTENT_MISMATCH` 表示严格比较遇到不同内容，`DESTINATION_CHANGED` 表示检测到目标变化。HTTPS 返回 409，gRPC 返回 `ALREADY_EXISTS`。
+- `DESTINATION_COMPARE_FAILED` 表示目标无法打开或比较读取失败。HTTPS 返回 403，gRPC 返回 `PERMISSION_DENIED`。读取错误不会触发覆盖。
+- 上传连接在提交前中断时，支持回执的接收端可能已经记录比较失败。客户端可核对同一 ID 的明确失败结果。没有完整的本地归档摘要时，不能把查询到的成功记录视作本次上传成功。
 
 ### 统计与兼容
 
@@ -91,6 +111,8 @@ netdisk upload --archive --server https://localhost:8443 --username user --sourc
 - 归档 SHA-256 验证传输内容，不保证目标目录与源目录相同。丢失响应后仍按原回执 ID 查询，不能从已存在的文件反推上次上传成功。缺失跳过统计或统计越界时，发送端不接受该成功回执。
 - HTTPS 能力 `archiveConflicts.version=1`、`skipExisting=true`，gRPC 对应 `archive_conflicts` 和 `skip_existing`。接收端不支持时停止，客户端不会切换到覆盖。默认及覆盖仍使用原有字段。
 - HTTPS 选择跳过时用 `Netdisk-Archive-Skip-Existing-Directory` 代替 `Netdisk-Archive-Directory`，编码相同。gRPC 的 `UploadArchiveHeader` 只填 `skip_existing_directory`，不填 `directory` 或 `linked`。两种协议都不能同时确认覆盖。旧接收端因缺少必填的原目标而拒绝执行。gRPC 成功回执的 `skipped` 使用 `ArchiveSkipStats` 的两个整数。
+- 两种比较策略使用 `archiveConflicts.skipIdentical` 或 `overwriteIfDifferent` 能力，gRPC 对应 `skip_identical` 和 `overwrite_if_different`。HTTPS 请求仅发送 `Netdisk-Archive-Skip-Identical-Directory` 或 `Netdisk-Archive-Overwrite-If-Different-Directory` 中的一个。gRPC 对应 `skip_identical_directory` 和 `overwrite_if_different_directory`。不再发送普通目录字段，`confirmed` 必须为假或省略。旧端缺少能力时停止。
+- 比较成功的回执包含 `conflictPolicy`、`skipped`、`created`、`replaced`。后三项均含 `files` 与 `bytes`，按归档内普通文件及正文计数，三项之和分别等于 `fileCount` 与 `extractedSize`。严格比较的替换量恒为零。HTTPS 和命令行使用十进制字符串，gRPC 使用整数。缺少字段、统计不符或策略不匹配时不能认定成功。
 - [冲突处理回归](../tests/archive_conflicts.py) 可加 `--browser` 验证网页，`--previous` 指向尚未支持此功能的程序。测试在本机 TLS 环境运行，使用独立的源、目标与账号。
 
 ## 发布与失败恢复
@@ -180,7 +202,7 @@ HTTPS `GET /service/capabilities` 的 `uploadArchive` 与 gRPC `GetCapabilities`
 
 [Transfer.UploadArchive](../proto/netdisk/transfer/v1/transfer.proto) 使用 TLS、Bearer 鉴权和客户端流。
 
-1. 一条 `header` 携带 `directory`（跳过模式改用 `skip_existing_directory`）、`method`、`codec`、可选 `level` 与 `confirmed`。
+1. 一条 `header` 携带 `directory`（按同名策略选择上文所述的互斥目录字段）、`method`、`codec`、可选 `level` 与 `confirmed`。
 2. 按顺序发送非空 `chunk`，每条最多 256 KiB，`offset` 从零按已发送归档字节数递增。
 3. 一条 `commit` 携带 `archive_size` 和 32 字节原始 `sha256`。随后正常半关闭发送方向，等待最终状态和 `UploadArchiveResponse`。
 

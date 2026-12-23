@@ -19,6 +19,8 @@ from resumable_upload import protocol
 
 
 SKIP = ("--on-conflict", "skip")
+STRICT = ("--on-conflict", "skip-identical")
+UPDATE = ("--on-conflict", "overwrite-if-different")
 OLD = b"keep this file, even if the contents differ"
 
 
@@ -61,7 +63,9 @@ def wire(f):
             conn.putheader(key, value)
         conn.endheaders()
 
-    for conflict in ({"Netdisk-Archive-Directory": encoded}, {"Netdisk-Archive-Confirmed": "true"},
+    for conflict in ({"Netdisk-Archive-Skip-Identical-Directory": encoded},
+                     {"Netdisk-Archive-Overwrite-If-Different-Directory": encoded},
+                     {"Netdisk-Archive-Directory": encoded}, {"Netdisk-Archive-Confirmed": "true"},
                      {"Netdisk-Archive-Links": "1", "Netdisk-Archive-Linked-Directory": encoded,
                       "Netdisk-Archive-Link-Fallback": "error"}):
         with closing(f.connect()) as conn:
@@ -93,6 +97,24 @@ def wire(f):
     result = submit(content, 200)
     assert result["skipped"] == {"files": "1", "bytes": "9"}
     assert old.read_bytes() == OLD and (dest / "new").stat().st_size == 256 * 1024
+    headers.pop("Netdisk-Archive-Skip-Existing-Directory")
+    headers["Netdisk-Archive-Skip-Identical-Directory"] = encoded
+    submit(archive(item), 409)
+    submit(archive(("old", bytes(len(OLD)))), 409)
+    assert old.read_bytes() == OLD
+    headers.pop("Netdisk-Archive-Skip-Identical-Directory")
+    headers["Netdisk-Archive-Overwrite-If-Different-Directory"] = encoded
+    submit(archive(item), 422, wrong=True)
+    assert old.read_bytes() == OLD and not list(dest.glob("*.part"))
+    late = OLD + bytes(256 * 1024)
+    old.write_bytes(late)
+    with closing(f.connect()) as conn:
+        begin(conn)
+        send(conn, archive(("old", late[:-1] + b"s"), ("other", bytes(256 * 1024))))
+        wait_for(lambda: bool(list(dest.glob("*.part"))))
+        assert old.read_bytes() == late
+    wait_for(lambda: not list(dest.glob("*.part")))
+    assert old.read_bytes() == late
     print("PASS invalid policy headers, duplicate, link, bad SHA, truncation, disconnect and retry", flush=True)
 
 
@@ -110,7 +132,9 @@ def rpc(f):
     with protocol(f.root)(f.rpc, Path(f.env["SSL_CERT_FILE"]), f.login()["Token"]) as call:
         caps = call("GetCapabilities", {}).archive_conflicts
         assert caps.version == 1 and caps.skip_existing and not caps.skip_with_links
-        for extra in [dict(confirmed=True), dict(directory=str(target)), dict(linked=linked)]:
+        assert caps.skip_identical and caps.overwrite_if_different
+        for extra in [dict(skip_identical_directory=str(target)),
+                      dict(overwrite_if_different_directory=str(target)), dict(confirmed=True), dict(directory=str(target)), dict(linked=linked)]:
             call("UploadArchive", [dict(header=dict(selection, **extra))], grpc.StatusCode.INVALID_ARGUMENT)
         call("UploadArchive", [header, chunk], grpc.StatusCode.INVALID_ARGUMENT)
         call("UploadArchive", [header, chunk, commit, chunk], grpc.StatusCode.INVALID_ARGUMENT)
@@ -119,6 +143,15 @@ def rpc(f):
         reply = call("UploadArchive", [header, chunk, commit])
         assert reply.skipped.files == reply.file_count == 1 and reply.skipped.bytes == reply.extracted_size == 3
         assert (target / "old").read_bytes() == OLD and not list(target.glob("*.part"))
+        strict = dict(header=dict(method="tar", skip_identical_directory=str(target)))
+        update = dict(header=dict(method="tar", overwrite_if_different_directory=str(target)))
+        call("UploadArchive", [strict, chunk, commit], grpc.StatusCode.ALREADY_EXISTS)
+        assert (target / "old").read_bytes() == OLD
+        reply = call("UploadArchive", [update, chunk, commit])
+        assert reply.conflict_policy == UPDATE[1] and reply.replaced.files == 1
+        assert (target / "old").read_bytes() == b"new"
+        reply = call("UploadArchive", [strict, chunk, commit])
+        assert reply.conflict_policy == STRICT[1] and reply.skipped.files == 1
     print("PASS gRPC exclusive fields, commit, digest and all-skipped receipt", flush=True)
 
 
@@ -139,7 +172,63 @@ def urls(f):
             row, = direct(f, [url], *SKIP, "--sha256", hashlib.sha256(data).hexdigest())
             assert row["sha256Verified"] and row["skipped"] == dict(zip(("files", "bytes"), counts))
             assert (dest / "old").read_bytes() == OLD and (dest / "next").read_bytes() == b"hello"
-    print("PASS HTTP(S) direct links, mixed/all skipped and digest failure", flush=True)
+        row, = direct(f, [https + "/chunks"], *UPDATE)
+        assert row["replaced"]["files"] == row["skipped"]["files"] == "1"
+        row, = direct(f, [http + "/normal"], *STRICT)
+        assert row["skipped"] == dict(files="2", bytes="8")
+    print("PASS HTTP(S) direct links, comparison, mixed/all skipped and digest failure", flush=True)
+
+
+def compare(f, source, files, transport, receipts):
+    common = ("--source", source, "--method", "tar")
+    total = sum(x.stat().st_size for x in files)
+    for op, options in (("upload", ()), ("download", ("--extract",))):
+        for n in (0, 1, 5, 9, 10):
+            target = f.output(f"cmp-{op}-{transport}-{n}") / source.name
+            target.mkdir()
+            before = {}
+            for item in files[:n]:
+                copy = target / item.name
+                copy.write_bytes(item.read_bytes())
+                os.utime(copy, (1234567890, 1234567890))
+                before[copy] = copy.stat().st_mtime_ns
+            saved = sum(x.stat().st_size for x in files[:n])
+            policy = STRICT if n in (0, 5, 10) else UPDATE
+            plan = report(f, transport, op, *common, *options, *policy)
+            assert plan["conflictPolicy"] == policy[1] and "estimatedSkippedFiles" not in plan, plan
+            assert int(plan["comparisonCandidates"]) == n and int(plan["comparisonCandidateBytes"]) == saved
+            assert int(plan["writeBytesIfMatched" if policy == STRICT else "minimumWriteBytes"]) == total - saved
+            if policy == UPDATE:
+                assert int(plan["maximumWriteBytes"]) == total
+            row, = f.call(op, "--archive", *common, *options, *policy, protocol=transport)
+            assert row["skipped"] == dict(files=str(n), bytes=str(saved)) and row["conflictPolicy"] == policy[1], row
+            assert row["created"] == dict(files=str(10-n), bytes=str(total-saved))
+            assert row["replaced"] == dict(files="0", bytes="0")
+            assert all(copy.stat().st_mtime_ns == stamp for copy, stamp in before.items())
+            assert all((target / x.name).read_bytes() == x.read_bytes() for x in files)
+            if op == "upload":
+                receipts.append((row["receiptId"], row["skipped"], row))
+        tail = target / "1"
+        tail.write_bytes(tail.read_bytes()[:-1] + b"x")
+        (target / "2").unlink()
+        plan = report(f, transport, op, *common, *options, *STRICT)
+        assert plan["comparisonCandidates"] == "9" and plan["estimatedCreatedFiles"] == "1"
+        f.call(op, "--archive", *common, *options, *STRICT, protocol=transport, error=True)
+        assert not (target / "2").exists() and tail.read_bytes().endswith(b"x")
+        (target / "0").write_bytes(OLD)
+        plan = report(f, transport, op, *common, *options, *STRICT, code=1)
+        assert any(g["code"] == "DESTINATION_SIZE_MISMATCH" for g in plan["issueGroups"])
+        assert "writeBytesIfMatched" not in plan
+        plan = report(f, transport, op, *common, *options, *UPDATE)
+        assert plan["estimatedReplacedFiles"] == "1" and plan["comparisonCandidates"] == "8", plan
+        row, = f.call(op, "--archive", *common, *options, *UPDATE, protocol=transport)
+        assert row["created"] == dict(files="1", bytes="2") and row["skipped"]["files"] == "7", row
+        assert row["replaced"] == dict(files="2", bytes=str(files[1].stat().st_size)), row
+        assert all((target / x.name).read_bytes() == x.read_bytes() for x in files)
+        assert not list(target.glob("*.part"))
+        if op == "upload":
+            receipts.append((row["receiptId"], row["skipped"], row))
+        print("PASS", transport, op, "comparison 0/10/50/90/100%, strict, conditional replacement", flush=True)
 
 
 def transfer(f, source, files, transport, receipts):
@@ -159,7 +248,7 @@ def transfer(f, source, files, transport, receipts):
             if op == "upload":
                 key = receipt["receiptId"]
                 assert lookup(f, f.login(), key)["skipped"] == expected
-                receipts.append((key, expected))
+                receipts.append((key, expected, None))
         print("PASS", transport, op, "0/10/50/90/100%, preflight, empty files, short tail", flush=True)
     f.call("upload", *common, protocol=transport, error=True)
     for args in [(*SKIP, "--confirmed"), (*SKIP, "--preserve-links"), ("--on-conflict", "unknown")]:
@@ -203,7 +292,60 @@ def tasks(f, peer, roots, source, files, control, data):
             item["archiveReceipt"] if data == "grpc" else item["verifiedHttpsUpload"]["receipt"])
         check(dest / source.name, files, 5, receipt, expected)
         print("PASS task", op, control, data, flush=True)
+        strict = tuple(STRICT[1] if a == "skip" else a for a in args)
+        rejected, = f.invoke(*strict, "--wait", lines=(peer.secret,), protocol=control, code=1)
+        assert rejected["state"] == "FAILED" and rejected["errorCode"] == "DESTINATION_CONTENT_MISMATCH", rejected
+        assert (dest / source.name / "1").read_bytes() == OLD
+        yield rejected
+        update = tuple(UPDATE[1] if a == "skip" else a for a in args)
+        plan, = f.invoke(*update, "--preflight", lines=(peer.secret,), protocol=control)
+        assert plan["conflictPolicy"] == UPDATE[1] and plan["estimatedReplacedFiles"] == "5", plan
+        changed, = f.invoke(*update, "--wait", lines=(peer.secret,), protocol=control)
+        assert changed["state"] == "SUCCEEDED" and changed["conflictPolicy"] == UPDATE[1], changed
+        key = "archivePull" if op == "extract" else ("archiveReceipt" if data == "grpc" else "verifiedHttpsUpload")
+        receipt = changed[key] if key == "archiveReceipt" else changed[key]["receipt"]
+        assert receipt["replaced"]["files"] == "5" and receipt["skipped"]["files"] == "5", receipt
+        yield changed
         yield item
+
+
+def compatibility(old, src, protocols):
+    auth = old.login()
+    with closing(old.connect()) as conn:
+        conn.request("GET", "/service/capabilities", headers=auth)
+        caps = json.load(conn.getresponse()).get("archiveConflicts", {})
+    policies = (STRICT, UPDATE) if caps.get("skipExisting") else (SKIP, STRICT, UPDATE)
+    for p in protocols:
+        for policy in policies:
+            old.call("upload", "--archive", "--source", src, *policy, protocol=p, error=True)
+        assert not list(old.destination.iterdir())
+
+    # Bypass negotiation. Old readers must reject the missing ordinary destination.
+    body = archive(("would-create", b"payload"))
+    digest = hashlib.sha256(body).digest()
+    frame = (f"{len(body):x}\r\n".encode() + body + b"\r\n0\r\nContent-Digest: sha-256=:" +
+             base64.b64encode(digest) + b":\r\n\r\n")
+    encoded = base64.b64encode(quote(str(old.destination), safe="").encode()).decode()
+    for field in ("Skip-Identical", "Overwrite-If-Different"):
+        with closing(old.connect()) as conn:
+            conn.putrequest("POST", ENDPOINT)
+            for key, value in {**auth, "Content-Type": "application/octet-stream",
+                               "Transfer-Encoding": "chunked", "Trailer": "Content-Digest",
+                               "Netdisk-Archive-Method": "tar",
+                               f"Netdisk-Archive-{field}-Directory": encoded}.items():
+                conn.putheader(key, value)
+            conn.endheaders(frame)
+            assert conn.getresponse().status == 400
+    if "grpc" in protocols:
+        import grpc
+        with protocol(old.root)(old.rpc, Path(old.env["SSL_CERT_FILE"]), auth["Token"]) as call:
+            for field in ("skip_identical_directory", "overwrite_if_different_directory"):
+                call("UploadArchive", [dict(header={"method": "tar", field: str(old.destination)}),
+                                       dict(chunk=dict(data=body)),
+                                       dict(commit=dict(archive_size=len(body), sha256=digest))],
+                     grpc.StatusCode.INVALID_ARGUMENT)
+    assert not list(old.destination.iterdir())
+    print("PASS unsupported receivers reject new fields with and without negotiation")
 
 
 def run(f, args):
@@ -227,6 +369,7 @@ def run(f, args):
             rpc(f)
         urls(f)
         for p in protocols:
+            compare(f, src, files, p, receipts)
             transfer(f, src, files, p, receipts)
         for control in protocols:
             for mode in ("legacy", "java"):
@@ -239,14 +382,22 @@ def run(f, args):
             subprocess.run(["node", script, f.origin, peer.origin[8:], f.root, src, files[0], files[1], f.root, "skip"],
                            env=dict(f.env, NETDISK_TEST_PASSWORD=f.secret, NETDISK_PEER_PASSWORD=peer.secret),
                            timeout=90, check=True)
+            subprocess.run(["node", script, f.origin, peer.origin[8:], f.root, src, files[0], files[1],
+                            f.root / "browser-compare", "compare"],
+                           env=dict(f.env, NETDISK_TEST_PASSWORD=f.secret, NETDISK_PEER_PASSWORD=peer.secret),
+                           timeout=90, check=True)
     with process(cmd, f.root):
         f.login()
-        for receipt, expected in receipts:
-            assert cli(f, receipt, args.grpc)["skipped"] == expected
+        for receipt, expected, original in receipts:
+            saved = cli(f, receipt, args.grpc)
+            assert saved["skipped"] == expected
+            if original:
+                for field in ("conflictPolicy", "created", "replaced"):
+                    assert saved[field] == original[field], saved
         for item in items:
             row, = f.invoke("status", "--task", item["taskId"], protocol=protocols[-1])
             assert row["skipExisting"] and row["restored"], row
-            for k in ("archiveReceipt", "verifiedHttpsUpload", "archivePull"):
+            for k in ("archiveReceipt", "verifiedHttpsUpload", "archivePull", "conflictPolicy", "errorCode"):
                 assert item.get(k) == row.get(k), row
         print("PASS receipt and task restart", flush=True)
     if args.previous:
@@ -254,11 +405,7 @@ def run(f, args):
         old_root.mkdir()
         old = Client(old_root, args.previous.resolve(), f.cli, args.grpc)
         with process(old.base, old.root):
-            old.login()
-            for p in protocols:
-                old.call("upload", "--archive", "--source", src, *SKIP, protocol=p, error=True)
-                assert not list(old.destination.iterdir())
-        print("PASS unsupported receivers never publish")
+            compatibility(old, src, protocols)
 
 
 if __name__ == "__main__":

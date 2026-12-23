@@ -11,7 +11,7 @@ namespace netdisk::service::transfer
     {
         if (!utils::compression::validConflictPolicy(conflict_, links_))
             return false;
-        if (conflict_ == utils::compression::ArchiveConflictPolicy::skip &&
+        if (skipsExisting(conflict_) &&
             (java_compatible_ || (!pull_port_ && (kind_ != TaskKind::batch_upload ||
                                                   uploadMode() == UploadMode::legacy_https))))
             return false;

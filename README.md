@@ -82,6 +82,8 @@ HTTPS `POST /service/session/logout` 和 gRPC `Transfer.Logout` 共用会话。�
 
 需要补齐目标目录缺少的文件时，在校验上传或远端网盘拉取中选择「跳过已有的同名普通文件」，或在原生命令后加 [`--on-conflict skip`](docs/native-archive-upload.md#同名文件处理)。它只按归档内相对路径判断，**不会比较或更新已有文件内容**。建议先加 `--preflight` 核对预计跳过的数量。归档仍会完整传输。
 
+需要按内容更新时，使用 `--on-conflict overwrite-if-different`。已有普通文件内容相同就保留，不同才替换，缺少的文件会新建。若希望遇到差异就停止，使用 `--on-conflict skip-identical`。两者均可用于原生归档上传、下载并解包和[网盘间校验传输](docs/transfer-tasks.md#同名文件处理)。[预检](docs/archive-preflight.md)只读元数据，实际比较在解包时进行。
+
 要把不同目录的同名文件传到一起，在「批量上传」的 HTTPS 校验或 gRPC 模式，或在「下载并解压」的远端网盘模式勾选「保留目录结构」。填写源网盘上的基目录，每行输入一个源路径。命令行使用 [`--relative-to`](docs/transfer-tasks.md#保留目录结构)。
 
 登录后在「批量上传」或「下载并解压」发起任务。服务器受理后可以关闭页面。在首页或工作区打开「后台任务」，可查看当前账号的进度和近期结果，或停止任务。刷新、断线和退出登录都不会主动停止已受理的后台任务。换设备后用同一账号登录即可重新查看。

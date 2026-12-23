@@ -58,9 +58,12 @@ namespace netdisk::client
                 item.peer_protocol_ == tx::PeerProtocol::grpc || item.verified_https_;
             const bool success = item.state_ == tx::TaskState::succeeded;
             const bool pull = item.pull_protocol_.has_value();
+            if (item.compared_ &&
+                (!pull || !active(item.state_) || !comparesExisting(item.conflict_) ||
+                 *item.compared_ > (1ULL << 40)))
+                throw std::runtime_error("Unexpected comparison progress");
             if (item.skipping_ &&
-                (!pull || !active(item.state_) ||
-                 item.conflict_ != utils::compression::ArchiveConflictPolicy::skip ||
+                (!pull || !active(item.state_) || !skipsExisting(item.conflict_) ||
                  item.skipping_->files_ > 1000000 || item.skipping_->bytes_ > (1ULL << 40)))
                 throw std::runtime_error("Unexpected archive skip progress");
             if ((!item.receipt_id_.empty() && (!verified || item.receipt_id_.size() != 16)) ||
@@ -80,8 +83,8 @@ namespace netdisk::client
                 r &&
                 (r->digest_.size() != 32 || !r->archive_size_ ||
                  r->archive_size_ != item.transferred_ || r->extracted_size_ != item.processed_ ||
-                 (item.conflict_ == utils::compression::ArchiveConflictPolicy::skip) !=
-                     r->skipped_.has_value() ||
+                 skipsExisting(item.conflict_) != r->skipped_.has_value() ||
+                 (r->skipped_ && r->skipped_->policy_ != item.conflict_) ||
                  r->files_ != item.files_ || (!pull && item.received_ != r->files_)))
                 throw std::runtime_error("Inconsistent task receipt");
         }
@@ -721,6 +724,9 @@ namespace netdisk::client
         auto report = co_await controlledPreflight(
             x.options_, x.token_, in.kind_ == tx::TaskKind::batch_upload ? "upload" : "extract",
             [&](const std::string& id) { return x.channel_->preflight(in, id); });
+        if (report.comparison_.has_value() != comparesExisting(in.conflict_) ||
+            (report.comparison_ && report.comparison_->policy_ != in.conflict_))
+            throw std::runtime_error("Unconfirmed conflict policy");
         if (report.estimated_skipped_.has_value() !=
             (in.conflict_ == utils::compression::ArchiveConflictPolicy::skip))
             throw std::runtime_error("Archive conflict policy not acknowledged");
@@ -820,8 +826,12 @@ namespace netdisk::client
                                             in.level_ >= p.min_ && in.level_ <= p.max_;
                                  }))
             throw std::invalid_argument("Archive format or level unsupported by executing server");
-        if (in.conflict_ == utils::compression::ArchiveConflictPolicy::skip &&
-            !(pull ? features_.skip_pull_ : features_.skip_push_))
+        if ((in.conflict_ == utils::compression::ArchiveConflictPolicy::skip_identical &&
+             !features_.skip_identical_) ||
+            (in.conflict_ == utils::compression::ArchiveConflictPolicy::overwrite_if_different &&
+             !features_.overwrite_if_different_))
+            throw std::invalid_argument("Unsupported comparison policy");
+        if (skipsExisting(in.conflict_) && !(pull ? features_.skip_pull_ : features_.skip_push_))
             throw std::invalid_argument("Peer task does not support skipping existing files");
         if (in.links_ != utils::compression::ArchiveLinks::off &&
             !(pull ? features_.linked_pull_ : features_.linked_push_))

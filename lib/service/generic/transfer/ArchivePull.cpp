@@ -93,8 +93,7 @@ namespace netdisk::service::transfer
             auto& input = job.request_;
             input.destination_ = localPath(in.destination_);
             input.expected_ = std::move(in.expected_);
-            input.confirmed_ = in.conflict_ == utils::compression::ArchiveConflictPolicy::overwrite;
-            input.skip_existing_ = in.conflict_ == utils::compression::ArchiveConflictPolicy::skip;
+            input.archive_conflict_ = in.conflict_;
             auto& selection = input.archive_.emplace().request_;
             // Remote paths are interpreted by the peer in its own filesystem namespace.
             selection = {std::move(in.paths_),     std::move(in.method_),

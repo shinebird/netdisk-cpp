@@ -107,7 +107,8 @@ try{
     await page.getByLabel(push?'源服务器基目录':'远端网盘基目录').fill(base)
     const input=page.getByLabel(push?'源文件及目录':'远端文件及目录')
     const links=mode==='links'||checking
-    const skipping=mode==='skip'
+    const comparing=mode==='compare'
+    const skipping=mode==='skip'||comparing
     const paths=links||skipping?[first]:[first,second,empty]
     await input.fill(paths.join('\n'))
     const start=page.getByRole('button',{name:push?'开始上传':'开始下载'})
@@ -136,6 +137,27 @@ try{
       assert(await page.getByLabel('跳过已有的同名普通文件').isDisabled())
       await page.getByLabel('接收端无法创建链接时允许复制文件').check()
       assert.equal(await page.getByLabel('压缩格式').locator('option:checked').innerText(),'ZSTD')
+    }else if(comparing){
+      const target=join(root,'web-'+op,basename(first))
+      await mkdir(target,{recursive:true})
+      await writeFile(join(target,'0'),'')
+      await writeFile(join(target,'1'),'keep')
+      await page.getByLabel('内容相同则跳过，不同则停止').check()
+      await page.getByRole('button',{name:'归档预检'}).tap()
+      await page.locator('strong').filter({hasText:'同名文件大小不同'}).first().waitFor()
+      await page.getByLabel('内容相同则跳过，不同则覆盖').check()
+      await page.getByRole('button',{name:'归档预检'}).tap()
+      await page.getByText(/至少覆盖 1 个文件/).waitFor()
+      const started=[]
+      page.on('request',r=>{if(r.url().endsWith('/service/transfer/'+op))started.push(r)})
+      page.once('dialog',d=>d.dismiss())
+      await start.tap()
+      assert.equal(started.length,0)
+      assert.equal(await readFile(join(target,'1'),'utf8'),'keep')
+      page.once('dialog',async d=>{
+        assert.match(d.message(),/仅在内容不同时覆盖/)
+        await d.accept()
+      })
     }else if(skipping){
       const target=join(root,'web-'+op,basename(first))
       await mkdir(target,{recursive:true})
@@ -219,7 +241,7 @@ try{
     const request=(await sent).postDataJSON()
     if(skipping){
       assert(!('destination' in request))
-      assert.equal(request.skipExistingDestination,join(root,'web-'+op))
+      assert.equal(comparing?request.overwriteIfDifferentDestination:request.skipExistingDestination,join(root,'web-'+op))
     }
     const selection=push?request:request.peerArchive
     assert(!('paths' in selection)&&!('password' in selection))
@@ -228,7 +250,14 @@ try{
     assert.equal(selection.linkFallback,links?'copy':undefined)
     const row=page.getByRole('article',{name:(push?'批量上传 ':'下载并解压 ')+request.taskId})
     await row.getByText('已完成',{exact:true}).waitFor()
-    if(skipping){
+    if(comparing){
+      await row.getByText('任务详情',{exact:true}).tap()
+      await row.getByText('实际新建',{exact:true}).waitFor()
+      await row.getByText('实际覆盖',{exact:true}).waitFor()
+      await row.getByText(/1 个文件，1048953 字节/).waitFor()
+      assert.deepEqual(await readFile(join(root,'web-'+op,basename(first),'1')),await readFile(join(first,'1')))
+      console.log('PASS browser',op,'comparison, dismiss and accept conditional overwrite')
+    }else if(skipping){
       await row.getByText('任务详情',{exact:true}).tap()
       await row.getByText(/1 个文件，1048953 字节/).waitFor()
       assert.equal(await readFile(join(root,'web-'+op,basename(first),'1'),'utf8'),'keep')

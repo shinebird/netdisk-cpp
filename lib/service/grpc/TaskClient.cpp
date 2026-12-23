@@ -155,6 +155,14 @@ namespace netdisk::service::grpc
             if (item.skip_existing() &&
                 out.conflict_ != utils::compression::ArchiveConflictPolicy::skip)
                 throw std::runtime_error("Unexpected skip policy");
+            if (!item.conflict_policy().empty())
+            {
+                if (!item.skip_existing())
+                    throw std::runtime_error("Missing skip mode");
+                out.conflict_ = utils::compression::comparisonPolicy(item.conflict_policy());
+            }
+            if (item.has_compared_bytes())
+                out.compared_ = item.compared_bytes();
             if (item.has_skipping())
                 out.skipping_ = utils::compression::ArchiveSkipStats{item.skipping().files(),
                                                                      item.skipping().bytes()};
@@ -235,6 +243,10 @@ namespace netdisk::service::grpc
                     if (res.version() != 1 || !res.transfer_tasks())
                         throw TaskRefused("Server does not support background tasks");
                     tx::TaskCapabilities caps;
+                    caps.skip_identical_ = res.archive_conflicts().version() == 1 &&
+                                           res.archive_conflicts().skip_identical();
+                    caps.overwrite_if_different_ = res.archive_conflicts().version() == 1 &&
+                                                   res.archive_conflicts().overwrite_if_different();
                     caps.skip_push_ = res.archive_conflicts().version() == 1 &&
                                       res.archive_conflicts().background_push();
                     caps.skip_pull_ = res.archive_conflicts().version() == 1 &&
@@ -330,10 +342,7 @@ namespace netdisk::service::grpc
                     req.set_username(in.username_);
                     req.set_token(in.token_);
                     linkwire::writeSelection(in, req);
-                    if (in.conflict_ == utils::compression::ArchiveConflictPolicy::skip)
-                        req.set_skip_existing_destination(in.destination_);
-                    else
-                        req.set_destination(in.destination_);
+                    skipwire::setDestination(req, in.conflict_, in.destination_);
                     req.set_display_name(in.display_name_);
                     req.set_method(in.method_);
                     req.set_codec(in.codec_);
@@ -368,10 +377,7 @@ namespace netdisk::service::grpc
                     }
                     else
                         req.set_source(in.source_);
-                    if (in.conflict_ == utils::compression::ArchiveConflictPolicy::skip)
-                        req.set_skip_existing_destination(in.destination_);
-                    else
-                        req.set_destination(in.destination_);
+                    skipwire::setDestination(req, in.conflict_, in.destination_);
                     req.set_display_name(in.display_name_);
                     if (!in.proxy_type_.empty())
                         setProxy(in, *req.mutable_proxy());

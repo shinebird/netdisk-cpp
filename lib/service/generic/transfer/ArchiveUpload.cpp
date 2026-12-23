@@ -45,6 +45,8 @@ namespace netdisk::service::transfer
                          : "N");
             if (header.conflict_ == utils::compression::ArchiveConflictPolicy::skip)
                 hash.add("conflict1-skip");
+            else if (comparesExisting(header.conflict_))
+                hash.add(comparisonName(header.conflict_));
             if (header.links_ != compression::ArchiveLinks::off)
                 hash.add(header.links_ == compression::ArchiveLinks::copy ? "links1-copy"
                                                                           : "links1-strict");

@@ -94,6 +94,11 @@ namespace netdisk::repository::sqlite
  owner INTEGER NOT NULL,receipt_id BLOB NOT NULL,
  skipped_files INTEGER NOT NULL CHECK(skipped_files>=0), skipped_bytes INTEGER NOT NULL CHECK(skipped_bytes>=0),
  PRIMARY KEY(owner,receipt_id),FOREIGN KEY(owner,receipt_id) REFERENCES archive_receipts(owner,receipt_id) ON DELETE CASCADE))sql");
+        db.exec(R"sql(CREATE TABLE IF NOT EXISTS archive_receipt_comparisons(
+ owner INTEGER NOT NULL,receipt_id BLOB NOT NULL,
+ policy TEXT NOT NULL CHECK(policy IN ('skip-identical','overwrite-if-different')),
+ created_files INTEGER NOT NULL CHECK(created_files>=0), created_bytes INTEGER NOT NULL CHECK(created_bytes>=0), replaced_files INTEGER NOT NULL CHECK(replaced_files>=0), replaced_bytes INTEGER NOT NULL CHECK(replaced_bytes>=0),
+ PRIMARY KEY(owner,receipt_id),FOREIGN KEY(owner,receipt_id) REFERENCES archive_receipts(owner,receipt_id) ON DELETE CASCADE))sql");
         db.exec(R"sql(CREATE TABLE IF NOT EXISTS archive_receipt_links(
              owner INTEGER NOT NULL,receipt_id BLOB NOT NULL,
              symbolic INTEGER NOT NULL,hard INTEGER NOT NULL,copied_symbolic INTEGER NOT NULL,copied_hard INTEGER NOT NULL,copied_bytes INTEGER NOT NULL,
@@ -110,8 +115,10 @@ namespace netdisk::repository::sqlite
             "SELECT "
             "state,created,finished,archive_size,extracted_size,file_count,directory_count,sha256,"
             "published_files,error_code,symbolic,hard,copied_symbolic,copied_hard,copied_bytes,"
-            "skipped_files,skipped_bytes "
+            "skipped_files,skipped_bytes,policy,created_files,created_bytes,replaced_files,"
+            "replaced_bytes "
             "FROM archive_receipts LEFT JOIN archive_receipt_links USING(owner,receipt_id) "
+            "LEFT JOIN archive_receipt_comparisons USING(owner,receipt_id) "
             "LEFT JOIN archive_receipt_skips USING(owner,receipt_id) "
             "WHERE owner=? AND receipt_id=? AND (expires IS NULL OR expires>?)");
         q.bind(1, owner);
@@ -139,6 +146,16 @@ namespace netdisk::repository::sqlite
                 r.skipped_ = utils::compression::ArchiveSkipStats{
                     static_cast<std::uint64_t>(q.getColumn(15).getInt64()),
                     static_cast<std::uint64_t>(q.getColumn(16).getInt64())};
+                if (!q.isColumnNull(17))
+                {
+                    auto& stats = *r.skipped_;
+                    stats.policy_ =
+                        utils::compression::comparisonPolicy(q.getColumn(17).getString());
+                    stats.created_ = {static_cast<std::uint64_t>(q.getColumn(18).getInt64()),
+                                      static_cast<std::uint64_t>(q.getColumn(19).getInt64())};
+                    stats.replaced_ = {static_cast<std::uint64_t>(q.getColumn(20).getInt64()),
+                                       static_cast<std::uint64_t>(q.getColumn(21).getInt64())};
+                }
                 if (r.links_ || !r.skipped_->valid(r.files_, r.extracted_))
                     throw std::runtime_error("Invalid skip statistics");
             }
@@ -215,6 +232,20 @@ namespace netdisk::repository::sqlite
             stats.bind(3, static_cast<std::int64_t>(r.skipped_->files_));
             stats.bind(4, static_cast<std::int64_t>(r.skipped_->bytes_));
             stats.exec();
+            const auto& counts = *r.skipped_;
+            if (comparesExisting(counts.policy_))
+            {
+                SQLite::Statement save(
+                    db, "INSERT INTO archive_receipt_comparisons VALUES(?,?,?,?,?,?,?)");
+                save.bind(1, r.owner_);
+                blob(save, 2, r.id_);
+                save.bind(3, std::string(comparisonName(counts.policy_)));
+                save.bind(4, static_cast<std::int64_t>(counts.created_.files_));
+                save.bind(5, static_cast<std::int64_t>(counts.created_.bytes_));
+                save.bind(6, static_cast<std::int64_t>(counts.replaced_.files_));
+                save.bind(7, static_cast<std::int64_t>(counts.replaced_.bytes_));
+                save.exec();
+            }
         }
         if (r.state_ == "COMMITTED" && r.links_)
         {

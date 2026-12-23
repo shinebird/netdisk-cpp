@@ -1,11 +1,13 @@
 #include "netdisk-cpp/utils/compression/StagedExtraction.hpp"
 #include "ExtractionDirectory.hpp"
+#include "netdisk-cpp/utils/Sha256.hpp"
 #include "netdisk-cpp/utils/compression/CompressUtil.hpp"
 #include "netdisk-cpp/utils/filesystem/TemporaryUpload.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cstring>
 #include <map>
 #include <mutex>
 #include <set>
@@ -112,6 +114,105 @@ namespace netdisk::utils::compression
             }
             throw InvalidArchive("Cannot extract into the download task directory");
         }
+        [[noreturn]] void changed(bool compare)
+        {
+            if (compare)
+                throw ComparisonFailure("DESTINATION_CHANGED");
+            conflict();
+        }
+        auto readRegular(const Directory& source, const Path& name, Identity expected, bool compare)
+        {
+            const auto fail = [compare]
+            {
+                if (compare)
+                    throw ComparisonFailure("DESTINATION_COMPARE_FAILED");
+                conflict();
+            };
+            std::unique_ptr<std::FILE, decltype(&std::fclose)> input(nullptr, &std::fclose);
+#ifdef _WIN32
+            auto h = CreateFileW((source.path() / name).c_str(), GENERIC_READ,
+                                 compare ? FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+                                         : FILE_SHARE_READ,
+                                 nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+            if (h == INVALID_HANDLE_VALUE)
+            {
+                const auto error = GetLastError();
+                if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND)
+                    changed(compare);
+                fail();
+            }
+            std::unique_ptr<void, decltype(&CloseHandle)> guard(h, &CloseHandle);
+            if (identity(h) != expected)
+                changed(compare);
+            auto fd = _open_osfhandle(reinterpret_cast<intptr_t>(h), _O_RDONLY | _O_BINARY);
+            if (fd < 0)
+                fail();
+            guard.release();
+            input.reset(_fdopen(fd, "rb"));
+            if (!input)
+            {
+                _close(fd);
+                fail();
+            }
+#else
+            boost::scope::unique_fd fd(openat(source.descriptor(), name.c_str(),
+                                              O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
+            struct stat st{};
+            if (!fd.allocated() && (errno == ENOENT || errno == ELOOP))
+                changed(compare);
+            if (!fd.allocated() || fstat(fd.get(), &st) || !S_ISREG(st.st_mode))
+                fail();
+            if (Identity{static_cast<std::uint64_t>(st.st_dev), st.st_ino} != expected)
+                changed(compare);
+            input.reset(fdopen(fd.get(), "rb"));
+            if (!input)
+                fail();
+            fd.release();
+#endif
+            return input;
+        }
+
+        struct Version
+        {
+                std::uint64_t size_;
+                std::int64_t modified_, changed_;
+                auto operator==(const Version&) const -> bool = default;
+        };
+        auto version(std::FILE* file) -> Version
+        {
+#ifdef _WIN32
+            const auto h = reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(file)));
+            FILE_BASIC_INFO info{};
+            LARGE_INTEGER length{};
+            if (!GetFileInformationByHandleEx(h, FileBasicInfo, &info, sizeof(info)) ||
+                !GetFileSizeEx(h, &length))
+                throw ComparisonFailure("DESTINATION_COMPARE_FAILED");
+            return {static_cast<std::uint64_t>(length.QuadPart), info.LastWriteTime.QuadPart,
+                    info.ChangeTime.QuadPart};
+#else
+            struct stat st{};
+            if (fstat(fileno(file), &st))
+                throw ComparisonFailure("DESTINATION_COMPARE_FAILED");
+            auto stamp = [](timespec ts)
+            { return static_cast<std::int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec; };
+    #ifdef __APPLE__
+            return {static_cast<std::uint64_t>(st.st_size), stamp(st.st_mtimespec),
+                    stamp(st.st_ctimespec)};
+    #else
+            return {static_cast<std::uint64_t>(st.st_size), stamp(st.st_mtim), stamp(st.st_ctim)};
+    #endif
+#endif
+        }
+        void writeBlock(std::FILE* file, std::span<const char> data)
+        {
+            if (std::fwrite(data.data(), 1, data.size(), file) != data.size())
+                throw std::system_error(errno, std::generic_category(), "Write extracted file");
+        }
+        void checkStop(std::stop_token stop)
+        {
+            if (stop.stop_requested())
+                throw std::runtime_error("Extraction stopped");
+        }
         struct Pending
         {
                 Path relative_, stage_;
@@ -120,6 +221,7 @@ namespace netdisk::utils::compression
                 std::optional<std::size_t> target_;
                 bool skipped_{};
                 std::uint64_t size_{};
+                std::optional<Version> version_;
         };
         void verify(const Directory& dir, const Pending& file)
         {
@@ -129,6 +231,13 @@ namespace netdisk::utils::compression
                 conflict();
             if (filesystem::reservedUploadPath(dir.path() / name))
                 throw std::system_error(std::make_error_code(std::errc::permission_denied));
+            if (file.version_)
+            {
+                auto input = readRegular(dir, name, *file.original_, true);
+                if (version(input.get()) != file.version_)
+                    changed(true);
+                return;
+            }
             const auto current = identify(dir, name);
             if (current != file.original_)
             {
@@ -158,6 +267,9 @@ namespace netdisk::utils::compression
             std::uint64_t directories_{}, bytes_{}, published_{};
             std::size_t path_bytes_{};
             ArchiveSkipStats skipped_;
+            std::uint64_t compared_{}, matched_{};
+            std::optional<Sha256> hash_;
+            std::unique_ptr<std::array<char, 64 * 1024>> buffer_;
 
             void remember(const Path& path)
             {
@@ -189,6 +301,7 @@ namespace netdisk::utils::compression
         }
         state_ = std::make_unique<State>(Directory(root), policy, std::move(reserved));
         state_->mode_ = links;
+        state_->skipped_.policy_ = policy;
     }
     StagedExtraction::~StagedExtraction()
     {
@@ -220,39 +333,160 @@ namespace netdisk::utils::compression
         const Directory directory(state_->root_, name);
         ++state_->directories_;
     }
-    auto StagedExtraction::open(const Path& relative) -> ExtractionFile
+    namespace
+    {
+        auto createStage(const Directory& parent, Pending& entry)
+        {
+            entry.stage_ = ".netdisk-upload-" +
+                           boost::uuids::to_string(boost::uuids::random_generator()()) + ".part";
+            auto file = parent.replaceFile(entry.stage_, false);
+#ifdef _WIN32
+            entry.created_ =
+                identity(reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(file.get()))));
+#else
+            struct stat s{};
+            if (fstat(fileno(file.get()), &s))
+                throw std::system_error(errno, std::generic_category());
+            entry.created_ = Identity{static_cast<std::uint64_t>(s.st_dev), s.st_ino};
+#endif
+            return file;
+        }
+    } // namespace
+    auto StagedExtraction::open(const Path& relative, std::optional<std::uint64_t> size)
+        -> ExtractionFile
     {
         state_->remember(relative);
         Directory parent(state_->root_, relative.parent_path());
         auto target = identify(parent, relative.filename());
-        if (target && state_->conflict_ == ArchiveConflictPolicy::skip)
-        {
-            auto& item = state_->pending_.emplace_back(relative, Path{}, target, std::nullopt);
-            item.skipped_ = true;
-            ++state_->files_;
-            ++state_->skipped_.files_;
-            return {.skipped_ = true};
-        }
         if (target && state_->conflict_ == ArchiveConflictPolicy::error)
             throw ExistingFile("File already exists");
-        const Path stage = ".netdisk-upload-" +
-                           boost::uuids::to_string(boost::uuids::random_generator()()) + ".part";
-        auto& entry = state_->pending_.emplace_back(relative, stage, target, std::nullopt);
-        auto file = parent.replaceFile(stage, false);
+        auto& entry = state_->pending_.emplace_back(relative, Path{}, target, std::nullopt);
         ++state_->files_;
-#ifdef _WIN32
-        entry.created_ = identity(reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(file.get()))));
-#else
-        struct stat s{};
-        if (fstat(fileno(file.get()), &s))
-            throw std::system_error(errno, std::generic_category());
-        entry.created_ = Identity{static_cast<std::uint64_t>(s.st_dev), s.st_ino};
-#endif
-        return {std::move(file)};
+        if (target && state_->conflict_ == ArchiveConflictPolicy::skip)
+        {
+            entry.skipped_ = true;
+            ++state_->skipped_.files_;
+            return {.action_ = EntryAction::skip};
+        }
+        if (target && comparesExisting(state_->conflict_))
+        {
+            auto input = readRegular(parent, relative.filename(), *target, true);
+            entry.version_ = version(input.get());
+            if (!size || *size == entry.version_->size_)
+            {
+                state_->matched_ = 0;
+                if (state_->conflict_ == ArchiveConflictPolicy::overwrite_if_different)
+                    state_->hash_.emplace();
+                if (!state_->buffer_)
+                    state_->buffer_ = std::make_unique_for_overwrite<std::array<char, 64 * 1024>>();
+                return {std::move(input), EntryAction::compare};
+            }
+            if (state_->conflict_ == ArchiveConflictPolicy::skip_identical)
+                throw ComparisonFailure("DESTINATION_CONTENT_MISMATCH");
+        }
+        return {createStage(parent, entry)};
+    }
+
+    void StagedExtraction::consume(ExtractionFile& entry, std::span<const char> block,
+                                   std::stop_token stop)
+    {
+        account(block.size());
+        if (entry.action_ == EntryAction::skip)
+            return;
+        while (entry.action_ == EntryAction::compare && !block.empty())
+        {
+            checkStop(stop);
+            auto& buffer = *state_->buffer_;
+            const auto n = std::min(block.size(), buffer.size());
+            const auto read = std::fread(buffer.data(), 1, n, entry.file_.get());
+            if (std::ferror(entry.file_.get()) || (read < n && !std::feof(entry.file_.get())))
+                throw ComparisonFailure("DESTINATION_COMPARE_FAILED");
+            state_->compared_ += read;
+            if (read != n || std::memcmp(buffer.data(), block.data(), n))
+            {
+                promote(entry, stop);
+                break;
+            }
+            if (state_->hash_)
+                state_->hash_->add({block.data(), n});
+            state_->matched_ += n;
+            block = block.subspan(n);
+        }
+        if (!block.empty())
+            writeBlock(entry.file_.get(), block);
+    }
+
+    void StagedExtraction::complete(ExtractionFile& entry, std::stop_token stop)
+    {
+        if (!comparesExisting(state_->conflict_))
+            return;
+        checkStop(stop);
+        auto& pending = state_->pending_.back();
+        if (entry.action_ == EntryAction::compare)
+        {
+            auto* file = entry.file_.get();
+            const auto extra = std::fgetc(file);
+            if (std::ferror(file))
+                throw ComparisonFailure("DESTINATION_COMPARE_FAILED");
+            if (version(file) != pending.version_)
+                changed(true);
+            if (extra != EOF)
+                promote(entry, stop);
+            else
+            {
+                pending.skipped_ = true;
+                entry.file_.reset();
+                entry.action_ = EntryAction::skip;
+                ++state_->skipped_.files_;
+                state_->skipped_.bytes_ += pending.size_;
+                return;
+            }
+        }
+        auto& count = pending.original_ ? state_->skipped_.replaced_ : state_->skipped_.created_;
+        ++count.files_;
+        count.bytes_ += pending.size_;
+    }
+    auto StagedExtraction::compared() const -> std::uint64_t { return state_->compared_; }
+
+    void StagedExtraction::promote(ExtractionFile& entry, std::stop_token stop)
+    {
+        auto& pending = state_->pending_.back();
+        auto* input = entry.file_.get();
+        if (version(input) != pending.version_)
+            changed(true);
+        if (state_->conflict_ != ArchiveConflictPolicy::overwrite_if_different)
+            throw ComparisonFailure("DESTINATION_CONTENT_MISMATCH");
+        Directory parent(state_->root_, pending.relative_.parent_path(), false);
+        auto output = createStage(parent, pending);
+        // Only the matched prefix precedes the current block. Verify it again while copying.
+        if (state_->matched_)
+        {
+            if (std::fseek(input, 0, SEEK_SET))
+                throw ComparisonFailure("DESTINATION_COMPARE_FAILED");
+            Sha256 copied;
+            auto& buffer = *state_->buffer_;
+            for (auto left = state_->matched_; left;)
+            {
+                checkStop(stop);
+                const auto n =
+                    static_cast<std::size_t>(std::min<std::uint64_t>(buffer.size(), left));
+                if (std::fread(buffer.data(), 1, n, input) != n)
+                    throw ComparisonFailure("DESTINATION_COMPARE_FAILED");
+                copied.add({buffer.data(), n});
+                writeBlock(output.get(), {buffer.data(), n});
+                left -= n;
+            }
+            if (copied.digest() != state_->hash_->digest())
+                changed(true);
+        }
+        if (version(input) != pending.version_)
+            changed(true);
+        entry.file_ = std::move(output);
+        entry.action_ = EntryAction::write;
     }
     auto StagedExtraction::skipped() const -> std::optional<ArchiveSkipStats>
     {
-        if (state_->conflict_ == ArchiveConflictPolicy::skip)
+        if (skipsExisting(state_->conflict_))
             return state_->skipped_;
         return std::nullopt;
     }
@@ -367,38 +601,7 @@ namespace netdisk::utils::compression
         void copyStage(const Directory& parent, Pending& file, const Directory& source,
                        const Pending& original, const std::function<void()>& check)
         {
-            std::unique_ptr<std::FILE, decltype(&std::fclose)> input(nullptr, &std::fclose);
-#ifdef _WIN32
-            auto h = CreateFileW((source.path() / original.stage_).c_str(), GENERIC_READ,
-                                 FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                                 FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-            if (h == INVALID_HANDLE_VALUE)
-                conflict();
-            std::unique_ptr<void, decltype(&CloseHandle)> guard(h, &CloseHandle);
-            if (identity(h) != original.created_)
-                conflict();
-            auto fd = _open_osfhandle(reinterpret_cast<intptr_t>(h), _O_RDONLY | _O_BINARY);
-            if (fd < 0)
-                conflict();
-            guard.release();
-            input.reset(_fdopen(fd, "rb"));
-            if (!input)
-            {
-                _close(fd);
-                conflict();
-            }
-#else
-            boost::scope::unique_fd fd(openat(source.descriptor(), original.stage_.c_str(),
-                                              O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
-            struct stat st{};
-            if (!fd.allocated() || fstat(fd.get(), &st) || !S_ISREG(st.st_mode) ||
-                Identity{static_cast<std::uint64_t>(st.st_dev), st.st_ino} != original.created_)
-                conflict();
-            input.reset(fdopen(fd.get(), "rb"));
-            if (!input)
-                conflict();
-            fd.release();
-#endif
+            auto input = readRegular(source, original.stage_, original.created_.value(), false);
             auto output = parent.replaceFile(file.stage_, false);
 #ifdef _WIN32
             file.created_ =

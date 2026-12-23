@@ -1,5 +1,6 @@
 #include "TransferConnection.hpp"
 #include "netdisk-cpp/core/http/StreamSource.hpp"
+#include "netdisk-cpp/service/http/ArchiveConflict.hpp"
 #include "netdisk-cpp/service/http/ArchivePreflight.hpp"
 
 #include <array>
@@ -144,8 +145,7 @@ namespace netdisk::service::http
                     -> cobalt::task<tx::PreflightReport> override
                 {
                     using Policy = utils::compression::ArchiveConflictPolicy;
-                    const auto* directory =
-                        check.conflict_ == Policy::skip ? "skipExistingDirectory" : "directory";
+                    const auto directory = skipwire::directory(check.conflict_);
                     const bool overwrite = check.conflict_ == Policy::overwrite;
                     json::object body{
                         {  directory,           check.directory_},

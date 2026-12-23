@@ -92,6 +92,22 @@ namespace netdisk::service::http
         o["status"] = r.status();
         if (r.available_)
             o["availableBytes"] = std::to_string(*r.available_);
+        if (r.comparison_)
+        {
+            const auto& c = *r.comparison_;
+            o["conflictPolicy"] = comparisonName(c.policy_);
+            o["comparisonCandidates"] = std::to_string(c.candidates_);
+            o["comparisonCandidateBytes"] = std::to_string(c.bytes_);
+            o["estimatedReplacedFiles"] = std::to_string(c.replaced_);
+        }
+        if (r.created_files_)
+            o["estimatedCreatedFiles"] = std::to_string(*r.created_files_);
+        if (r.matched_write_)
+            o["writeBytesIfMatched"] = std::to_string(*r.matched_write_);
+        if (r.minimum_write_)
+            o["minimumWriteBytes"] = std::to_string(*r.minimum_write_);
+        if (r.maximum_write_)
+            o["maximumWriteBytes"] = std::to_string(*r.maximum_write_);
         if (r.estimated_skipped_)
         {
             o["conflictPolicy"] = "skip";
@@ -197,10 +213,8 @@ namespace netdisk::service::http
                                        number(group.at("count")), number(group.at("retained")));
             }
         }
-        if (o.contains("conflictPolicy"))
+        if (o.contains("conflictPolicy") && o.at("conflictPolicy") == "skip")
         {
-            if (o.at("conflictPolicy") != "skip")
-                throw std::invalid_argument("Invalid policy");
             r.estimated_skipped_ = utils::compression::ArchiveSkipStats{
                 number(o.at("estimatedSkippedFiles")), number(o.at("estimatedSkippedBytes"))};
             if (auto v = o.if_contains("estimatedWriteBytes"))
@@ -209,6 +223,26 @@ namespace netdisk::service::http
         else if (o.contains("estimatedSkippedFiles") || o.contains("estimatedSkippedBytes") ||
                  o.contains("estimatedWriteBytes"))
             throw std::invalid_argument("Unexpected estimate");
+        if (o.contains("conflictPolicy") && !r.estimated_skipped_)
+        {
+            auto& c = r.comparison_.emplace();
+            c.policy_ = utils::compression::comparisonPolicy(
+                std::string_view(o.at("conflictPolicy").as_string()));
+            c.candidates_ = number(o.at("comparisonCandidates"));
+            c.bytes_ = number(o.at("comparisonCandidateBytes"));
+            c.replaced_ = number(o.at("estimatedReplacedFiles"));
+        }
+        else if (o.contains("comparisonCandidates") || o.contains("comparisonCandidateBytes") ||
+                 o.contains("estimatedReplacedFiles"))
+            throw std::invalid_argument("Unexpected comparison count");
+        if (o.contains("estimatedCreatedFiles"))
+            r.created_files_ = number(o.at("estimatedCreatedFiles"));
+        if (o.contains("writeBytesIfMatched"))
+            r.matched_write_ = number(o.at("writeBytesIfMatched"));
+        if (o.contains("minimumWriteBytes"))
+            r.minimum_write_ = number(o.at("minimumWriteBytes"));
+        if (o.contains("maximumWriteBytes"))
+            r.maximum_write_ = number(o.at("maximumWriteBytes"));
         r.validateEstimate();
         r.validateIssues(legacy);
         if (std::string_view(o.at("status").as_string()) != r.status())

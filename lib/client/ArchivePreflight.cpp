@@ -48,7 +48,12 @@ namespace netdisk::client
                     try
                     {
                         auto result = co_await peer.inspect(target_, entries);
-                        if (result.estimated_skipped_.has_value() !=
+                        if (result.comparison_.has_value() != comparesExisting(target_.conflict_) ||
+                            (result.comparison_ &&
+                             (result.comparison_->policy_ != target_.conflict_ ||
+                              result.comparison_->candidates_ + result.comparison_->replaced_ >
+                                  entries.size())) ||
+                            result.estimated_skipped_.has_value() !=
                                 (target_.conflict_ ==
                                  utils::compression::ArchiveConflictPolicy::skip) ||
                             (result.estimated_skipped_ &&
@@ -137,7 +142,7 @@ namespace netdisk::client
                     if (peer)
                     {
                         report = co_await peer->scan(source_, sink);
-                        if (report.estimated_skipped_)
+                        if (report.estimated_skipped_ || report.comparison_)
                             throw std::runtime_error("Unexpected source estimate");
                     }
                     if (sink && report.source_ &&

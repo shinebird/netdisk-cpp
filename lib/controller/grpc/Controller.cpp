@@ -492,7 +492,7 @@ namespace netdisk::controller::grpc
             out.set_file_count(r.files_);
             out.set_directory_count(r.directories_);
             if (r.skipped_)
-                service::grpc::skipwire::describe(*out.mutable_skipped(), *r.skipped_);
+                service::grpc::skipwire::describe(out, *r.skipped_);
             if (r.links_)
             {
                 auto* stats = out.mutable_links();
@@ -520,13 +520,9 @@ namespace netdisk::controller::grpc
                                            in.codec(),
                                            {},
                                            utils::compression::archiveConflict(in.confirmed())};
-            if (in.has_skip_existing_directory())
-            {
-                if (!in.directory().empty() || in.has_linked() || in.confirmed())
-                    co_return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Invalid skip target");
-                header.directory_ = in.skip_existing_directory();
-                header.conflict_ = utils::compression::ArchiveConflictPolicy::skip;
-            }
+            if (!service::grpc::skipwire::readDirectory(in, header.conflict_, header.directory_) ||
+                (in.has_linked() && skipsExisting(header.conflict_)))
+                co_return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Invalid archive destination");
             if (in.has_level())
                 header.level_ = in.level();
             if (in.has_linked())
@@ -689,7 +685,11 @@ namespace netdisk::controller::grpc
             out.set_receipt_recovered(in.recovered_);
             out.set_restored(in.restored_);
             out.set_progress_incomplete(in.progress_incomplete_);
-            out.set_skip_existing(in.conflict_ == utils::compression::ArchiveConflictPolicy::skip);
+            out.set_skip_existing(skipsExisting(in.conflict_));
+            if (comparesExisting(in.conflict_))
+                out.set_conflict_policy(std::string(comparisonName(in.conflict_)));
+            if (in.compared_)
+                out.set_compared_bytes(*in.compared_);
             if (in.skipping_)
                 service::grpc::skipwire::describe(*out.mutable_skipping(), *in.skipping_);
             if (in.can_verify_)
@@ -1106,15 +1106,8 @@ namespace netdisk::controller::grpc
             return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Invalid task request");
 
         in.id_ = tx::hex(request->task_id());
-        if (request->has_skip_existing_destination())
-        {
-            if (!request->destination().empty() || request->skip_existing_destination().empty())
-                return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Invalid skip destination");
-            in.conflict_ = utils::compression::ArchiveConflictPolicy::skip;
-            in.destination_ = request->skip_existing_destination();
-        }
-        else
-            in.destination_ = request->destination();
+        if (!service::grpc::skipwire::readDestination(*request, in.conflict_, in.destination_))
+            return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Invalid archive destination");
         in.display_name_ = request->display_name();
         setProxy(in, request->proxy());
         in.source_ = request->source();
@@ -1138,7 +1131,7 @@ namespace netdisk::controller::grpc
             in.setPullLevel(peer.has_level() ? std::optional(peer.level()) : std::nullopt);
             if (peer.confirmed())
             {
-                if (in.conflict_ == utils::compression::ArchiveConflictPolicy::skip)
+                if (skipsExisting(in.conflict_))
                     return ::grpc::Status(::grpc::INVALID_ARGUMENT,
                                           "Contradictory conflict options");
                 in.conflict_ = utils::compression::ArchiveConflictPolicy::overwrite;
@@ -1181,15 +1174,8 @@ namespace netdisk::controller::grpc
             return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Invalid task request");
 
         in.id_ = tx::hex(request->task_id());
-        if (request->has_skip_existing_destination())
-        {
-            if (!request->destination().empty() || request->skip_existing_destination().empty())
-                return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Invalid skip destination");
-            in.conflict_ = utils::compression::ArchiveConflictPolicy::skip;
-            in.destination_ = request->skip_existing_destination();
-        }
-        else
-            in.destination_ = request->destination();
+        if (!service::grpc::skipwire::readDestination(*request, in.conflict_, in.destination_))
+            return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Invalid archive destination");
         in.display_name_ = request->display_name();
         setProxy(in, request->proxy());
         in.kind_ = tx::TaskKind::batch_upload;
@@ -1203,7 +1189,7 @@ namespace netdisk::controller::grpc
             in.verified_https_port_ = target.port();
             if (target.confirmed())
             {
-                if (in.conflict_ == utils::compression::ArchiveConflictPolicy::skip)
+                if (skipsExisting(in.conflict_))
                     return ::grpc::Status(::grpc::INVALID_ARGUMENT,
                                           "Contradictory conflict options");
                 in.conflict_ = utils::compression::ArchiveConflictPolicy::overwrite;
@@ -1219,7 +1205,7 @@ namespace netdisk::controller::grpc
             in.peer_grpc_port_ = target.port();
             if (target.confirmed())
             {
-                if (in.conflict_ == utils::compression::ArchiveConflictPolicy::skip)
+                if (skipsExisting(in.conflict_))
                     return ::grpc::Status(::grpc::INVALID_ARGUMENT,
                                           "Contradictory conflict options");
                 in.conflict_ = utils::compression::ArchiveConflictPolicy::overwrite;
@@ -1684,7 +1670,9 @@ namespace netdisk::controller::grpc
                 {
                     if (request->ByteSizeLong() > 1024U * 1024U ||
                         request->ByteSizeLong() - request->directory().size() -
-                                request->skip_existing_directory().size() >
+                                request->skip_existing_directory().size() -
+                                request->skip_identical_directory().size() -
+                                request->overwrite_if_different_directory().size() >
                             tx::manifest_bytes)
                         throw std::invalid_argument("Manifest too large");
                     tx::DestinationCheck check{request->directory(), request->method(),
@@ -1692,14 +1680,9 @@ namespace netdisk::controller::grpc
                     if (request->has_level())
                         check.level_ = request->level();
                     check.links_ = tx::linkMode(request->links());
-                    if (request->has_skip_existing_directory())
-                    {
-                        if (!check.directory_.empty())
-                            throw std::invalid_argument("Mixed archive destinations");
-                        check.directory_ = request->skip_existing_directory();
-                    }
-                    check.conflict_ = utils::compression::archiveConflict(
-                        request->confirmed(), request->has_skip_existing_directory());
+                    if (!service::grpc::skipwire::readDirectory(*request, check.conflict_,
+                                                                check.directory_))
+                        throw std::invalid_argument("Mixed archive destinations");
                     return tx::inspectDestination(check,
                                                   service::grpc::decodeEntries(request->entries()),
                                                   tasks->allow_archive_links_, stop);
@@ -1816,7 +1799,9 @@ namespace netdisk::controller::grpc
                 response->set_created_at_ms(r.created_);
                 if (r.finished_)
                     response->set_finished_at_ms(r.finished_);
-                if (auto code = tx::receiptError(r.state_); !code.empty())
+                if (auto code = r.failure_.empty() ? tx::receiptError(r.state_)
+                                                   : std::string_view(r.failure_);
+                    !code.empty())
                     response->set_error_code(std::string(code));
                 switch (r.state_)
                 {

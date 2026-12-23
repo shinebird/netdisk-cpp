@@ -47,6 +47,7 @@ namespace netdisk::client
             std::string receipt_id_, archive_digest_;
             std::uint64_t directories_{};
             std::optional<utils::compression::ArchiveSkipStats> skipping_;
+            std::optional<std::uint64_t> compared_;
     };
     struct ClientOptions
     {

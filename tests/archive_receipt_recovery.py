@@ -41,6 +41,17 @@ class Record:
         if self.mode.startswith("skip-") and self.mode != "skip-missing":
             self.sent[key]["skipped"] = dict(files="1", bytes="377" if self.mode == "skip-ok" else "378")
 
+        if self.mode.startswith("compare-"):
+            self.sent[key].update(conflictPolicy="overwrite-if-different",
+                                  skipped=dict(files="0", bytes="0"),
+                                  created=dict(files="0", bytes="0"),
+                                  replaced=dict(files="1", bytes="377"))
+            if self.mode == "compare-invalid":
+                self.sent[key]["replaced"]["bytes"] = "376"
+            if self.mode == "compare-policy":
+                self.sent[key].update(conflictPolicy="skip-identical", created=dict(files="1", bytes="377"),
+                                      replaced=dict(files="0", bytes="0"))
+
     def lookup(self, key):
         self.queries.append(key)
         if self.mode == "hold":
@@ -56,6 +67,8 @@ class Record:
             return dict(doc, state="IN_DOUBT", errorCode="PUBLICATION_UNCERTAIN")
         if self.mode == "partial":
             return dict(doc, state="PARTIAL", publishedFiles="1", errorCode="PARTIAL_PUBLICATION")
+        if self.mode == "compare-early":
+            return dict(doc, state="FAILED", errorCode="DESTINATION_CHANGED")
         if self.mode == "failed":
             return dict(doc, state="FAILED", errorCode="UPLOAD_FAILED")
         doc.update(self.sent[key], state="COMMITTED")
@@ -99,7 +112,7 @@ def https_peer(record, cert, key):
 
         def do_GET(self):
             assert self.path == "/service/capabilities"
-            self.reply(version=1, uploadArchive=True, archiveConflicts=dict(version=1, skipExisting=True),
+            self.reply(version=1, uploadArchive=True, archiveConflicts=dict(version=1, skipExisting=True, overwriteIfDifferent=True),
                        archiveReceipts=dict(retentionSeconds=86400),
                        download=[dict(method="tar", codec="", minLevel=0, maxLevel=0)])
 
@@ -130,8 +143,16 @@ def https_peer(record, cert, key):
             if record.mode.startswith("skip-"):
                 assert "Netdisk-Archive-Directory" not in self.headers
                 assert self.headers["Netdisk-Archive-Skip-Existing-Directory"]
+            if record.mode.startswith("compare-"):
+                assert "Netdisk-Archive-Directory" not in self.headers
+                assert self.headers["Netdisk-Archive-Overwrite-If-Different-Directory"]
             key = self.headers["Netdisk-Archive-Receipt-Id"]
             data = bytearray()
+            if record.mode == "compare-early":
+                assert int(self.rfile.readline(), 16) > 0
+                record.store(key, self.rfile.read(1))
+                self.close_connection = True
+                return
             while size := int(self.rfile.readline(), 16):
                 data.extend(self.rfile.read(size))
                 assert self.rfile.read(2) == b"\r\n"
@@ -161,7 +182,7 @@ def grpc_peer(record, f, cert, key):
     methods = service.methods_by_name
 
     def caps(_, context):
-        return dict(version=1, upload_archive=True, archive_conflicts=dict(version=1, skip_existing=True),
+        return dict(version=1, upload_archive=True, archive_conflicts=dict(version=1, skip_existing=True, overwrite_if_different=True),
                     archive_receipts=dict(retention_seconds=86400),
                     download=[dict(method="tar")])
 
@@ -169,7 +190,13 @@ def grpc_peer(record, f, cert, key):
         header = next(requests).header
         if record.mode.startswith("skip-"):
             assert not header.directory and header.skip_existing_directory
+        if record.mode.startswith("compare-"):
+            assert not header.directory and header.overwrite_if_different_directory
         id_ = header.receipt_id
+        if record.mode == "compare-early":
+            assert next(requests).HasField("chunk")
+            record.store(id_.hex(), b"")
+            context.abort(grpc.StatusCode.UNAVAILABLE, "early close")
         data = bytearray()
         commit = None
         for msg in requests:
@@ -204,6 +231,10 @@ def grpc_peer(record, f, cert, key):
                                      sha256=bytes.fromhex(doc["sha256"]), receipt_id=req.receipt_id)
             if "skipped" in doc:
                 result["receipt"]["skipped"] = {k: int(v) for k, v in doc["skipped"].items()}
+            if "conflictPolicy" in doc:
+                result["receipt"]["conflict_policy"] = doc["conflictPolicy"]
+                for field in ("created", "replaced"):
+                    result["receipt"][field] = {k: int(v) for k, v in doc[field].items()}
         if "publishedFiles" in doc:
             result["published_files"] = int(doc["publishedFiles"])
         if "errorCode" in doc:
@@ -250,6 +281,8 @@ def exercise(f, args):
                     body["grpcTarget"] = dict(host=HOST, port=rpc)
                 if mode.startswith("skip-"):
                     body["skipExistingDestination"] = body.pop("destination")
+                if mode.startswith("compare-"):
+                    body["overwriteIfDifferentDestination"] = body.pop("destination")
                 post(f, auth, body)
                 task = wait(f, auth, body["taskId"], state)
                 rid = task["receiptId"]
@@ -273,6 +306,15 @@ def exercise(f, args):
             assert submit("skip-ok", "SUCCEEDED", 1)["skipExisting"]
             submit("skip-missing", "UNCERTAIN", 1)
             submit("skip-invalid", "UNCERTAIN", 1)
+            small = source.read_bytes()
+            source.write_bytes(os.urandom(8 * 1024 * 1024 + 377))
+            early = submit("compare-early", "FAILED", 1)
+            assert early["errorCode"] == "DESTINATION_CHANGED", early
+            source.write_bytes(small)
+            assert submit("compare-ok", "SUCCEEDED", 1)["conflictPolicy"] == "overwrite-if-different"
+            submit("compare-invalid", "UNCERTAIN", 1)
+            submit("compare-policy", "UNCERTAIN", 1)
+            print("PASS conditional replacement recovery, wrong totals and wrong policy", wire)
             print("PASS skip recovery, missing/invalid skip counts and no replay", wire)
             submit("delayed", "SUCCEEDED", 2)
             assert submit("partial", "FAILED", 1)["errorCode"] == "PARTIAL_PUBLICATION"

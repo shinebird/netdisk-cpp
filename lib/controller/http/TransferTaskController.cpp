@@ -1,6 +1,7 @@
 #include "netdisk-cpp/controller/http/FileController.hpp"
 #include "netdisk-cpp/service/generic/transfer/ArchiveDownload.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
+#include "netdisk-cpp/service/http/ArchiveConflict.hpp"
 #include "netdisk-cpp/service/http/ArchivePreflight.hpp"
 #include "netdisk-cpp/service/http/TaskMessage.hpp"
 
@@ -79,10 +80,17 @@ namespace netdisk::controller::http::response
             tx::TaskRequest in;
             if (!inspect)
                 in.id_ = obj.at("taskId").as_string();
-            const bool skip = obj.contains("skipExistingDestination");
-            if (skip)
-                in.conflict_ = utils::compression::ArchiveConflictPolicy::skip;
-            in.destination_ = obj.at(skip ? "skipExistingDestination" : "destination").as_string();
+            in.conflict_ = service::http::skipwire::policyOf(obj, true);
+            in.destination_ =
+                obj.at(service::http::skipwire::destination(in.conflict_)).as_string();
+            auto confirm = [&](bool value)
+            {
+                if (!value)
+                    return;
+                if (skipsExisting(in.conflict_))
+                    throw std::invalid_argument("Mixed archive policies");
+                in.conflict_ = utils::compression::ArchiveConflictPolicy::overwrite;
+            };
             std::size_t fields = 3;
             if (upload)
             {
@@ -105,8 +113,7 @@ namespace netdisk::controller::http::response
                         in.peer_grpc_port_ = port;
                     }
                     if (auto* confirmed = peer.if_contains("confirmed"))
-                        in.conflict_ =
-                            utils::compression::archiveConflict(confirmed->as_bool(), skip);
+                        confirm(confirmed->as_bool());
                 }
                 else
                     in.host_ = obj.at("host").as_string();
@@ -153,7 +160,7 @@ namespace netdisk::controller::http::response
                     level = value->to_number<int>();
                 in.setPullLevel(level);
                 if (auto* confirmed = peer.if_contains("confirmed"))
-                    in.conflict_ = utils::compression::archiveConflict(confirmed->as_bool(), skip);
+                    confirm(confirmed->as_bool());
                 if (auto* digest = peer.if_contains("sha256"))
                     in.expected_ = tx::binary(digest->as_string(), 32);
             }

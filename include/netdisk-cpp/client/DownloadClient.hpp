@@ -27,10 +27,14 @@ namespace netdisk::client
             std::filesystem::path destination_;
             bool confirmed_{};
             std::optional<ArchiveSelection> archive_;
-            bool skip_existing_{};
+            utils::compression::ArchiveConflictPolicy archive_conflict_{};
             auto conflict() const -> utils::compression::ArchiveConflictPolicy
             {
-                return utils::compression::archiveConflict(confirmed_, skip_existing_);
+                if (confirmed_ &&
+                    archive_conflict_ != utils::compression::ArchiveConflictPolicy::error)
+                    throw std::invalid_argument("Duplicate conflict options");
+                return confirmed_ ? utils::compression::ArchiveConflictPolicy::overwrite
+                                  : archive_conflict_;
             }
     };
     using DownloadResult = repository::DownloadRecord;

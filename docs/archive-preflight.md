@@ -56,6 +56,16 @@ HTTP JSON 及原生命令行使用十进制字符串表示计数和字节数。`
 - 完整核对源与目标后，`estimatedWriteBytes` 为 `payloadBytes` 减 `estimatedSkippedBytes`。空间提醒按该数值比较，不含目录、元数据或 7z 整包暂存。已有阻塞项时仍须先解决冲突。检查不完整时不要把缺失的估算当作零。直链预检不会下载归档，无法提前知道哪些文件会被跳过。
 - HTTPS 目标预检使用 `skipExistingDirectory` 代替 `directory`，gRPC 对应 `skip_existing_directory`。后台预检和提交均以 `skipExistingDestination` 代替 `destination`，gRPC 对应 `skip_existing_destination`。新旧目标字段互斥。预检不锁定目标，最终以实际回执为准。
 
+### 按内容处理同名文件
+
+`skip-identical` 和 `overwrite-if-different` 的预检只读元数据，不打开正文做比较。同大小的普通文件会提示 `DESTINATION_COMPARE_REQUIRED`，目标大小未知时提示 `DESTINATION_SIZE_UNKNOWN`。二者都计入 `comparisonCandidates` 和 `comparisonCandidateBytes`。若已知大小不同，`DESTINATION_SIZE_MISMATCH` 在严格模式阻止传输，在条件覆盖模式提示将替换。
+
+检查完整且无阻塞项时，`estimatedCreatedFiles` 为预计新建数。严格模式的 `writeBytesIfMatched` 仅在所有待比较文件均相同时成立。条件覆盖模式的 `estimatedReplacedFiles` 为已知需要替换的数量，实际可能更多。`minimumWriteBytes` 为 `payloadBytes` 减待比较正文量，`maximumWriteBytes` 为全部正文量。可用空间低于下限时提示 `INSUFFICIENT_SPACE`，达到下限但低于上限时提示 `POSSIBLE_INSUFFICIENT_SPACE`。范围不含元数据和临时归档开销。缺失估算不代表零。实际跳过量以回执为准。
+
+例如归档包含一个新增的 20 字节文件、一个同名同大小的 100 字节文件和一个大小已变化的 30 字节文件。条件覆盖预检报告待比较 1 个、预计新建 1 个、至少覆盖 1 个，写入范围为 50～150 字节。严格模式会因第三个文件阻塞。
+
+HTTPS 目标预检以 `skipIdenticalDirectory` 或 `overwriteIfDifferentDirectory` 替代 `directory`，gRPC 使用 `skip_identical_directory` 或 `overwrite_if_different_directory`。后台预检与[任务提交](transfer-tasks.md#同名文件处理)使用相同的目标字段。目标端须明确返回所请求的比较策略。
+
 ## 定位冲突与导出报告
 
 在文件列表或服务器间传输页完成预检后，可按严重程度、来源和类型筛选。点「查看样例」定位到一组，再用归档内相对路径或代码搜索该组的样例。点「清除筛选」恢复全部分类。搜索只查已保留的样例，找不到某个文件名并不能证明它没有问题。

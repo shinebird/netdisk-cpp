@@ -132,6 +132,8 @@ namespace netdisk::tools
             info.erase("confirmed");
         }
         netdisk::service::http::skipwire::describe(info, p.skipping_, "skipping");
+        if (p.compared_)
+            info["comparedBytes"] = std::to_string(*p.compared_);
         if (p.extracting_)
         {
             info["currentFile"] = p.name_;

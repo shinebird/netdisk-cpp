@@ -45,10 +45,10 @@ namespace netdisk::tools
             return Policy::error;
         if (value == "overwrite")
             return Policy::overwrite;
-        if (value != "skip")
-            throw std::invalid_argument("Expected --on-conflict error, overwrite or skip");
-        if (!utils::compression::validConflictPolicy(Policy::skip, links))
-            throw std::invalid_argument("--on-conflict skip excludes --preserve-links");
-        return Policy::skip;
+        const auto policy =
+            value == "skip" ? Policy::skip : utils::compression::comparisonPolicy(value);
+        if (!validConflictPolicy(policy, links))
+            throw std::invalid_argument("This conflict policy excludes --preserve-links");
+        return policy;
     }
 } // namespace netdisk::tools

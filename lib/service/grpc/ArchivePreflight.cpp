@@ -54,6 +54,22 @@ namespace netdisk::service::grpc
                       netdisk::transfer::v1::ArchivePreflightReport& o)
     {
         o.Clear();
+        if (r.comparison_)
+        {
+            const auto& c = *r.comparison_;
+            o.set_conflict_policy(std::string(comparisonName(c.policy_)));
+            o.set_comparison_candidates(c.candidates_);
+            o.set_comparison_candidate_bytes(c.bytes_);
+            o.set_estimated_replaced_files(c.replaced_);
+        }
+        if (r.created_files_)
+            o.set_estimated_created_files(*r.created_files_);
+        if (r.matched_write_)
+            o.set_write_bytes_if_matched(*r.matched_write_);
+        if (r.minimum_write_)
+            o.set_minimum_write_bytes(*r.minimum_write_);
+        if (r.maximum_write_)
+            o.set_maximum_write_bytes(*r.maximum_write_);
         if (r.estimated_skipped_)
         {
             o.set_skip_existing(true);
@@ -178,6 +194,31 @@ namespace netdisk::service::grpc
                 o.estimated_skipped().files(), o.estimated_skipped().bytes()};
         if (o.has_estimated_write_bytes())
             r.estimated_write_ = o.estimated_write_bytes();
+        if (!o.conflict_policy().empty())
+        {
+            auto& c = r.comparison_.emplace();
+            c.policy_ = utils::compression::comparisonPolicy(o.conflict_policy());
+            if (!o.has_comparison_candidates())
+                throw std::invalid_argument("Missing comparison count");
+            c.candidates_ = o.comparison_candidates();
+            if (!o.has_comparison_candidate_bytes())
+                throw std::invalid_argument("Missing comparison count");
+            c.bytes_ = o.comparison_candidate_bytes();
+            if (!o.has_estimated_replaced_files())
+                throw std::invalid_argument("Missing comparison count");
+            c.replaced_ = o.estimated_replaced_files();
+        }
+        else if (o.has_comparison_candidates() || o.has_comparison_candidate_bytes() ||
+                 o.has_estimated_replaced_files())
+            throw std::invalid_argument("Unexpected comparison count");
+        if (o.has_estimated_created_files())
+            r.created_files_ = o.estimated_created_files();
+        if (o.has_write_bytes_if_matched())
+            r.matched_write_ = o.write_bytes_if_matched();
+        if (o.has_minimum_write_bytes())
+            r.minimum_write_ = o.minimum_write_bytes();
+        if (o.has_maximum_write_bytes())
+            r.maximum_write_ = o.maximum_write_bytes();
         r.validateEstimate();
         r.validateIssues(legacy);
         if (o.status() != r.status())

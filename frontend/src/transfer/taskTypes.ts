@@ -7,7 +7,12 @@ export type Kind=keyof typeof kinds
 export type State=keyof typeof states
 interface LinkStats {symbolic:string;hard:string;copiedSymbolic:string;copiedHard:string;copiedBytes:string}
 interface SkipStats {files:string;bytes:string}
-interface Receipt {skipped?:SkipStats;links?:LinkStats;archiveSize:string;extractedSize:string;fileCount:string;directoryCount:string;sha256:string}
+export type Comparison='skip-identical'|'overwrite-if-different'
+export function requestedComparison(input:object):Comparison|undefined{
+  return 'skipIdenticalDestination' in input?'skip-identical':
+    'overwriteIfDifferentDestination' in input?'overwrite-if-different':undefined
+}
+interface Receipt {conflictPolicy?:Comparison;created?:SkipStats;replaced?:SkipStats;skipped?:SkipStats;links?:LinkStats;archiveSize:string;extractedSize:string;fileCount:string;directoryCount:string;sha256:string}
 export interface Task {
   taskId:string
   instanceId?:string
@@ -22,6 +27,8 @@ export interface Task {
   errorCode?:string
   peerProtocol?:'http'|'grpc'
   skipExisting?:boolean
+  conflictPolicy?:Comparison
+  comparedBytes?:string
   skipping?:SkipStats
   confirmed?:boolean
   receiptId?:string
@@ -87,6 +94,14 @@ export function checkTask(value:any,id?:string):Task{
         +r.skipped.files>+r.fileCount||+r.skipped.bytes>+r.extractedSize||
         +r.skipped.files===+r.fileCount&&+r.skipped.bytes!==+r.extractedSize))
     throw new Error('跳过统计与任务不一致，请核对归档回执。')
+  const policy=value.conflictPolicy
+  if(policy!==undefined&&(!value.skipExisting||!['skip-identical','overwrite-if-different'].includes(policy))||
+      value.comparedBytes!==undefined&&(!policy||!pull||!active(value)||!decimal(value.comparedBytes)||+value.comparedBytes>2**40)||
+      r&&(r.conflictPolicy!==policy||(policy===undefined?r.created!==undefined||r.replaced!==undefined:
+        !validSkips(r.created)||!validSkips(r.replaced)||policy==='skip-identical'&&r.replaced.files!=='0'||
+        BigInt(r.created.files)+BigInt(r.skipped.files)+BigInt(r.replaced.files)!==BigInt(r.fileCount)||
+        BigInt(r.created.bytes)+BigInt(r.skipped.bytes)+BigInt(r.replaced.bytes)!==BigInt(r.extractedSize))))
+    throw new Error('内容比较策略或统计与回执不一致，请核对目标文件。')
   if(r?.links!==undefined){
     const s=r.links
     if(!s||![s.symbolic,s.hard,s.copiedSymbolic,s.copiedHard,s.copiedBytes].every(decimal)||
@@ -139,6 +154,9 @@ export function explanation(task:Task){
     case 'PARTIAL_PUBLICATION':return '目标服务器已发布 '+(task.verifiedHttpsUpload?.publishedFiles??task.publishedFiles)+' 个文件。请核对目录后再重试。'
     case 'PARTIAL_EXTRACTION':return '已发布 '+task.archivePull?.publishedFiles+' 个文件，请核对保存目录后再重试。'
     case 'DIGEST_MISMATCH':return '归档 SHA-256 与预期不符，未发布文件。'
+    case 'DESTINATION_CONTENT_MISMATCH':return '同名文件内容不同，已停止。请核对后再选择是否覆盖。'
+    case 'DESTINATION_CHANGED':return '比较期间目标文件发生变化，请检查后重试。'
+    case 'DESTINATION_COMPARE_FAILED':return '无法比较同名文件，请检查目标文件的读取权限和占用情况。'
     case 'PEER_REJECTED':return task.archivePull?'源网盘拒绝了下载，请检查权限、路径和压缩配置。':'目标服务器拒绝了上传，请检查权限、同名文件和压缩格式。'
     case 'EXTRACTION_FAILED':return '下载或解包失败，请检查来源、压缩格式和保存目录。'
     case 'UPLOAD_FAILED':return '上传失败，请检查源文件和目标服务器。'

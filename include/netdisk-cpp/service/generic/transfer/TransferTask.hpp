@@ -86,7 +86,7 @@ namespace netdisk::service::transfer
                                         boost::lockfree::allow_multiple_reads<true>>
                 file_;
             std::atomic_uint64_t total_{}, extra_bytes_{}, completed_{}, skipped_files_{},
-                skipped_bytes_{};
+                skipped_bytes_{}, compared_{};
             std::atomic_int64_t count_{-1};
             std::atomic_int64_t received_{};
             // Accessed by the task's execution strand, including the final response reader.

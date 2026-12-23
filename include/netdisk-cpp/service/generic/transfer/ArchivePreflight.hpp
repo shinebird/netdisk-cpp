@@ -49,6 +49,11 @@ namespace netdisk::service::transfer
             std::uint64_t count_{}, retained_{};
             auto key() const { return std::tie(origin_, severity_, code_); }
     };
+    struct ComparisonEstimate
+    {
+            utils::compression::ArchiveConflictPolicy policy_{};
+            std::uint64_t candidates_{}, bytes_{}, replaced_{};
+    };
     struct PreflightReport
     {
             std::uint64_t directories_{}, files_{}, symbolic_{}, hard_{}, logical_{}, payload_{},
@@ -62,6 +67,9 @@ namespace netdisk::service::transfer
             bool groups_complete_{true};
             std::optional<utils::compression::ArchiveSkipStats> estimated_skipped_;
             std::optional<std::uint64_t> estimated_write_;
+            std::optional<ComparisonEstimate> comparison_;
+            std::optional<std::uint64_t> minimum_write_, maximum_write_, matched_write_,
+                created_files_;
             void validateEstimate() const;
             std::uint64_t omitted_paths_{};
             auto omittedIssues() const -> std::uint64_t;

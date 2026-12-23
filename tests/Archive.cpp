@@ -57,7 +57,7 @@ namespace
         {
             compression::StagedExtraction stage(dest, Policy::skip);
             auto item = stage.open("old");
-            if (!item.skipped_ || item.file_ ||
+            if (item.action_ != compression::StagedExtraction::EntryAction::skip || item.file_ ||
                 std::distance(fs::directory_iterator(dest), fs::directory_iterator()) != 1)
                 throw std::runtime_error("Skipped file unexpectedly staged");
             stage.account(377);
@@ -92,6 +92,143 @@ namespace
         catch (const compression::ArchiveLimit&)
         {
         }
+    }
+
+    void checkComparisonIO(const fs::path& root)
+    {
+        using Stage = compression::StagedExtraction;
+        using enum compression::ArchiveConflictPolicy;
+        // Same size even for changed files. The final byte forces a verified prefix copy.
+        const std::string body(65536 + 377, 'a');
+        for (unsigned same : {0u, 1u, 5u, 9u, 10u})
+        {
+            const auto folder = root / std::to_string(same);
+            fs::create_directories(folder);
+            Stage stage(folder, overwrite_if_different);
+            for (unsigned i = 0; i < 10; ++i)
+            {
+                auto prior = body;
+                if (i >= same)
+                    prior.back() = 'b';
+                const auto name = std::to_string(i);
+                std::ofstream(folder / name, std::ios::binary) << prior;
+                auto entry = stage.open(name, body.size());
+                stage.consume(entry, body, {});
+                stage.complete(entry, {});
+                if (entry.file_)
+                {
+                    stage.finish(entry.file_.get(), {});
+                    entry.file_.reset();
+                }
+            }
+            std::uint64_t count{}, staged{};
+            for (const auto& item : fs::directory_iterator(folder))
+                if (item.path().extension() == ".part")
+                {
+                    ++count;
+                    staged += item.file_size();
+                }
+            const auto stats = stage.skipped().value();
+            if (stage.compared() != body.size() * 10 || count != 10 - same ||
+                staged != body.size() * count || stats.files_ != same ||
+                stats.replaced_.bytes_ != staged || !stats.valid(10, body.size() * 10))
+                throw std::runtime_error("Unexpected staged comparison bytes");
+            stage.publish([] {});
+            for (unsigned i = 0; i < 10; ++i)
+                if (bytes(folder / std::to_string(i)) !=
+                    std::vector<char>(body.begin(), body.end()))
+                    throw std::runtime_error("Invalid copied prefix");
+            std::cout << "Same " << same * 10 << "%, compared " << stage.compared() << ", staged "
+                      << staged << '\n';
+        }
+    }
+
+    void checkComparison(const fs::path& root)
+    {
+        using Stage = compression::StagedExtraction;
+        using enum compression::ArchiveConflictPolicy;
+        fs::create_directories(root);
+        const auto dest = root / "data";
+        const std::string prefix(2 * 65536 + 377, 'a');
+        const auto run =
+            [&](const std::string& old, const std::string& fresh, bool known, bool change)
+        {
+            std::ofstream(dest, std::ios::binary) << old;
+            Stage stage(root, overwrite_if_different);
+            auto item = stage.open("data", known ? std::optional(fresh.size()) : std::nullopt);
+            const auto n = std::min(prefix.size(), fresh.size());
+            stage.consume(item, {fresh.data(), n}, {});
+            if (change)
+                std::ofstream(dest, std::ios::binary) << "changed";
+            if (n < fresh.size())
+                stage.consume(item, {fresh.data() + n, fresh.size() - n}, {});
+            stage.complete(item, {});
+            if (item.file_)
+                stage.finish(item.file_.get(), {});
+            item.file_.reset();
+            stage.publish([] {});
+            const auto stats = stage.skipped().value();
+            if (!stats.valid(1, fresh.size()) || stats.files_ != (fresh == old) ||
+                stage.published() != (fresh != old) ||
+                (known && old.size() != fresh.size() && stage.compared()) ||
+                bytes(dest) != std::vector<char>(fresh.begin(), fresh.end()))
+                throw std::runtime_error("Incorrect comparison result");
+        };
+        for (bool known : {false, true})
+        {
+            run("", "", known, false);
+            run("", "more", known, false);
+            run("prior", "", known, false);
+            run(prefix, prefix, known, false);
+            run(prefix + "a", prefix + "b", known, false);
+            run(prefix + "a", prefix, known, false);
+            run(prefix, prefix + "a", known, false);
+        }
+        try
+        {
+            run(prefix + "a", prefix + "b", false, true);
+            throw std::runtime_error("Unstable prefix accepted");
+        }
+        catch (const compression::ComparisonFailure&)
+        {
+        }
+        if (fs::file_size(dest) != 7)
+            throw std::runtime_error("Concurrent change overwritten");
+        std::ofstream(dest, std::ios::binary) << prefix;
+        for (auto policy : {skip_identical, overwrite_if_different})
+        {
+            Stage stage(root, policy);
+            auto entry = stage.open("data", prefix.size());
+            stage.consume(entry, prefix, {});
+            stage.complete(entry, {});
+            fs::rename(dest, root / "original");
+            std::ofstream(dest, std::ios::binary) << prefix;
+            try
+            {
+                stage.publish([] {});
+                throw std::runtime_error("Target replacement went unnoticed");
+            }
+            catch (const compression::ComparisonFailure& e)
+            {
+                if (std::string_view(e.what()) != "DESTINATION_CHANGED")
+                    throw;
+            }
+            fs::remove(root / "original");
+        }
+        Stage cancelled(root, overwrite_if_different);
+        auto item = cancelled.open("data");
+        cancelled.consume(item, prefix, {});
+        std::stop_source stop;
+        stop.request_stop();
+        try
+        {
+            cancelled.consume(item, {"x", 1}, stop.get_token());
+        }
+        catch (const std::runtime_error&)
+        {
+            return;
+        }
+        throw std::runtime_error("Comparison ignored cancellation");
     }
 
     void checkLinks(const fs::path& root)
@@ -181,6 +318,8 @@ auto main() -> int
     try
     {
         compression::TemporaryDirectory temporary(fs::temp_directory_path());
+        checkComparisonIO(temporary.location() / "comparison-io");
+        checkComparison(temporary.location() / "compare");
         checkSkipped(temporary.location() / "skip");
         checkLinks(temporary.location());
         auto source = temporary.location() / "source";
@@ -258,6 +397,21 @@ auto main() -> int
                     stage.bytes() != expected.size() || stage.files() != 2 || stage.published() ||
                     fs::file_size(dest / name) != 7)
                     throw std::runtime_error("Incorrect all-skipped archive");
+            }
+            {
+                using enum compression::ArchiveConflictPolicy;
+                for (const auto policy : {overwrite_if_different, skip_identical})
+                {
+                    compression::StagedExtraction stage(dest, policy);
+                    compression::extractArchive(sourceFor(contents), dest, profile.method_, {},
+                                                {.stage_ = &stage});
+                    stage.publish([] {});
+                    const auto counts = stage.skipped().value();
+                    if (!counts.valid(2, expected.size()) || counts.policy_ != policy ||
+                        counts.replaced_.files_ != (policy == overwrite_if_different))
+                        throw std::runtime_error("Invalid replacement stats");
+                    verify(dest, name, expected);
+                }
             }
             compression::extractArchive(path, dest, profile.method_);
             verify(dest, name, expected);

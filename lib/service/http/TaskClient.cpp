@@ -143,6 +143,14 @@ namespace netdisk::service::http
                 out.published_ = bytes(*p);
             if (skip && out.conflict_ != utils::compression::ArchiveConflictPolicy::skip)
                 throw std::runtime_error("Unexpected skip policy");
+            if (auto p = doc.if_contains("conflictPolicy"))
+            {
+                if (!skip)
+                    throw std::runtime_error("Missing skip mode");
+                out.conflict_ = utils::compression::comparisonPolicy(p->as_string());
+            }
+            if (auto p = doc.if_contains("comparedBytes"))
+                out.compared_ = bytes(*p);
             out.skipping_ = skipwire::stats(doc, "skipping");
             out.created_ = doc.at("createdAtMs").to_number<std::int64_t>();
             if (auto p = doc.if_contains("startedAtMs"))
@@ -201,8 +209,7 @@ namespace netdisk::service::http
         {
             using Policy = utils::compression::ArchiveConflictPolicy;
             const bool overwrite = in.conflict_ == Policy::overwrite;
-            const auto* destination =
-                in.conflict_ == Policy::skip ? "skipExistingDestination" : "destination";
+            const auto destination = skipwire::destination(in.conflict_);
             json::object doc{
                 {   "taskId",          in.id_},
                 {destination, in.destination_}
@@ -387,6 +394,9 @@ namespace netdisk::service::http
                         throw TaskRefused("Server does not support background tasks");
                     tx::TaskCapabilities result;
                     const auto* links = doc.as_object().if_contains("backgroundArchiveLinks");
+                    result.skip_identical_ = skipwire::supports(doc, "skipIdentical");
+                    result.overwrite_if_different_ =
+                        skipwire::supports(doc, "overwriteIfDifferent");
                     result.skip_push_ = skipwire::supports(doc, "backgroundPush");
                     result.skip_pull_ = skipwire::supports(doc, "backgroundPull");
                     result.linked_push_ = linkwire::supports(links, false);

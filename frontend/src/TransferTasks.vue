@@ -30,7 +30,7 @@ const display=computed(()=>{
   const matches=new Set(visible.value)
   const cards=props.kind?visible.value.slice(0,5):
     rows.value.filter(t=>matches.has(t)||t.instanceId&&editing.value.has(t.instanceId))
-  return cards.map(t=>({...t,matched:matches.has(t),skipped:(t.archivePull?.receipt??t.verifiedHttpsUpload?.receipt??t.archiveReceipt)?.skipped,links:(t.archivePull?.receipt??t.verifiedHttpsUpload?.receipt??t.archiveReceipt)?.links,receipt:t.verifiedHttpsUpload?.receipt??t.archiveReceipt}))
+  return cards.map(t=>({...t,matched:matches.has(t),result:t.archivePull?.receipt??t.verifiedHttpsUpload?.receipt??t.archiveReceipt,skipped:(t.archivePull?.receipt??t.verifiedHttpsUpload?.receipt??t.archiveReceipt)?.skipped,links:(t.archivePull?.receipt??t.verifiedHttpsUpload?.receipt??t.archiveReceipt)?.links,receipt:t.verifiedHttpsUpload?.receipt??t.archiveReceipt}))
 })
 const selectable=computed(()=>visible.value.filter(t=>!!t.instanceId))
 const chosen=computed(()=>selectable.value.filter(t=>checked.value.get(t.taskId)===t.instanceId))
@@ -113,7 +113,12 @@ defineExpose({follow})
         <template v-if="t.progress.receivedFiles!==undefined"><dt>对端接收进度</dt><dd>{{ t.progress.receivedFiles }} 个文件</dd></template>
         <template v-if="t.peerProtocol==='grpc'||t.verifiedHttpsUpload"><dt>同名文件</dt><dd>{{ (t.verifiedHttpsUpload?.confirmed??t.confirmed)?'允许覆盖':'不覆盖' }}</dd></template>
         <template v-if="t.skipExisting">
-          <dt>同名文件</dt><dd>保留已有普通文件，未比较内容</dd>
+          <dt>同名文件</dt><dd>{{ t.conflictPolicy==='skip-identical'?'相同跳过，不同停止':t.conflictPolicy==='overwrite-if-different'?'相同跳过，不同覆盖':'保留已有普通文件，未比较内容' }}</dd>
+          <template v-if="t.comparedBytes"><dt>已比较</dt><dd>{{ t.comparedBytes }} 字节</dd></template>
+          <template v-if="t.result?.created&&t.result.replaced">
+            <dt>实际新建</dt><dd>{{ t.result.created.files }} 个文件，{{ t.result.created.bytes }} 字节</dd>
+            <dt>实际覆盖</dt><dd>{{ t.result.replaced.files }} 个文件，{{ t.result.replaced.bytes }} 字节</dd>
+          </template>
           <template v-if="t.skipped">
             <dt>实际跳过</dt><dd>{{ t.skipped.files }} 个文件，{{ t.skipped.bytes }} 字节（计入归档总量）</dd>
           </template>

@@ -79,13 +79,13 @@ namespace netdisk::service::transfer
             duplicate(*prior == record_.fingerprint_);
         registered_ = true;
     }
-    void ArchiveReceiptService::Claim::failReceiving() noexcept
+    void ArchiveReceiptService::Claim::failReceiving(std::string_view error) noexcept
     {
         if (!registered_ || record_.state_ != "RECEIVING")
             return;
         try
         {
-            fail(0);
+            fail(0, error);
         }
         catch (...)
         { /* An interrupted registration is recovered on restart. */
@@ -114,7 +114,8 @@ namespace netdisk::service::transfer
         r.finished_ = nowMs();
         r.expires_ = r.finished_ + retention_ms;
         r.state_ = receiptName(state);
-        r.error_ = receiptError(state);
+        if (state != ReceiptState::failed || !utils::compression::comparisonError(r.error_))
+            r.error_ = receiptError(state);
         r.published_ = published;
         if (state != ReceiptState::committed)
             r.digest_.clear();
@@ -138,8 +139,10 @@ namespace netdisk::service::transfer
         }
     }
     void ArchiveReceiptService::Claim::commit() { finish(ReceiptState::committed, 0); }
-    void ArchiveReceiptService::Claim::fail(std::uint64_t published)
+    void ArchiveReceiptService::Claim::fail(std::uint64_t published, std::string_view error)
     {
+        if (!published && utils::compression::comparisonError(error))
+            record_.error_ = error;
         finish(published ? ReceiptState::partial : ReceiptState::failed, published);
     }
     auto ArchiveReceiptService::query(core::work::WorkManager& workers, std::int64_t owner,
@@ -169,7 +172,9 @@ namespace netdisk::service::transfer
         {
             if (row->state_ != receiptName(state))
                 continue;
-            if (row->error_ != receiptError(state))
+            if (state == failed && utils::compression::comparisonError(row->error_))
+                status.failure_ = row->error_;
+            else if (row->error_ != receiptError(state))
                 throw std::runtime_error("Invalid archive receipt error");
             status.state_ = state;
             if (state == committed)

@@ -409,7 +409,8 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
                             "Server-to-server data protocol: http (HTTPS, default) or grpc")(
             "peer-grpc-port", po::value(&peer_port), "Peer gRPC TLS port (direct only)")(
             "on-conflict", po::value<std::string>(),
-            "Archive extraction conflicts: error (default), overwrite or skip")(
+            "Archive extraction conflicts: error (default), overwrite, skip, skip-identical or "
+            "overwrite-if-different")(
             "confirmed", "Allow replacement on verified HTTPS or gRPC upload or peer extraction")(
             "method", po::value(&peer.method_), "Archive method (default zip)")(
             "codec", po::value(&peer.codec_), "Archive codec")("level", po::value(&level),

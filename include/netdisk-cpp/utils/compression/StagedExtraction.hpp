@@ -9,7 +9,9 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
+#include <stop_token>
 
 namespace netdisk::utils::compression
 {
@@ -19,6 +21,12 @@ namespace netdisk::utils::compression
             using std::runtime_error::runtime_error;
     };
     class ExistingFile : public std::runtime_error
+    {
+        public:
+            using std::runtime_error::runtime_error;
+    };
+
+    class ComparisonFailure : public std::runtime_error
     {
         public:
             using std::runtime_error::runtime_error;
@@ -41,12 +49,27 @@ namespace netdisk::utils::compression
                       bool symbolic);
             auto acceptsLinks() const -> bool;
             auto prepareLinks(const std::function<void()>& check) -> ArchiveLinkStats;
+            enum class EntryAction
+            {
+                write,
+                skip,
+                compare
+            };
             struct ExtractionFile
             {
                     std::unique_ptr<std::FILE, decltype(&std::fclose)> file_{nullptr, &std::fclose};
-                    bool skipped_{};
+                    EntryAction action_{};
             };
-            auto open(const std::filesystem::path& relative) -> ExtractionFile;
+            auto open(const std::filesystem::path& relative, std::optional<std::uint64_t> size = {})
+                -> ExtractionFile;
+            void consume(ExtractionFile& entry, std::span<const char> block, std::stop_token stop);
+            void complete(ExtractionFile& entry, std::stop_token stop);
+            auto compared() const -> std::uint64_t;
+
+        private:
+            void promote(ExtractionFile& entry, std::stop_token stop);
+
+        public:
             auto skipped() const -> std::optional<ArchiveSkipStats>;
             void account(std::size_t count);
             void finish(std::FILE* file, std::optional<std::int64_t> modified);

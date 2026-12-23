@@ -155,11 +155,11 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
         "http (default) or grpc")("grpc-port", po::value(&port), "gRPC TLS port on the same host")(
         "source", po::value(&sources)->composing(),
         "Remote absolute path or HTTP(S) archive URL with --archive --extract, repeatable")(
-        "destination", po::value(&directory),
-        "Local directory")("on-conflict", po::value<std::string>(),
-                           "Archive extraction conflicts: error (default), overwrite or skip")(
-        "confirmed", "Explicitly allow replacement")("resume-mode", po::value(&resume),
-                                                     "auto (default), required or off")(
+        "destination", po::value(&directory), "Local directory")(
+        "on-conflict", po::value<std::string>(),
+        "Archive extraction conflicts: error (default), overwrite, skip, skip-identical or "
+        "overwrite-if-different")("confirmed", "Explicitly allow replacement")(
+        "resume-mode", po::value(&resume), "auto (default), required or off")(
         "task", po::value(&task), "Local task ID")("sha256", po::value(&digest),
                                                    "Expected SHA-256 hex for one file or archive")(
         "preflight", "Inspect archive metadata only, without transferring data")(
@@ -252,7 +252,7 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
                                  parent,
                                  conflict == Policy::overwrite,
                                  {},
-                                 conflict == Policy::skip});
+                                 conflict == Policy::overwrite ? Policy::error : conflict});
         }
         else if (batch)
         {
@@ -267,7 +267,7 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
                              parent,
                              conflict == Policy::overwrite,
                              std::move(archive),
-                             conflict == Policy::skip});
+                             conflict == Policy::overwrite ? Policy::error : conflict});
         }
         else
             for (const auto& source : sources)

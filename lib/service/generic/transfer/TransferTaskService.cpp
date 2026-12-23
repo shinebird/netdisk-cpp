@@ -142,9 +142,11 @@ namespace netdisk::service::transfer
         }
         const bool upload = out.kind_ == TaskKind::batch_upload;
         out.files_ = in.completed_.load();
-        if (!upload && out.conflict_ == utils::compression::ArchiveConflictPolicy::skip)
+        if (!upload && skipsExisting(out.conflict_))
             out.skipping_ = utils::compression::ArchiveSkipStats{in.skipped_files_.load(),
                                                                  in.skipped_bytes_.load()};
+        if (!upload && comparesExisting(out.conflict_))
+            out.compared_ = in.compared_.load();
         out.transferred_ = upload ? in.total_.load() : in.extra_bytes_.load();
         out.processed_ = upload ? in.extra_bytes_.load() : in.total_.load();
         if (auto total = in.count_.load(); total >= 0)
@@ -351,7 +353,7 @@ namespace netdisk::service::transfer
             else
                 result = stopped;
         }
-        catch (const std::exception&)
+        catch (const std::exception& e)
         {
             if (writing)
                 error = "HISTORY_UNAVAILABLE";
@@ -360,6 +362,8 @@ namespace netdisk::service::transfer
                     kind == TaskKind::batch_upload ? "PARTIAL_PUBLICATION" : "PARTIAL_EXTRACTION";
             else if (session->digest_mismatch_)
                 error = "DIGEST_MISMATCH";
+            else if (utils::compression::comparisonError(e.what()))
+                error = e.what();
             else if (session->rejected_)
                 error = "PEER_REJECTED";
             else if (session->sending_end_ && !session->confirmed_)
@@ -406,6 +410,7 @@ namespace netdisk::service::transfer
             info.published_ = session->published_;
             info.finished_ = timestamp();
             info.skipping_.reset();
+            info.compared_.reset();
             info.state_ = result;
             info.error_ = std::move(error);
             return info;
@@ -593,7 +598,9 @@ namespace netdisk::service::transfer
                 }
                 else
                 {
-                    info.error_ = response->published_ ? "PARTIAL_PUBLICATION" : "PEER_REJECTED";
+                    info.error_ = response->published_          ? "PARTIAL_PUBLICATION"
+                                  : !response->failure_.empty() ? response->failure_
+                                                                : "PEER_REJECTED";
                     if (response->published_)
                         info.published_ = response->published_;
                     info.state_ = TaskState::failed;

@@ -5,6 +5,10 @@ import {origins,severities,kinds,type Report,type Group,type Issue} from './pref
 const props=defineProps<{report:Report}>()
 const severity=ref(''),origin=ref(''),code=ref(''),search=ref(''),message=ref('')
 const issues:Record<string,string>={
+  DESTINATION_COMPARE_REQUIRED:'同名且大小相同，传输时比较内容',
+  DESTINATION_SIZE_MISMATCH:'同名文件大小不同',
+  DESTINATION_SIZE_UNKNOWN:'目标文件大小未知，传输时比较内容',
+  POSSIBLE_INSUFFICIENT_SPACE:'若有文件需要覆盖，空间可能不足',
   DESTINATION_WILL_SKIP:'将保留已有普通文件',
   DESTINATION_EXISTS:'目标文件已存在',DESTINATION_TYPE_CONFLICT:'目标类型冲突或经过链接',
   SOURCE_MISSING:'源文件缺失',SOURCE_UNREADABLE:'无法读取源项目',SOURCE_DENIED:'无权读取源项目',
@@ -20,6 +24,9 @@ const issues:Record<string,string>={
   DESTINATION_UNAVAILABLE:'目标不可访问',SPACE_UNKNOWN:'无法读取可用空间',TEMPORARY_SPACE_UNKNOWN:'临时空间需求未知'
 }
 const advice:Record<string,string>={
+  DESTINATION_SIZE_MISMATCH:'内容不同。停止模式下请先处理冲突，条件覆盖模式下将替换原文件。',
+  DESTINATION_COMPARE_REQUIRED:'预检不读取文件正文，实际跳过数量以传输回执为准。',
+  POSSIBLE_INSUFFICIENT_SPACE:'请按预计写入上限预留空间。',
   DESTINATION_WILL_SKIP:'同名文件的内容可能不同。若需更新，请核实后选择覆盖。',
   DESTINATION_EXISTS:'请核对现有文件。若需保留原文件，请换用空目录。',
   DESTINATION_TYPE_CONFLICT:'请检查冲突位置或选择其他目录。确认覆盖也无法解决类型冲突。',

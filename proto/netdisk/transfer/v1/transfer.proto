@@ -128,6 +128,8 @@ message ArchiveConflictCapabilities {
   bool skip_with_links = 3;
   bool background_push = 4;
   bool background_pull = 5;
+  bool skip_identical = 6;
+  bool overwrite_if_different = 7;
 }
 
 message ArchiveSkipStats {
@@ -207,6 +209,8 @@ message StartDownloadAndExtractRequest {
   string display_name = 6;
   // Skip mode omits destination so older peers cannot act on it.
   optional string skip_existing_destination = 7;
+  optional string skip_identical_destination = 8;
+  optional string overwrite_if_different_destination = 9;
 }
 
 message GrpcBatchUploadTarget {
@@ -244,6 +248,8 @@ message StartBatchUploadRequest {
   LinkedArchiveSelection linked = 16;
   // Skip mode omits destination so older peers cannot act on it.
   optional string skip_existing_destination = 17;
+  optional string skip_identical_destination = 18;
+  optional string overwrite_if_different_destination = 19;
 }
 
 message TaskNamingCapabilities {
@@ -391,6 +397,8 @@ message TransferTask {
   uint32 name_version = 23;
   bool skip_existing = 24;
   ArchiveSkipStats skipping = 25;
+  string conflict_policy = 26;
+  optional uint64 compared_bytes = 27;
 }
 
 enum LogoutScope {
@@ -640,6 +648,9 @@ message UploadArchiveHeader {
   LinkedArchiveDestination linked = 7;
   // Skip mode omits directory so older peers cannot act on it.
   optional string skip_existing_directory = 8;
+  // Comparison modes omit all other directory fields and never set confirmed.
+  optional string skip_identical_directory = 9;
+  optional string overwrite_if_different_directory = 10;
 }
 
 message UploadArchiveCommit {
@@ -664,6 +675,9 @@ message UploadArchiveResponse {
   bytes sha256 = 5;
   bytes receipt_id = 6;
   ArchiveSkipStats skipped = 8;
+  string conflict_policy = 9;
+  ArchiveSkipStats created = 10;
+  ArchiveSkipStats replaced = 11;
 }
 
 message ResumableUploadCapabilities {
@@ -879,6 +893,14 @@ message ArchivePreflightReport {
   bool skip_existing = 28;
   ArchiveSkipStats estimated_skipped = 29;
   optional uint64 estimated_write_bytes = 30;
+  string conflict_policy = 31;
+  optional uint64 comparison_candidates = 32;
+  optional uint64 comparison_candidate_bytes = 33;
+  optional uint64 estimated_created_files = 34;
+  optional uint64 estimated_replaced_files = 35;
+  optional uint64 minimum_write_bytes = 36;
+  optional uint64 maximum_write_bytes = 37;
+  optional uint64 write_bytes_if_matched = 38;
 }
 
 message ArchivePreflightEvent {
@@ -897,4 +919,7 @@ message PreflightArchiveDestinationRequest {
   repeated ArchiveManifestEntry entries = 7;
   // Skip mode omits directory so older peers cannot act on it.
   optional string skip_existing_directory = 8;
+  // Comparison modes omit all other directory fields and never set confirmed.
+  optional string skip_identical_directory = 9;
+  optional string overwrite_if_different_directory = 10;
 }

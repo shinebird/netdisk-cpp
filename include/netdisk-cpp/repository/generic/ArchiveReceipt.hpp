@@ -16,7 +16,8 @@ namespace netdisk::repository
             std::optional<utils::compression::ArchiveLinkStats> links_;
             std::optional<utils::compression::ArchiveSkipStats> skipped_;
             // Local commit expectation only, not a claim made by a remote receiver.
-            bool allow_copy_{}, expect_skip_{};
+            bool allow_copy_{};
+            utils::compression::ArchiveConflictPolicy expected_policy_{};
             auto matches(const ArchiveReceipt& actual) const -> bool
             {
                 if (archive_size_ != actual.archive_size_ ||
@@ -24,9 +25,11 @@ namespace netdisk::repository
                     directories_ != actual.directories_ || digest_ != actual.digest_ ||
                     links_.has_value() != actual.links_.has_value())
                     return false;
-                if (expect_skip_ != actual.skipped_.has_value() ||
+                if (utils::compression::skipsExisting(expected_policy_) !=
+                        actual.skipped_.has_value() ||
                     (actual.skipped_ &&
-                     (actual.links_ || !actual.skipped_->valid(files_, extracted_size_))))
+                     (actual.links_ || actual.skipped_->policy_ != expected_policy_ ||
+                      !actual.skipped_->valid(files_, extracted_size_))))
                     return false;
                 if (!links_)
                     return true;

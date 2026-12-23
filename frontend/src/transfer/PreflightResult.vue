@@ -18,6 +18,13 @@ const labels={READY:'预检通过',WARNING:'预检有提醒',BLOCKED:'发现阻�
     <strong role="status">{{labels[report.status]}} · {{report.errors}} 个错误，{{report.warnings}} 个提醒</strong>
     <p>源端{{report.sourceChecked?'已检查':'未完整检查'}} · 目标端{{report.destinationChecked?'已检查':'未完整检查'}}</p>
     <p v-if="report.sourceChecked">普通文件 {{report.files}} · 目录 {{report.directories}} · 硬链接 {{report.hardLinks}} · 软链接 {{report.symbolicLinks}} · 源端跳过 {{report.skipped}}</p>
+    <template v-if="report.comparisonCandidates!==undefined">
+      <p>待比较 {{report.comparisonCandidates}} 个文件，{{report.comparisonCandidateBytes}} 字节。预检未读取正文。</p>
+      <p v-if="report.estimatedCreatedFiles">预计新建 {{report.estimatedCreatedFiles}} 个文件
+        <template v-if="report.minimumWriteBytes">，至少覆盖 {{report.estimatedReplacedFiles}} 个文件，预计写入 {{report.minimumWriteBytes}}～{{report.maximumWriteBytes}} 字节</template>
+        <template v-else>，全部匹配时写入 {{report.writeBytesIfMatched}} 字节</template>
+      </p>
+    </template>
     <p v-if="report.conflictPolicy==='skip'">目标端预计跳过 {{report.estimatedSkippedFiles}} 个文件，{{report.estimatedSkippedBytes}} 字节
       <span v-if="report.estimatedWriteBytes!==undefined"> · 预计写入 {{report.estimatedWriteBytes}} 字节</span>
       <span v-else> · 未能估算写入量</span>。仅按路径判断，以传输时的目标状态为准。</p>

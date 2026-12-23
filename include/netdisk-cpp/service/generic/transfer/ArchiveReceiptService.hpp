@@ -32,10 +32,10 @@ namespace netdisk::service::transfer
                     auto operator=(const Claim&) -> Claim& = delete;
                     ~Claim();
                     void beginReceiving();
-                    void failReceiving() noexcept;
+                    void failReceiving(std::string_view error = {}) noexcept;
                     void publishing(const ArchiveReceipt& receipt);
                     void commit();
-                    void fail(std::uint64_t published);
+                    void fail(std::uint64_t published, std::string_view error = {});
             };
             auto query(core::work::WorkManager& workers, std::int64_t owner, std::string id,
                        std::stop_token stop) -> boost::cobalt::task<ArchiveStatus>;

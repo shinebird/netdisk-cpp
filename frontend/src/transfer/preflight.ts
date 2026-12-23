@@ -1,3 +1,4 @@
+import { requestedComparison } from './taskTypes'
 import {onBeforeUnmount,ref} from 'vue'
 import {openPreflight,stopPreflight,observePreflight,type Snapshot,type Kind} from './preflightProgress'
 import {auth} from '../toolApi'
@@ -100,6 +101,8 @@ export function usePreflight(){
       const result=await readReport(response.body,source,n=>{
         if(active===a&&!controller.signal.aborted)scanned.value=n
       })
+      const expected=body&&typeof body==='object'?requestedComparison(body):undefined
+      if((result.conflictPolicy==='skip'?undefined:result.conflictPolicy)!==expected)throw new Error()
       if((result.conflictPolicy==='skip')!==Boolean(body&&typeof body==='object'&&'skipExistingDestination' in body))throw new Error()
       if(active===a&&!controller.signal.aborted)report.value=result
     }catch{

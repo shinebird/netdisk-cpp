@@ -30,7 +30,7 @@ netdisk download --server https://localhost:8443 --username user --protocol grpc
 | `--method` | 默认 `zip`。`tar` 表示仅打包，`zstd` 生成 `.tar.zst`。 |
 | `--codec` | 选择归档方法支持的编码器。例如 `--method zip --codec store`。 |
 | `--level` | 使用该方法和编码器支持的整数等级。省略时使用配置的默认值。 |
-| `--on-conflict` | 仅 `--archive --extract` 支持。可选 `error`（默认）、`overwrite` 或 `skip`，与 `--confirmed` 互斥。 |
+| `--on-conflict` | 仅 `--archive --extract` 支持。可选 `error`（默认）、`overwrite`、`skip`、`skip-identical` 或 `overwrite-if-different`，与 `--confirmed` 互斥。 |
 | `--confirmed` | 允许在接收及校验成功后替换同名普通文件。默认拒绝重名。 |
 | `--sha256` | 预期的完整归档字节流 SHA-256，64 位十六进制。多个源也只指定一个值。 |
 
@@ -72,6 +72,8 @@ netdisk download --server https://localhost:8443 --username user --archive --rel
 netdisk download --archive --extract --source "https://example.org/data.tar.zst" --destination "D:\资料" --on-conflict skip
 ```
 
+选择 `--on-conflict skip-identical` 可在本地发现内容不同时停止。使用 `--on-conflict overwrite-if-different` 只替换不同的普通文件。两种模式均保留相同的文件并新建缺失项，成功时返回 `skipped`、`created` 和 `replaced`。比较进度中的 `comparedBytes` 是目标正文参与比较的字节数，不含前缀复制时的重读。直链预检不会访问远端，无法提前估算比较量。
+
 即使全部跳过也要读完整个响应。有可信的归档摘要时建议加 `--sha256`。未提供预期摘要时，计算出的摘要仅供事后核对。成功结果中 `skipped.files` 和 `skipped.bytes` 是本地保留的文件数和对应的源正文大小。
 
 ### 从网盘下载
@@ -104,7 +106,7 @@ netdisk download --archive --extract --source "https://example.org/download?id=4
 
 ### 原生客户端如何处理失败
 
-- 解包工作线程通过 256 KiB 有界缓冲接收正文。需要落盘的文件先写入目标目录下的独立暂存文件，默认拒绝重名。显式加 `--confirmed` 或 `--on-conflict overwrite` 才允许替换已有普通文件。拒绝绝对路径、上级跳转、未经协商的链接、特殊条目、重复路径和受保护的任务目录。最多 100 万个条目、64 MiB 累计路径存储，归档和解包数据各限 1 TiB。
+- 解包工作线程通过 256 KiB 有界缓冲接收正文。需要落盘的文件先写入目标目录下的独立暂存文件，默认拒绝重名。`--confirmed` 或 `--on-conflict overwrite` 允许替换已有普通文件，`--on-conflict overwrite-if-different` 只替换内容不同的普通文件。拒绝绝对路径、上级跳转、未经协商的链接、特殊条目、重复路径和受保护的任务目录。最多 100 万个条目、64 MiB 累计路径存储，归档和解包数据各限 1 TiB。
 - 即使解包器已读到归档结尾，客户端仍读取剩余正文，并把填充和尾部数据计入 SHA-256。等到传输正常结束、解包成功、可选摘要匹配后才开始发布。未指定预期摘要时仍会计算并返回实际值。
 - 发布前预检全部文件，发布时再次核对原目标及暂存文件身份。按文件逐一发布。若发布中途失败，`Partial archive publication: N` 表示已发布 N 个文件，已发布文件不会回滚。取消或错误会清理尚未发布的暂存文件，创建过的目录可能保留。重试前请检查目标目录。
 - 按 Ctrl+C 可取消。没有固定的正文传输总时限，不创建 `downloads.db`。标准错误流按阶段报告 `receiving`、`extracting`、`verifying`、`publishing`，包括 `archiveBytes`、`extractedBytes`、`currentFile`、`filesStarted`，未知总量以 `size: null` 表示。

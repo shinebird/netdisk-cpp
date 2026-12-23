@@ -71,7 +71,9 @@ namespace
         };
         if (status.finished_)
             doc["finishedAtMs"] = status.finished_;
-        if (auto code = tx::receiptError(status.state_); !code.empty())
+        if (auto code = status.failure_.empty() ? tx::receiptError(status.state_)
+                                                : std::string_view(status.failure_);
+            !code.empty())
             doc["errorCode"] = code;
         if (status.published_)
             doc["publishedFiles"] = std::to_string(status.published_);
@@ -146,9 +148,9 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
         "Local file or archive source, repeat for multiple paths")(
         "destination", po::value(&directory), "Remote absolute directory")(
         "on-conflict", po::value<std::string>(),
-        "Archive extraction conflicts: error (default), overwrite or skip")(
-        "confirmed", "Explicitly allow replacement")("resume-mode", po::value(&resume),
-                                                     "auto (default), required or off")(
+        "Archive extraction conflicts: error (default), overwrite, skip, skip-identical or "
+        "overwrite-if-different")("confirmed", "Explicitly allow replacement")(
+        "resume-mode", po::value(&resume), "auto (default), required or off")(
         "task", po::value(&task), "Local task ID")("upload-id", po::value(&id), "Remote upload ID")(
         "state-dir", po::value(&state), "Local client task directory")(
         "work-mode", po::value(&mode), "auto, compact, dedicated or shared");

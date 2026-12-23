@@ -32,7 +32,7 @@ namespace netdisk::service::transfer
             bool naming_{};
             bool archive_tree_{};
             bool linked_push_{}, linked_pull_{};
-            bool skip_push_{}, skip_pull_{};
+            bool skip_push_{}, skip_pull_{}, skip_identical_{}, overwrite_if_different_{};
             std::size_t management_limit_{};
             bool upload_{}, extract_{}, grpc_upload_{}, pull_{}, grpc_pull_{},
                 verified_https_upload_{};

@@ -23,13 +23,15 @@
 
 ### 同名文件处理
 
-HTTPS 校验上传、gRPC 上传和远端网盘拉取可在网页中选择「遇到同名文件时停止」「允许覆盖目标目录中的同名文件」或「跳过已有的同名普通文件」。覆盖仍需提交前确认。跳过只比较路径，不比较内容。若已有文件需要更新，请核对后选择覆盖。切换目标、来源或链接策略后，请重新核对选择。
+HTTPS 校验上传、gRPC 上传和远端网盘拉取的网页默认遇到重名就停止。可以选择全部覆盖、按路径跳过，或逐字节比较后「内容相同则跳过，不同则停止」「内容相同则跳过，不同则覆盖」。两种覆盖都需在提交前确认。取消确认不会发起任务。切换目标、来源或链接策略后，请重新核对选择。
 
-原生 `task upload --https-mode verified`、`task upload --peer-protocol grpc` 及 `task extract --peer` 可附加 [`--on-conflict error|overwrite|skip`](native-archive-upload.md#同名文件处理)。兼容上传、Java 模式、代理上传、服务器本地归档或直链后台解包保持原行为。保留链接与跳过互斥。
+原生 `task upload --https-mode verified`、`task upload --peer-protocol grpc` 及 `task extract --peer` 可附加 [`--on-conflict error|overwrite|skip|skip-identical|overwrite-if-different`](native-archive-upload.md#同名文件处理)。兼容上传、Java 模式、代理上传、服务器本地归档或直链后台解包保持原行为。保留链接与按路径跳过、按内容比较均互斥。
 
 控制端依据 `archiveConflicts` 中的 `backgroundPush` 和 `backgroundPull` 展示选项。跳过时使用 `skipExistingDestination` 代替顶层 `destination`，gRPC 对应 `skip_existing_destination`。执行推送还要求目标网盘支持跳过。拉取由当前网盘处理同名文件。预检不替代实际执行时的检查。
 
-跳过模式的任务带 `skipExisting: true`。拉取进度可包含 `skipping`，推送端在收到回执后得知实际跳过量。WSS 和状态查询沿用同一任务。成功时在原回执中查看 `skipped.files` 与 `skipped.bytes`，与源端过滤数量分开。启用 SQLite 时，`uploads.db` 用 `transfer_task_skips` 和 `archive_receipt_skips` 扩展对应记录，随主记录清理。原有任务和回执未记录此策略，按原语义读取。
+比较模式还需对应的 `skipIdentical` 或 `overwriteIfDifferent` 能力。以 `skipIdenticalDestination` 或 `overwriteIfDifferentDestination` 替代普通目标，gRPC 使用 `skip_identical_destination` 或 `overwrite_if_different_destination`。每次仅填写一个目标，条件覆盖不设置 `confirmed=true`。
+
+按路径跳过和按内容比较的任务均带 `skipExisting: true`。拉取进度可包含 `skipping`，推送端在收到回执后得知实际跳过量。WSS 和状态查询沿用同一任务。成功时在原回执中查看 `skipped.files` 与 `skipped.bytes`，与源端过滤数量分开。启用 SQLite 时，`uploads.db` 用 `transfer_task_skips` 和 `archive_receipt_skips` 扩展对应记录，随主记录清理。比较任务另有 `conflictPolicy`，拉取过程中可见 `comparedBytes`。成功回执增加 `created` 与 `replaced`，失败原因与[原生归档上传](native-archive-upload.md#按内容比较)一致。状态查询、WSS 和重启后历史共用同一套含义。SQLite 通过 `transfer_task_comparisons` 和 `archive_receipt_comparisons` 保存比较策略与统计，未记录新字段的旧任务及回执仍按原语义读取。
 
 ### 保留文件软链接和硬链接
 

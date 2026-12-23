@@ -356,7 +356,14 @@ namespace netdisk::service::http
         if (auto* p = doc.as_object().if_contains("publishedFiles"))
             out.published_ = number(*p);
         const auto& fields = doc.as_object();
-        const auto error = tx::receiptError(out.state_);
+        auto error = tx::receiptError(out.state_);
+        if (out.state_ == tx::ReceiptState::failed && fields.contains("errorCode") &&
+            utils::compression::comparisonError(
+                std::string_view(fields.at("errorCode").as_string())))
+        {
+            out.failure_ = std::string_view(fields.at("errorCode").as_string());
+            error = out.failure_;
+        }
         if (fields.contains("errorCode") != !error.empty() ||
             (!error.empty() && std::string_view(fields.at("errorCode").as_string()) != error) ||
             fields.contains("publishedFiles") != (out.state_ == partial) ||
@@ -392,6 +399,11 @@ namespace netdisk::service::http
         auto doc = json::parse(response.body());
         const auto* enabled = doc.as_object().if_contains("uploadArchive");
         if (enabled && *enabled == true && doc.at("version") == 1 &&
+            (x.request_.conflict_ != utils::compression::ArchiveConflictPolicy::skip_identical ||
+             skipwire::supports(doc, "skipIdentical")) &&
+            (x.request_.conflict_ !=
+                 utils::compression::ArchiveConflictPolicy::overwrite_if_different ||
+             skipwire::supports(doc, "overwriteIfDifferent")) &&
             (x.request_.conflict_ != utils::compression::ArchiveConflictPolicy::skip ||
              skipwire::supports(doc)) &&
             (!x.plan_.links_ || linkwire::supports(doc.as_object().if_contains("archiveLinks"),

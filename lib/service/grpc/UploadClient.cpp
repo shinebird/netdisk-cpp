@@ -299,7 +299,13 @@ namespace netdisk::service::grpc
                     default:
                         throw std::runtime_error("Unknown archive receipt state");
                     }
-                    const auto error = tx::receiptError(out.state_);
+                    auto error = tx::receiptError(out.state_);
+                    if (out.state_ == tx::ReceiptState::failed &&
+                        utils::compression::comparisonError(response.error_code()))
+                    {
+                        out.failure_ = response.error_code();
+                        error = out.failure_;
+                    }
                     if (response.has_error_code() != !error.empty() ||
                         response.error_code() != error ||
                         response.has_published_files() !=
@@ -333,6 +339,12 @@ namespace netdisk::service::grpc
                             match = true;
                     }
                     if (caps.version() != 1 || !caps.upload_archive() || !match ||
+                        (x.request_.conflict_ == skipwire::Policy::skip_identical &&
+                         (caps.archive_conflicts().version() != 1 ||
+                          !caps.archive_conflicts().skip_identical())) ||
+                        (x.request_.conflict_ == skipwire::Policy::overwrite_if_different &&
+                         (caps.archive_conflicts().version() != 1 ||
+                          !caps.archive_conflicts().overwrite_if_different())) ||
                         (x.request_.conflict_ == utils::compression::ArchiveConflictPolicy::skip &&
                          (caps.archive_conflicts().version() != 1 ||
                           !caps.archive_conflicts().skip_existing())) ||
@@ -353,8 +365,9 @@ namespace netdisk::service::grpc
                     pb::UploadArchiveRequest message;
                     pb::UploadArchiveResponse response;
                     auto* header = message.mutable_header();
-                    if (x.request_.conflict_ == utils::compression::ArchiveConflictPolicy::skip)
-                        header->set_skip_existing_directory(x.request_.directory_);
+                    if (skipsExisting(x.request_.conflict_))
+                        skipwire::setDirectory(*header, x.request_.conflict_,
+                                               x.request_.directory_);
                     else if (x.plan_.links_)
                     {
                         auto* linked = header->mutable_linked();
@@ -433,12 +446,13 @@ namespace netdisk::service::grpc
                         x.cancel();
                     const auto status = co_await op->wait_for_finish(cobalt::use_op);
                     observeStatus(x.task_.get(), status);
+                    if (utils::compression::comparisonError(status.error_message()))
+                        throw std::runtime_error(status.error_message());
                     using enum ::grpc::StatusCode;
-                    if (committing &&
-                        (status.error_code() == UNAVAILABLE ||
+                    if ((status.error_code() == UNAVAILABLE ||
                          status.error_code() == DEADLINE_EXCEEDED ||
                          status.error_code() == CANCELLED || status.error_code() == UNKNOWN))
-                        if (auto restored = co_await x.recover(token_))
+                        if (auto restored = co_await x.recover(token_, committing))
                             co_return *restored;
                     if (failure)
                         std::rethrow_exception(failure);

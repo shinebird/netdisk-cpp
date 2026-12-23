@@ -113,8 +113,12 @@ namespace netdisk::service::http
                 out["confirmed"] =
                     item.conflict_ == utils::compression::ArchiveConflictPolicy::overwrite;
         }
-        if (item.conflict_ == utils::compression::ArchiveConflictPolicy::skip)
+        if (skipsExisting(item.conflict_))
             out["skipExisting"] = true;
+        if (comparesExisting(item.conflict_))
+            out["conflictPolicy"] = comparisonName(item.conflict_);
+        if (item.compared_)
+            out["comparedBytes"] = std::to_string(*item.compared_);
         skipwire::describe(out, item.skipping_, "skipping");
         auto* details = &out;
         if (item.pull_protocol_)

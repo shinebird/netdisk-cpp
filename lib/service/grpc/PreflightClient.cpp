@@ -1,4 +1,5 @@
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
+#include "netdisk-cpp/service/grpc/ArchiveConflict.hpp"
 #include "netdisk-cpp/service/grpc/ArchiveLinks.hpp"
 #include "netdisk-cpp/service/grpc/ArchivePreflight.hpp"
 #include "netdisk/transfer/v1/transfer.grpc.pb.h"
@@ -103,10 +104,7 @@ namespace netdisk::service::grpc
                     -> cobalt::task<tx::PreflightReport> override
                 {
                     pb::PreflightArchiveDestinationRequest request;
-                    if (check.conflict_ == utils::compression::ArchiveConflictPolicy::skip)
-                        request.set_skip_existing_directory(check.directory_);
-                    else
-                        request.set_directory(check.directory_);
+                    skipwire::setDirectory(request, check.conflict_, check.directory_);
                     request.set_method(check.method_);
                     request.set_codec(check.codec_);
                     if (check.level_)

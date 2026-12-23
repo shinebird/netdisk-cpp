@@ -28,6 +28,7 @@ namespace netdisk::service::transfer
             std::optional<ArchiveReceipt> receipt_;
             std::uint64_t published_{};
             std::int64_t created_{}, finished_{};
+            std::string failure_;
     };
     inline constexpr unsigned archive_retention_seconds = 24 * 60 * 60;
 } // namespace netdisk::service::transfer

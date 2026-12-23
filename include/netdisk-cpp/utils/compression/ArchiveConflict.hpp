@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <stdexcept>
+#include <string_view>
 
 namespace netdisk::utils::compression
 {
@@ -11,31 +12,93 @@ namespace netdisk::utils::compression
     {
         error,
         overwrite,
-        skip
+        skip,
+        skip_identical,
+        overwrite_if_different
     };
 
     constexpr auto archiveConflict(bool confirmed, bool skip = false) -> ArchiveConflictPolicy
     {
-
         if (confirmed && skip)
             throw std::invalid_argument("Cannot skip and overwrite existing files");
         return confirmed ? ArchiveConflictPolicy::overwrite
                : skip    ? ArchiveConflictPolicy::skip
                          : ArchiveConflictPolicy::error;
     }
+    constexpr auto comparesExisting(ArchiveConflictPolicy policy) -> bool
+    {
+        using enum ArchiveConflictPolicy;
+        return policy == skip_identical || policy == overwrite_if_different;
+    }
+
+    constexpr auto skipsExisting(ArchiveConflictPolicy policy) -> bool
+    {
+        return policy == ArchiveConflictPolicy::skip || comparesExisting(policy);
+    }
+
     constexpr auto validConflictPolicy(ArchiveConflictPolicy policy, ArchiveLinks links) -> bool
     {
-        return policy != ArchiveConflictPolicy::skip || links == ArchiveLinks::off;
+        return policy == ArchiveConflictPolicy::error ||
+               policy == ArchiveConflictPolicy::overwrite ||
+               (skipsExisting(policy) && links == ArchiveLinks::off);
     }
+
+    constexpr auto comparisonName(ArchiveConflictPolicy policy) -> std::string_view
+    {
+        using enum ArchiveConflictPolicy;
+        if (policy == skip_identical)
+            return "skip-identical";
+        if (policy == overwrite_if_different)
+            return "overwrite-if-different";
+        throw std::invalid_argument("Invalid comparison policy");
+    }
+
+    constexpr auto comparisonPolicy(std::string_view name) -> ArchiveConflictPolicy
+    {
+        using enum ArchiveConflictPolicy;
+        if (name == "skip-identical")
+            return skip_identical;
+        if (name == "overwrite-if-different")
+            return overwrite_if_different;
+        throw std::invalid_argument("Invalid comparison policy");
+    }
+
+    constexpr auto comparisonError(std::string_view code) -> bool
+    {
+        return code == "DESTINATION_CONTENT_MISMATCH" || code == "DESTINATION_CHANGED" ||
+               code == "DESTINATION_COMPARE_FAILED";
+    }
+
+    struct ArchiveCounts
+    {
+            std::uint64_t files_{}, bytes_{};
+            auto operator==(const ArchiveCounts&) const -> bool = default;
+            auto fits(std::uint64_t files, std::uint64_t bytes) const -> bool
+            {
+                return files_ <= files && bytes_ <= bytes && (files_ || !bytes_);
+            }
+    };
 
     struct ArchiveSkipStats
     {
             std::uint64_t files_{}, bytes_{};
+            ArchiveConflictPolicy policy_ = ArchiveConflictPolicy::skip;
+            ArchiveCounts created_, replaced_;
             auto operator==(const ArchiveSkipStats&) const -> bool = default;
             auto valid(std::uint64_t files, std::uint64_t bytes) const -> bool
             {
-                return files_ <= files && bytes_ <= bytes && (files_ || !bytes_) &&
-                       (files_ != files || bytes_ == bytes);
+                if (!ArchiveCounts{files_, bytes_}.fits(files, bytes) ||
+                    (files_ == files && bytes_ != bytes))
+                    return false;
+                if (!comparesExisting(policy_))
+                    return policy_ == ArchiveConflictPolicy::skip && created_ == ArchiveCounts{} &&
+                           replaced_ == ArchiveCounts{};
+                return (policy_ != ArchiveConflictPolicy::skip_identical || !replaced_.files_) &&
+                       created_.fits(files - files_, bytes - bytes_) &&
+                       replaced_.fits(files - files_ - created_.files_,
+                                      bytes - bytes_ - created_.bytes_) &&
+                       replaced_.files_ == files - files_ - created_.files_ &&
+                       replaced_.bytes_ == bytes - bytes_ - created_.bytes_;
             }
     };
 } // namespace netdisk::utils::compression

@@ -32,9 +32,11 @@ namespace netdisk::client
     auto extractUrl(const ClientOptions& options, core::work::WorkManager& workers,
                     DownloadRequest request) -> boost::cobalt::task<ExtractionResult>
     {
-        if ((request.skip_existing_ && request.confirmed_) || request.source_.empty() ||
-            request.archive_ || !request.task_.empty() || options.protocol_ != Protocol::http ||
-            !options.server_.empty() || !options.username_.empty() || options.grpc_port_)
+        if (!utils::compression::validConflictPolicy(request.conflict(),
+                                                     utils::compression::ArchiveLinks::off) ||
+            request.source_.empty() || request.archive_ || !request.task_.empty() ||
+            options.protocol_ != Protocol::http || !options.server_.empty() ||
+            !options.username_.empty() || options.grpc_port_)
             throw std::invalid_argument(
                 "Expected a direct archive URL without Netdisk credentials");
         co_return co_await service::http::extractUrl(options, workers, request);
@@ -66,7 +68,7 @@ namespace netdisk::client
         boost::scope::scope_exit release([&] { busy_ = false; });
         if (token_.empty())
             throw std::logic_error("Login required");
-        if (request.skip_existing_)
+        if (request.archive_conflict_ != utils::compression::ArchiveConflictPolicy::error)
             throw std::invalid_argument("Skipping existing files requires archive extraction");
         if (request.archive_)
         {

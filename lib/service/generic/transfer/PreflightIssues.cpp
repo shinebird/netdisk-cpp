@@ -151,6 +151,29 @@ namespace netdisk::service::transfer
     }
     void PreflightReport::validateEstimate() const
     {
+        const bool estimates = minimum_write_ || maximum_write_ || matched_write_ || created_files_;
+        if (estimates &&
+            (!comparison_ || !source_ || !destination_ || incomplete_ || !created_files_))
+            throw std::invalid_argument("Unexpected comparison estimate");
+        if (comparison_)
+        {
+            const auto& c = *comparison_;
+            const bool overwrite =
+                c.policy_ == utils::compression::ArchiveConflictPolicy::overwrite_if_different;
+            if (estimated_skipped_ || !comparesExisting(c.policy_) || c.candidates_ > 1000000 ||
+                c.replaced_ > 1000000 - c.candidates_ || (!c.candidates_ && c.bytes_))
+                throw std::invalid_argument("Invalid comparison counts");
+            if (source_ && destination_ && !incomplete_ && !errors_ && !estimates)
+                throw std::invalid_argument("Missing comparison estimate");
+            if (estimates &&
+                (c.bytes_ > payload_ || c.candidates_ + c.replaced_ > files_ ||
+                 *created_files_ != files_ - c.candidates_ - c.replaced_ ||
+                 (overwrite ? (matched_write_ || minimum_write_ != payload_ - c.bytes_ ||
+                               maximum_write_ != payload_)
+                            : (minimum_write_ || maximum_write_ || c.replaced_ ||
+                               matched_write_ != payload_ - c.bytes_))))
+                throw std::invalid_argument("Invalid comparison estimate");
+        }
         if (estimated_skipped_ && estimated_skipped_->files_ > 1000000)
             throw std::invalid_argument("Invalid skip count");
         if (estimated_write_ && (!source_ || !destination_ || incomplete_ || !estimated_skipped_ ||
@@ -160,6 +183,17 @@ namespace netdisk::service::transfer
     }
     void PreflightReport::merge(const PreflightReport& r)
     {
+        if (r.comparison_)
+        {
+            const auto& c = *r.comparison_;
+            if (!comparison_)
+                comparison_.emplace().policy_ = c.policy_;
+            if (comparison_->policy_ != c.policy_)
+                throw std::invalid_argument("Conflicting comparison policies");
+            add(comparison_->candidates_, c.candidates_);
+            add(comparison_->bytes_, c.bytes_);
+            add(comparison_->replaced_, c.replaced_);
+        }
         if (r.estimated_skipped_)
         {
             if (!estimated_skipped_)
