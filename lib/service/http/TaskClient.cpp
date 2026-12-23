@@ -132,13 +132,19 @@ namespace netdisk::service::http
                     utils::compression::archiveConflict(detail->at("confirmed").as_bool(), skip);
             }
             if (auto p = detail->if_contains(detail == &doc ? "archiveReceipt" : "receipt"))
-                out.receipt_ = tx::ArchiveReceipt{bytes(p->at("archiveSize")),
-                                                  bytes(p->at("extractedSize")),
-                                                  bytes(p->at("fileCount")),
-                                                  bytes(p->at("directoryCount")),
-                                                  tx::binary(p->at("sha256").as_string(), 32),
-                                                  linkwire::stats(*p),
-                                                  skipwire::stats(*p)};
+                out.receipt_ = tx::ArchiveReceipt{
+                    bytes(p->at("archiveSize")),
+                    bytes(p->at("extractedSize")),
+                    bytes(p->at("fileCount")),
+                    bytes(p->at("directoryCount")),
+                    tx::binary(p->at("sha256").as_string(), 32),
+                    linkwire::stats(*p),
+                    skipwire::stats(*p),
+                    false,
+                    {},
+                    p->as_object().contains("incremental")
+                        ? std::optional(decodeIncremental(p->at("incremental").as_object()))
+                        : std::nullopt};
             if (auto p = detail->if_contains("publishedFiles"))
                 out.published_ = bytes(*p);
             if (skip && out.conflict_ != utils::compression::ArchiveConflictPolicy::skip)
@@ -214,6 +220,14 @@ namespace netdisk::service::http
                 {   "taskId",          in.id_},
                 {destination, in.destination_}
             };
+            if (in.incremental_)
+            {
+                doc.erase(destination);
+                doc["incrementalDestination"] = json::object{
+                    {"directory",              in.destination_},
+                    {   "policy", comparisonName(in.conflict_)}
+                };
+            }
             if (!in.display_name_.empty())
                 doc["displayName"] = in.display_name_;
             if (in.kind_ == tx::TaskKind::batch_upload)

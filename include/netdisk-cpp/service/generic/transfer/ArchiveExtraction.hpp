@@ -36,6 +36,7 @@ namespace netdisk::service::transfer
             std::uint64_t published_;
     };
     class ArchiveBuffer;
+    class IncrementalPlan;
     class ArchiveReceiver
     {
             ArchiveBuffer& input_;
@@ -72,6 +73,7 @@ namespace netdisk::service::transfer
                 TaskSession* task_{};
                 ArchiveReceiptService::Claim* claim_{};
                 utils::compression::ArchiveLinks links_{};
+                std::shared_ptr<IncrementalPlan> plan_;
         };
         auto receiveStaged(const core::work::WorkPermit& permit, ExtractionTarget& target,
                            pro::proxy_view<ArchiveBodySource> source, std::stop_token stop)

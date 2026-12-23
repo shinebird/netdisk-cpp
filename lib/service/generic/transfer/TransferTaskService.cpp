@@ -174,6 +174,12 @@ namespace netdisk::service::transfer
         const bool grpc = protocol == PeerProtocol::grpc;
         const bool pull = request.pull_port_.has_value();
         const bool verified = request.verified_https_port_.has_value();
+        if (request.incremental_ && (!comparesExisting(conflict) ||
+                                     request.links_ != utils::compression::ArchiveLinks::off ||
+                                     !utils::compression::supportsIncremental(request.method_) ||
+                                     !request.codec_.empty() || (!pull && !verified && !grpc) ||
+                                     request.java_compatible_ || !request.expected_.empty()))
+            co_return std::unexpected(TaskError::invalid);
         if (request.java_compatible_ && (kind != TaskKind::batch_upload || verified || grpc))
             co_return std::unexpected(TaskError::invalid);
         if (verified && (kind != TaskKind::batch_upload || grpc || request.peer_grpc_port_))
@@ -634,6 +640,7 @@ namespace netdisk::service::transfer
     void TransferTaskService::beginDrain()
     {
         sessions_.drain();
+        incremental_.drain();
         draining_ = true;
         asio::post(registry_,
                    [this]

@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 
 namespace netdisk::utils::compression
@@ -79,6 +80,28 @@ namespace netdisk::utils::compression
             }
     };
 
+    constexpr auto supportsIncremental(std::string_view method) -> bool
+    {
+        return supportsLinks(method);
+    }
+    struct ArchiveIncrementalStats
+    {
+            ArchiveCounts selected_, reused_, transferred_;
+            std::uint64_t source_read_{}, destination_read_{};
+            std::string plan_digest_;
+            auto operator==(const ArchiveIncrementalStats&) const -> bool = default;
+            auto valid() const -> bool
+            {
+                return plan_digest_.size() == 32 && selected_.files_ <= 100000 &&
+                       selected_.bytes_ <= (1ULL << 40) &&
+                       reused_.fits(selected_.files_, selected_.bytes_) &&
+                       transferred_.fits(selected_.files_, selected_.bytes_) &&
+                       transferred_.files_ == selected_.files_ - reused_.files_ &&
+                       transferred_.bytes_ == selected_.bytes_ - reused_.bytes_ &&
+                       source_read_ == destination_read_ && source_read_ <= selected_.bytes_ &&
+                       source_read_ >= reused_.bytes_;
+            }
+    };
     struct ArchiveSkipStats
     {
             std::uint64_t files_{}, bytes_{};

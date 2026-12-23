@@ -35,8 +35,8 @@ namespace netdisk::service::http
                 {
                 }
                 auto send(bool source, const json::object& body,
-                          wire::response_parser<wire::buffer_body>& parser, bool select = false)
-                    -> cobalt::task<bool>
+                          wire::response_parser<wire::buffer_body>& parser, bool select = false,
+                          std::string_view route = {}) -> cobalt::task<bool>
                 {
                     if (!connection_)
                     {
@@ -47,9 +47,10 @@ namespace netdisk::service::http
                     }
                     wire::request<wire::string_body> req(
                         wire::verb::post,
-                        select   ? "/service/file/archive/preflight/select"
-                        : source ? "/service/file/archive/preflight/source"
-                                 : "/service/file/archive/preflight/destination",
+                        !route.empty() ? route
+                        : select       ? "/service/file/archive/preflight/select"
+                        : source       ? "/service/file/archive/preflight/source"
+                                       : "/service/file/archive/preflight/destination",
                         11);
                     req.set(wire::field::host, origin_.buffer());
                     req.set(wire::field::content_type, "application/json");
@@ -80,6 +81,25 @@ namespace netdisk::service::http
                         throw std::runtime_error("Invalid HTTPS preflight response");
                     input_.reserve(65536);
                     co_return true;
+                }
+                auto exchange(std::string_view action, const tx::IncrementalFrame& frame)
+                    -> cobalt::task<tx::IncrementalFrame> override
+                {
+
+                    wire::response_parser<wire::buffer_body> parser;
+                    auto path =
+                        std::string("/service/file/archive/incremental/") + std::string(action);
+                    auto body = encodeFrame(frame);
+                    if (!co_await send(false, body, parser, false, path))
+                        throw std::runtime_error("PEER_UNSUPPORTED");
+                    auto source = core::http::fromHttpBody(connection_->stream(), input_, parser);
+                    std::array<char, 16384> block;
+                    std::string text;
+                    while (auto n = co_await source(block))
+                        text.append(block.data(), n);
+                    if (!parser.get().keep_alive())
+                        connection_.reset();
+                    co_return decodeFrame(json::parse(text).as_object());
                 }
                 auto scan(const tx::ArchiveRequest& selection, const tx::ManifestSink& sink)
                     -> cobalt::task<tx::PreflightReport> override

@@ -264,17 +264,17 @@ namespace netdisk::server
             verified_upload;
         if (options_.tls_verify_peer_)
         {
-            verified_upload =
-                service::transfer::uploadExecutor(options_.trust_, service::http::sendTaskArchive);
-            pull = service::transfer::pullExecutor(workers, options_.trust_,
-                                                   service::http::readTaskArchive);
+            verified_upload = service::transfer::uploadExecutor(
+                workers, options_.trust_, service::http::sendTaskArchive, client::planUpload);
+            pull = service::transfer::pullExecutor(
+                workers, options_.trust_, service::http::readTaskArchive, client::planDownload);
         }
 #ifdef NETDISK_ENABLE_GRPC
         if (options_.tls_verify_peer_)
-            grpc_pull = service::transfer::pullExecutor(workers, options_.trust_,
-                                                        service::grpc::readTaskArchive);
-        grpc_upload =
-            service::transfer::uploadExecutor(options_.trust_, service::grpc::sendTaskArchive);
+            grpc_pull = service::transfer::pullExecutor(
+                workers, options_.trust_, service::grpc::readTaskArchive, client::planDownload);
+        grpc_upload = service::transfer::uploadExecutor(
+            workers, options_.trust_, service::grpc::sendTaskArchive, client::planUpload);
 #endif
         service::transfer::TransferTaskService tasks(
             io.get_executor(), workers, options_.work_, service::http::taskExecutor(config),

@@ -385,8 +385,8 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
             "peer-username", po::value(&peer.username_), "Original peer account");
     if (create)
     {
-        desc.add_options()("compare-content",
-                           "Preflight only: hash same-size regular files on both sides")(
+        desc.add_options()("incremental", "Omit identical files during verified tar transfers")(
+            "compare-content", "Preflight only: hash same-size regular files on both sides")(
             "preflight", "Inspect an archive without starting a task")(
             "directory", po::value(upload ? &peer.directory_ : &cmd.extraction_.directory_),
             "Destination directory on receiving server")(
@@ -607,6 +607,16 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
                          pull || (upload && (peer.verified_https_ || peer_protocol == "grpc")));
         peer.conflict_ = archiveConflictPolicy(
             vm, pull || (upload && (peer.verified_https_ || peer_protocol == "grpc")), peer.links_);
+        peer.incremental_ = vm.count("incremental") != 0;
+        if (peer.incremental_ &&
+            (vm.count("preflight") || vm.count("compare-content") || vm.count("sha256") ||
+             !proxy.type_.empty() ||
+             (!pull && (!upload || (!peer.verified_https_ && peer_protocol != "grpc"))) ||
+             !comparesExisting(peer.conflict_) ||
+             !netdisk::utils::compression::supportsIncremental(peer.method_)))
+            throw std::invalid_argument("--incremental requires direct verified tar transfer with "
+                                        "skip-identical or overwrite-if-different");
+
         if (vm.count("relative-to"))
         {
             const auto& base = vm.at("relative-to").as<std::string>();

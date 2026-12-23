@@ -140,6 +140,8 @@ namespace netdisk::service::transfer
                 continue;
             }
             const bool same = local.hash_ == d.hash_;
+            probe.entries_[d.index_].action_ = same ? 'S' : 'R';
+            probe.entries_[d.index_].digest_ = d.hash_;
             auto& group = same ? x.identical_ : x.different_;
             ++group.files_;
             group.bytes_ += e.size_;

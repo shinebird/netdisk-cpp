@@ -16,4 +16,10 @@ namespace netdisk::client
                      bool verify, bool allow, service::transfer::TaskRequest input,
                      std::stop_token stop, service::transfer::PreflightSession& progress)
         -> boost::cobalt::task<service::transfer::PreflightReport>;
+    auto planUpload(const ClientOptions& options, core::work::WorkManager& workers,
+                    const std::string& token, ArchiveUploadRequest& request)
+        -> boost::cobalt::task<void>;
+    auto planDownload(const ClientOptions& options, core::work::WorkManager& workers,
+                      const std::string& token, DownloadRequest& request)
+        -> boost::cobalt::task<void>;
 } // namespace netdisk::client

@@ -15,6 +15,9 @@
 #include <algorithm>
 #include <stdexcept>
 
+#include <boost/asio/as_tuple.hpp>
+#include <boost/asio/steady_timer.hpp>
+#include <boost/cobalt.hpp>
 #include <boost/url.hpp>
 namespace netdisk::client
 {
@@ -378,4 +381,181 @@ namespace netdisk::client
                 &progress);
         co_return co_await check.upload(peer.get());
     }
+
+    namespace
+    {
+        using Frame = tx::IncrementalFrame;
+        using Plan = tx::IncrementalPlan;
+        auto maintain(boost::asio::executor_arg_t, cobalt::executor ex, ClientOptions options,
+                      const std::string& token, const std::string& id,
+                      boost::asio::steady_timer& timer) -> cobalt::promise<void>
+        {
+            try
+            {
+                while (!options.stop_.stop_requested())
+                {
+                    timer.expires_after(std::chrono::seconds(30));
+                    auto [ec] = co_await timer.async_wait(boost::asio::as_tuple(cobalt::use_op));
+                    if (ec || options.stop_.stop_requested())
+                        co_return;
+                    Frame ping;
+                    ping.id_ = id;
+                    auto peer = remote(options, token);
+                    co_await peer->exchange("status", ping);
+                }
+            }
+            catch (const std::exception&)
+            {
+            }
+        }
+        auto negotiate(const ClientOptions& options, work::WorkManager& workers,
+                       const std::string& token, Frame& source, Frame& target, bool upload)
+            -> cobalt::task<std::shared_ptr<Plan>>
+        {
+            auto plan = std::make_shared<Plan>(upload ? source : target);
+            auto peer = remote(options, token);
+            auto& open = upload ? target : source;
+            auto start = co_await peer->exchange("open", open);
+            if (start.id_.size() != 16 || start.phase_ != open.phase_ || start.sequence_ ||
+                !start.error_.empty())
+                throw std::runtime_error("PEER_UNSUPPORTED");
+            auto ex = co_await cobalt::this_coro::executor;
+            boost::asio::steady_timer timer(ex);
+            std::stop_source watcher;
+            auto control = options;
+            control.stop_ = watcher.get_token();
+            auto heartbeat =
+                maintain(boost::asio::executor_arg, ex, control, token, start.id_, timer);
+            std::uint64_t seq{};
+            auto send = [&](std::string_view action, Frame& frame) -> cobalt::task<Frame>
+            {
+                frame.id_ = start.id_;
+                frame.sequence_ = ++seq;
+                auto r = co_await peer->exchange(action, frame);
+                if (r.id_ == start.id_ && r.sequence_ == seq &&
+                    utils::compression::comparisonError(r.error_))
+                    throw std::runtime_error(r.error_);
+                if (r.id_ != start.id_ || r.sequence_ != seq || !r.error_.empty())
+                    throw std::runtime_error("Invalid incremental response");
+                co_return r;
+            };
+            auto step = [&](bool onSource, Frame& frame) -> cobalt::task<Frame>
+            {
+                if (upload == onSource)
+                    co_return co_await plan->advance(workers, frame, options.stop_);
+                co_return co_await send("step", frame);
+            };
+            std::exception_ptr failure;
+            try
+            {
+                for (;;)
+                {
+                    Frame next;
+                    next.phase_ = "next";
+                    auto manifest = co_await step(true, next);
+                    if (manifest.phase_ == "done" && manifest.entries_.empty())
+                        break;
+                    if (manifest.phase_ != "next")
+                        throw std::runtime_error("Invalid incremental batch");
+                    Frame probe;
+                    probe.phase_ = "probe";
+                    probe.entries_ = std::move(manifest.entries_);
+                    auto candidates = co_await step(false, probe);
+                    Frame hash;
+                    hash.phase_ = "hash";
+                    hash.indexes_ = std::move(candidates.indexes_);
+                    auto hashed = co_await step(true, hash);
+                    Frame compare;
+                    compare.phase_ = "compare";
+                    compare.digests_ = std::move(hashed.digests_);
+                    auto compared = co_await step(false, compare);
+                    Frame decide;
+                    decide.phase_ = "decide";
+                    decide.decisions_ = std::move(compared.decisions_);
+                    co_await step(true, decide);
+                }
+                auto seal = [&] { plan->seal(); };
+                co_await work::run(workers, work::WorkKind::file, seal, options.stop_);
+                Frame end;
+                end.phase_ = "seal";
+                end.digest_ = plan->stats_.plan_digest_;
+                auto ack = co_await send("seal", end);
+                if (ack.phase_ != "sealed" || ack.digest_ != end.digest_ ||
+                    ack.ticket_.size() != 16)
+                    throw std::runtime_error("Incremental plan mismatch");
+                plan->key_ = {start.id_, ack.ticket_, end.digest_};
+            }
+            catch (...)
+            {
+                failure = std::current_exception();
+            }
+            watcher.request_stop();
+            timer.cancel();
+            co_await heartbeat;
+            if (failure)
+            {
+                try
+                {
+                    auto recovery = options;
+                    std::stop_source cancel;
+                    recovery.stop_ = cancel.get_token();
+                    timer.expires_after(std::chrono::seconds(3));
+                    timer.async_wait(
+                        [cancel](boost::system::error_code ec) mutable
+                        {
+                            if (!ec)
+                                cancel.request_stop();
+                        });
+                    auto cleanup = remote(recovery, token);
+                    Frame request;
+                    request.id_ = start.id_;
+                    co_await cleanup->exchange("cancel", request);
+                }
+                catch (const std::exception&)
+                {
+                }
+                std::rethrow_exception(failure);
+            }
+            co_return plan;
+        }
+        auto configure(const tx::ArchiveRequest& selection,
+                       utils::compression::ArchiveConflictPolicy policy,
+                       const std::string& directory, Frame& source, Frame& target) -> void
+        {
+            if (selection.links_ != Mode::off)
+                throw std::invalid_argument("Cannot combine incremental and preserved links");
+            source.phase_ = "pull";
+            source.policy_ = comparisonName(policy);
+            source.method_ = selection.method_;
+            source.codec_ = selection.codec_;
+            source.level_ = selection.level_;
+            target = source;
+            target.phase_ = "push";
+            target.directory_ = directory;
+            source.paths_ = selection.paths_;
+            source.base_ = selection.base_path_;
+        }
+    } // namespace
+    auto planUpload(const ClientOptions& options, work::WorkManager& workers,
+                    const std::string& token, ArchiveUploadRequest& request) -> cobalt::task<void>
+    {
+        tx::ArchiveRequest input{{}, request.method_, request.codec_, request.level_,
+                                 {}, request.links_};
+        for (auto& path : request.sources_)
+            input.paths_.push_back(absoluteText(path));
+        if (request.base_path_)
+            input.base_path_ = absoluteText(*request.base_path_);
+        Frame source, target;
+        configure(input, request.conflict_, request.directory_, source, target);
+        request.plan_ = co_await negotiate(options, workers, token, source, target, true);
+    }
+    auto planDownload(const ClientOptions& options, work::WorkManager& workers,
+                      const std::string& token, DownloadRequest& request) -> cobalt::task<void>
+    {
+        Frame source, target;
+        configure(request.archive_.value().request_, request.conflict(),
+                  absoluteText(request.destination_), source, target);
+        request.plan_ = co_await negotiate(options, workers, token, source, target, false);
+    }
+
 } // namespace netdisk::client

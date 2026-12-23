@@ -1,5 +1,6 @@
 #pragma once
 
+#include "netdisk-cpp/service/generic/transfer/ArchiveIncremental.hpp"
 #include "netdisk-cpp/service/generic/transfer/PreflightSession.hpp"
 
 #include "netdisk-cpp/core/work/WorkManager.hpp"
@@ -45,6 +46,7 @@ namespace netdisk::service::transfer
             ArchiveReceiptService receipts_;
             PreflightBudget preflight_;
             PreflightRegistry sessions_;
+            IncrementalRegistry incremental_;
             std::function<boost::cobalt::task<PreflightReport>(TaskRequest, std::stop_token,
                                                                PreflightSession&)>
                 inspect_peer_;

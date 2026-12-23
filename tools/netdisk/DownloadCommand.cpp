@@ -8,6 +8,7 @@
 #include "netdisk-cpp/service/generic/transfer/UploadSource.hpp"
 #include "netdisk-cpp/service/http/ArchiveConflict.hpp"
 #include "netdisk-cpp/service/http/ArchiveLinks.hpp"
+#include "netdisk-cpp/service/http/ArchivePreflight.hpp"
 
 #include <algorithm>
 #include <filesystem>
@@ -93,6 +94,8 @@ namespace
         result["protocol"] = protocol;
         netdisk::service::http::linkwire::describe(result, r.links_);
         netdisk::service::http::skipwire::describe(result, r.skipped_);
+        if (r.incremental_)
+            result["incremental"] = netdisk::service::http::encodeIncremental(*r.incremental_);
         result["sha256Verified"] = !request.expected_.empty();
         std::cout << json::serialize(result) << std::endl;
     }
@@ -162,6 +165,7 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
         "resume-mode", po::value(&resume), "auto (default), required or off")(
         "task", po::value(&task), "Local task ID")("sha256", po::value(&digest),
                                                    "Expected SHA-256 hex for one file or archive")(
+        "incremental", "Omit identical files during verified tar transfers")(
         "compare-content", "Preflight only: hash same-size regular files on both sides")(
         "preflight", "Inspect an archive without transferring file data")(
         "archive", "Stream files and directories into one archive (no resume)")(
@@ -207,6 +211,14 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
     using Policy = netdisk::utils::compression::ArchiveConflictPolicy;
     const auto conflict = archiveConflictPolicy(vm, batch && extract && command == "download",
                                                 archive.request_.links_);
+    const bool incremental = vm.count("incremental") != 0;
+    if (incremental &&
+        (vm.count("preflight") || vm.count("compare-content") || vm.count("sha256") || !batch ||
+         !extract || direct || !comparesExisting(conflict) ||
+         !netdisk::utils::compression::supportsIncremental(archive.request_.method_)))
+        throw std::invalid_argument("--incremental requires direct verified tar transfer with "
+                                    "skip-identical or overwrite-if-different");
+
     if (vm.count("relative-to"))
     {
         const auto& base = vm.at("relative-to").as<std::string>();
@@ -269,6 +281,7 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
                              conflict == Policy::overwrite,
                              std::move(archive),
                              conflict == Policy::overwrite ? Policy::error : conflict});
+            queue.back().incremental_ = incremental;
         }
         else
             for (const auto& source : sources)

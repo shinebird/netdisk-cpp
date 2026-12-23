@@ -149,8 +149,17 @@ namespace netdisk::service::grpc
                                 : out.verified_https_   ? verified.receipt()
                                                         : item.archive_receipt();
                 out.receipt_ = tx::ArchiveReceipt{
-                    r.archive_size(), r.extracted_size(), r.file_count(),    r.directory_count(),
-                    r.sha256(),       linkwire::stats(r), skipwire::stats(r)};
+                    r.archive_size(),
+                    r.extracted_size(),
+                    r.file_count(),
+                    r.directory_count(),
+                    r.sha256(),
+                    linkwire::stats(r),
+                    skipwire::stats(r),
+                    false,
+                    {},
+                    r.has_incremental() ? std::optional(decodeIncremental(r.incremental()))
+                                        : std::nullopt};
             }
             if (item.skip_existing() &&
                 out.conflict_ != utils::compression::ArchiveConflictPolicy::skip)
@@ -342,7 +351,14 @@ namespace netdisk::service::grpc
                     req.set_username(in.username_);
                     req.set_token(in.token_);
                     linkwire::writeSelection(in, req);
-                    skipwire::setDestination(req, in.conflict_, in.destination_);
+                    if (in.incremental_)
+                    {
+                        auto* d = req.mutable_incremental();
+                        d->set_directory(in.destination_);
+                        d->set_policy(std::string(comparisonName(in.conflict_)));
+                    }
+                    else
+                        skipwire::setDestination(req, in.conflict_, in.destination_);
                     req.set_display_name(in.display_name_);
                     req.set_method(in.method_);
                     req.set_codec(in.codec_);
@@ -377,7 +393,14 @@ namespace netdisk::service::grpc
                     }
                     else
                         req.set_source(in.source_);
-                    skipwire::setDestination(req, in.conflict_, in.destination_);
+                    if (in.incremental_)
+                    {
+                        auto* d = req.mutable_incremental();
+                        d->set_directory(in.destination_);
+                        d->set_policy(std::string(comparisonName(in.conflict_)));
+                    }
+                    else
+                        skipwire::setDestination(req, in.conflict_, in.destination_);
                     req.set_display_name(in.display_name_);
                     if (!in.proxy_type_.empty())
                         setProxy(in, *req.mutable_proxy());

@@ -324,7 +324,8 @@ namespace netdisk::controller::grpc
         }
         auto downloadArchive(ArchiveWriter& reactor, Request& call, std::stop_token stop,
                              const v1::DownloadArchiveRequest& request,
-                             std::counting_semaphore<32>& downloads) -> cobalt::task<::grpc::Status>
+                             std::counting_semaphore<32>& downloads, tx::TransferTaskService* tasks)
+            -> cobalt::task<::grpc::Status>
         {
             if (!downloads.try_acquire())
                 throw work::WorkException(work::WorkError::busy);
@@ -334,6 +335,21 @@ namespace netdisk::controller::grpc
             {
                 call.check(stop);
                 tx::ArchiveRequest options;
+
+                if (request.has_incremental())
+                {
+                    if (!tasks || request.has_tree() || request.has_linked() ||
+                        request.paths_size())
+                        return std::unexpected(tx::ArchiveError::invalid);
+                    auto p = tasks->incremental_.consume(
+                        call.owner_, service::grpc::decodeTicket(request.incremental()), true);
+                    auto plan = p->sending();
+                    if (!plan || request.method() != plan->profile_->method_ ||
+                        request.codec() != plan->profile_->codec_ || !request.has_level() ||
+                        request.level() != plan->level_)
+                        return std::unexpected(tx::ArchiveError::invalid);
+                    return plan;
+                }
                 if ((request.has_tree() || request.has_linked()) &&
                     (request.ByteSizeLong() > tx::archive_request_bytes ||
                      request.tree().paths_size() > static_cast<int>(tx::archive_tree_selections) ||
@@ -357,7 +373,10 @@ namespace netdisk::controller::grpc
             call.check(stop);
             v1::DownloadArchiveResponse message;
             auto* header = message.mutable_header();
-            header->set_relative_paths(request.has_tree() || request.linked().has_tree());
+            header->set_relative_paths(plan->relative_ || request.has_tree() ||
+                                       request.linked().has_tree());
+            if (!plan->plan_digest_.empty())
+                header->set_plan_sha256(plan->plan_digest_);
             header->set_preserve_links(plan->links_);
             header->set_method(plan->profile_->method_);
             header->set_codec(plan->profile_->codec_);
@@ -503,6 +522,8 @@ namespace netdisk::controller::grpc
                 stats->set_copied_hard(r.links_->copied_hard_);
                 stats->set_copied_bytes(r.links_->copied_bytes_);
             }
+            if (r.incremental_)
+                service::grpc::encodeIncremental(*r.incremental_, *out.mutable_incremental());
             out.set_sha256(r.digest_);
         }
         auto uploadArchive(ArchiveUploadReader& reactor, Request& call, std::stop_token stop,
@@ -521,8 +542,22 @@ namespace netdisk::controller::grpc
                                            in.codec(),
                                            {},
                                            utils::compression::archiveConflict(in.confirmed())};
-            if (!service::grpc::skipwire::readDirectory(in, header.conflict_, header.directory_) ||
-                (in.has_linked() && skipsExisting(header.conflict_)))
+
+            if (in.has_incremental())
+            {
+                if (!tasks || !in.directory().empty() || in.has_linked() || in.confirmed() ||
+                    in.has_skip_existing_directory() || in.has_skip_identical_directory() ||
+                    in.has_overwrite_if_different_directory())
+                    co_return ::grpc::Status(::grpc::INVALID_ARGUMENT,
+                                             "Invalid incremental header");
+                header.plan_ = tasks->incremental_.consume(
+                    call.owner_, service::grpc::decodeTicket(in.incremental()), false);
+                header.directory_ = header.plan_->target_.directory_;
+                header.conflict_ = header.plan_->target_.conflict_;
+            }
+            else if (!service::grpc::skipwire::readDirectory(in, header.conflict_,
+                                                             header.directory_) ||
+                     (in.has_linked() && skipsExisting(header.conflict_)))
                 co_return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Invalid archive destination");
             if (in.has_level())
                 header.level_ = in.level();
@@ -998,6 +1033,8 @@ namespace netdisk::controller::grpc
                     response->set_transfer_tasks(tasks);
                     response->mutable_archive_preflight()->set_peer(tasks);
                     response->mutable_archive_preflight()->set_content_peer(tasks);
+                    response->mutable_archive_incremental()->set_background_push(tasks);
+                    response->mutable_archive_incremental()->set_background_pull(tasks);
                     if (tasks)
                     {
                         response->mutable_archive_conflicts()->set_background_push(true);
@@ -1112,7 +1149,19 @@ namespace netdisk::controller::grpc
             return ::grpc::Status(::grpc::INVALID_ARGUMENT,
                                   "Content comparison requires preflight");
         in.compare_content_ = request->compare_content();
-        if (!service::grpc::skipwire::readDestination(*request, in.conflict_, in.destination_))
+
+        if (request->has_incremental())
+        {
+            if (!start || !request->destination().empty() ||
+                request->has_skip_existing_destination() ||
+                request->has_skip_identical_destination() ||
+                request->has_overwrite_if_different_destination())
+                return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Mixed incremental destination");
+            in.incremental_ = true;
+            in.destination_ = request->incremental().directory();
+            in.conflict_ = utils::compression::comparisonPolicy(request->incremental().policy());
+        }
+        else if (!service::grpc::skipwire::readDestination(*request, in.conflict_, in.destination_))
             return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Invalid archive destination");
         in.display_name_ = request->display_name();
         setProxy(in, request->proxy());
@@ -1184,7 +1233,19 @@ namespace netdisk::controller::grpc
             return ::grpc::Status(::grpc::INVALID_ARGUMENT,
                                   "Content comparison requires preflight");
         in.compare_content_ = request->compare_content();
-        if (!service::grpc::skipwire::readDestination(*request, in.conflict_, in.destination_))
+
+        if (request->has_incremental())
+        {
+            if (!start || !request->destination().empty() ||
+                request->has_skip_existing_destination() ||
+                request->has_skip_identical_destination() ||
+                request->has_overwrite_if_different_destination())
+                return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Mixed incremental destination");
+            in.incremental_ = true;
+            in.destination_ = request->incremental().directory();
+            in.conflict_ = utils::compression::comparisonPolicy(request->incremental().policy());
+        }
+        else if (!service::grpc::skipwire::readDestination(*request, in.conflict_, in.destination_))
             return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Invalid archive destination");
         in.display_name_ = request->display_name();
         setProxy(in, request->proxy());
@@ -1473,6 +1534,67 @@ namespace netdisk::controller::grpc
             });
     }
 
+    auto TransferController::incrementalCall(::grpc::CallbackServerContext* context,
+                                             const transfer::v1::ArchiveIncrementalFrame* request,
+                                             transfer::v1::ArchiveIncrementalFrame* response,
+                                             std::string_view action) -> ::grpc::ServerUnaryReactor*
+    {
+        return startCall<agrpc::ServerUnaryReactor>(
+            executor_,
+            {*context, authentication_, workers_, ready_.load(), bearer(*context),
+             Permission::query_files},
+            [tasks = tasks_, action, request,
+             response](agrpc::ServerUnaryReactor&, Request& call,
+                       std::stop_token stop) -> cobalt::task<::grpc::Status>
+            {
+                if (!tasks)
+                    co_return ::grpc::Status(::grpc::UNAVAILABLE, "Preflight unavailable");
+                call.check(stop);
+
+                auto frame = service::grpc::decodeFrame(*request);
+                auto result = co_await tasks->incremental_.exchange(call.workers_, call.owner_,
+                                                                    action, frame, stop);
+                service::grpc::encodeFrame(result, *response);
+                co_return ::grpc::Status::OK;
+            });
+    }
+    auto
+    TransferController::OpenArchiveIncremental(::grpc::CallbackServerContext* context,
+                                               const transfer::v1::ArchiveIncrementalFrame* request,
+                                               transfer::v1::ArchiveIncrementalFrame* response)
+        -> ::grpc::ServerUnaryReactor*
+    {
+        return incrementalCall(context, request, response, "open");
+    }
+    auto TransferController::AdvanceArchiveIncremental(
+        ::grpc::CallbackServerContext* context,
+        const transfer::v1::ArchiveIncrementalFrame* request,
+        transfer::v1::ArchiveIncrementalFrame* response) -> ::grpc::ServerUnaryReactor*
+    {
+        return incrementalCall(context, request, response, "step");
+    }
+    auto
+    TransferController::SealArchiveIncremental(::grpc::CallbackServerContext* context,
+                                               const transfer::v1::ArchiveIncrementalFrame* request,
+                                               transfer::v1::ArchiveIncrementalFrame* response)
+        -> ::grpc::ServerUnaryReactor*
+    {
+        return incrementalCall(context, request, response, "seal");
+    }
+    auto TransferController::GetArchiveIncrementalStatus(
+        ::grpc::CallbackServerContext* context,
+        const transfer::v1::ArchiveIncrementalFrame* request,
+        transfer::v1::ArchiveIncrementalFrame* response) -> ::grpc::ServerUnaryReactor*
+    {
+        return incrementalCall(context, request, response, "status");
+    }
+    auto TransferController::CancelArchiveIncremental(
+        ::grpc::CallbackServerContext* context,
+        const transfer::v1::ArchiveIncrementalFrame* request,
+        transfer::v1::ArchiveIncrementalFrame* response) -> ::grpc::ServerUnaryReactor*
+    {
+        return incrementalCall(context, request, response, "cancel");
+    }
     auto TransferController::OpenArchivePreflight(
         ::grpc::CallbackServerContext* context,
         const transfer::v1::OpenArchivePreflightRequest* request,
@@ -1818,9 +1940,9 @@ namespace netdisk::controller::grpc
             executor_,
             {*context, authentication_, workers_, ready_.load(), bearer(*context),
              Permission::download_file},
-            [request, slots = &downloads_](ArchiveWriter& reactor, Request& call,
-                                           std::stop_token stop)
-            { return downloadArchive(reactor, call, stop, *request, *slots); });
+            [request, tasks = tasks_, slots = &downloads_](ArchiveWriter& reactor, Request& call,
+                                                           std::stop_token stop)
+            { return downloadArchive(reactor, call, stop, *request, *slots, tasks); });
     }
 
     auto TransferController::UploadFile(::grpc::CallbackServerContext* context,

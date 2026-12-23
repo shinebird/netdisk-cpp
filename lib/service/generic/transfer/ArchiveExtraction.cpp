@@ -2,6 +2,7 @@
 #include "netdisk-cpp/client/DownloadClient.hpp"
 #include "netdisk-cpp/core/work/Worker.hpp"
 #include "netdisk-cpp/service/generic/transfer/ArchiveBuffer.hpp"
+#include "netdisk-cpp/service/generic/transfer/ArchiveIncremental.hpp" // IWYU pragma: keep
 #include "netdisk-cpp/service/generic/transfer/TransferTask.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadSource.hpp"
@@ -163,6 +164,8 @@ namespace netdisk::service::transfer
                             target_.filter_ = filter;
                         };
                     }
+                    if (target_.plan_)
+                        target_.plan_->bind(progress);
                     compression::extractArchive(read, target_.root_, target_.method_, {}, progress);
                     // A tar reader can stop before the last padding or even before the
                     // transport commit. Digest every byte and wait for clean EOF.
@@ -180,6 +183,17 @@ namespace netdisk::service::transfer
                     ArchiveReceipt result{bytes, stage.bytes(), stage.files(), stage.directories(),
                                           std::move(digest)};
                     result.skipped_ = stage.skipped();
+                    if (target_.plan_)
+                    {
+                        target_.plan_->verify(stop_);
+                        const auto& stats = target_.plan_->stats_;
+                        if (!result.skipped_ || result.skipped_->files_ ||
+                            stage.files() != stats.transferred_.files_ ||
+                            stage.bytes() != stats.transferred_.bytes_)
+                            throw compression::ComparisonFailure("DESTINATION_CHANGED");
+                        result.incremental_ = stats;
+                    }
+
                     if (stage.acceptsLinks())
                         result.links_ = stage.prepareLinks([&] { check(); });
                     if (target_.claim_)
@@ -187,7 +201,11 @@ namespace netdisk::service::transfer
                     try
                     {
                         report("publishing", bytes, stage, true);
-                        stage.publish([&] { check(); });
+                        // A sealed all-reuse plan can legitimately carry just the tar terminator.
+                        // Keep rejecting unplanned empty archives in StagedExtraction.
+                        check();
+                        if (!target_.plan_ || stage.files() || stage.directories())
+                            stage.publish([&] { check(); });
                     }
                     catch (const compression::ComparisonFailure& e)
                     {
@@ -373,12 +391,13 @@ namespace netdisk::service::transfer
         detail::ExtractionTarget target{request.destination_, method, request.conflict(), &options};
         if (request.archive_)
             target.links_ = request.archive_->request_.links_;
+        target.plan_ = request.plan_;
         auto receipt = co_await detail::receiveStaged(
             workers, target, pro::make_proxy_view<ArchiveBodySource>(body), options.stop_);
         co_return client::ExtractionResult{std::move(target.format_), std::move(target.filter_),
                                            hex(receipt.digest_),      receipt.archive_size_,
                                            receipt.extracted_size_,   receipt.files_,
                                            receipt.directories_,      receipt.links_,
-                                           receipt.skipped_};
+                                           receipt.skipped_,          receipt.incremental_};
     }
 } // namespace netdisk::service::transfer

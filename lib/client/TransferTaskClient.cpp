@@ -766,6 +766,12 @@ namespace netdisk::client
         validateOptions(peer);
         tx::TaskRequest in;
         in.kind_ = pull ? tx::TaskKind::download_and_extract : tx::TaskKind::batch_upload;
+        in.incremental_ = request.incremental_;
+        if (in.incremental_ &&
+            (inspect || !comparesExisting(request.conflict_) || request.java_compatible_ ||
+             (!pull && !request.verified_https_ &&
+              request.peer_protocol_ != tx::PeerProtocol::grpc)))
+            throw std::invalid_argument("Invalid incremental mode");
         in.paths_ = std::move(request.sources_);
         in.base_path_ = std::move(request.base_path_);
         in.links_ = request.links_;

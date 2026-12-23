@@ -231,7 +231,7 @@ namespace netdisk::utils::compression
         }
         else
         {
-            auto info = inspect(path, read);
+            auto info = inspect(path, read, input.incremental_);
             if (info.version_ != input.version_ || filesystem::reservedUploadPath(path))
                 invalid();
             return std::move(info.file_);

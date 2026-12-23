@@ -1,4 +1,5 @@
 #include "netdisk-cpp/repository/sqlite/TransferTaskRepository.hpp"
+#include "ArchiveIncrementalStats.hpp"
 #include "ArchiveLinkStats.hpp"
 
 #include <algorithm>
@@ -130,6 +131,22 @@ namespace netdisk::repository::sqlite
             const auto* result = row.check_      ? &row.check_->expected_
                                  : info.receipt_ ? &*info.receipt_
                                                  : nullptr;
+
+            if (result && result->incremental_)
+            {
+                SQLite::Statement stats(
+                    db, "INSERT OR REPLACE INTO transfer_task_incremental VALUES(?,?,?,?,?)");
+                stats.bind(1, row.sequence_);
+                bindIncremental(stats, 2, *result->incremental_);
+                stats.exec();
+            }
+            else
+            {
+                SQLite::Statement erase(db,
+                                        "DELETE FROM transfer_task_incremental WHERE sequence=?");
+                erase.bind(1, row.sequence_);
+                erase.exec();
+            }
             if (result && result->links_)
             {
                 SQLite::Statement stats(
@@ -205,7 +222,8 @@ namespace netdisk::repository::sqlite
                 digest_verified,receipt_id,receipt_recovered,t.archive_size,t.extracted_size,t.file_count,
                 t.directory_count,t.sha256,incomplete,c.peer_port,c.peer_fingerprint,c.archive_size,
                 c.extracted_size,c.file_count,c.directory_count,c.sha256,h.sequence,n.display_name,n.name_version,
-l.symbolic,l.hard,l.copied_symbolic,l.copied_hard,l.copied_bytes,l.allow_copy,s.sequence,s.skipped_files,s.skipped_bytes,b.policy,b.created_files,b.created_bytes,b.replaced_files,b.replaced_bytes FROM transfer_tasks t
+l.symbolic,l.hard,l.copied_symbolic,l.copied_hard,l.copied_bytes,l.allow_copy,s.sequence,s.skipped_files,s.skipped_bytes,b.policy,b.created_files,b.created_bytes,b.replaced_files,b.replaced_bytes,i.selected_files,i.selected_bytes,i.hashed_bytes,i.plan_digest FROM transfer_tasks t
+LEFT JOIN transfer_task_incremental i ON i.sequence=t.sequence
 LEFT JOIN transfer_task_comparisons b ON b.sequence=t.sequence
 LEFT JOIN transfer_task_skips s ON s.sequence=t.sequence
 LEFT JOIN transfer_task_links l ON l.sequence=t.sequence
@@ -267,6 +285,17 @@ LEFT JOIN transfer_task_links l ON l.sequence=t.sequence
                 if (!q.isColumnNull(31))
                     row.check_ =
                         TaskCheck{static_cast<std::uint16_t>(number(31)), text(32), receipt(q, 33)};
+
+                if (!q.isColumnNull(55))
+                {
+                    auto* result = row.check_      ? &row.check_->expected_
+                                   : info.receipt_ ? &*info.receipt_
+                                                   : nullptr;
+                    if (!result || !comparesExisting(info.conflict_))
+                        throw std::runtime_error("Unexpected incremental task");
+                    result->incremental_ =
+                        readIncremental(q, 55, result->files_, result->extracted_size_);
+                }
                 if (!q.isColumnNull(41))
                 {
                     auto* result = row.check_      ? &row.check_->expected_
@@ -386,6 +415,10 @@ LEFT JOIN transfer_task_links l ON l.sequence=t.sequence
  sequence INTEGER PRIMARY KEY REFERENCES transfer_tasks(sequence) ON DELETE CASCADE,
  policy TEXT NOT NULL CHECK(policy IN ('skip-identical','overwrite-if-different')),
  created_files INTEGER  CHECK(created_files>=0), created_bytes INTEGER  CHECK(created_bytes>=0), replaced_files INTEGER  CHECK(replaced_files>=0), replaced_bytes INTEGER  CHECK(replaced_bytes>=0),CHECK((created_files IS NULL)=(created_bytes IS NULL) AND (created_files IS NULL)=(replaced_files IS NULL) AND (created_files IS NULL)=(replaced_bytes IS NULL))))sql");
+        db.exec(R"sql(CREATE TABLE IF NOT EXISTS transfer_task_incremental(
+sequence INTEGER NOT NULL, selected_files INTEGER NOT NULL CHECK(selected_files>=0), selected_bytes INTEGER NOT NULL CHECK(selected_bytes>=0),
+hashed_bytes INTEGER NOT NULL CHECK(hashed_bytes>=0),plan_digest BLOB NOT NULL CHECK(length(plan_digest)=32),
+PRIMARY KEY(sequence),FOREIGN KEY(sequence) REFERENCES transfer_tasks(sequence) ON DELETE CASCADE))sql");
         db.exec(R"sql(CREATE TABLE IF NOT EXISTS transfer_task_links(
              sequence INTEGER PRIMARY KEY REFERENCES transfer_tasks(sequence) ON DELETE CASCADE,
              symbolic INTEGER NOT NULL,hard INTEGER NOT NULL,copied_symbolic INTEGER NOT NULL,copied_hard INTEGER NOT NULL,copied_bytes INTEGER NOT NULL,

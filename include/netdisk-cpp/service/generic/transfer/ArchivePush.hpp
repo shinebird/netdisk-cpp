@@ -10,6 +10,9 @@ namespace netdisk::service::transfer
                                                         const std::string&,
                                                         const core::work::WorkPermit&,
                                                         std::shared_ptr<TaskSession>);
-    auto uploadExecutor(utils::ssl::TrustStore trust, ArchiveSender send)
-        -> TransferTaskService::Prepare;
+    using PushPlanner = boost::cobalt::task<void> (*)(const client::ClientOptions&,
+                                                      core::work::WorkManager&, const std::string&,
+                                                      client::ArchiveUploadRequest&);
+    auto uploadExecutor(core::work::WorkManager& workers, utils::ssl::TrustStore trust,
+                        ArchiveSender send, PushPlanner plan) -> TransferTaskService::Prepare;
 } // namespace netdisk::service::transfer

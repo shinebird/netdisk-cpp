@@ -86,9 +86,22 @@ namespace netdisk::controller::http::response
                     throw std::invalid_argument("Content comparison requires preflight");
                 in.compare_content_ = obj.at("compareContent").as_bool();
             }
-            in.conflict_ = service::http::skipwire::policyOf(obj, true);
-            in.destination_ =
-                obj.at(service::http::skipwire::destination(in.conflict_)).as_string();
+
+            if (auto* entry = obj.if_contains("incrementalDestination"))
+            {
+                auto& d = entry->as_object();
+                if (inspect || d.size() != 2)
+                    throw std::invalid_argument("Invalid incremental destination");
+                in.incremental_ = true;
+                in.conflict_ = utils::compression::comparisonPolicy(d.at("policy").as_string());
+                in.destination_ = d.at("directory").as_string();
+            }
+            else
+            {
+                in.conflict_ = service::http::skipwire::policyOf(obj, true);
+                in.destination_ =
+                    obj.at(service::http::skipwire::destination(in.conflict_)).as_string();
+            }
             auto confirm = [&](bool value)
             {
                 if (!value)

@@ -138,14 +138,20 @@ function sources(){
 const compareContent=ref(false),contentSupported=ref(false)
 const canCompare=computed(()=>contentSupported.value&&preflight.value&&background.value&&comparing.value&&
   checkedTransfer.value&&!preserveLinks.value&&(pull.value||!proxy.useProxy))
+const incremental=ref(false),incrementalMethods=ref<string[]>([])
+const canIncrement=computed(()=>background.value&&checkedTransfer.value&&comparing.value&&!preserveLinks.value&&
+  (pull.value?!digest.value:!proxy.useProxy)&&incrementalMethods.value.includes(archive.value.method))
+watch(canIncrement,enabled=>{if(!enabled)incremental.value=false})
 watch(canCompare,enabled=>{if(!enabled)compareContent.value=false})
-watch([fields,archive,keepTree,paths,basePath,peerProtocol,grpcPort,pull,conflict,preserveLinks,copyLinks,digest,proxy,proxyType,compareContent],check.reset,{deep:true})
+watch([fields,archive,keepTree,paths,basePath,peerProtocol,grpcPort,pull,conflict,preserveLinks,copyLinks,digest,proxy,proxyType,compareContent,incremental],check.reset,{deep:true})
 async function submitBackground(inspect=false){
   try{
     const skip=conflict.value==='skip'
     const key=conflict.value==='skip-identical'?'skipIdenticalDestination':
       conflict.value==='overwrite-if-different'?'overwriteIfDifferentDestination':skip?'skipExistingDestination':'destination'
-    const input:Record<string,unknown>={[key]:fields.dest}
+    const reduce=!inspect&&incremental.value&&canIncrement.value
+    const input:Record<string,unknown>=reduce
+      ?{incrementalDestination:{directory:fields.dest,policy:conflict.value}}:{[key]:fields.dest}
     if(naming.value){
       const label=taskName(name.value)
       if(label===undefined)throw new Error('请使用不超过 64 个字符的单行任务名称。')
@@ -168,6 +174,9 @@ async function submitBackground(inspect=false){
       if(verified&&!inspect){
         const {method,codec,level}=archive.value
         const policy=remote?.archiveConflicts
+        const plan=remote?.archiveIncremental
+        if(reduce&&(plan?.version!==1||!plan.upload||plan.algorithm!=='sha256'||!plan.methods?.includes(method)))
+          throw new Error('目标网盘不支持所选格式的文件级增量传输。')
         if(comparing.value&&(policy?.version!==1||
           (conflict.value==='skip-identical'?policy.skipIdentical:policy.overwriteIfDifferent)!==true))
           throw new Error('目标网盘不支持所选的内容比较策略。')
@@ -305,6 +314,9 @@ onMounted(async()=>{
   verifiedSupported.value=props.upload&&info?.transferTasks===true&&info.backgroundBatchUpload===true&&info.backgroundVerifiedHttpsUpload===true
   if(info&&(canPull.value||props.upload&&(info.batchUploadArchive||grpcSupported.value||verifiedSupported.value)))local.value=info.download
   if(verifiedSupported.value)peerProtocol.value='verified'
+  const plan=info?.archiveIncremental
+  incrementalMethods.value=plan?.version===1&&plan.algorithm==='sha256'&&Array.isArray(plan.methods)&&
+    (props.upload?plan.backgroundPush:plan.backgroundPull)===true?plan.methods:[]
   const policy=info?.archiveConflicts
   skipSupported.value=policy?.version===1&&policy.skipExisting===true&&
     (props.upload?policy.backgroundPush:policy.backgroundPull)===true
@@ -368,7 +380,9 @@ onBeforeUnmount(()=>{page.abort();generation++;probeVersion++;busy.value=false;d
     <label v-if="skipSupported"><input v-model="conflict" type="radio" value="skip" :disabled="preserveLinks"> 跳过已有的同名普通文件</label>
     <label v-if="identicalSupported"><input v-model="conflict" type="radio" value="skip-identical" :disabled="preserveLinks"> 内容相同则跳过，不同则停止</label>
     <label v-if="differentSupported"><input v-model="conflict" type="radio" value="overwrite-if-different" :disabled="preserveLinks"> 内容相同则跳过，不同则覆盖</label>
-    <small v-if="comparing">目标端逐字节比较同名普通文件。内容相同时保留原文件，仍需传输完整归档。</small>
+    <label v-if="canIncrement"><input v-model="incremental" type="checkbox" :disabled="busy||check.running.value">文件级增量传输（跳过内容相同的文件）</label>
+    <small v-if="incremental">正式传输会重新比对同名文件的大小和 SHA-256。只发送新增或需要覆盖的完整文件，保留空目录和目标端额外文件。对端不支持时停止。</small>
+    <small v-else-if="comparing">目标端逐字节比较同名普通文件。内容相同时保留原文件，仍需传输完整归档。</small>
     <template v-if="canCompare">
       <label><input type="checkbox" v-model="compareContent" :disabled="busy||check.running.value">预检时比较文件内容（SHA-256）</label>
       <small>两端会读取同大小的非空同名文件并交换摘要。大文件可能耗时较长，预检不会写入目标。</small>

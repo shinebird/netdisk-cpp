@@ -4,6 +4,7 @@
 #include "netdisk-cpp/service/http/ArchiveConflict.hpp"
 #include "netdisk-cpp/service/http/ArchiveDigest.hpp"
 #include "netdisk-cpp/service/http/ArchiveLinks.hpp"
+#include "netdisk-cpp/service/http/ArchivePreflight.hpp"
 #include "netdisk-cpp/service/http/UploadClient.hpp"
 #include "netdisk-cpp/utils/url/HTTPParamEncodings.hpp"
 
@@ -76,7 +77,12 @@ namespace netdisk::service::http
                     number(doc.at("directoryCount")),
                     tx::binary(std::string_view(doc.at("sha256").as_string()), 32),
                     linkwire::stats(doc),
-                    skipwire::stats(doc)};
+                    skipwire::stats(doc),
+                    false,
+                    {},
+                    doc.as_object().contains("incremental")
+                        ? std::optional(decodeIncremental(doc.at("incremental").as_object()))
+                        : std::nullopt};
         }
         struct ArchivePeer
         {
@@ -110,18 +116,23 @@ namespace netdisk::service::http
                                         ? "copy"
                                         : "error");
                     }
-                    request.set(
-                        x.request_.conflict_ ==
-                                utils::compression::ArchiveConflictPolicy::skip_identical
-                            ? "Netdisk-Archive-Skip-Identical-Directory"
-                        : x.request_.conflict_ ==
-                                utils::compression::ArchiveConflictPolicy::overwrite_if_different
-                            ? "Netdisk-Archive-Overwrite-If-Different-Directory"
-                        : x.request_.conflict_ == utils::compression::ArchiveConflictPolicy::skip
-                            ? "Netdisk-Archive-Skip-Existing-Directory"
-                        : x.plan_.links_ ? "Netdisk-Archive-Linked-Directory"
-                                         : "Netdisk-Archive-Directory",
-                        utils::url::encodeBase64(x.request_.directory_).value());
+                    if (x.request_.plan_)
+                        request.set("Netdisk-Archive-Incremental",
+                                    boost::json::serialize(encodeTicket(x.request_.plan_->key_)));
+                    else
+                        request.set(
+                            x.request_.conflict_ ==
+                                    utils::compression::ArchiveConflictPolicy::skip_identical
+                                ? "Netdisk-Archive-Skip-Identical-Directory"
+                            : x.request_.conflict_ == utils::compression::ArchiveConflictPolicy::
+                                                          overwrite_if_different
+                                ? "Netdisk-Archive-Overwrite-If-Different-Directory"
+                            : x.request_.conflict_ ==
+                                    utils::compression::ArchiveConflictPolicy::skip
+                                ? "Netdisk-Archive-Skip-Existing-Directory"
+                            : x.plan_.links_ ? "Netdisk-Archive-Linked-Directory"
+                                             : "Netdisk-Archive-Directory",
+                            utils::url::encodeBase64(x.request_.directory_).value());
                     request.set("Netdisk-Archive-Method", profile.method_);
                     if (!profile.codec_.empty())
                         request.set("Netdisk-Archive-Codec", profile.codec_);

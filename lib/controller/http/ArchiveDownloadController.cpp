@@ -188,6 +188,18 @@ namespace netdisk::controller::http::response
             auto& header = connection.getRequestProxy();
             const auto id = service::http::preflightId(header->operator[]("Netdisk-Preflight-Id"),
                                                        header->count("Netdisk-Preflight-Id"));
+
+            if (target.starts_with("/service/file/archive/incremental/"))
+            {
+                auto frame = service::http::decodeFrame(obj);
+                const auto action = target.substr(target.rfind('/') + 1);
+                auto result = co_await tasks->incremental_.exchange(
+                    config.workers(), connection.user_id_, action, frame, stop);
+                auto body = json::serialize(service::http::encodeFrame(result));
+                streaming = true;
+                co_return co_await connection.staticBodyReply(wire::status::ok, body, body.size(),
+                                                              "application/json", config);
+            }
             if (target.ends_with("/open") || target.ends_with("/status") ||
                 target.ends_with("/cancel") || target.ends_with("/select"))
             {
@@ -363,6 +375,25 @@ namespace netdisk::controller::http::response
     NETDISK_CONTROLLER_RESPONSE(downloadArchive)
     {
         auto request = parseArchive(std::any_cast<const boost::json::value&>(extra_data));
+        const auto& value = std::any_cast<const boost::json::value&>(extra_data);
+        if (value.is_object() && value.as_object().contains("incremental"))
+        {
+            request = std::unexpected(wire::status::bad_request);
+            try
+            {
+                if (config.tasks_ && value.as_object().size() == 1)
+                {
+                    auto key = service::http::decodeTicket(value.at("incremental").as_object());
+                    auto plan = config.tasks_->incremental_.consume(connection.user_id_, key, true);
+                    request = plan->source_;
+                    request->incremental_ = std::move(plan);
+                }
+            }
+            catch (const std::exception&)
+            {
+            }
+        }
+
         if (!request)
             co_return co_await connection.errorReply(request.error(), "Invalid archive request",
                                                      config);

@@ -41,6 +41,40 @@ namespace netdisk::service::grpc
                     stub_ = pb::Transfer::NewStub(::grpc::CreateCustomChannel(
                         target, ::grpc::SslCredentials({options.trust_.pem(), {}, {}}), args));
                 }
+                auto exchange(std::string_view action, const tx::IncrementalFrame& frame)
+                    -> cobalt::task<tx::IncrementalFrame> override
+                {
+
+                    pb::ArchiveIncrementalFrame request, response;
+                    encodeFrame(frame, request);
+                    auto ex = boost::asio::make_strand(co_await cobalt::this_coro::executor);
+                    auto op = agrpc::make_reactor<agrpc::ClientUnaryReactor>(ex);
+                    op->context().AddMetadata("authorization", "Bearer " + token_);
+                    if (action == "open")
+                        op->start(&Stub::async::OpenArchiveIncremental, stub_->async(), request,
+                                  response);
+                    else if (action == "step")
+                        op->start(&Stub::async::AdvanceArchiveIncremental, stub_->async(), request,
+                                  response);
+                    else if (action == "seal")
+                        op->start(&Stub::async::SealArchiveIncremental, stub_->async(), request,
+                                  response);
+                    else if (action == "status")
+                        op->start(&Stub::async::GetArchiveIncrementalStatus, stub_->async(),
+                                  request, response);
+                    else if (action == "cancel")
+                        op->start(&Stub::async::CancelArchiveIncremental, stub_->async(), request,
+                                  response);
+                    else
+                        throw std::invalid_argument("Invalid incremental operation");
+                    std::stop_callback cancel(options_.stop_, [&] { op->context().TryCancel(); });
+                    auto status = co_await op->wait_for_finish(cobalt::use_op);
+                    if (!status.ok())
+                        throw std::runtime_error(status.error_code() == ::grpc::UNIMPLEMENTED
+                                                     ? "PEER_UNSUPPORTED"
+                                                     : "Incremental request failed");
+                    co_return decodeFrame(response);
+                }
                 auto scan(const tx::ArchiveRequest& selection, const tx::ManifestSink& sink)
                     -> cobalt::task<tx::PreflightReport> override
                 {

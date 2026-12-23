@@ -18,8 +18,14 @@ namespace netdisk::repository
             // Local commit expectation only, not a claim made by a remote receiver.
             bool allow_copy_{};
             utils::compression::ArchiveConflictPolicy expected_policy_{};
+            std::optional<utils::compression::ArchiveIncrementalStats> incremental_;
             auto matches(const ArchiveReceipt& actual) const -> bool
             {
+                if (incremental_ != actual.incremental_ ||
+                    (incremental_ &&
+                     (!incremental_->valid() || incremental_->transferred_.files_ != files_ ||
+                      incremental_->transferred_.bytes_ != extracted_size_)))
+                    return false;
                 if (archive_size_ != actual.archive_size_ ||
                     extracted_size_ != actual.extracted_size_ || files_ != actual.files_ ||
                     directories_ != actual.directories_ || digest_ != actual.digest_ ||

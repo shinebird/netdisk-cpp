@@ -1,5 +1,6 @@
 #include "netdisk-cpp/client/UploadClient.hpp"
 #include "ClientValidation.hpp"
+#include "netdisk-cpp/client/ArchivePreflight.hpp"
 #include "netdisk-cpp/service/http/UploadClient.hpp"
 #ifdef NETDISK_ENABLE_GRPC
     #include "netdisk-cpp/service/grpc/UploadClient.hpp"
@@ -34,6 +35,8 @@ namespace netdisk::client
         boost::scope::scope_exit release([&] { busy_ = false; });
         if (token_.empty())
             throw std::logic_error("Login required");
+        if (request.incremental_)
+            co_await planUpload(options_, workers_, token_, request);
 #ifdef NETDISK_ENABLE_GRPC
         if (options_.protocol_ == Protocol::grpc)
             co_return co_await service::grpc::uploadArchive(options_, workers_, request, token_,

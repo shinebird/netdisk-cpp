@@ -48,9 +48,11 @@ namespace netdisk::controller::http
 
         server.getConfig().searches_ = std::make_shared<service::files::SearchBudget>();
         for (const auto route :
-             {"/service/file/archive/preflight/open", "/service/file/archive/preflight/status",
-              "/service/file/archive/preflight/select", "/service/file/archive/preflight/cancel",
-              "/service/file/archive/preflight/source",
+             {"/service/file/archive/incremental/open", "/service/file/archive/incremental/step",
+              "/service/file/archive/incremental/seal", "/service/file/archive/incremental/status",
+              "/service/file/archive/incremental/cancel", "/service/file/archive/preflight/open",
+              "/service/file/archive/preflight/status", "/service/file/archive/preflight/select",
+              "/service/file/archive/preflight/cancel", "/service/file/archive/preflight/source",
               "/service/file/archive/preflight/destination"})
         {
             server.addRequestHandler(post, route, request::transferJson, 1024U * 1024U);

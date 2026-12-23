@@ -1,0 +1,467 @@
+#include "netdisk-cpp/service/generic/transfer/ArchiveIncremental.hpp"
+#include "netdisk-cpp/service/generic/transfer/ContentPreflight.hpp"
+
+#include "netdisk-cpp/core/work/Worker.hpp"
+#include "netdisk-cpp/service/generic/transfer/UploadSource.hpp"
+#include "netdisk-cpp/utils/compression/ContentDigest.hpp"
+#include "netdisk-cpp/utils/compression/StagedExtraction.hpp"
+
+#include <atomic>
+
+#include <openssl/rand.h>
+
+namespace netdisk::service::transfer
+{
+    namespace archive = utils::compression;
+    namespace work = core::work;
+    namespace cobalt = boost::cobalt;
+    namespace fs = std::filesystem;
+    namespace
+    {
+        std::atomic_size_t retained{};
+        constexpr auto lease = std::chrono::seconds(120);
+        void require(bool ok)
+        {
+            if (!ok)
+                throw std::invalid_argument("INVALID_INCREMENTAL_PLAN");
+        }
+        auto nonce() -> std::string
+        {
+            std::string key(16, 0);
+            if (RAND_bytes(reinterpret_cast<unsigned char*>(key.data()), 16) != 1)
+                throw std::runtime_error("Cannot create incremental key");
+            return key;
+        }
+        void validateBatch(const Manifest& m)
+        {
+            require(!m.empty() && m.size() <= manifest_batch);
+            std::size_t bytes = 512;
+            for (auto& e : m)
+            {
+                bytes += 128 + 6 * e.name_.size();
+                require(bytes <= manifest_bytes && e.target_.empty() && !e.name_.empty() &&
+                        ((e.kind_ == "DIRECTORY" && !e.size_) || e.kind_ == "REGULAR"));
+            }
+        }
+        void checked(const PreflightReport& report)
+        {
+            if (!report.errors_ && !report.incomplete_)
+                return;
+            for (auto& i : report.issues_)
+                if (i.severity_ == "ERROR")
+                {
+                    if (i.code_ == "DESTINATION_SIZE_MISMATCH")
+                        throw archive::ComparisonFailure("DESTINATION_CONTENT_MISMATCH");
+                    if (archive::comparisonError(i.code_))
+                        throw archive::ComparisonFailure(i.code_.c_str());
+                    throw std::runtime_error(i.code_);
+                }
+            throw std::runtime_error("INCREMENTAL_SCAN_FAILED");
+        }
+    } // namespace
+    void IncrementalPlan::feed(std::string_view value)
+    {
+        chain_.add(std::to_string(value.size()));
+        chain_.add(":");
+        chain_.add(value);
+    }
+    IncrementalPlan::IncrementalPlan(const IncrementalFrame& f)
+    {
+        require(archive::supportsIncremental(f.method_) && f.codec_.empty());
+        target_ = {f.directory_, f.method_,
+                   f.codec_,     f.level_,
+                   {},           archive::comparisonPolicy(f.policy_),
+                   false,        PreflightMode::content};
+        source_ = {f.paths_, f.method_, f.codec_, f.level_, f.base_};
+        if (f.phase_ == "pull")
+        {
+            require(f.directory_.empty() && f.paths_.size() <= archive_tree_selections &&
+                    selectArchive(source_).has_value());
+            scan_ = std::make_unique<PreflightScan>(source_, &session_, true, true);
+            next_ = "next";
+        }
+        else
+        {
+            require(f.phase_ == "push" && f.paths_.empty() && !f.base_ &&
+                    !f.directory_.contains(char(0)) && localPath(f.directory_).is_absolute() &&
+                    selectArchive({{"entry"}, f.method_, f.codec_, f.level_}).has_value());
+            next_ = "probe";
+        }
+        feed("netdisk-archive-incremental-v1");
+        feed(f.method_);
+        feed(f.codec_);
+        feed(f.level_ ? std::to_string(*f.level_) : "");
+        feed(f.policy_);
+    }
+    IncrementalPlan::~IncrementalPlan() { retained -= budget_; }
+    void IncrementalPlan::append(std::string_view actions)
+    {
+        require(actions.size() == batch_.entries_.size() &&
+                actions.size() <= 100000 - entries_.size());
+        std::size_t i{};
+        for (auto& e : batch_.entries_)
+        {
+            const char a = actions[i++];
+            const auto path = localPath(e.name_);
+            const auto cost =
+                512 + 4 * e.name_.size() +
+                (e.local_ ? e.local_->path_.native().size() * sizeof(fs::path::value_type) +
+                                e.local_->version_.size()
+                          : 0);
+            budget_ += cost;
+            if (retained.fetch_add(cost) + cost > 256UZ * 1024 * 1024 ||
+                budget_ > 64UZ * 1024 * 1024)
+                throw archive::ArchiveLimit("Incremental plan limit");
+            const bool directory = e.kind_ == "DIRECTORY";
+            require(names_.emplace(path, directory).second);
+            if (directory)
+                require(a == 'D');
+            else
+            {
+                require((a == 'C' && e.digest_.empty()) ||
+                        (a == 'S' && (!e.size_ || !e.digest_.empty())) ||
+                        (a == 'R' && target_.conflict_ ==
+                                         archive::ArchiveConflictPolicy::overwrite_if_different));
+                auto& s = stats_;
+                require(e.size_ <= (1ULL << 40) - s.selected_.bytes_);
+                ++s.selected_.files_;
+                s.selected_.bytes_ += e.size_;
+                auto& group = a == 'S' ? s.reused_ : s.transferred_;
+                ++group.files_;
+                group.bytes_ += e.size_;
+                if (!e.digest_.empty())
+                {
+                    s.source_read_ += e.size_;
+                    s.destination_read_ += e.size_;
+                }
+            }
+            e.action_ = a;
+            feed(e.name_);
+            feed(e.kind_);
+            feed(std::to_string(e.size_));
+            feed(actions.substr(i - 1, 1));
+            feed(e.digest_);
+            entries_.push_back(std::move(e));
+        }
+        batch_ = {};
+    }
+    auto IncrementalPlan::advance(work::WorkManager& workers, const IncrementalFrame& f,
+                                  std::stop_token stop) -> cobalt::task<IncrementalFrame>
+    {
+        require(next_ == f.phase_ && !next_.empty());
+        require((f.phase_ == "probe" || f.entries_.empty()) &&
+                (f.phase_ == "hash" || f.indexes_.empty()) &&
+                (f.phase_ == "compare" || f.digests_.empty()) &&
+                (f.phase_ == "decide" || f.decisions_.empty()));
+        IncrementalFrame reply;
+        reply.phase_ = f.phase_;
+        if (next_ == "next")
+        {
+            for (;;)
+            {
+                auto step = [&] { return scan_->next(stop); };
+                auto b = co_await work::run(workers, work::WorkKind::file, step, stop);
+                if (b.summary_)
+                {
+                    checked(*b.summary_);
+                    require(!b.summary_->skipped_);
+                    next_ = "done";
+                    reply.phase_ = "done";
+                    break;
+                }
+                if (b.entries_.empty())
+                    continue;
+                validateBatch(b.entries_);
+                batch_.entries_ = std::move(b.entries_);
+                for (auto& e : batch_.entries_)
+                    reply.entries_.push_back({e.name_, e.kind_, {}, e.size_});
+                next_ = "hash";
+                break;
+            }
+        }
+        else if (next_ == "probe")
+        {
+            validateBatch(f.entries_);
+            auto step = [&]
+            {
+                return inspectDestination(target_, f.entries_, false, stop, &batch_.entries_, true);
+            };
+            batch_.report_ = co_await work::run(workers, work::WorkKind::file, step, stop);
+            checked(batch_.report_);
+            reply.indexes_ = batch_.report_.candidates_;
+            next_ = "compare";
+        }
+        else if (next_ == "hash")
+        {
+            reply.digests_ =
+                co_await hashCandidates(workers, batch_.entries_, f.indexes_, session_, stop);
+            for (auto& d : reply.digests_)
+            {
+                if (!d.error_.empty())
+                    throw std::runtime_error(d.error_);
+                batch_.entries_[d.index_].digest_ = d.hash_;
+            }
+            next_ = "decide";
+        }
+        else if (next_ == "compare")
+        {
+            co_await compareContent(workers, batch_, f.digests_, session_, stop);
+            checked(batch_.report_);
+            require(batch_.report_.content_->complete_);
+            for (auto& e : batch_.entries_)
+                reply.decisions_ += e.action_;
+            append(reply.decisions_);
+            next_ = "probe";
+        }
+        else
+        {
+            require(next_ == "decide");
+            append(f.decisions_);
+            next_ = "next";
+        }
+        co_return reply;
+    }
+    void IncrementalPlan::seal()
+    {
+        require(next_ == (source() ? "done" : "probe") && !entries_.empty());
+        for (auto& [name, dir] : names_)
+        {
+            for (auto parent = name.parent_path(); !parent.empty(); parent = parent.parent_path())
+            {
+                auto it = names_.find(parent);
+                require(it == names_.end() || it->second);
+            }
+        }
+        next_.clear();
+        key_.digest_ = stats_.plan_digest_ = chain_.digest();
+        require(stats_.valid());
+    }
+    auto IncrementalPlan::sending() const -> std::expected<ArchivePlan, ArchiveError>
+    {
+        require(source() && stats_.valid());
+        auto plan = selectArchive(source_);
+        if (!plan)
+            return plan;
+        plan->plan_digest_ = key_.digest_;
+        plan->relative_ = source_.base_path_.has_value();
+        for (auto& e : entries_)
+        {
+            auto& file = e.local_.value();
+            plan->inputs_.push_back({file.path_,
+                                     localPath(e.name_),
+                                     archive::ArchiveLayout::relative,
+                                     file.version_,
+                                     e.action_ == 'D' ? archive::ArchiveMember::directory
+                                                      : archive::ArchiveMember::regular,
+                                     {},
+                                     e.size_,
+                                     true,
+                                     e.action_ == 'S'});
+        }
+        return plan;
+    }
+    void IncrementalPlan::skipReused()
+    {
+        while (cursor_ < entries_.size() && entries_[cursor_].action_ == 'S')
+            ++cursor_;
+    }
+    void IncrementalPlan::verifyFile()
+    {
+        if (file_ && file_->digest() != expected_)
+            throw archive::InvalidArchive("Incremental member digest mismatch");
+        file_.reset();
+    }
+    void IncrementalPlan::bind(archive::ExtractionProgress& progress)
+    {
+        require(!source() && stats_.valid());
+        progress.entry_ = [this](const fs::path& path, bool directory, std::int64_t size)
+        {
+            verifyFile();
+            skipReused();
+            if (cursor_ == entries_.size())
+                throw archive::InvalidArchive("Unexpected incremental member");
+            auto& e = entries_[cursor_++];
+            // Tar encodes directories with a trailing separator. A regular member must
+            // still match the exact normalized name.
+            const auto& name = directory && !path.has_filename() ? path.parent_path() : path;
+            if (localPath(e.name_) != name || (e.action_ == 'D') != directory || size < 0 ||
+                std::uint64_t(size) != e.size_)
+                throw archive::InvalidArchive("Incremental member mismatch");
+            if (!e.digest_.empty())
+            {
+                expected_ = e.digest_;
+                file_.emplace();
+            }
+        };
+        progress.payload_ = [this](std::string_view b)
+        {
+            if (file_)
+                file_->add(b);
+        };
+    }
+    void IncrementalPlan::verify(std::stop_token stop)
+    {
+        verifyFile();
+        skipReused();
+        if (cursor_ != entries_.size())
+            throw archive::InvalidArchive("Incomplete incremental archive");
+        for (auto& e : entries_)
+        {
+            if (stop.stop_requested())
+                throw work::WorkException(work::WorkError::cancelled);
+            if (e.action_ == 'D')
+                continue;
+            try
+            {
+                if (e.local_)
+                {
+                    auto& local = *e.local_;
+                    if (archive::contentVersion(local.path_, e.existing_size_) != local.version_)
+                        throw archive::ContentChanged();
+                }
+                else if (fs::symlink_status(localPath(target_.directory_) / localPath(e.name_))
+                             .type() != fs::file_type::not_found)
+                    throw archive::ContentChanged();
+            }
+            catch (...)
+            {
+                throw archive::ComparisonFailure("DESTINATION_CHANGED");
+            }
+        }
+    }
+
+    struct IncrementalRegistry::State
+    {
+            std::int64_t owner_;
+            PreflightPermit permit_;
+            std::shared_ptr<IncrementalPlan> plan_;
+            std::stop_source stop_;
+            std::chrono::steady_clock::time_point expires_{std::chrono::steady_clock::now() +
+                                                           lease};
+            std::uint64_t sequence_{};
+            bool busy_{}, sealed_{};
+            State(PreflightBudget& budget, std::int64_t owner, const IncrementalFrame& f)
+                : owner_(owner),
+                  permit_(budget, f.phase_ == "pull" ? std::optional(owner) : std::nullopt),
+                  plan_(std::make_shared<IncrementalPlan>(f))
+            {
+            }
+    };
+    void IncrementalRegistry::purge()
+    {
+        const auto now = std::chrono::steady_clock::now();
+        std::erase_if(plans_,
+                      [&](const auto& e) { return !e.second->busy_ && e.second->expires_ <= now; });
+    }
+    void IncrementalRegistry::drain()
+    {
+        std::lock_guard lock(mutex_);
+        draining_ = true;
+        for (auto& [id, s] : plans_)
+            s->stop_.request_stop();
+        plans_.clear();
+    }
+    auto IncrementalRegistry::exchange(work::WorkManager& workers, std::int64_t owner,
+                                       std::string_view action, const IncrementalFrame& f,
+                                       std::stop_token parent) -> cobalt::task<IncrementalFrame>
+    {
+        IncrementalFrame reply;
+        std::shared_ptr<State> s;
+        {
+            std::lock_guard lock(mutex_);
+            purge();
+            require(!draining_ && !parent.stop_requested());
+            if (action == "open")
+            {
+                require(f.id_.empty() && !f.sequence_ && f.entries_.empty() && f.indexes_.empty() &&
+                        f.digests_.empty() && f.decisions_.empty() && f.digest_.empty() &&
+                        f.ticket_.empty());
+                s = std::make_shared<State>(budget_, owner, f);
+                reply.id_ = nonce();
+                reply.phase_ = f.phase_;
+                require(plans_.emplace(reply.id_, s).second);
+                co_return reply;
+            }
+            auto it = plans_.find(f.id_);
+            require(it != plans_.end() && it->second->owner_ == owner);
+            s = it->second;
+            reply.id_ = f.id_;
+            reply.sequence_ = s->sequence_;
+            if (action == "cancel")
+            {
+                s->stop_.request_stop();
+                plans_.erase(it);
+                reply.phase_ = "cancelled";
+                co_return reply;
+            }
+            if (action == "status")
+            {
+                reply.phase_ = s->sealed_ ? "sealed" : s->busy_ ? "busy" : "ready";
+                s->expires_ = std::chrono::steady_clock::now() + lease;
+                co_return reply;
+            }
+            require(!s->busy_ && !s->sealed_ && f.sequence_ == s->sequence_ + 1 &&
+                    f.directory_.empty() && f.paths_.empty() && f.policy_.empty() &&
+                    f.method_.empty() && f.codec_.empty() && !f.level_ && !f.base_ &&
+                    f.ticket_.empty());
+            s->busy_ = true;
+        }
+        std::stop_callback cancel(parent, [&] { s->stop_.request_stop(); });
+        try
+        {
+            if (action == "seal")
+            {
+                require(f.phase_ == "seal" && f.digest_.size() == 32 && f.entries_.empty() &&
+                        f.indexes_.empty() && f.digests_.empty() && f.decisions_.empty());
+                auto job = [&] { s->plan_->seal(); };
+                co_await work::run(workers, work::WorkKind::file, job, s->stop_.get_token());
+                require(f.digest_ == s->plan_->stats_.plan_digest_);
+                reply.phase_ = "sealed";
+                reply.digest_ = f.digest_;
+                reply.ticket_ = nonce();
+                s->plan_->key_ = {f.id_, reply.ticket_, f.digest_};
+            }
+            else
+            {
+                require(action == "step" && f.digest_.empty());
+                reply = co_await s->plan_->advance(workers, f, s->stop_.get_token());
+            }
+            std::lock_guard lock(mutex_);
+            require(!s->stop_.stop_requested());
+            s->expires_ = std::chrono::steady_clock::now() + lease;
+            s->busy_ = false;
+            s->sealed_ = action == "seal";
+            reply.id_ = f.id_;
+            reply.sequence_ = ++s->sequence_;
+        }
+        catch (const archive::ComparisonFailure& e)
+        {
+            std::lock_guard lock(mutex_);
+            plans_.erase(f.id_);
+            reply.id_ = f.id_;
+            reply.sequence_ = f.sequence_;
+            reply.error_ = e.what();
+            co_return reply;
+        }
+        catch (...)
+        {
+            std::lock_guard lock(mutex_);
+            plans_.erase(f.id_);
+            throw;
+        }
+        co_return reply;
+    }
+    auto IncrementalRegistry::consume(std::int64_t owner, const IncrementalTicket& key, bool source)
+        -> std::shared_ptr<IncrementalPlan>
+    {
+        std::lock_guard lock(mutex_);
+        purge();
+        auto it = plans_.find(key.id_);
+        require(it != plans_.end() && it->second->owner_ == owner && it->second->sealed_);
+        auto plan = it->second->plan_;
+        require(plan->source() == source && key.ticket_ == plan->key_.ticket_ &&
+                key.digest_ == plan->key_.digest_);
+        plans_.erase(it);
+        return plan;
+    }
+} // namespace netdisk::service::transfer

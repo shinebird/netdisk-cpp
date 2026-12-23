@@ -1,0 +1,79 @@
+#pragma once
+
+#include "netdisk-cpp/core/work/WorkManager.hpp"
+#include "netdisk-cpp/service/generic/transfer/PreflightSession.hpp"
+#include "netdisk-cpp/utils/Sha256.hpp"
+
+#include <map>
+
+namespace netdisk::service::transfer
+{
+    struct IncrementalTicket
+    {
+            std::string id_, ticket_, digest_;
+    };
+    struct IncrementalFrame
+    {
+            std::string id_;
+            std::uint64_t sequence_{};
+            std::string phase_, policy_, method_, codec_;
+            std::optional<int> level_;
+            std::string directory_;
+            std::vector<std::string> paths_;
+            std::optional<std::string> base_;
+            Manifest entries_;
+            Indexes indexes_;
+            Digests digests_;
+            std::string decisions_, digest_, ticket_, error_;
+    };
+    class IncrementalPlan
+    {
+            PreflightSession session_;
+            std::unique_ptr<PreflightScan> scan_;
+            ContentProbe batch_;
+            std::map<std::filesystem::path, bool, decltype(&archiveNameLess)> names_{
+                &archiveNameLess};
+            Manifest entries_;
+            std::size_t budget_{}, cursor_{};
+            std::string next_;
+            utils::Sha256 chain_;
+            std::optional<utils::Sha256> file_;
+            std::string expected_;
+            void feed(std::string_view);
+            void append(std::string_view actions);
+            void verifyFile();
+            void skipReused();
+
+        public:
+            IncrementalTicket key_;
+            ArchiveRequest source_;
+            DestinationCheck target_;
+            utils::compression::ArchiveIncrementalStats stats_;
+            explicit IncrementalPlan(const IncrementalFrame& open);
+            ~IncrementalPlan();
+            auto source() const -> bool { return bool(scan_); }
+            auto advance(core::work::WorkManager&, const IncrementalFrame&, std::stop_token)
+                -> boost::cobalt::task<IncrementalFrame>;
+            void seal();
+            auto sending() const -> std::expected<ArchivePlan, ArchiveError>;
+            void bind(utils::compression::ExtractionProgress&);
+            void verify(std::stop_token);
+    };
+    class IncrementalRegistry
+    {
+            struct State;
+            std::mutex mutex_;
+            PreflightBudget budget_;
+            std::unordered_map<std::string, std::shared_ptr<State>> plans_;
+            bool draining_{};
+            void purge();
+
+        public:
+            auto exchange(core::work::WorkManager&, std::int64_t owner, std::string_view action,
+                          const IncrementalFrame&, std::stop_token)
+                -> boost::cobalt::task<IncrementalFrame>;
+            auto consume(std::int64_t owner, const IncrementalTicket&, bool source)
+                -> std::shared_ptr<IncrementalPlan>;
+            void drain();
+    };
+} // namespace netdisk::service::transfer

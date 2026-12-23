@@ -22,6 +22,7 @@ namespace netdisk::service::transfer
             ArchiveReceiptService* receipts_{};
             std::int64_t owner_{};
             utils::compression::ArchiveLinks links_{};
+            std::shared_ptr<IncrementalPlan> plan_;
     };
     using ArchiveUploadSource = ArchiveBodySource;
     auto receiveArchive(core::work::WorkManager& workers, const ArchiveUploadHeader& header,

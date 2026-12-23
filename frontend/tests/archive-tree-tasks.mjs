@@ -107,7 +107,8 @@ try{
     await page.getByLabel(push?'源服务器基目录':'远端网盘基目录').fill(base)
     const input=page.getByLabel(push?'源文件及目录':'远端文件及目录')
     const links=mode==='links'||checking
-    const comparing=mode==='compare'
+    const incremental=mode==='incremental'
+    const comparing=mode==='compare'||incremental
     const skipping=mode==='skip'||comparing
     const paths=links||skipping?[first]:[first,second,empty]
     await input.fill(paths.join('\n'))
@@ -138,6 +139,12 @@ try{
       await page.getByLabel('接收端无法创建链接时允许复制文件').check()
       assert.equal(await page.getByLabel('压缩格式').locator('option:checked').innerText(),'ZSTD')
     }else if(comparing){
+      if(incremental){
+        const settings=page.getByText('传输设置',{exact:true})
+        await settings.tap()
+        await page.getByLabel('压缩格式').selectOption({label:'TAR'})
+        await settings.tap()
+      }
       const target=join(root,'web-'+op,basename(first))
       await mkdir(target,{recursive:true})
       await writeFile(join(target,'0'),'')
@@ -153,6 +160,7 @@ try{
       await page.getByRole('button',{name:'归档预检'}).tap()
       await page.getByText(/SHA-256 内容比较已完成/).waitFor()
       await page.getByText(/源端读取 2 字节 · 目标端读取 2 字节/).waitFor()
+      if(incremental)await page.getByLabel('文件级增量传输',{exact:false}).check()
       const started=[]
       page.on('request',r=>{if(r.url().endsWith('/service/transfer/'+op))started.push(r)})
       page.once('dialog',d=>d.dismiss())
@@ -247,7 +255,10 @@ try{
     assert(!("compareContent" in request))
     if(skipping){
       assert(!('destination' in request))
-      assert.equal(comparing?request.overwriteIfDifferentDestination:request.skipExistingDestination,join(root,'web-'+op))
+      if(incremental){
+        assert.deepEqual(request.incrementalDestination,{directory:join(root,'web-'+op),policy:'overwrite-if-different'})
+        assert(!('overwriteIfDifferentDestination' in request))
+      }else assert.equal(comparing?request.overwriteIfDifferentDestination:request.skipExistingDestination,join(root,'web-'+op))
     }
     const selection=push?request:request.peerArchive
     assert(!('paths' in selection)&&!('password' in selection))
@@ -258,6 +269,11 @@ try{
     await row.getByText('已完成',{exact:true}).waitFor()
     if(comparing){
       await row.getByText('任务详情',{exact:true}).tap()
+      if(incremental){
+        await row.getByText('复用原文件',{exact:true}).waitFor()
+        await row.getByText(/2 个文件，省去 2 字节/).waitFor()
+        await row.getByText('实际打包',{exact:true}).waitFor()
+      }
       await row.getByText('实际新建',{exact:true}).waitFor()
       await row.getByText('实际覆盖',{exact:true}).waitFor()
       await row.getByText(/1 个文件，1048953 字节/).waitFor()

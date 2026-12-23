@@ -26,11 +26,11 @@ namespace netdisk::service::transfer
         }
     } // namespace
 
-    auto uploadExecutor(utils::ssl::TrustStore trust, ArchiveSender send)
-        -> TransferTaskService::Prepare
+    auto uploadExecutor(core::work::WorkManager& workers, utils::ssl::TrustStore trust,
+                        ArchiveSender send, PushPlanner plan) -> TransferTaskService::Prepare
     {
-        return
-            [trust = std::move(trust), send](TaskRequest request) -> TransferTaskService::Operation
+        return [&workers, plan, trust = std::move(trust),
+                send](TaskRequest request) -> TransferTaskService::Operation
         {
             const auto port = request.verified_https_port_.value_or(request.peer_grpc_port_);
             const auto host = boost::urls::parse_authority(request.host_);
@@ -45,6 +45,7 @@ namespace netdisk::service::transfer
                 throw std::invalid_argument("Invalid archive upload");
             client::ArchiveUploadRequest input;
             input.links_ = request.links_;
+            input.incremental_ = request.incremental_;
             if (request.base_path_)
                 input.base_path_ = absolutePath(*request.base_path_);
             for (const auto& source : request.paths_)
@@ -67,12 +68,15 @@ namespace netdisk::service::transfer
                 options.server_ += ":" + std::to_string(port);
             options.mode_ = client::ResumeMode::off;
             options.trust_ = trust;
-            return [send, options = std::move(options), input = std::move(input),
-                    token = std::move(request.token_)](std::shared_ptr<TaskSession> session,
-                                                       core::work::WorkPermit& permit) mutable
+            return [&workers, plan, send, options = std::move(options), input = std::move(input),
+                    token = std::move(request.token_)](
+                       std::shared_ptr<TaskSession> session,
+                       core::work::WorkPermit& permit) mutable -> boost::cobalt::task<void>
             {
                 options.stop_ = session->stop_.get_token();
-                return send(options, input, token, permit, std::move(session));
+                if (input.incremental_)
+                    co_await plan(options, workers, token, input);
+                co_await send(options, input, token, permit, std::move(session));
             };
         };
     }

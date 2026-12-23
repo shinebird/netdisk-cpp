@@ -9,6 +9,7 @@
 #include "netdisk-cpp/service/generic/transfer/UploadSource.hpp"
 #include "netdisk-cpp/service/http/ArchiveConflict.hpp"
 #include "netdisk-cpp/service/http/ArchiveLinks.hpp"
+#include "netdisk-cpp/service/http/ArchivePreflight.hpp"
 
 #include <filesystem>
 #include <iostream>
@@ -51,6 +52,8 @@ namespace
         };
         netdisk::service::http::linkwire::describe(doc, r.links_);
         netdisk::service::http::skipwire::describe(doc, r.skipped_);
+        if (r.incremental_)
+            doc["incremental"] = netdisk::service::http::encodeIncremental(*r.incremental_);
         if (!r.receipt_id_.empty())
         {
             doc["receiptId"] = r.receipt_id_;
@@ -85,6 +88,8 @@ namespace
             doc["directoryCount"] = std::to_string(r->directories_);
             netdisk::service::http::linkwire::describe(doc, r->links_);
             netdisk::service::http::skipwire::describe(doc, r->skipped_);
+            if (r->incremental_)
+                doc["incremental"] = netdisk::service::http::encodeIncremental(*r->incremental_);
             doc["sha256"] = tx::hex(r->digest_);
         }
         std::cout << json::serialize(doc) << std::endl;
@@ -156,6 +161,7 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
         "work-mode", po::value(&mode), "auto, compact, dedicated or shared");
     desc.add_options()("receipt-id", po::value(&receipt_id),
                        "Archive receipt ID for receipt query")(
+        "incremental", "Omit identical files during verified tar transfers")(
         "compare-content", "Preflight only: hash same-size regular files on both sides")(
         "preflight", "Inspect an archive without transferring file data")(
         "archive", "Send files and directories as one archive for remote extraction")(
@@ -202,6 +208,14 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
         throw std::invalid_argument("--preflight requires upload --archive");
     archive.links_ = archiveLinks(vm, archive.method_, batch && command == "upload");
     archive.conflict_ = archiveConflictPolicy(vm, batch && command == "upload", archive.links_);
+    archive.incremental_ = vm.count("incremental") != 0;
+    if (archive.incremental_ &&
+        (vm.count("preflight") || vm.count("compare-content") || !batch ||
+         !comparesExisting(archive.conflict_) ||
+         !netdisk::utils::compression::supportsIncremental(archive.method_)))
+        throw std::invalid_argument("--incremental requires direct verified tar transfer with "
+                                    "skip-identical or overwrite-if-different");
+
     if (vm.count("relative-to"))
     {
         const auto& base = vm.at("relative-to").as<std::string>();

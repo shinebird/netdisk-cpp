@@ -1,6 +1,7 @@
 #pragma once
 
 #include "netdisk-cpp/client/ClientOptions.hpp"
+#include "netdisk-cpp/service/generic/transfer/ArchiveIncremental.hpp"
 #include "netdisk-cpp/service/generic/transfer/PreflightSession.hpp"
 #include "netdisk/transfer/v1/transfer.pb.h"
 
@@ -30,4 +31,18 @@ namespace netdisk::service::grpc
     auto decodeEntries(
         const google::protobuf::RepeatedPtrField<netdisk::transfer::v1::ArchiveManifestEntry>& a)
         -> transfer::Manifest;
+
+    void encodeFrame(const transfer::IncrementalFrame&,
+                     netdisk::transfer::v1::ArchiveIncrementalFrame&);
+    auto decodeFrame(const netdisk::transfer::v1::ArchiveIncrementalFrame&)
+        -> transfer::IncrementalFrame;
+    void encodeTicket(const transfer::IncrementalTicket&,
+                      netdisk::transfer::v1::ArchiveIncrementalTicket&);
+    auto decodeTicket(const netdisk::transfer::v1::ArchiveIncrementalTicket&)
+        -> transfer::IncrementalTicket;
+    void encodeIncremental(const utils::compression::ArchiveIncrementalStats&,
+                           netdisk::transfer::v1::ArchiveIncrementalStats&);
+    auto decodeIncremental(const netdisk::transfer::v1::ArchiveIncrementalStats&)
+        -> utils::compression::ArchiveIncrementalStats;
+
 } // namespace netdisk::service::grpc

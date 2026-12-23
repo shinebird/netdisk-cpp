@@ -6,6 +6,7 @@
 #include "netdisk-cpp/service/generic/transfer/UploadTask.hpp"
 #include "netdisk-cpp/service/http/ArchiveConflict.hpp"
 #include "netdisk-cpp/service/http/ArchiveLinks.hpp"
+#include "netdisk-cpp/service/http/ArchivePreflight.hpp"
 #include "netdisk-cpp/utils/url/HTTPParamEncodings.hpp"
 
 #include <charconv>
@@ -372,13 +373,19 @@ namespace netdisk::service::http
         if (out.state_ == committed || fields.contains("sha256") || fields.contains("fileCount") ||
             fields.contains("archiveSize") || fields.contains("extractedSize") ||
             fields.contains("directoryCount"))
-            out.receipt_ = tx::ArchiveReceipt{number(doc.at("archiveSize")),
-                                              number(doc.at("extractedSize")),
-                                              number(doc.at("fileCount")),
-                                              number(doc.at("directoryCount")),
-                                              tx::binary(doc.at("sha256").as_string(), 32),
-                                              linkwire::stats(doc),
-                                              skipwire::stats(doc)};
+            out.receipt_ = tx::ArchiveReceipt{
+                number(doc.at("archiveSize")),
+                number(doc.at("extractedSize")),
+                number(doc.at("fileCount")),
+                number(doc.at("directoryCount")),
+                tx::binary(doc.at("sha256").as_string(), 32),
+                linkwire::stats(doc),
+                skipwire::stats(doc),
+                false,
+                {},
+                fields.contains("incremental")
+                    ? std::optional(decodeIncremental(doc.at("incremental").as_object()))
+                    : std::nullopt};
         tx::validateStatus(out, id);
         co_return out;
     }

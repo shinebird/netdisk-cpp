@@ -340,4 +340,98 @@ namespace netdisk::service::grpc
             m.push_back({e.name(), e.kind(), e.target(), e.size()});
         return m;
     }
+
+    namespace incremental_wire = netdisk::transfer::v1;
+    void encodeTicket(const tx::IncrementalTicket& k, incremental_wire::ArchiveIncrementalTicket& o)
+    {
+        o.set_plan_id(k.id_);
+        o.set_ticket(k.ticket_);
+        o.set_plan_sha256(k.digest_);
+    }
+    auto decodeTicket(const incremental_wire::ArchiveIncrementalTicket& o) -> tx::IncrementalTicket
+    {
+        return {o.plan_id(), o.ticket(), o.plan_sha256()};
+    }
+    void encodeFrame(const tx::IncrementalFrame& f, incremental_wire::ArchiveIncrementalFrame& o)
+    {
+        o.set_version(1);
+        o.set_sequence(f.sequence_);
+        o.set_phase(f.phase_);
+        o.set_policy(f.policy_);
+        o.set_method(f.method_);
+        o.set_codec(f.codec_);
+        o.set_directory(f.directory_);
+        o.set_decisions(f.decisions_);
+        o.set_error(f.error_);
+        o.set_plan_id(f.id_);
+        o.set_plan_sha256(f.digest_);
+        o.set_ticket(f.ticket_);
+
+        if (f.level_)
+            o.set_level(*f.level_);
+        if (f.base_)
+            o.set_base_path(*f.base_);
+        for (auto& path : f.paths_)
+            o.add_paths(path);
+        encodeEntries(f.entries_, *o.mutable_entries());
+        for (auto i : f.indexes_)
+            o.add_indexes(i);
+        encodeDigests(f.digests_, *o.mutable_digests());
+    }
+    auto decodeFrame(const incremental_wire::ArchiveIncrementalFrame& o) -> tx::IncrementalFrame
+    {
+        if (o.version() != 1 || std::size_t(o.indexes_size()) > tx::manifest_batch ||
+            o.ByteSizeLong() > tx::archive_request_bytes)
+            throw std::invalid_argument("Invalid incremental request");
+        tx::IncrementalFrame f;
+        f.sequence_ = o.sequence();
+        f.phase_ = o.phase();
+        f.policy_ = o.policy();
+        f.method_ = o.method();
+        f.codec_ = o.codec();
+        f.directory_ = o.directory();
+        f.decisions_ = o.decisions();
+        f.error_ = o.error();
+        f.id_ = o.plan_id();
+        f.digest_ = o.plan_sha256();
+        f.ticket_ = o.ticket();
+
+        if (o.has_level())
+            f.level_ = o.level();
+        if (o.has_base_path())
+            f.base_ = o.base_path();
+        f.paths_.assign(o.paths().begin(), o.paths().end());
+        f.entries_ = decodeEntries(o.entries());
+        f.indexes_.assign(o.indexes().begin(), o.indexes().end());
+        f.digests_ = decodeDigests(o.digests());
+        return f;
+    }
+    void encodeIncremental(const utils::compression::ArchiveIncrementalStats& s,
+                           incremental_wire::ArchiveIncrementalStats& o)
+    {
+        auto counts = [](auto& g, auto* p)
+        {
+            p->set_files(g.files_);
+            p->set_bytes(g.bytes_);
+        };
+        counts(s.selected_, o.mutable_selected());
+        counts(s.reused_, o.mutable_reused());
+        counts(s.transferred_, o.mutable_transferred());
+        o.set_source_read(s.source_read_);
+        o.set_destination_read(s.destination_read_);
+        o.set_plan_sha256(s.plan_digest_);
+    }
+    auto decodeIncremental(const incremental_wire::ArchiveIncrementalStats& o)
+        -> utils::compression::ArchiveIncrementalStats
+    {
+        auto counts = [](const auto& g)
+        { return utils::compression::ArchiveCounts{g.files(), g.bytes()}; };
+        utils::compression::ArchiveIncrementalStats s{counts(o.selected()),    counts(o.reused()),
+                                                      counts(o.transferred()), o.source_read(),
+                                                      o.destination_read(),    o.plan_sha256()};
+        if (!o.has_selected() || !o.has_reused() || !o.has_transferred() || !s.valid())
+            throw std::invalid_argument("Invalid incremental counts");
+        return s;
+    }
+
 } // namespace netdisk::service::grpc

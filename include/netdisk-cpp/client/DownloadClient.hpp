@@ -14,6 +14,10 @@ namespace netdisk::service::grpc
     struct DownloadSession;
 }
 
+namespace netdisk::service::transfer
+{
+    class IncrementalPlan;
+}
 namespace netdisk::client
 {
     struct ArchiveSelection
@@ -28,6 +32,8 @@ namespace netdisk::client
             bool confirmed_{};
             std::optional<ArchiveSelection> archive_;
             utils::compression::ArchiveConflictPolicy archive_conflict_{};
+            bool incremental_{};
+            std::shared_ptr<service::transfer::IncrementalPlan> plan_;
             auto conflict() const -> utils::compression::ArchiveConflictPolicy
             {
                 if (confirmed_ &&
@@ -45,6 +51,7 @@ namespace netdisk::client
             std::uint64_t archive_size_{}, extracted_size_{}, files_{}, directories_{};
             std::optional<utils::compression::ArchiveLinkStats> links_;
             std::optional<utils::compression::ArchiveSkipStats> skipped_;
+            std::optional<utils::compression::ArchiveIncrementalStats> incremental_;
     };
 
     // Direct links have no Netdisk session. The source is a single HTTP(S) URL.

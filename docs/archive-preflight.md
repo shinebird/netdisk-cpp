@@ -68,6 +68,8 @@ HTTPS 目标预检以 `skipIdenticalDirectory` 或 `overwriteIfDifferentDirector
 
 ## 内容预检
 
+采用 tar 系列格式并按内容比较时，可在正式传输中显式启用 [`--incremental` 文件级增量传输](archive-incremental.md)。复用的文件不进入归档，单独计入 `incremental.reused`。以下完整归档行为适用于未启用该选项时。
+
 要在正式传输前区分内容相同与不同的文件，可在两种比较策略上显式增加 `--compare-content`。下面的命令仅预检。确认后，去掉 `--preflight` 和 `--compare-content` 两项再执行。
 
 ```powershell

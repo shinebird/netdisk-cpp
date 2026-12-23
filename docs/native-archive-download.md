@@ -78,6 +78,8 @@ netdisk download --archive --extract --source "https://example.org/data.tar.zst"
 
 ### 从网盘下载
 
+采用 tar 系列格式并按内容比较时，可在正式传输中显式启用 [`--incremental` 文件级增量传输](archive-incremental.md)。复用的文件不进入归档，单独计入 `incremental.reused`。以下完整归档行为适用于未启用该选项时。
+
 ```powershell
 netdisk download --archive --extract --server https://localhost:8443 --username user --protocol grpc --grpc-port 8444 --method zstd --source "D:\资料\项目" --source "D:\资料\说明.txt" --destination "E:\收件"
 ```

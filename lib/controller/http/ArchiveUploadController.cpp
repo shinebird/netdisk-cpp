@@ -6,6 +6,7 @@
 #include "netdisk-cpp/service/http/ArchiveConflict.hpp"
 #include "netdisk-cpp/service/http/ArchiveDigest.hpp"
 #include "netdisk-cpp/service/http/ArchiveLinks.hpp"
+#include "netdisk-cpp/service/http/ArchivePreflight.hpp"
 #include "netdisk-cpp/utils/url/HTTPParamEncodings.hpp"
 
 #include <array>
@@ -35,7 +36,8 @@ namespace netdisk::controller::http
             if (!ok)
                 throw tx::UploadError(tx::Issue::invalid, "Invalid archive request");
         }
-        auto fields(const Parser& body) -> tx::ArchiveUploadHeader
+        auto fields(const Parser& body, tx::TransferTaskService* tasks, std::int64_t owner)
+            -> tx::ArchiveUploadHeader
         {
             const auto& req = body.get();
             auto one = [&](boost::beast::string_view key) -> std::string_view
@@ -69,7 +71,8 @@ namespace netdisk::controller::http
             constexpr auto directory = "Netdisk-Archive-Directory";
             constexpr auto linked = "Netdisk-Archive-Linked-Directory";
             require(req.count(existing) + req.count(identical) + req.count(different) +
-                        req.count(directory) + req.count(linked) ==
+                        req.count(directory) + req.count(linked) +
+                        req.count("Netdisk-Archive-Incremental") ==
                     1);
             using Policy = utils::compression::ArchiveConflictPolicy;
             const char* field = h.links_ == Mode::off ? directory : linked;
@@ -89,9 +92,22 @@ namespace netdisk::controller::http
                 h.conflict_ = Policy::overwrite_if_different;
             }
             require(utils::compression::validConflictPolicy(h.conflict_, h.links_));
-            auto dest = utils::url::decodeBase64(one(field));
-            require(dest.has_value());
-            h.directory_ = std::move(*dest);
+
+            if (req.count("Netdisk-Archive-Incremental"))
+            {
+                require(tasks && h.links_ == Mode::off);
+                auto key = service::http::decodeTicket(
+                    json::parse(one("Netdisk-Archive-Incremental")).as_object());
+                h.plan_ = tasks->incremental_.consume(owner, key, false);
+                h.directory_ = h.plan_->target_.directory_;
+                h.conflict_ = h.plan_->target_.conflict_;
+            }
+            else
+            {
+                auto dest = utils::url::decodeBase64(one(field));
+                require(dest.has_value());
+                h.directory_ = std::move(*dest);
+            }
             h.method_ = one("Netdisk-Archive-Method");
             if (req.count("Netdisk-Archive-Codec"))
                 h.codec_ = one("Netdisk-Archive-Codec");
@@ -153,6 +169,8 @@ namespace netdisk::controller::http
             };
             service::http::linkwire::describe(doc, r.links_);
             service::http::skipwire::describe(doc, r.skipped_);
+            if (r.incremental_)
+                doc["incremental"] = service::http::encodeIncremental(*r.incremental_);
             return doc;
         }
         auto describe(const tx::ArchiveStatus& status) -> json::object
@@ -248,7 +266,7 @@ namespace netdisk::controller::http
             Parser body{std::move(parser)};
             try
             {
-                auto header = fields(body);
+                auto header = fields(body, config.tasks_, std::any_cast<std::int64_t>(extra_data));
                 if (header.links_ != utils::compression::ArchiveLinks::off &&
                     (!config.tasks_ || !config.tasks_->allow_archive_links_))
                     throw tx::UploadError(tx::Issue::denied, "Link restoration disabled");

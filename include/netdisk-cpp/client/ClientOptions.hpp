@@ -16,6 +16,10 @@ namespace netdisk::service::transfer
 {
     struct PreflightProgress;
 }
+namespace netdisk::service::transfer
+{
+    class IncrementalPlan;
+}
 namespace netdisk::client
 {
     enum class Protocol
@@ -70,6 +74,8 @@ namespace netdisk::client
             utils::compression::ArchiveConflictPolicy conflict_{};
             std::optional<std::filesystem::path> base_path_;
             utils::compression::ArchiveLinks links_{};
+            bool incremental_{};
+            std::shared_ptr<service::transfer::IncrementalPlan> plan_;
     };
     struct ArchiveUploadResult
     {
@@ -80,6 +86,7 @@ namespace netdisk::client
             bool recovered_{};
             std::optional<utils::compression::ArchiveLinkStats> links_;
             std::optional<utils::compression::ArchiveSkipStats> skipped_;
+            std::optional<utils::compression::ArchiveIncrementalStats> incremental_;
     };
     struct Request
     {

@@ -479,6 +479,17 @@ namespace netdisk::controller::http
                     {                "uploadArchive",                                                 true},
                     {           "batchUploadArchive",                                                 true},
                 };
+                result["archiveIncremental"] = boost::json::object{
+                    {        "version",                                                         1},
+                    {      "algorithm",                                                  "sha256"},
+                    {        "methods", boost::json::value_from(utils::compression::link_methods)},
+                    {         "upload",                                                      true},
+                    {       "download",                                                      true},
+                    { "backgroundPush",                                  config.tasks_ != nullptr},
+                    { "backgroundPull",                                  config.tasks_ != nullptr},
+                    {"maxBatchEntries",                         service::transfer::manifest_batch},
+                    {  "maxBatchBytes",                         service::transfer::manifest_bytes}
+                };
                 result["archiveConflicts"] = boost::json::object{
                     {             "version",                        1},
                     {       "skipIdentical",                     true},

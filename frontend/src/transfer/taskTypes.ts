@@ -9,10 +9,17 @@ interface LinkStats {symbolic:string;hard:string;copiedSymbolic:string;copiedHar
 interface SkipStats {files:string;bytes:string}
 export type Comparison='skip-identical'|'overwrite-if-different'
 export function requestedComparison(input:object):Comparison|undefined{
+  if('incrementalDestination' in input){
+    const policy=(input.incrementalDestination as {policy?:unknown})?.policy
+    return policy==='skip-identical'||policy==='overwrite-if-different'?policy:undefined
+  }
   return 'skipIdenticalDestination' in input?'skip-identical':
     'overwriteIfDifferentDestination' in input?'overwrite-if-different':undefined
 }
-interface Receipt {conflictPolicy?:Comparison;created?:SkipStats;replaced?:SkipStats;skipped?:SkipStats;links?:LinkStats;archiveSize:string;extractedSize:string;fileCount:string;directoryCount:string;sha256:string}
+interface IncrementalStats {
+  selected:SkipStats;reused:SkipStats;transferred:SkipStats;sourceRead:string;destinationRead:string;planSha256:string
+}
+interface Receipt {incremental?:IncrementalStats;conflictPolicy?:Comparison;created?:SkipStats;replaced?:SkipStats;skipped?:SkipStats;links?:LinkStats;archiveSize:string;extractedSize:string;fileCount:string;directoryCount:string;sha256:string}
 export interface Task {
   taskId:string
   instanceId?:string
@@ -102,6 +109,15 @@ export function checkTask(value:any,id?:string):Task{
         BigInt(r.created.files)+BigInt(r.skipped.files)+BigInt(r.replaced.files)!==BigInt(r.fileCount)||
         BigInt(r.created.bytes)+BigInt(r.skipped.bytes)+BigInt(r.replaced.bytes)!==BigInt(r.extractedSize))))
     throw new Error('内容比较策略或统计与回执不一致，请核对目标文件。')
+  if(r?.incremental!==undefined){
+    const s=r.incremental
+    if(!s||!policy||r.links||r.skipped?.files!=='0'||!validSkips(s.selected)||!validSkips(s.reused)||!validSkips(s.transferred)||
+        s.transferred.files!==r.fileCount||s.transferred.bytes!==r.extractedSize||!decimal(s.sourceRead)||
+        s.sourceRead!==s.destinationRead||BigInt(s.sourceRead)>BigInt(s.selected.bytes)||BigInt(s.sourceRead)<BigInt(s.reused.bytes)||
+        BigInt(s.reused.files)+BigInt(r.fileCount)!==BigInt(s.selected.files)||BigInt(s.selected.files)>100000n||
+        BigInt(s.reused.bytes)+BigInt(r.extractedSize)!==BigInt(s.selected.bytes)||!(/^[a-f0-9]{64}$/.test(s.planSha256)))
+      throw new Error('增量传输统计与回执不一致，请核对目标文件。')
+  }
   if(r?.links!==undefined){
     const s=r.links
     if(!s||![s.symbolic,s.hard,s.copiedSymbolic,s.copiedHard,s.copiedBytes].every(decimal)||

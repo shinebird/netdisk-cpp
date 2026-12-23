@@ -2,6 +2,7 @@
 #include "ArchiveUrl.hpp"
 #include "TransferConnection.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
+#include "netdisk-cpp/service/http/ArchivePreflight.hpp"
 #include "netdisk-cpp/service/http/TaskClient.hpp"
 
 #include <array>
@@ -26,6 +27,10 @@ namespace netdisk::service::http
 
         auto encode(const tx::ArchiveTransfer& x) -> std::string
         {
+            if (x.input_.plan_)
+                return boost::json::serialize(boost::json::object{
+                    {"incremental", encodeTicket(x.input_.plan_->key_)}
+                });
             boost::json::array paths;
             for (const auto& path : x.request_.paths_)
                 paths.emplace_back(path);
@@ -50,6 +55,12 @@ namespace netdisk::service::http
             if (response.result() != wire::status::ok)
                 throw std::runtime_error("Archive download failed with HTTP status " +
                                          std::to_string(response.result_int()));
+
+            if (x.input_.plan_ ? (response.count("Netdisk-Archive-Plan-SHA256") != 1 ||
+                                  response["Netdisk-Archive-Plan-SHA256"] !=
+                                      tx::hex(x.input_.plan_->key_.digest_))
+                               : response.count("Netdisk-Archive-Plan-SHA256") != 0)
+                throw std::runtime_error("Unexpected incremental plan");
             if (x.plan_.links_ ? response.count("Netdisk-Archive-Links") != 1 ||
                                      response["Netdisk-Archive-Links"] != "1"
                                : response.count("Netdisk-Archive-Links") != 0)

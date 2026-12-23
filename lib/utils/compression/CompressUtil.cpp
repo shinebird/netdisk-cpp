@@ -553,6 +553,10 @@ namespace netdisk::utils::compression
                     progress.stage_->link(output, fs::path(sym ? sym : hard), sym != nullptr);
                     continue;
                 }
+                if (progress.entry_)
+                    progress.entry_(output, type == AE_IFDIR,
+                                    archive_entry_size_is_set(entry) ? archive_entry_size(entry)
+                                                                     : -1);
                 if (type != AE_IFREG && type != AE_IFDIR)
                 {
                     throw InvalidArchive("Unsupported archive entry");
@@ -615,8 +619,12 @@ namespace netdisk::utils::compression
                         throw std::runtime_error("Extraction stopped");
                     const auto count = static_cast<std::size_t>(size);
                     if (progress.stage_)
+                    {
+                        if (progress.payload_)
+                            progress.payload_({buffer.data(), count});
                         progress.stage_->consume(entry_file, {buffer.data(), count},
                                                  progress.stop_);
+                    }
                     else if (std::fwrite(buffer.data(), 1, count, file.get()) != count)
                     {
                         throw std::system_error(errno, std::generic_category(),
@@ -877,7 +885,10 @@ namespace netdisk::utils::compression
                 {
                     if (!supportsLinks(profile.method_))
                         throw std::invalid_argument("Links require tar");
-                    addPlanned(writer.get(), *input, profile, progress);
+                    if (input->omit_)
+                        detail::verifySource(*input, false);
+                    else
+                        addPlanned(writer.get(), *input, profile, progress);
                 }
                 else
                     addEntry(writer.get(), input->source_, input->entry_name_, profile, progress,

@@ -24,6 +24,7 @@ namespace netdisk::service::transfer
         {
                 core::work::WorkManager& workers_;
                 PullReader read_;
+                PullPlanner plan_;
                 client::ClientOptions options_;
                 client::DownloadRequest request_;
                 std::string token_;
@@ -32,6 +33,8 @@ namespace netdisk::service::transfer
                                 core::work::WorkPermit& permit) -> cobalt::task<void>
                 {
                     options_.stop_ = session->stop_.get_token();
+                    if (request_.incremental_)
+                        co_await plan_(options_, workers_, token_, request_);
                     ArchiveTransfer x(options_, workers_, request_);
                     struct Body
                     {
@@ -52,6 +55,7 @@ namespace netdisk::service::transfer
                                                     x.plan_.profile_->method_, request_.conflict(),
                                                     &options_};
                     target.task_ = session.get();
+                    target.plan_ = request_.plan_;
                     target.links_ = x.request_.links_;
                     try
                     {
@@ -75,10 +79,10 @@ namespace netdisk::service::transfer
     } // namespace
 
     auto pullExecutor(core::work::WorkManager& workers, utils::ssl::TrustStore trust,
-                      PullReader read) -> TransferTaskService::Prepare
+                      PullReader read, PullPlanner plan) -> TransferTaskService::Prepare
     {
-        return [&workers, trust = std::move(trust),
-                read](TaskRequest in) -> TransferTaskService::Operation
+        return [&workers, trust = std::move(trust), read,
+                plan](TaskRequest in) -> TransferTaskService::Operation
         {
             const auto host = boost::urls::parse_authority(in.host_);
             if (!host || host->has_userinfo() || host->has_port() || host->host().empty() ||
@@ -89,9 +93,10 @@ namespace netdisk::service::transfer
                 !clean(in.destination_) || !std::ranges::all_of(in.paths_, clean) ||
                 (!in.expected_.empty() && in.expected_.size() != 32))
                 throw std::invalid_argument("Invalid archive pull");
-            Pull job{workers, read};
+            Pull job{workers, read, plan};
             auto& input = job.request_;
             input.destination_ = localPath(in.destination_);
+            input.incremental_ = in.incremental_;
             input.expected_ = std::move(in.expected_);
             input.archive_conflict_ = in.conflict_;
             auto& selection = input.archive_.emplace().request_;

@@ -1,4 +1,5 @@
 #include "netdisk-cpp/repository/sqlite/ArchiveReceiptRepository.hpp"
+#include "ArchiveIncrementalStats.hpp"
 #include "ArchiveLinkStats.hpp"
 
 #include <stdexcept>
@@ -99,6 +100,10 @@ namespace netdisk::repository::sqlite
  policy TEXT NOT NULL CHECK(policy IN ('skip-identical','overwrite-if-different')),
  created_files INTEGER NOT NULL CHECK(created_files>=0), created_bytes INTEGER NOT NULL CHECK(created_bytes>=0), replaced_files INTEGER NOT NULL CHECK(replaced_files>=0), replaced_bytes INTEGER NOT NULL CHECK(replaced_bytes>=0),
  PRIMARY KEY(owner,receipt_id),FOREIGN KEY(owner,receipt_id) REFERENCES archive_receipts(owner,receipt_id) ON DELETE CASCADE))sql");
+        db.exec(R"sql(CREATE TABLE IF NOT EXISTS archive_receipt_incremental(
+owner INTEGER NOT NULL,receipt_id BLOB NOT NULL, selected_files INTEGER NOT NULL CHECK(selected_files>=0), selected_bytes INTEGER NOT NULL CHECK(selected_bytes>=0),
+hashed_bytes INTEGER NOT NULL CHECK(hashed_bytes>=0),plan_digest BLOB NOT NULL CHECK(length(plan_digest)=32),
+PRIMARY KEY(owner,receipt_id),FOREIGN KEY(owner,receipt_id) REFERENCES archive_receipts(owner,receipt_id) ON DELETE CASCADE))sql");
         db.exec(R"sql(CREATE TABLE IF NOT EXISTS archive_receipt_links(
              owner INTEGER NOT NULL,receipt_id BLOB NOT NULL,
              symbolic INTEGER NOT NULL,hard INTEGER NOT NULL,copied_symbolic INTEGER NOT NULL,copied_hard INTEGER NOT NULL,copied_bytes INTEGER NOT NULL,
@@ -116,8 +121,9 @@ namespace netdisk::repository::sqlite
             "state,created,finished,archive_size,extracted_size,file_count,directory_count,sha256,"
             "published_files,error_code,symbolic,hard,copied_symbolic,copied_hard,copied_bytes,"
             "skipped_files,skipped_bytes,policy,created_files,created_bytes,replaced_files,"
-            "replaced_bytes "
+            "replaced_bytes,selected_files,selected_bytes,hashed_bytes,plan_digest "
             "FROM archive_receipts LEFT JOIN archive_receipt_links USING(owner,receipt_id) "
+            "LEFT JOIN archive_receipt_incremental USING(owner,receipt_id) "
             "LEFT JOIN archive_receipt_comparisons USING(owner,receipt_id) "
             "LEFT JOIN archive_receipt_skips USING(owner,receipt_id) "
             "WHERE owner=? AND receipt_id=? AND (expires IS NULL OR expires>?)");
@@ -160,6 +166,8 @@ namespace netdisk::repository::sqlite
                     throw std::runtime_error("Invalid skip statistics");
             }
         }
+        if (!q.isColumnNull(22))
+            r.incremental_ = readIncremental(q, 22, r.files_, r.extracted_);
         r.published_ = q.getColumn(8).getInt64();
         if (!q.isColumnNull(9))
             r.error_ = q.getColumn(9).getString();
@@ -246,6 +254,16 @@ namespace netdisk::repository::sqlite
                 save.bind(7, static_cast<std::int64_t>(counts.replaced_.bytes_));
                 save.exec();
             }
+        }
+
+        if (r.state_ == "COMMITTED" && r.incremental_)
+        {
+            SQLite::Statement stats(db,
+                                    "INSERT INTO archive_receipt_incremental VALUES(?,?,?,?,?,?)");
+            stats.bind(1, r.owner_);
+            blob(stats, 2, r.id_);
+            bindIncremental(stats, 3, *r.incremental_);
+            stats.exec();
         }
         if (r.state_ == "COMMITTED" && r.links_)
         {

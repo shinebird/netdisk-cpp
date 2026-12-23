@@ -48,6 +48,8 @@ namespace netdisk::utils::compression
             std::function<void(std::string_view, std::string_view)> detected_;
             std::function<void()> completed_;
             std::function<void(bool)> link_;
+            std::function<void(const std::filesystem::path&, bool, std::int64_t)> entry_;
+            std::function<void(std::string_view)> payload_;
     };
 
     enum class ArchiveLayout : std::uint8_t
@@ -74,6 +76,7 @@ namespace netdisk::utils::compression
             ArchiveMember member_{};
             std::filesystem::path target_;
             std::uint64_t linked_size_{};
+            bool incremental_{}, omit_{};
     };
 
     using ArchivePlanningObserver = std::function<void(bool, std::size_t)>;

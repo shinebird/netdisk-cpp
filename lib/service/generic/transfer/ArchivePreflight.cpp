@@ -253,6 +253,8 @@ namespace netdisk::service::transfer
         if (kind == directory)
         {
             e.kind_ = "DIRECTORY";
+            if (incremental_)
+                e.local_ = ContentFile{input.source_, archive::archiveSourceVersion(input.source_)};
             ++r.directories_;
         }
         else if (kind == symbolic || kind == hard)
@@ -278,7 +280,7 @@ namespace netdisk::service::transfer
             auto file = archive::inspectArchiveFile(input);
             e.kind_ = "REGULAR";
             e.size_ = file.size_;
-            if (content_ && e.size_)
+            if (content_ && (e.size_ || incremental_))
                 e.local_ =
                     ContentFile{input.source_, archive::contentVersion(input.source_, e.size_)};
             ++r.files_;
@@ -386,7 +388,8 @@ namespace netdisk::service::transfer
     }
 
     auto inspectDestination(const DestinationCheck& request, const Manifest& entries, bool restore,
-                            std::stop_token stop, Manifest* targets) -> PreflightReport
+                            std::stop_token stop, Manifest* targets, bool incremental)
+        -> PreflightReport
     {
         using Kind = disk::EntryKind;
         PreflightReport report;
@@ -410,6 +413,8 @@ namespace netdisk::service::transfer
             for (auto& entry : *targets)
             {
                 entry.local_.reset();
+                if (incremental)
+                    entry.action_ = entry.kind_ == "DIRECTORY" ? 'D' : 'C';
                 if (entry.kind_ == "REGULAR")
                 {
                     ++content.unresolved_.files_;
@@ -568,6 +573,14 @@ namespace netdisk::service::transfer
                     {
                         auto& estimate = *report.comparison_;
                         const bool different = size && *size != e.size_;
+                        if (incremental && size)
+                        {
+                            auto& out = targets->at(&e - entries.data());
+                            out.action_ = different ? 'R' : e.size_ ? '?' : 'S';
+                            out.existing_size_ = *size;
+                            out.local_ =
+                                ContentFile{current, archive::contentVersion(current, *size)};
+                        }
                         if (different)
                         {
                             ++estimate.replaced_;
@@ -583,8 +596,9 @@ namespace netdisk::service::transfer
                             else
                             {
                                 auto index = static_cast<std::uint32_t>(&e - entries.data());
-                                targets->at(index).local_ =
-                                    ContentFile{current, archive::contentVersion(current, e.size_)};
+                                if (!incremental)
+                                    targets->at(index).local_ = ContentFile{
+                                        current, archive::contentVersion(current, e.size_)};
                                 report.candidates_.push_back(index);
                                 ++estimate.candidates_;
                                 add(estimate.bytes_, e.size_);

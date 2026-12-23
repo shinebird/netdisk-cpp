@@ -19,6 +19,15 @@ namespace netdisk::service::grpc
         file_links.set_version(1);
         file_links.set_inspect(true);
         file_links.set_compare(true);
+        auto& delta = *response.mutable_archive_incremental();
+        delta.set_version(1);
+        delta.set_algorithm("sha256");
+        delta.set_upload(true);
+        delta.set_download(true);
+        delta.set_max_batch_entries(transfer::manifest_batch);
+        delta.set_max_batch_bytes(transfer::manifest_bytes);
+        for (auto name : utils::compression::link_methods)
+            delta.add_methods(std::string(name));
         auto& check = *response.mutable_archive_preflight();
         check.set_version(1);
         check.set_source(true);

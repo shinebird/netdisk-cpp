@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <expected>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -24,6 +25,7 @@ namespace netdisk::service::transfer
         too_large,
         failed
     };
+    class IncrementalPlan;
     struct ArchiveRequest
     {
             std::vector<std::string> paths_;
@@ -31,6 +33,7 @@ namespace netdisk::service::transfer
             std::optional<int> level_;
             std::optional<std::string> base_path_;
             utils::compression::ArchiveLinks links_{};
+            std::shared_ptr<IncrementalPlan> incremental_;
     };
     struct ArchivePlan
     {
@@ -38,6 +41,8 @@ namespace netdisk::service::transfer
             const utils::compression::ArchiveProfile* profile_{};
             int level_{};
             bool links_{};
+            std::string plan_digest_;
+            bool relative_{};
             auto blockSize() const -> utils::compression::TarBlockSize;
     };
     auto archiveNameLess(const std::filesystem::path& left, const std::filesystem::path& right)

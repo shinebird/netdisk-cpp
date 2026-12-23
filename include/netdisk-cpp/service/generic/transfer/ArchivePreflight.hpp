@@ -47,6 +47,9 @@ namespace netdisk::service::transfer
             std::uint64_t size_{};
             // Local metadata stays on the scanning side. Never encode it in a manifest.
             std::optional<ContentFile> local_;
+            char action_{};
+            std::string digest_;
+            std::uint64_t existing_size_{};
     };
     using Manifest = std::vector<ManifestEntry>;
     enum class IssueOrigin : std::uint8_t
@@ -134,6 +137,7 @@ namespace netdisk::service::transfer
             std::optional<Digests> digests_;
     };
     using ManifestSink = std::function<boost::cobalt::task<void>(const Manifest&)>;
+    struct IncrementalFrame;
     struct RemotePreflight
     {
             std::string session_id_;
@@ -143,6 +147,8 @@ namespace netdisk::service::transfer
             std::string batch_token_;
             Digests reply_;
             virtual ~RemotePreflight() = default;
+            virtual auto exchange(std::string_view action, const IncrementalFrame&)
+                -> boost::cobalt::task<IncrementalFrame> = 0;
             virtual auto scan(const ArchiveRequest&, const ManifestSink&)
                 -> boost::cobalt::task<PreflightReport> = 0;
             virtual auto inspect(const DestinationCheck&, const Manifest&)
@@ -155,7 +161,7 @@ namespace netdisk::service::transfer
     class PreflightScan
     {
             ArchiveRequest selection_;
-            bool content_{};
+            bool content_{}, incremental_{};
             PreflightSession* progress_;
             std::optional<ArchivePlan> plan_;
             std::optional<utils::compression::ArchiveEnumeration> cursor_;
@@ -170,8 +176,9 @@ namespace netdisk::service::transfer
 
         public:
             explicit PreflightScan(ArchiveRequest selection, PreflightSession* progress = nullptr,
-                                   bool content = false)
-                : selection_(std::move(selection)), content_(content), progress_(progress)
+                                   bool content = false, bool incremental = false)
+                : selection_(std::move(selection)), content_(content), incremental_(incremental),
+                  progress_(progress)
             {
             }
             PreflightScan(const PreflightScan&) = delete;
@@ -184,7 +191,8 @@ namespace netdisk::service::transfer
             Manifest entries_;
     };
     auto inspectDestination(const DestinationCheck& request, const Manifest& entries, bool restore,
-                            std::stop_token stop, Manifest* targets = nullptr) -> PreflightReport;
+                            std::stop_token stop, Manifest* targets = nullptr,
+                            bool incremental = false) -> PreflightReport;
 
     struct PreflightBudget
     {

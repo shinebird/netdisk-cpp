@@ -1,4 +1,5 @@
 #include "netdisk-cpp/service/generic/transfer/ArchiveUpload.hpp"
+#include "netdisk-cpp/service/generic/transfer/ArchiveIncremental.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadSource.hpp"
 #include "netdisk-cpp/utils/Sha256.hpp"
@@ -26,6 +27,18 @@ namespace netdisk::service::transfer
             throw UploadError(Issue::invalid, "Links require tar");
         detail::ExtractionTarget target{std::move(root), header.method_, header.conflict_};
         target.links_ = header.links_;
+        target.plan_ = header.plan_;
+        if (target.plan_)
+        {
+            const auto& goal = target.plan_->target_;
+            if (header.method_ != goal.method_ || header.codec_ != goal.codec_ ||
+                header.level_.value_or(profile->default_level_) !=
+                    goal.level_.value_or(profile->default_level_) ||
+                header.conflict_ != goal.conflict_ ||
+                header.links_ != compression::ArchiveLinks::off)
+                throw UploadError(Issue::invalid, "Incremental profile mismatch");
+        }
+
         std::optional<ArchiveReceiptService::Claim> claim;
         if (header.receipt_id_)
         {
@@ -50,6 +63,8 @@ namespace netdisk::service::transfer
             if (header.links_ != compression::ArchiveLinks::off)
                 hash.add(header.links_ == compression::ArchiveLinks::copy ? "links1-copy"
                                                                           : "links1-strict");
+            if (header.plan_)
+                hash.add(header.plan_->key_.digest_);
             claim.emplace(*header.receipts_, header.owner_, *header.receipt_id_, hash.digest());
             target.claim_ = &*claim;
         }

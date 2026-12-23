@@ -1,6 +1,7 @@
 #include "netdisk-cpp/service/grpc/ArchiveClient.hpp"
 #include "netdisk-cpp/service/generic/transfer/TransferTask.hpp"
 #include "netdisk-cpp/service/grpc/ArchiveLinks.hpp"
+#include "netdisk-cpp/service/grpc/ArchivePreflight.hpp"
 #include "netdisk/transfer/v1/transfer.grpc.pb.h"
 
 #include <chrono>
@@ -79,7 +80,10 @@ namespace netdisk::service::grpc
                         target, ::grpc::SslCredentials({x.options_.trust_.pem(), {}, {}}), args));
                     pb::DownloadArchiveRequest request;
                     const auto& base = x.request_.base_path_;
-                    linkwire::writeSelection(x.request_, request);
+                    if (x.input_.plan_)
+                        encodeTicket(x.input_.plan_->key_, *request.mutable_incremental());
+                    else
+                        linkwire::writeSelection(x.request_, request);
                     if (request.has_linked())
                         linkwire::encode(linkwire::Mode::strict,
                                          *request.mutable_linked()->mutable_options());
@@ -112,7 +116,10 @@ namespace netdisk::service::grpc
                             if (message.has_header())
                             {
                                 const auto& header = message.header();
-                                if (header.relative_paths() != base.has_value() ||
+                                if (header.plan_sha256() != (x.input_.plan_
+                                                                 ? x.input_.plan_->key_.digest_
+                                                                 : std::string{}) ||
+                                    header.relative_paths() != base.has_value() ||
                                     header.preserve_links() != x.plan_.links_)
                                     throw std::runtime_error("Unexpected archive layout");
                                 if (header.extension() != x.plan_.profile_->extension_)

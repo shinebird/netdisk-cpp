@@ -1,5 +1,6 @@
 #include "netdisk-cpp/client/DownloadClient.hpp"
 #include "ClientValidation.hpp"
+#include "netdisk-cpp/client/ArchivePreflight.hpp"
 #include "netdisk-cpp/service/http/ArchiveClient.hpp"
 #include "netdisk-cpp/service/http/DownloadClient.hpp"
 #include "netdisk-cpp/service/http/UploadClient.hpp"
@@ -53,6 +54,8 @@ namespace netdisk::client
             !utils::compression::validConflictPolicy(request.conflict(),
                                                      request.archive_->request_.links_))
             throw std::invalid_argument("Expected archive selection");
+        if (request.incremental_)
+            co_await planDownload(options_, workers_, token_, request);
         service::transfer::ArchiveTransfer archive(options_, workers_, request);
 #ifdef NETDISK_ENABLE_GRPC
         if (options_.protocol_ == Protocol::grpc)

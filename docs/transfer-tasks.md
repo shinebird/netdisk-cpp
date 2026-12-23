@@ -23,6 +23,8 @@
 
 ### 同名文件处理
 
+采用 tar 系列格式并按内容比较时，可在正式传输中显式启用 [`--incremental` 文件级增量传输](archive-incremental.md)。复用的文件不进入归档，单独计入 `incremental.reused`。以下完整归档行为适用于未启用该选项时。
+
 HTTPS 校验上传、gRPC 上传和远端网盘拉取的网页默认遇到重名就停止。可以选择全部覆盖、按路径跳过，或逐字节比较后「内容相同则跳过，不同则停止」「内容相同则跳过，不同则覆盖」。两种覆盖都需在提交前确认。取消确认不会发起任务。切换目标、来源或链接策略后，请重新核对选择。
 
 原生 `task upload --https-mode verified`、`task upload --peer-protocol grpc` 及 `task extract --peer` 可附加 [`--on-conflict error|overwrite|skip|skip-identical|overwrite-if-different`](native-archive-upload.md#同名文件处理)。兼容上传、Java 模式、代理上传、服务器本地归档或直链后台解包保持原行为。保留链接与按路径跳过、按内容比较均互斥。

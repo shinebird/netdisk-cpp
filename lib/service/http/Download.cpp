@@ -4,8 +4,10 @@
 #include "netdisk-cpp/core/work/Worker.hpp"
 #include "netdisk-cpp/mime_types/MimeTypes.hpp"
 #include "netdisk-cpp/service/generic/transfer/ArchiveDownload.hpp"
+#include "netdisk-cpp/service/generic/transfer/ArchiveIncremental.hpp" // IWYU pragma: keep
 #include "netdisk-cpp/service/generic/transfer/ArchiveReader.hpp"
 #include "netdisk-cpp/service/generic/transfer/BatchDownload.hpp"
+#include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/http/BrowserDownload.hpp"
 #include "netdisk-cpp/service/http/FileService.hpp"
 #include "netdisk-cpp/utils/Config.h"
@@ -86,7 +88,11 @@ namespace netdisk::service::http
             {
                 if (plan.links_)
                     fields.set("Netdisk-Archive-Links", "1");
-                if (plan.inputs_.front().layout_ == compression::ArchiveLayout::relative)
+                if (!plan.plan_digest_.empty())
+                    fields.set("Netdisk-Archive-Plan-SHA256", transfer::hex(plan.plan_digest_));
+                if (plan.plan_digest_.empty()
+                        ? plan.inputs_.front().layout_ == compression::ArchiveLayout::relative
+                        : plan.relative_)
                     fields.set("Netdisk-Archive-Layout", "relative");
                 fields.set("Netdisk-Archive-Method", profile->method_);
                 fields.set("Netdisk-Archive-Codec", profile->codec_);
@@ -114,7 +120,11 @@ namespace netdisk::service::http
     {
         const auto active = config.workers().trackTransfer();
         const auto stop = config.workers().stopToken();
-        auto prepare = [&] { return transfer::prepareArchive(request, stop); };
+        auto prepare = [&]
+        {
+            return request.incremental_ ? request.incremental_->sending()
+                                        : transfer::prepareArchive(request, stop);
+        };
         auto plan =
             co_await core::work::run(config.workers(), core::work::WorkKind::file, prepare, stop);
         if (!plan)

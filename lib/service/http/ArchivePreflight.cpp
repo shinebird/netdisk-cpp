@@ -400,4 +400,140 @@ namespace netdisk::service::http
         }
         return m;
     }
+
+    auto encodeTicket(const tx::IncrementalTicket& k) -> json::object
+    {
+        return {
+            {    "planId",     tx::hex(k.id_)},
+            {    "ticket", tx::hex(k.ticket_)},
+            {"planSha256", tx::hex(k.digest_)}
+        };
+    }
+    auto decodeTicket(const json::object& o) -> tx::IncrementalTicket
+    {
+        if (o.size() != 3)
+            throw std::invalid_argument("Invalid ticket");
+        return {tx::binary(o.at("planId").as_string(), 16),
+                tx::binary(o.at("ticket").as_string(), 16),
+                tx::binary(o.at("planSha256").as_string(), 32)};
+    }
+    auto encodeFrame(const tx::IncrementalFrame& f) -> json::object
+    {
+        json::object o{
+            { "version",           1},
+            {"sequence", f.sequence_}
+        };
+        if (!f.phase_.empty())
+            o["phase"] = f.phase_;
+        if (!f.policy_.empty())
+            o["policy"] = f.policy_;
+        if (!f.method_.empty())
+            o["method"] = f.method_;
+        if (!f.codec_.empty())
+            o["codec"] = f.codec_;
+        if (!f.directory_.empty())
+            o["directory"] = f.directory_;
+        if (!f.decisions_.empty())
+            o["decisions"] = f.decisions_;
+        if (!f.error_.empty())
+            o["error"] = f.error_;
+        if (!f.id_.empty())
+            o["planId"] = tx::hex(f.id_);
+        if (!f.digest_.empty())
+            o["planSha256"] = tx::hex(f.digest_);
+        if (!f.ticket_.empty())
+            o["ticket"] = tx::hex(f.ticket_);
+
+        if (f.level_)
+            o["level"] = *f.level_;
+        if (f.base_)
+            o["basePath"] = *f.base_;
+        if (!f.paths_.empty())
+            o["paths"] = json::value_from(f.paths_);
+        if (!f.entries_.empty())
+            o["entries"] = encodeEntries(f.entries_);
+        if (!f.indexes_.empty())
+            o["indexes"] = json::value_from(f.indexes_);
+        if (!f.digests_.empty())
+            o["digests"] = encodeDigests(f.digests_);
+        return o;
+    }
+    auto decodeFrame(const json::object& o) -> tx::IncrementalFrame
+    {
+        if (o.at("version").to_number<int>() != 1)
+            throw std::invalid_argument("Unsupported incremental version");
+        tx::IncrementalFrame f;
+        f.sequence_ = o.at("sequence").to_number<std::uint64_t>();
+        if (o.contains("phase"))
+            f.phase_ = o.at("phase").as_string();
+        if (o.contains("policy"))
+            f.policy_ = o.at("policy").as_string();
+        if (o.contains("method"))
+            f.method_ = o.at("method").as_string();
+        if (o.contains("codec"))
+            f.codec_ = o.at("codec").as_string();
+        if (o.contains("directory"))
+            f.directory_ = o.at("directory").as_string();
+        if (o.contains("decisions"))
+            f.decisions_ = o.at("decisions").as_string();
+        if (o.contains("error"))
+            f.error_ = o.at("error").as_string();
+        if (o.contains("planId"))
+            f.id_ = tx::binary(o.at("planId").as_string(), 16);
+        if (o.contains("planSha256"))
+            f.digest_ = tx::binary(o.at("planSha256").as_string(), 32);
+        if (o.contains("ticket"))
+            f.ticket_ = tx::binary(o.at("ticket").as_string(), 16);
+
+        if (o.contains("level"))
+            f.level_ = o.at("level").to_number<int>();
+        if (o.contains("basePath"))
+            f.base_ = o.at("basePath").as_string();
+        if (o.contains("paths"))
+            f.paths_ = json::value_to<std::vector<std::string>>(o.at("paths"));
+        if (o.contains("entries"))
+            f.entries_ = decodeEntries(o.at("entries").as_array());
+        if (o.contains("indexes"))
+            f.indexes_ = decodeIndexes(o.at("indexes").as_array());
+        if (o.contains("digests"))
+            f.digests_ = decodeDigests(o.at("digests").as_array());
+        return f;
+    }
+    auto encodeIncremental(const utils::compression::ArchiveIncrementalStats& s) -> json::object
+    {
+        auto counts = [](auto& g)
+        {
+            return json::object{
+                {"files", std::to_string(g.files_)},
+                {"bytes", std::to_string(g.bytes_)}
+            };
+        };
+        return {
+            {       "selected",                 counts(s.selected_)},
+            {         "reused",                   counts(s.reused_)},
+            {    "transferred",              counts(s.transferred_)},
+            {     "sourceRead",      std::to_string(s.source_read_)},
+            {"destinationRead", std::to_string(s.destination_read_)},
+            {     "planSha256",             tx::hex(s.plan_digest_)}
+        };
+    }
+    auto decodeIncremental(const json::object& o) -> utils::compression::ArchiveIncrementalStats
+    {
+        auto counts = [&](const char* name)
+        {
+            auto& g = o.at(name).as_object();
+            return utils::compression::ArchiveCounts{number(g.at("files")), number(g.at("bytes"))};
+        };
+        utils::compression::ArchiveIncrementalStats s{
+            counts("selected"),
+            counts("reused"),
+            counts("transferred"),
+            number(o.at("sourceRead")),
+            number(o.at("destinationRead")),
+            tx::binary(o.at("planSha256").as_string(), 32)};
+        if (!s.valid())
+            throw std::invalid_argument("Invalid incremental counts");
+        return s;
+    }
+
 } // namespace netdisk::service::http

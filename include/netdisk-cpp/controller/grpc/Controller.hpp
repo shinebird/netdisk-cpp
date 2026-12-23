@@ -86,6 +86,26 @@ namespace netdisk::controller::grpc
                         const transfer::v1::LogoutRequest* request,
                         transfer::v1::LogoutResponse* response)
                 -> ::grpc::ServerUnaryReactor* override;
+            auto OpenArchiveIncremental(::grpc::CallbackServerContext* context,
+                                        const transfer::v1::ArchiveIncrementalFrame* request,
+                                        transfer::v1::ArchiveIncrementalFrame* response)
+                -> ::grpc::ServerUnaryReactor* override;
+            auto AdvanceArchiveIncremental(::grpc::CallbackServerContext* context,
+                                           const transfer::v1::ArchiveIncrementalFrame* request,
+                                           transfer::v1::ArchiveIncrementalFrame* response)
+                -> ::grpc::ServerUnaryReactor* override;
+            auto SealArchiveIncremental(::grpc::CallbackServerContext* context,
+                                        const transfer::v1::ArchiveIncrementalFrame* request,
+                                        transfer::v1::ArchiveIncrementalFrame* response)
+                -> ::grpc::ServerUnaryReactor* override;
+            auto GetArchiveIncrementalStatus(::grpc::CallbackServerContext* context,
+                                             const transfer::v1::ArchiveIncrementalFrame* request,
+                                             transfer::v1::ArchiveIncrementalFrame* response)
+                -> ::grpc::ServerUnaryReactor* override;
+            auto CancelArchiveIncremental(::grpc::CallbackServerContext* context,
+                                          const transfer::v1::ArchiveIncrementalFrame* request,
+                                          transfer::v1::ArchiveIncrementalFrame* response)
+                -> ::grpc::ServerUnaryReactor* override;
             auto OpenArchivePreflight(::grpc::CallbackServerContext* context,
                                       const transfer::v1::OpenArchivePreflightRequest* request,
                                       transfer::v1::ArchivePreflightStatus* response)
@@ -189,6 +209,10 @@ namespace netdisk::controller::grpc
         private:
             boost::asio::any_io_executor executor_;
             security::Authentication& authentication_;
+            auto incrementalCall(::grpc::CallbackServerContext* context,
+                                 const transfer::v1::ArchiveIncrementalFrame* request,
+                                 transfer::v1::ArchiveIncrementalFrame* response,
+                                 std::string_view action) -> ::grpc::ServerUnaryReactor*;
             core::work::WorkManager& workers_;
             std::counting_semaphore<32> listings_{32};
             std::counting_semaphore<32> downloads_{32};

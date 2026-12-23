@@ -119,7 +119,13 @@ defineExpose({follow})
             <dt>实际新建</dt><dd>{{ t.result.created.files }} 个文件，{{ t.result.created.bytes }} 字节</dd>
             <dt>实际覆盖</dt><dd>{{ t.result.replaced.files }} 个文件，{{ t.result.replaced.bytes }} 字节</dd>
           </template>
-          <template v-if="t.skipped">
+          <template v-if="t.result?.incremental">
+            <dt>选择总量</dt><dd>{{ t.result.incremental.selected.files }} 个文件，{{ t.result.incremental.selected.bytes }} 字节</dd>
+            <dt>复用原文件</dt><dd>{{ t.result.incremental.reused.files }} 个文件，省去 {{ t.result.incremental.reused.bytes }} 字节原始内容</dd>
+            <dt>实际打包</dt><dd>{{ t.result.incremental.transferred.files }} 个文件，{{ t.result.incremental.transferred.bytes }} 字节</dd>
+            <dt>两端比对读取</dt><dd>各 {{ t.result.incremental.sourceRead }} 字节</dd>
+          </template>
+          <template v-else-if="t.skipped">
             <dt>实际跳过</dt><dd>{{ t.skipped.files }} 个文件，{{ t.skipped.bytes }} 字节（计入归档总量）</dd>
           </template>
           <template v-else-if="t.skipping">

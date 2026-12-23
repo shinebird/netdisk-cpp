@@ -67,6 +67,8 @@ netdisk upload --server https://localhost:8443 --username user --archive `
 
 ## 同名文件处理
 
+采用 tar 系列格式并按内容比较时，可在正式传输中显式启用 [`--incremental` 文件级增量传输](archive-incremental.md)。复用的文件不进入归档，单独计入 `incremental.reused`。以下完整归档行为适用于未启用该选项时。
+
 可先[预检](archive-preflight.md)，核对预计跳过、预计写入和阻塞项。确认后去掉 `--preflight` 执行。预检结束后发生的变化会影响实际结果。
 
 ```powershell

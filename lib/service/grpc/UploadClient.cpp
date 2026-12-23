@@ -4,6 +4,7 @@
 #include "netdisk-cpp/service/generic/transfer/UploadTask.hpp"
 #include "netdisk-cpp/service/grpc/ArchiveConflict.hpp"
 #include "netdisk-cpp/service/grpc/ArchiveLinks.hpp"
+#include "netdisk-cpp/service/grpc/ArchivePreflight.hpp"
 #include "netdisk/transfer/v1/transfer.grpc.pb.h"
 
 #include <charconv>
@@ -317,10 +318,18 @@ namespace netdisk::service::grpc
                         const auto& r = response.receipt();
                         if (r.receipt_id() != id)
                             throw std::runtime_error("Unexpected archive receipt");
-                        out.receipt_ = tx::ArchiveReceipt{r.archive_size(),  r.extracted_size(),
-                                                          r.file_count(),    r.directory_count(),
-                                                          r.sha256(),        linkwire::stats(r),
-                                                          skipwire::stats(r)};
+                        out.receipt_ = tx::ArchiveReceipt{
+                            r.archive_size(),
+                            r.extracted_size(),
+                            r.file_count(),
+                            r.directory_count(),
+                            r.sha256(),
+                            linkwire::stats(r),
+                            skipwire::stats(r),
+                            false,
+                            {},
+                            r.has_incremental() ? std::optional(decodeIncremental(r.incremental()))
+                                                : std::nullopt};
                     }
                     tx::validateStatus(out, id);
                     co_return out;
@@ -365,7 +374,9 @@ namespace netdisk::service::grpc
                     pb::UploadArchiveRequest message;
                     pb::UploadArchiveResponse response;
                     auto* header = message.mutable_header();
-                    if (skipsExisting(x.request_.conflict_))
+                    if (x.request_.plan_)
+                        encodeTicket(x.request_.plan_->key_, *header->mutable_incremental());
+                    else if (skipsExisting(x.request_.conflict_))
                         skipwire::setDirectory(*header, x.request_.conflict_,
                                                x.request_.directory_);
                     else if (x.plan_.links_)
@@ -463,10 +474,18 @@ namespace netdisk::service::grpc
                     if (!ok || (x.check_ && response.receipt_id() != x.check_->id_))
                         throw std::runtime_error("Archive upload not confirmed");
                     co_return tx::ArchiveReceipt{
-                        response.archive_size(),  response.extracted_size(),
-                        response.file_count(),    response.directory_count(),
-                        response.sha256(),        linkwire::stats(response),
-                        skipwire::stats(response)};
+                        response.archive_size(),
+                        response.extracted_size(),
+                        response.file_count(),
+                        response.directory_count(),
+                        response.sha256(),
+                        linkwire::stats(response),
+                        skipwire::stats(response),
+                        false,
+                        {},
+                        response.has_incremental()
+                            ? std::optional(decodeIncremental(response.incremental()))
+                            : std::nullopt};
                 }
                 auto exchange(Operation op, Transfer& x) -> cobalt::task<Reply>
                 {

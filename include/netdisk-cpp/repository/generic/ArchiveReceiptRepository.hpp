@@ -21,6 +21,7 @@ namespace netdisk::repository
             std::uint64_t size_{}, extracted_{}, files_{}, directories_{}, published_{};
             std::optional<utils::compression::ArchiveLinkStats> links_;
             std::optional<utils::compression::ArchiveSkipStats> skipped_;
+            std::optional<utils::compression::ArchiveIncrementalStats> incremental_;
     };
 
     inline constexpr int archive_owner_limit = 100;

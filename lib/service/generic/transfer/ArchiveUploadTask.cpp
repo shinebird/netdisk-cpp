@@ -1,5 +1,6 @@
 #include "netdisk-cpp/service/generic/transfer/ArchiveUploadTask.hpp"
 #include "netdisk-cpp/core/work/Worker.hpp"
+#include "netdisk-cpp/service/generic/transfer/ArchiveIncremental.hpp" // IWYU pragma: keep
 #include "netdisk-cpp/service/generic/transfer/TransferTask.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadSource.hpp"
@@ -197,7 +198,8 @@ namespace netdisk::service::transfer
                 stats_->links_,
                 {},
                 request_.links_ == compression::ArchiveLinks::copy,
-                request_.conflict_};
+                request_.conflict_,
+                request_.plan_ ? std::optional(request_.plan_->stats_) : std::nullopt};
     }
 
     void ArchiveUploadTransfer::freeze()
@@ -333,7 +335,8 @@ namespace netdisk::service::transfer
                 check_ ? hex(check_->id_) : std::string{},
                 recovered_,
                 r.links_,
-                r.skipped_};
+                r.skipped_,
+                r.incremental_};
     }
     auto runArchiveUpload(const client::ClientOptions& options, work::WorkManager& workers,
                           const client::ArchiveUploadRequest& request,
@@ -379,7 +382,8 @@ namespace netdisk::service::transfer
             }
             for (const auto& path : request.sources_)
                 selection.paths_.push_back(absolute(path));
-            auto plan = prepareArchive(selection, options.stop_);
+            auto plan =
+                request.plan_ ? request.plan_->sending() : prepareArchive(selection, options.stop_);
             if (!plan)
             {
                 if (plan.error() == ArchiveError::conflict)
