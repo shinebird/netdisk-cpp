@@ -9,6 +9,9 @@ namespace netdisk::service::grpc
     {
         response.Clear();
         response.set_version(1);
+        auto& conflicts = *response.mutable_archive_conflicts();
+        conflicts.set_version(1);
+        conflicts.set_skip_existing(true);
         response.set_list_files(true);
         auto& file_links = *response.mutable_file_links();
         file_links.set_version(1);

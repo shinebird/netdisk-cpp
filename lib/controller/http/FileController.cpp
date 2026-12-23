@@ -479,6 +479,13 @@ namespace netdisk::controller::http
                     {                "uploadArchive",                                                 true},
                     {           "batchUploadArchive",                                                 true},
                 };
+                result["archiveConflicts"] = boost::json::object{
+                    {       "version",                        1},
+                    {  "skipExisting",                     true},
+                    { "skipWithLinks",                    false},
+                    {"backgroundPush", config.tasks_ != nullptr},
+                    {"backgroundPull", config.tasks_ != nullptr}
+                };
                 result["archiveLinks"] = service::http::linkwire::capabilities(
                     config.tasks_ && config.tasks_->allow_archive_links_);
                 result["archiveTree"] = boost::json::object{

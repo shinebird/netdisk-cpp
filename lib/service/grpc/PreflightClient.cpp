@@ -103,12 +103,16 @@ namespace netdisk::service::grpc
                     -> cobalt::task<tx::PreflightReport> override
                 {
                     pb::PreflightArchiveDestinationRequest request;
-                    request.set_directory(check.directory_);
+                    if (check.conflict_ == utils::compression::ArchiveConflictPolicy::skip)
+                        request.set_skip_existing_directory(check.directory_);
+                    else
+                        request.set_directory(check.directory_);
                     request.set_method(check.method_);
                     request.set_codec(check.codec_);
                     if (check.level_)
                         request.set_level(*check.level_);
-                    request.set_confirmed(check.confirmed_);
+                    request.set_confirmed(check.conflict_ ==
+                                          utils::compression::ArchiveConflictPolicy::overwrite);
                     request.set_links(tx::linkMode(check.links_));
                     encodeEntries(entries, *request.mutable_entries());
                     pb::ArchivePreflightReport report;

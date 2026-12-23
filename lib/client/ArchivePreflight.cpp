@@ -47,7 +47,14 @@ namespace netdisk::client
                 {
                     try
                     {
-                        co_return co_await peer.inspect(target_, entries);
+                        auto result = co_await peer.inspect(target_, entries);
+                        if (result.estimated_skipped_.has_value() !=
+                                (target_.conflict_ ==
+                                 utils::compression::ArchiveConflictPolicy::skip) ||
+                            (result.estimated_skipped_ &&
+                             result.estimated_skipped_->files_ > entries.size()))
+                            throw std::runtime_error("Archive conflict policy not acknowledged");
+                        co_return result;
                     }
                     catch (...)
                     {
@@ -128,7 +135,11 @@ namespace netdisk::client
                         sink = local;
                     auto report = tx::unavailablePreflight("URL_CONTENT_UNCHECKED");
                     if (peer)
+                    {
                         report = co_await peer->scan(source_, sink);
+                        if (report.estimated_skipped_)
+                            throw std::runtime_error("Unexpected source estimate");
+                    }
                     if (sink && report.source_ &&
                         (report.scanned_ > 1000000 ||
                          checked_ !=
@@ -162,7 +173,7 @@ namespace netdisk::client
             check.source_.paths_.push_back(absoluteText(path));
         if (in.base_path_)
             check.source_.base_path_ = absoluteText(*in.base_path_);
-        check.target_ = {in.directory_, in.method_, in.codec_, in.level_, in.links_, in.confirmed_};
+        check.target_ = {in.directory_, in.method_, in.codec_, in.level_, in.links_, in.conflict_};
         auto token = co_await service::http::login(options, secret);
         auto peer = remote(options, token);
         co_return co_await check.upload(peer.get());
@@ -173,7 +184,7 @@ namespace netdisk::client
     {
         Check check{workers, options.stop_};
         check.target_.directory_ = absoluteText(in.destination_);
-        check.target_.confirmed_ = in.confirmed_;
+        check.target_.conflict_ = in.conflict();
         if (!in.archive_)
             co_return co_await check.download(nullptr, false);
         validateOptions(options);
@@ -183,7 +194,7 @@ namespace netdisk::client
                          src.codec_,
                          src.level_,
                          src.links_,
-                         in.confirmed_,
+                         in.conflict(),
                          !extract};
         auto token = co_await service::http::login(options, secret);
         auto peer = remote(options, token);
@@ -210,7 +221,7 @@ namespace netdisk::client
         Check check{workers, stop};
         check.progress_ = &progress;
         check.target_ = {in.destination_, in.method_, in.codec_,
-                         in.level_,       in.links_,  in.confirmed_};
+                         in.level_,       in.links_,  in.conflict_};
         if (pull && !in.pull_port_)
         {
             check.target_.level_.reset();

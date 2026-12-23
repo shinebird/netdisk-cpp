@@ -1,6 +1,7 @@
 #pragma once
 
 #include "netdisk-cpp/repository/generic/ArchiveReceipt.hpp"
+#include "netdisk-cpp/utils/compression/ArchiveConflict.hpp"
 
 #include <optional>
 
@@ -42,8 +43,9 @@ namespace netdisk::repository
             std::optional<std::uint64_t> size_, count_, received_;
             std::optional<PeerProtocol> peer_protocol_, pull_protocol_;
             bool digest_verified_{}, verified_https_{};
-            bool confirmed_{};
+            utils::compression::ArchiveConflictPolicy conflict_{};
             std::optional<ArchiveReceipt> receipt_;
+            std::optional<utils::compression::ArchiveSkipStats> skipping_;
             std::optional<std::uint64_t> published_;
             bool restored_{}, progress_incomplete_{};
             std::optional<bool> can_verify_;

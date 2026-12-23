@@ -97,12 +97,32 @@ namespace
             for (int i = 1; i <= 101; ++i)
             {
                 auto r = task(owner, i);
+                const bool skip = i == 1 || i == 101;
+                if (skip)
+                {
+                    r.info_.conflict_ = netdisk::utils::compression::ArchiveConflictPolicy::skip;
+                    r.info_.pull_protocol_ = repo::PeerProtocol::https;
+                }
                 check(store->insert(r));
+                if (skip)
+                {
+                    check(store->find(owner, r.info_.id_, 1001)->info_.conflict_ ==
+                          r.info_.conflict_);
+                    r.info_.receipt_ = repo::ArchiveReceipt{8192, 4096, 2, 0, std::string(32, 'a')};
+                    r.info_.receipt_->skipped_ =
+                        netdisk::utils::compression::ArchiveSkipStats{1, 377};
+                }
                 r.phase_ = repo::TaskPhase::finished;
                 r.info_.state_ = repo::TaskState::succeeded;
                 r.info_.finished_ = 1100;
                 r.expires_ = 2100;
                 store->save(r);
+                if (skip)
+                {
+                    const auto copy = store->find(owner, r.info_.id_, 1101).value();
+                    check(copy.info_.receipt_ == r.info_.receipt_ &&
+                          copy.info_.conflict_ == r.info_.conflict_);
+                }
                 if (i == 1)
                 {
                     const repo::TaskVisibilityChanges changes{ref(r)};

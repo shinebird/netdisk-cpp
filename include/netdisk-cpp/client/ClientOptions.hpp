@@ -1,5 +1,6 @@
 #pragma once
 
+#include "netdisk-cpp/utils/compression/ArchiveConflict.hpp"
 #include "netdisk-cpp/utils/compression/ArchiveLinks.hpp"
 #include "netdisk-cpp/utils/ssl/TrustStore.hpp"
 
@@ -45,6 +46,7 @@ namespace netdisk::client
             bool extracting_{};
             std::string receipt_id_, archive_digest_;
             std::uint64_t directories_{};
+            std::optional<utils::compression::ArchiveSkipStats> skipping_;
     };
     struct ClientOptions
     {
@@ -63,7 +65,7 @@ namespace netdisk::client
             std::vector<std::filesystem::path> sources_;
             std::string directory_, method_, codec_;
             std::optional<int> level_;
-            bool confirmed_{};
+            utils::compression::ArchiveConflictPolicy conflict_{};
             std::optional<std::filesystem::path> base_path_;
             utils::compression::ArchiveLinks links_{};
     };
@@ -75,6 +77,7 @@ namespace netdisk::client
             std::string receipt_id_;
             bool recovered_{};
             std::optional<utils::compression::ArchiveLinkStats> links_;
+            std::optional<utils::compression::ArchiveSkipStats> skipped_;
     };
     struct Request
     {

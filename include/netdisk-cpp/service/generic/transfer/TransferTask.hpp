@@ -1,6 +1,7 @@
 #pragma once
 
 #include "netdisk-cpp/repository/generic/TransferTaskRecord.hpp"
+#include "netdisk-cpp/utils/compression/ArchiveConflict.hpp"
 #include "netdisk-cpp/utils/compression/ArchiveLinks.hpp"
 
 #include "netdisk-cpp/service/generic/transfer/ArchiveReceipt.hpp"
@@ -62,7 +63,7 @@ namespace netdisk::service::transfer
             std::string expected_;
             auto validArchiveTree() const -> bool;
             void setPullLevel(std::optional<int> level);
-            bool confirmed_{};
+            utils::compression::ArchiveConflictPolicy conflict_{};
             std::string proxy_type_, proxy_host_, proxy_username_, proxy_password_;
             std::uint32_t proxy_port_{};
     };
@@ -84,7 +85,8 @@ namespace netdisk::service::transfer
             boost::lockfree::spsc_value<std::shared_ptr<TransferFile>,
                                         boost::lockfree::allow_multiple_reads<true>>
                 file_;
-            std::atomic_uint64_t total_{}, extra_bytes_{}, completed_{};
+            std::atomic_uint64_t total_{}, extra_bytes_{}, completed_{}, skipped_files_{},
+                skipped_bytes_{};
             std::atomic_int64_t count_{-1};
             std::atomic_int64_t received_{};
             // Accessed by the task's execution strand, including the final response reader.

@@ -48,6 +48,14 @@ HTTP JSON 及原生命令行使用十进制字符串表示计数和字节数。`
 
 例如普通文件 A 为 10 MiB，B 是 A 的硬链接，C 是指向 A 的相对软链接。启用链接保留后，逻辑大小为 20 MiB，打包前数据为 10 MiB，硬链接节省 10 MiB。若两种链接均须复制，最多再写入 20 MiB。实际节省请核对[归档回执](archive-links.md)。
 
+## 预计跳过和写入
+
+[选择同名文件处理方式](native-archive-upload.md#同名文件处理)后，请用与正式传输相同的选项预检。默认重名阻塞。覆盖时 `DESTINATION_EXISTS` 为提醒。跳过时 `DESTINATION_WILL_SKIP` 为目标端提醒，文件与目录冲突等仍阻塞。
+
+- `skipped` 统计源端遍历时忽略的条目。选择 `skip` 后，`conflictPolicy` 为 `"skip"`，`estimatedSkippedFiles` 和 `estimatedSkippedBytes` 另计已检查目标中的同名普通文件数和源正文大小。跨批次累加全部结果，明细截断不影响计数。
+- 完整核对源与目标后，`estimatedWriteBytes` 为 `payloadBytes` 减 `estimatedSkippedBytes`。空间提醒按该数值比较，不含目录、元数据或 7z 整包暂存。已有阻塞项时仍须先解决冲突。检查不完整时不要把缺失的估算当作零。直链预检不会下载归档，无法提前知道哪些文件会被跳过。
+- HTTPS 目标预检使用 `skipExistingDirectory` 代替 `directory`，gRPC 对应 `skip_existing_directory`。后台预检和提交均以 `skipExistingDestination` 代替 `destination`，gRPC 对应 `skip_existing_destination`。新旧目标字段互斥。预检不锁定目标，最终以实际回执为准。
+
 ## 定位冲突与导出报告
 
 在文件列表或服务器间传输页完成预检后，可按严重程度、来源和类型筛选。点「查看样例」定位到一组，再用归档内相对路径或代码搜索该组的样例。点「清除筛选」恢复全部分类。搜索只查已保留的样例，找不到某个文件名并不能证明它没有问题。

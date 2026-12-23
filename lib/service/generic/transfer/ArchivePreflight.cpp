@@ -96,9 +96,15 @@ namespace netdisk::service::transfer
     }
     void PreflightReport::finish(bool copy)
     {
+        if (estimated_skipped_ && source_ && destination_ && !incomplete_)
+        {
+            if (!estimated_skipped_->valid(files_, payload_))
+                throw std::invalid_argument("Invalid skip estimate");
+            estimated_write_ = payload_ - estimated_skipped_->bytes_;
+        }
         if (!available_)
             return;
-        if (payload_ > *available_)
+        if (estimated_write_.value_or(payload_) > *available_)
             issue(IssueOrigin::destination, "INSUFFICIENT_SPACE", {}, true);
         else if (copy && fallback_ > *available_ - payload_)
             issue(IssueOrigin::destination, "FALLBACK_SPACE", {}, true);
@@ -348,6 +354,11 @@ namespace netdisk::service::transfer
     {
         using Kind = disk::EntryKind;
         PreflightReport report;
+        if (!utils::compression::validConflictPolicy(request.conflict_, request.links_) ||
+            (request.save_ && request.conflict_ == utils::compression::ArchiveConflictPolicy::skip))
+            throw std::invalid_argument("Invalid skip policy");
+        if (request.conflict_ == utils::compression::ArchiveConflictPolicy::skip)
+            report.estimated_skipped_.emplace();
         if (entries.size() > manifest_batch)
             throw std::invalid_argument("Manifest too large");
         const auto directory = localPath(request.directory_);
@@ -475,9 +486,23 @@ namespace netdisk::service::transfer
                     }
                     const auto expected = symbolic ? Kind::symbolic_link : Kind::regular;
                     const bool replaceable = *kind == Kind::regular;
-                    report.issue({replaceable && request.confirmed_ ? "WARNING" : "ERROR",
-                                  replaceable ? "DESTINATION_EXISTS" : "DESTINATION_TYPE_CONFLICT",
-                                  e.name_, IssueOrigin::destination, expected, *kind, segment});
+                    const bool skip =
+                        replaceable &&
+                        request.conflict_ == utils::compression::ArchiveConflictPolicy::skip;
+                    if (skip)
+                    {
+                        ++report.estimated_skipped_->files_;
+                        add(report.estimated_skipped_->bytes_, e.size_);
+                    }
+                    report.issue(
+                        {replaceable && request.conflict_ !=
+                                            utils::compression::ArchiveConflictPolicy::error
+                             ? "WARNING"
+                             : "ERROR",
+                         skip          ? "DESTINATION_WILL_SKIP"
+                         : replaceable ? "DESTINATION_EXISTS"
+                                       : "DESTINATION_TYPE_CONFLICT",
+                         e.name_, IssueOrigin::destination, expected, *kind, segment});
                 }
             }
             catch (const std::system_error&)

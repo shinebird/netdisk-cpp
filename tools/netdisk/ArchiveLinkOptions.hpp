@@ -1,5 +1,6 @@
 #pragma once
 
+#include "netdisk-cpp/utils/compression/ArchiveConflict.hpp"
 #include "netdisk-cpp/utils/compression/ArchiveLinks.hpp"
 
 #include <stdexcept>
@@ -27,5 +28,27 @@ namespace netdisk::tools
         if (vm.at("link-fallback").as<std::string>() == "copy")
             return Mode::copy;
         throw std::invalid_argument("Expected --link-fallback error or copy");
+    }
+
+    inline auto archiveConflictPolicy(const boost::program_options::variables_map& vm, bool allowed,
+                                      utils::compression::ArchiveLinks links)
+        -> utils::compression::ArchiveConflictPolicy
+    {
+        using Policy = utils::compression::ArchiveConflictPolicy;
+        if (!vm.count("on-conflict"))
+            return utils::compression::archiveConflict(vm.count("confirmed") != 0);
+        if (!allowed || vm.count("confirmed"))
+            throw std::invalid_argument("--on-conflict requires archive extraction or verified "
+                                        "archive upload and excludes --confirmed");
+        const auto& value = vm.at("on-conflict").as<std::string>();
+        if (value == "error")
+            return Policy::error;
+        if (value == "overwrite")
+            return Policy::overwrite;
+        if (value != "skip")
+            throw std::invalid_argument("Expected --on-conflict error, overwrite or skip");
+        if (!utils::compression::validConflictPolicy(Policy::skip, links))
+            throw std::invalid_argument("--on-conflict skip excludes --preserve-links");
+        return Policy::skip;
     }
 } // namespace netdisk::tools

@@ -6,6 +6,7 @@
 #include "netdisk-cpp/service/generic/transfer/BatchDownloadService.hpp"
 #include "netdisk-cpp/service/generic/transfer/TransferTaskService.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
+#include "netdisk-cpp/service/grpc/ArchiveConflict.hpp"
 #include "netdisk-cpp/service/grpc/ArchiveLinks.hpp"
 #include "netdisk-cpp/service/grpc/ArchivePreflight.hpp"
 #include "netdisk-cpp/service/grpc/Capabilities.hpp"
@@ -490,6 +491,8 @@ namespace netdisk::controller::grpc
             out.set_extracted_size(r.extracted_size_);
             out.set_file_count(r.files_);
             out.set_directory_count(r.directories_);
+            if (r.skipped_)
+                service::grpc::skipwire::describe(*out.mutable_skipped(), *r.skipped_);
             if (r.links_)
             {
                 auto* stats = out.mutable_links();
@@ -512,8 +515,18 @@ namespace netdisk::controller::grpc
             if (!read || !first.has_header())
                 co_return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Expected archive header");
             const auto& in = first.header();
-            tx::ArchiveUploadHeader header{
-                in.directory(), in.method(), in.codec(), {}, in.confirmed()};
+            tx::ArchiveUploadHeader header{in.directory(),
+                                           in.method(),
+                                           in.codec(),
+                                           {},
+                                           utils::compression::archiveConflict(in.confirmed())};
+            if (in.has_skip_existing_directory())
+            {
+                if (!in.directory().empty() || in.has_linked() || in.confirmed())
+                    co_return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Invalid skip target");
+                header.directory_ = in.skip_existing_directory();
+                header.conflict_ = utils::compression::ArchiveConflictPolicy::skip;
+            }
             if (in.has_level())
                 header.level_ = in.level();
             if (in.has_linked())
@@ -676,6 +689,9 @@ namespace netdisk::controller::grpc
             out.set_receipt_recovered(in.recovered_);
             out.set_restored(in.restored_);
             out.set_progress_incomplete(in.progress_incomplete_);
+            out.set_skip_existing(in.conflict_ == utils::compression::ArchiveConflictPolicy::skip);
+            if (in.skipping_)
+                service::grpc::skipwire::describe(*out.mutable_skipping(), *in.skipping_);
             if (in.can_verify_)
                 out.set_can_verify(*in.can_verify_);
             out.set_task_id(tx::binary(in.id_, 16));
@@ -688,19 +704,22 @@ namespace netdisk::controller::grpc
                 const bool grpc = *in.peer_protocol_ == tx::PeerProtocol::grpc;
                 out.set_peer_protocol(grpc ? v1::PEER_GRPC : v1::PEER_HTTPS);
                 if (grpc)
-                    out.set_confirmed(in.confirmed_);
+                    out.set_confirmed(in.conflict_ ==
+                                      utils::compression::ArchiveConflictPolicy::overwrite);
             }
             auto* pull = in.pull_protocol_ ? out.mutable_archive_pull() : nullptr;
             if (pull)
             {
                 pull->set_protocol(*in.pull_protocol_ == tx::PeerProtocol::grpc ? v1::PEER_GRPC
                                                                                 : v1::PEER_HTTPS);
-                pull->set_confirmed(in.confirmed_);
+                pull->set_confirmed(in.conflict_ ==
+                                    utils::compression::ArchiveConflictPolicy::overwrite);
                 pull->set_digest_verified(in.digest_verified_);
             }
             auto* verified = in.verified_https_ ? out.mutable_verified_https_upload() : nullptr;
             if (verified)
-                verified->set_confirmed(in.confirmed_);
+                verified->set_confirmed(in.conflict_ ==
+                                        utils::compression::ArchiveConflictPolicy::overwrite);
             if (in.receipt_)
             {
                 auto* r = pull       ? pull->mutable_receipt()
@@ -979,6 +998,8 @@ namespace netdisk::controller::grpc
                     response->mutable_archive_preflight()->set_peer(tasks);
                     if (tasks)
                     {
+                        response->mutable_archive_conflicts()->set_background_push(true);
+                        response->mutable_archive_conflicts()->set_background_pull(true);
                         response->mutable_archive_links()->set_extract_archive(restore_links);
                         *response->mutable_background_archive_links() = response->archive_links();
                         *response->mutable_background_archive_tree() = response->archive_tree();
@@ -1085,7 +1106,15 @@ namespace netdisk::controller::grpc
             return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Invalid task request");
 
         in.id_ = tx::hex(request->task_id());
-        in.destination_ = request->destination();
+        if (request->has_skip_existing_destination())
+        {
+            if (!request->destination().empty() || request->skip_existing_destination().empty())
+                return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Invalid skip destination");
+            in.conflict_ = utils::compression::ArchiveConflictPolicy::skip;
+            in.destination_ = request->skip_existing_destination();
+        }
+        else
+            in.destination_ = request->destination();
         in.display_name_ = request->display_name();
         setProxy(in, request->proxy());
         in.source_ = request->source();
@@ -1107,7 +1136,13 @@ namespace netdisk::controller::grpc
             in.method_ = peer.method();
             in.codec_ = peer.codec();
             in.setPullLevel(peer.has_level() ? std::optional(peer.level()) : std::nullopt);
-            in.confirmed_ = peer.confirmed();
+            if (peer.confirmed())
+            {
+                if (in.conflict_ == utils::compression::ArchiveConflictPolicy::skip)
+                    return ::grpc::Status(::grpc::INVALID_ARGUMENT,
+                                          "Contradictory conflict options");
+                in.conflict_ = utils::compression::ArchiveConflictPolicy::overwrite;
+            }
             in.expected_ = peer.sha256();
         }
         return ::grpc::Status::OK;
@@ -1146,7 +1181,15 @@ namespace netdisk::controller::grpc
             return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Invalid task request");
 
         in.id_ = tx::hex(request->task_id());
-        in.destination_ = request->destination();
+        if (request->has_skip_existing_destination())
+        {
+            if (!request->destination().empty() || request->skip_existing_destination().empty())
+                return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Invalid skip destination");
+            in.conflict_ = utils::compression::ArchiveConflictPolicy::skip;
+            in.destination_ = request->skip_existing_destination();
+        }
+        else
+            in.destination_ = request->destination();
         in.display_name_ = request->display_name();
         setProxy(in, request->proxy());
         in.kind_ = tx::TaskKind::batch_upload;
@@ -1158,7 +1201,13 @@ namespace netdisk::controller::grpc
             const auto& target = request->verified_https_target();
             in.host_ = target.host();
             in.verified_https_port_ = target.port();
-            in.confirmed_ = target.confirmed();
+            if (target.confirmed())
+            {
+                if (in.conflict_ == utils::compression::ArchiveConflictPolicy::skip)
+                    return ::grpc::Status(::grpc::INVALID_ARGUMENT,
+                                          "Contradictory conflict options");
+                in.conflict_ = utils::compression::ArchiveConflictPolicy::overwrite;
+            }
         }
         else if (request->has_grpc_target())
         {
@@ -1168,7 +1217,13 @@ namespace netdisk::controller::grpc
             in.peer_protocol_ = tx::PeerProtocol::grpc;
             in.host_ = target.host();
             in.peer_grpc_port_ = target.port();
-            in.confirmed_ = target.confirmed();
+            if (target.confirmed())
+            {
+                if (in.conflict_ == utils::compression::ArchiveConflictPolicy::skip)
+                    return ::grpc::Status(::grpc::INVALID_ARGUMENT,
+                                          "Contradictory conflict options");
+                in.conflict_ = utils::compression::ArchiveConflictPolicy::overwrite;
+            }
         }
         else
             in.host_ = request->host();
@@ -1628,14 +1683,23 @@ namespace netdisk::controller::grpc
                 auto run = [&]
                 {
                     if (request->ByteSizeLong() > 1024U * 1024U ||
-                        request->ByteSizeLong() - request->directory().size() > tx::manifest_bytes)
+                        request->ByteSizeLong() - request->directory().size() -
+                                request->skip_existing_directory().size() >
+                            tx::manifest_bytes)
                         throw std::invalid_argument("Manifest too large");
                     tx::DestinationCheck check{request->directory(), request->method(),
                                                request->codec()};
                     if (request->has_level())
                         check.level_ = request->level();
                     check.links_ = tx::linkMode(request->links());
-                    check.confirmed_ = request->confirmed();
+                    if (request->has_skip_existing_directory())
+                    {
+                        if (!check.directory_.empty())
+                            throw std::invalid_argument("Mixed archive destinations");
+                        check.directory_ = request->skip_existing_directory();
+                    }
+                    check.conflict_ = utils::compression::archiveConflict(
+                        request->confirmed(), request->has_skip_existing_directory());
                     return tx::inspectDestination(check,
                                                   service::grpc::decodeEntries(request->entries()),
                                                   tasks->allow_archive_links_, stop);

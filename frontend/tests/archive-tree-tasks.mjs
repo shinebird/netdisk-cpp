@@ -107,10 +107,11 @@ try{
     await page.getByLabel(push?'源服务器基目录':'远端网盘基目录').fill(base)
     const input=page.getByLabel(push?'源文件及目录':'远端文件及目录')
     const links=mode==='links'||checking
-    const paths=links?[first]:[first,second,empty]
+    const skipping=mode==='skip'
+    const paths=links||skipping?[first]:[first,second,empty]
     await input.fill(paths.join('\n'))
     const start=page.getByRole('button',{name:push?'开始上传':'开始下载'})
-    if(push&&!links){
+    if(push&&!links&&!skipping){
       const mode=page.getByLabel('服务器间传输协议')
       for(const protocol of ['http','java']){
         await mode.selectOption(protocol)
@@ -132,8 +133,18 @@ try{
         await protocol.selectOption('verified')
         assert(await page.getByLabel('保留文件软链接和硬链接').isChecked())
       }
+      assert(await page.getByLabel('跳过已有的同名普通文件').isDisabled())
       await page.getByLabel('接收端无法创建链接时允许复制文件').check()
       assert.equal(await page.getByLabel('压缩格式').locator('option:checked').innerText(),'ZSTD')
+    }else if(skipping){
+      const target=join(root,'web-'+op,basename(first))
+      await mkdir(target,{recursive:true})
+      await writeFile(join(target,'1'),'keep')
+      await page.getByLabel('跳过已有的同名普通文件').check()
+      await page.getByRole('button',{name:'归档预检'}).tap()
+      await page.getByText(/目标端预计跳过 1 个文件/).waitFor()
+      await page.getByText(/预计写入 44 字节/).waitFor()
+      assert.equal(await readFile(join(target,'1'),'utf8'),'keep')
     }else await page.getByText('甲/同名;1.txt',{exact:true}).waitFor()
     if(checking){
       await page.getByRole('button',{name:'归档预检'}).tap()
@@ -206,6 +217,10 @@ try{
     const sent=page.waitForRequest('**/service/transfer/'+op)
     await start.tap()
     const request=(await sent).postDataJSON()
+    if(skipping){
+      assert(!('destination' in request))
+      assert.equal(request.skipExistingDestination,join(root,'web-'+op))
+    }
     const selection=push?request:request.peerArchive
     assert(!('paths' in selection)&&!('password' in selection))
     assert.deepEqual(selection.tree,{basePath:base,paths})
@@ -213,6 +228,12 @@ try{
     assert.equal(selection.linkFallback,links?'copy':undefined)
     const row=page.getByRole('article',{name:(push?'批量上传 ':'下载并解压 ')+request.taskId})
     await row.getByText('已完成',{exact:true}).waitFor()
+    if(skipping){
+      await row.getByText('任务详情',{exact:true}).tap()
+      await row.getByText(/1 个文件，1048953 字节/).waitFor()
+      assert.equal(await readFile(join(root,'web-'+op,basename(first),'1'),'utf8'),'keep')
+      console.log('PASS browser',op,'skip preview, submission and receipt')
+    }
     if(links){
       await row.getByText('任务详情',{exact:true}).tap()
       await row.getByText('软链接 2 个，硬链接 1 个',{exact:true}).waitFor()

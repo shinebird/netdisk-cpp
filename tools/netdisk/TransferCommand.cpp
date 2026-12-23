@@ -1,4 +1,5 @@
 #include "TransferCommand.hpp"
+#include "netdisk-cpp/service/http/ArchiveConflict.hpp"
 
 #include <chrono>
 #include <csignal>
@@ -130,6 +131,7 @@ namespace netdisk::tools
             info["sourceBytes"] = p.source_bytes_;
             info.erase("confirmed");
         }
+        netdisk::service::http::skipwire::describe(info, p.skipping_, "skipping");
         if (p.extracting_)
         {
             info["currentFile"] = p.name_;

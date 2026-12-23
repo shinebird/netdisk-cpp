@@ -90,6 +90,10 @@ namespace netdisk::repository::sqlite
                 "owner,receipt_id,fingerprint,state,archive_size,extracted_size,file_count,"
                 "directory_count,sha256,published_files,error_code,created,finished,expires FROM "
                 "archive_receipts LIMIT 0");
+        db.exec(R"sql(CREATE TABLE IF NOT EXISTS archive_receipt_skips(
+ owner INTEGER NOT NULL,receipt_id BLOB NOT NULL,
+ skipped_files INTEGER NOT NULL CHECK(skipped_files>=0), skipped_bytes INTEGER NOT NULL CHECK(skipped_bytes>=0),
+ PRIMARY KEY(owner,receipt_id),FOREIGN KEY(owner,receipt_id) REFERENCES archive_receipts(owner,receipt_id) ON DELETE CASCADE))sql");
         db.exec(R"sql(CREATE TABLE IF NOT EXISTS archive_receipt_links(
              owner INTEGER NOT NULL,receipt_id BLOB NOT NULL,
              symbolic INTEGER NOT NULL,hard INTEGER NOT NULL,copied_symbolic INTEGER NOT NULL,copied_hard INTEGER NOT NULL,copied_bytes INTEGER NOT NULL,
@@ -105,8 +109,10 @@ namespace netdisk::repository::sqlite
             database_->db_,
             "SELECT "
             "state,created,finished,archive_size,extracted_size,file_count,directory_count,sha256,"
-            "published_files,error_code,symbolic,hard,copied_symbolic,copied_hard,copied_bytes "
+            "published_files,error_code,symbolic,hard,copied_symbolic,copied_hard,copied_bytes,"
+            "skipped_files,skipped_bytes "
             "FROM archive_receipts LEFT JOIN archive_receipt_links USING(owner,receipt_id) "
+            "LEFT JOIN archive_receipt_skips USING(owner,receipt_id) "
             "WHERE owner=? AND receipt_id=? AND (expires IS NULL OR expires>?)");
         q.bind(1, owner);
         blob(q, 2, id);
@@ -128,6 +134,14 @@ namespace netdisk::repository::sqlite
             r.files_ = q.getColumn(5).getInt64();
             r.directories_ = q.getColumn(6).getInt64();
             r.digest_ = q.getColumn(7).getString();
+            if (!q.isColumnNull(15))
+            {
+                r.skipped_ = utils::compression::ArchiveSkipStats{
+                    static_cast<std::uint64_t>(q.getColumn(15).getInt64()),
+                    static_cast<std::uint64_t>(q.getColumn(16).getInt64())};
+                if (r.links_ || !r.skipped_->valid(r.files_, r.extracted_))
+                    throw std::runtime_error("Invalid skip statistics");
+            }
         }
         r.published_ = q.getColumn(8).getInt64();
         if (!q.isColumnNull(9))
@@ -193,6 +207,15 @@ namespace netdisk::repository::sqlite
         q.bind(13, previous);
         if (q.exec() != 1)
             throw std::runtime_error("Stale archive receipt");
+        if (r.state_ == "COMMITTED" && r.skipped_)
+        {
+            SQLite::Statement stats(db, "INSERT INTO archive_receipt_skips VALUES(?,?,?,?)");
+            stats.bind(1, r.owner_);
+            blob(stats, 2, r.id_);
+            stats.bind(3, static_cast<std::int64_t>(r.skipped_->files_));
+            stats.bind(4, static_cast<std::int64_t>(r.skipped_->bytes_));
+            stats.exec();
+        }
         if (r.state_ == "COMMITTED" && r.links_)
         {
             SQLite::Statement stats(db, "INSERT INTO archive_receipt_links VALUES(?,?,?,?,?,?,?)");

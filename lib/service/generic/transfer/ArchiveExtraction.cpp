@@ -69,7 +69,8 @@ namespace netdisk::service::transfer
                                               .unknown_size_ = true,
                                               .files_ = stage.files(),
                                               .source_bytes_ = stage.bytes(),
-                                              .extracting_ = true};
+                                              .extracting_ = true,
+                                              .skipping_ = stage.skipped()};
                     // Only the network strand calls the user's progress handler.
                     asio::post(executor_, [notify = target_.client_->progress_,
                                            p = std::move(snapshot)] { notify(p); });
@@ -87,7 +88,7 @@ namespace netdisk::service::transfer
                 {
                     check();
                     compression::StagedExtraction stage(
-                        target_.root_, target_.confirmed_,
+                        target_.root_, target_.conflict_,
                         target_.client_ ? target_.client_->state_dir_ : std::filesystem::path{},
                         target_.links_);
                     utils::Sha256 hash;
@@ -125,6 +126,11 @@ namespace netdisk::service::transfer
                             }
                             current->written_ = done;
                             task->total_ = stage.bytes();
+                            if (auto skipped = stage.skipped())
+                            {
+                                task->skipped_files_ = skipped->files_;
+                                task->skipped_bytes_ = skipped->bytes_;
+                            }
                         };
                         progress.completed_ = [task] { ++task->completed_; };
                     }
@@ -161,6 +167,7 @@ namespace netdisk::service::transfer
                         throw UploadError(Issue::digest, "Archive digest mismatch");
                     ArchiveReceipt result{bytes, stage.bytes(), stage.files(), stage.directories(),
                                           std::move(digest)};
+                    result.skipped_ = stage.skipped();
                     if (stage.acceptsLinks())
                         result.links_ = stage.prepareLinks([&] { check(); });
                     if (target_.claim_)
@@ -334,7 +341,7 @@ namespace netdisk::service::transfer
                 }
         };
         Body body{source, request.expected_};
-        detail::ExtractionTarget target{request.destination_, method, request.confirmed_, &options};
+        detail::ExtractionTarget target{request.destination_, method, request.conflict(), &options};
         if (request.archive_)
             target.links_ = request.archive_->request_.links_;
         auto receipt = co_await detail::receiveStaged(
@@ -342,6 +349,7 @@ namespace netdisk::service::transfer
         co_return client::ExtractionResult{std::move(target.format_), std::move(target.filter_),
                                            hex(receipt.digest_),      receipt.archive_size_,
                                            receipt.extracted_size_,   receipt.files_,
-                                           receipt.directories_,      receipt.links_};
+                                           receipt.directories_,      receipt.links_,
+                                           receipt.skipped_};
     }
 } // namespace netdisk::service::transfer

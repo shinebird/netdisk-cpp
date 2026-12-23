@@ -1,6 +1,7 @@
 #pragma once
 
 #include "netdisk-cpp/service/generic/transfer/ArchiveExtraction.hpp"
+#include "netdisk-cpp/utils/compression/ArchiveConflict.hpp"
 #include "netdisk-cpp/utils/compression/ArchiveLinks.hpp"
 
 #include <optional>
@@ -16,7 +17,7 @@ namespace netdisk::service::transfer
     {
             std::string directory_, method_, codec_;
             std::optional<int> level_;
-            bool confirmed_{};
+            utils::compression::ArchiveConflictPolicy conflict_{};
             std::optional<std::string> receipt_id_;
             ArchiveReceiptService* receipts_{};
             std::int64_t owner_{};

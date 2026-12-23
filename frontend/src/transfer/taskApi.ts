@@ -74,7 +74,7 @@ export async function startTask(kind:Kind,input:Record<string,unknown>,signal:Ab
   const pull=input.peerArchive as {protocol:string;confirmed:boolean;sha256?:string}|undefined
   function accepted(value:unknown,recovered=false){
     const task=checkTask(value,taskId)
-    if(task.kind!==kind||((task.displayName??'')!==(input.displayName??'')&&!(recovered&&(task.nameVersion??0)>1))||(task.peerProtocol??'http')!==(target?'grpc':'http')||
+    if(Boolean(task.skipExisting)!==(input.skipExistingDestination!==undefined)||task.kind!==kind||((task.displayName??'')!==(input.displayName??'')&&!(recovered&&(task.nameVersion??0)>1))||(task.peerProtocol??'http')!==(target?'grpc':'http')||
       Boolean(task.verifiedHttpsUpload)!==Boolean(verified)||
       verified&&task.verifiedHttpsUpload?.confirmed!==verified.confirmed||
       Boolean(task.archivePull)!==Boolean(pull)||

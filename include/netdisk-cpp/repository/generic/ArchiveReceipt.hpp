@@ -1,5 +1,6 @@
 #pragma once
 
+#include "netdisk-cpp/utils/compression/ArchiveConflict.hpp"
 #include "netdisk-cpp/utils/compression/ArchiveLinks.hpp"
 
 #include <cstdint>
@@ -13,14 +14,19 @@ namespace netdisk::repository
             std::uint64_t archive_size_{}, extracted_size_{}, files_{}, directories_{};
             std::string digest_;
             std::optional<utils::compression::ArchiveLinkStats> links_;
+            std::optional<utils::compression::ArchiveSkipStats> skipped_;
             // Local commit expectation only, not a claim made by a remote receiver.
-            bool allow_copy_{};
+            bool allow_copy_{}, expect_skip_{};
             auto matches(const ArchiveReceipt& actual) const -> bool
             {
                 if (archive_size_ != actual.archive_size_ ||
                     extracted_size_ != actual.extracted_size_ || files_ != actual.files_ ||
                     directories_ != actual.directories_ || digest_ != actual.digest_ ||
                     links_.has_value() != actual.links_.has_value())
+                    return false;
+                if (expect_skip_ != actual.skipped_.has_value() ||
+                    (actual.skipped_ &&
+                     (actual.links_ || !actual.skipped_->valid(files_, extracted_size_))))
                     return false;
                 if (!links_)
                     return true;

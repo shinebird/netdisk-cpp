@@ -2,6 +2,7 @@
 #include "TransferConnection.hpp"
 #include "netdisk-cpp/service/generic/transfer/ArchiveDownload.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
+#include "netdisk-cpp/service/http/ArchiveConflict.hpp"
 #include "netdisk-cpp/service/http/ArchiveLinks.hpp"
 #include "netdisk-cpp/service/http/ArchivePreflight.hpp"
 #include "netdisk-cpp/service/http/UploadClient.hpp"
@@ -89,12 +90,14 @@ namespace netdisk::service::http
                 out.state_ = uncertain;
             else
                 throw std::runtime_error("Unknown task state");
+            const bool skip = doc.contains("skipExisting") && doc.at("skipExisting").as_bool();
             if (auto p = doc.if_contains("peerProtocol"))
             {
                 if (*p == "grpc")
                 {
                     out.peer_protocol_ = tx::PeerProtocol::grpc;
-                    out.confirmed_ = doc.at("confirmed").as_bool();
+                    out.conflict_ =
+                        utils::compression::archiveConflict(doc.at("confirmed").as_bool(), skip);
                 }
                 else if (*p == "http")
                     out.peer_protocol_ = tx::PeerProtocol::https;
@@ -113,7 +116,8 @@ namespace netdisk::service::http
                     throw std::runtime_error("Unknown archive source protocol");
                 out.pull_protocol_ =
                     protocol == "grpc" ? tx::PeerProtocol::grpc : tx::PeerProtocol::https;
-                out.confirmed_ = detail->at("confirmed").as_bool();
+                out.conflict_ =
+                    utils::compression::archiveConflict(detail->at("confirmed").as_bool(), skip);
                 out.digest_verified_ = detail->at("digestVerified").as_bool();
             }
             if (auto* verified = doc.if_contains("verifiedHttpsUpload"))
@@ -124,7 +128,8 @@ namespace netdisk::service::http
                     throw std::runtime_error("Invalid verified HTTPS upload");
                 out.verified_https_ = true;
                 detail = &verified->as_object();
-                out.confirmed_ = detail->at("confirmed").as_bool();
+                out.conflict_ =
+                    utils::compression::archiveConflict(detail->at("confirmed").as_bool(), skip);
             }
             if (auto p = detail->if_contains(detail == &doc ? "archiveReceipt" : "receipt"))
                 out.receipt_ = tx::ArchiveReceipt{bytes(p->at("archiveSize")),
@@ -132,9 +137,13 @@ namespace netdisk::service::http
                                                   bytes(p->at("fileCount")),
                                                   bytes(p->at("directoryCount")),
                                                   tx::binary(p->at("sha256").as_string(), 32),
-                                                  linkwire::stats(*p)};
+                                                  linkwire::stats(*p),
+                                                  skipwire::stats(*p)};
             if (auto p = detail->if_contains("publishedFiles"))
                 out.published_ = bytes(*p);
+            if (skip && out.conflict_ != utils::compression::ArchiveConflictPolicy::skip)
+                throw std::runtime_error("Unexpected skip policy");
+            out.skipping_ = skipwire::stats(doc, "skipping");
             out.created_ = doc.at("createdAtMs").to_number<std::int64_t>();
             if (auto p = doc.if_contains("startedAtMs"))
                 out.started_ = p->to_number<std::int64_t>();
@@ -190,9 +199,13 @@ namespace netdisk::service::http
 
         auto encode(const tx::TaskRequest& in) -> json::object
         {
+            using Policy = utils::compression::ArchiveConflictPolicy;
+            const bool overwrite = in.conflict_ == Policy::overwrite;
+            const auto* destination =
+                in.conflict_ == Policy::skip ? "skipExistingDestination" : "destination";
             json::object doc{
-                {     "taskId",          in.id_},
-                {"destination", in.destination_}
+                {   "taskId",          in.id_},
+                {destination, in.destination_}
             };
             if (!in.display_name_.empty())
                 doc["displayName"] = in.display_name_;
@@ -203,7 +216,7 @@ namespace netdisk::service::http
                         json::object{
                             {     "host",                                             in.host_},
                             {     "port", in.verified_https_port_.value_or(in.peer_grpc_port_)},
-                            {"confirmed",                                        in.confirmed_}
+                            {"confirmed",                                            overwrite}
                     };
                 else
                 {
@@ -230,7 +243,7 @@ namespace netdisk::service::http
                 peer["method"] = in.method_;
                 peer["codec"] = in.codec_;
                 peer["level"] = in.level_;
-                peer["confirmed"] = in.confirmed_;
+                peer["confirmed"] = overwrite;
                 if (!in.expected_.empty())
                     peer["sha256"] = tx::hex(in.expected_);
             }
@@ -374,6 +387,8 @@ namespace netdisk::service::http
                         throw TaskRefused("Server does not support background tasks");
                     tx::TaskCapabilities result;
                     const auto* links = doc.as_object().if_contains("backgroundArchiveLinks");
+                    result.skip_push_ = skipwire::supports(doc, "backgroundPush");
+                    result.skip_pull_ = skipwire::supports(doc, "backgroundPull");
                     result.linked_push_ = linkwire::supports(links, false);
                     result.linked_pull_ = linkwire::supports(links, true);
                     result.archive_tree_ =

@@ -1,6 +1,7 @@
 #include "ArchiveUploadClient.hpp"
 #include "TransferConnection.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
+#include "netdisk-cpp/service/http/ArchiveConflict.hpp"
 #include "netdisk-cpp/service/http/ArchiveDigest.hpp"
 #include "netdisk-cpp/service/http/ArchiveLinks.hpp"
 #include "netdisk-cpp/service/http/UploadClient.hpp"
@@ -67,7 +68,8 @@ namespace netdisk::service::http
                     number(doc.at("fileCount")),
                     number(doc.at("directoryCount")),
                     tx::binary(std::string_view(doc.at("sha256").as_string()), 32),
-                    linkwire::stats(doc)};
+                    linkwire::stats(doc),
+                    skipwire::stats(doc)};
         }
         struct ArchivePeer
         {
@@ -101,15 +103,21 @@ namespace netdisk::service::http
                                         ? "copy"
                                         : "error");
                     }
-                    request.set(x.plan_.links_ ? "Netdisk-Archive-Linked-Directory"
-                                               : "Netdisk-Archive-Directory",
+                    request.set(x.request_.conflict_ ==
+                                        utils::compression::ArchiveConflictPolicy::skip
+                                    ? "Netdisk-Archive-Skip-Existing-Directory"
+                                : x.plan_.links_ ? "Netdisk-Archive-Linked-Directory"
+                                                 : "Netdisk-Archive-Directory",
                                 utils::url::encodeBase64(x.request_.directory_).value());
                     request.set("Netdisk-Archive-Method", profile.method_);
                     if (!profile.codec_.empty())
                         request.set("Netdisk-Archive-Codec", profile.codec_);
                     request.set("Netdisk-Archive-Level", std::to_string(x.plan_.level_));
                     request.set("Netdisk-Archive-Confirmed",
-                                x.request_.confirmed_ ? "true" : "false");
+                                x.request_.conflict_ ==
+                                        utils::compression::ArchiveConflictPolicy::overwrite
+                                    ? "true"
+                                    : "false");
                     if (x.check_)
                         request.set("Netdisk-Archive-Receipt-Id", tx::hex(x.check_->id_));
                     request.set(wire::field::expect, "100-continue");

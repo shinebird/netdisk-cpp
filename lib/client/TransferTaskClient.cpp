@@ -58,6 +58,11 @@ namespace netdisk::client
                 item.peer_protocol_ == tx::PeerProtocol::grpc || item.verified_https_;
             const bool success = item.state_ == tx::TaskState::succeeded;
             const bool pull = item.pull_protocol_.has_value();
+            if (item.skipping_ &&
+                (!pull || !active(item.state_) ||
+                 item.conflict_ != utils::compression::ArchiveConflictPolicy::skip ||
+                 item.skipping_->files_ > 1000000 || item.skipping_->bytes_ > (1ULL << 40)))
+                throw std::runtime_error("Unexpected archive skip progress");
             if ((!item.receipt_id_.empty() && (!verified || item.receipt_id_.size() != 16)) ||
                 (item.recovered_ &&
                  (item.receipt_id_.empty() || (!success && item.state_ != tx::TaskState::failed))))
@@ -75,6 +80,8 @@ namespace netdisk::client
                 r &&
                 (r->digest_.size() != 32 || !r->archive_size_ ||
                  r->archive_size_ != item.transferred_ || r->extracted_size_ != item.processed_ ||
+                 (item.conflict_ == utils::compression::ArchiveConflictPolicy::skip) !=
+                     r->skipped_.has_value() ||
                  r->files_ != item.files_ || (!pull && item.received_ != r->files_)))
                 throw std::runtime_error("Inconsistent task receipt");
         }
@@ -90,8 +97,7 @@ namespace netdisk::client
             if (next.id_ != item.id_ || next.kind_ != item.kind_ ||
                 next.created_ != item.created_ || next.peer_protocol_ != item.peer_protocol_ ||
                 next.pull_protocol_ != item.pull_protocol_ ||
-                next.verified_https_ != item.verified_https_ ||
-                next.confirmed_ != item.confirmed_ ||
+                next.verified_https_ != item.verified_https_ || next.conflict_ != item.conflict_ ||
                 (!reset && next.transferred_ < item.transferred_) ||
                 (next.state_ == queued && item.state_ != queued) ||
                 (item.state_ == stopping && active(next.state_) && next.state_ != stopping) ||
@@ -592,7 +598,7 @@ namespace netdisk::client
                    (!item.pull_protocol_ || !item.receipt_ ||
                     (item.digest_verified_ == !request.expected_.empty() &&
                      (!item.digest_verified_ || item.receipt_->digest_ == request.expected_))) &&
-                   item.confirmed_ == request.confirmed_;
+                   item.conflict_ == request.conflict_;
         };
         if (options_.progress_)
             options_.progress_(Progress{.phase_ = "submitting", .task_ = request.id_});
@@ -712,9 +718,13 @@ namespace netdisk::client
         x.begin();
         boost::scope::scope_exit release([&] { x.busy_ = false; });
         auto in = co_await x.preparePeer(std::move(request), pull, std::move(expected), true);
-        co_return co_await controlledPreflight(
+        auto report = co_await controlledPreflight(
             x.options_, x.token_, in.kind_ == tx::TaskKind::batch_upload ? "upload" : "extract",
             [&](const std::string& id) { return x.channel_->preflight(in, id); });
+        if (report.estimated_skipped_.has_value() !=
+            (in.conflict_ == utils::compression::ArchiveConflictPolicy::skip))
+            throw std::runtime_error("Archive conflict policy not acknowledged");
+        co_return report;
     }
     auto TransferTaskClient::startPeer(PeerArchiveOptions request, bool pull, std::string expected)
         -> cobalt::task<TaskSnapshot>
@@ -763,7 +773,7 @@ namespace netdisk::client
             const auto url = boost::urls::parse_uri(peer.server_).value();
             in.host_ = url.encoded_host();
             in.verified_https_port_ = url.has_port() ? url.port_number() : 443;
-            in.confirmed_ = request.confirmed_;
+            in.conflict_ = request.conflict_;
         }
         else if (pull)
         {
@@ -779,7 +789,7 @@ namespace netdisk::client
             in.host_ = url.encoded_host();
             in.pull_port_ = request.peer_grpc_port_ ? request.peer_grpc_port_
                                                     : (url.has_port() ? url.port_number() : 443);
-            in.confirmed_ = request.confirmed_;
+            in.conflict_ = request.conflict_;
             in.expected_ = std::move(expected);
         }
         else if (request.peer_protocol_ == tx::PeerProtocol::grpc)
@@ -790,9 +800,10 @@ namespace netdisk::client
                 throw std::invalid_argument("Expected direct gRPC peer with a port");
             in.peer_protocol_ = request.peer_protocol_;
             in.peer_grpc_port_ = request.peer_grpc_port_;
-            in.confirmed_ = request.confirmed_;
+            in.conflict_ = request.conflict_;
         }
-        else if (request.peer_grpc_port_ || request.confirmed_)
+        else if (request.peer_grpc_port_ ||
+                 request.conflict_ != utils::compression::ArchiveConflictPolicy::error)
             throw std::invalid_argument("Invalid HTTPS peer options");
         const auto* profile = utils::compression::findProfile(request.method_, request.codec_);
         if (!profile)
@@ -809,6 +820,9 @@ namespace netdisk::client
                                             in.level_ >= p.min_ && in.level_ <= p.max_;
                                  }))
             throw std::invalid_argument("Archive format or level unsupported by executing server");
+        if (in.conflict_ == utils::compression::ArchiveConflictPolicy::skip &&
+            !(pull ? features_.skip_pull_ : features_.skip_push_))
+            throw std::invalid_argument("Peer task does not support skipping existing files");
         if (in.links_ != utils::compression::ArchiveLinks::off &&
             !(pull ? features_.linked_pull_ : features_.linked_push_))
             throw std::runtime_error("Executing server does not support linked archive tasks");

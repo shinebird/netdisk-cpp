@@ -149,8 +149,24 @@ namespace netdisk::service::transfer
             retain(item, *group);
         }
     }
+    void PreflightReport::validateEstimate() const
+    {
+        if (estimated_skipped_ && estimated_skipped_->files_ > 1000000)
+            throw std::invalid_argument("Invalid skip count");
+        if (estimated_write_ && (!source_ || !destination_ || incomplete_ || !estimated_skipped_ ||
+                                 !estimated_skipped_->valid(files_, payload_) ||
+                                 *estimated_write_ != payload_ - estimated_skipped_->bytes_))
+            throw std::invalid_argument("Invalid estimate");
+    }
     void PreflightReport::merge(const PreflightReport& r)
     {
+        if (r.estimated_skipped_)
+        {
+            if (!estimated_skipped_)
+                estimated_skipped_.emplace();
+            add(estimated_skipped_->files_, r.estimated_skipped_->files_);
+            add(estimated_skipped_->bytes_, r.estimated_skipped_->bytes_);
+        }
         auto errors = r.errors_, warnings = r.warnings_;
         // Count whole groups exactly once. Never rebuild totals from retained examples.
         std::vector<const PreflightIssue*> repeated;

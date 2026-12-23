@@ -92,6 +92,14 @@ namespace netdisk::service::http
         o["status"] = r.status();
         if (r.available_)
             o["availableBytes"] = std::to_string(*r.available_);
+        if (r.estimated_skipped_)
+        {
+            o["conflictPolicy"] = "skip";
+            o["estimatedSkippedFiles"] = std::to_string(r.estimated_skipped_->files_);
+            o["estimatedSkippedBytes"] = std::to_string(r.estimated_skipped_->bytes_);
+            if (r.estimated_write_)
+                o["estimatedWriteBytes"] = std::to_string(*r.estimated_write_);
+        }
         o["issueGroupsComplete"] = r.groups_complete_;
         o["omittedIssues"] = std::to_string(r.omittedIssues());
         o["omittedPaths"] = std::to_string(r.omitted_paths_);
@@ -189,6 +197,19 @@ namespace netdisk::service::http
                                        number(group.at("count")), number(group.at("retained")));
             }
         }
+        if (o.contains("conflictPolicy"))
+        {
+            if (o.at("conflictPolicy") != "skip")
+                throw std::invalid_argument("Invalid policy");
+            r.estimated_skipped_ = utils::compression::ArchiveSkipStats{
+                number(o.at("estimatedSkippedFiles")), number(o.at("estimatedSkippedBytes"))};
+            if (auto v = o.if_contains("estimatedWriteBytes"))
+                r.estimated_write_ = number(*v);
+        }
+        else if (o.contains("estimatedSkippedFiles") || o.contains("estimatedSkippedBytes") ||
+                 o.contains("estimatedWriteBytes"))
+            throw std::invalid_argument("Unexpected estimate");
+        r.validateEstimate();
         r.validateIssues(legacy);
         if (std::string_view(o.at("status").as_string()) != r.status())
             throw std::runtime_error("Invalid preflight response");

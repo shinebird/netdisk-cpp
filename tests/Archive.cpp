@@ -48,6 +48,52 @@ namespace
         };
     }
 
+    void checkSkipped(const fs::path& dest)
+    {
+        using Policy = compression::ArchiveConflictPolicy;
+        fs::create_directories(dest);
+        std::ofstream(dest / "old") << "keep";
+        for (const bool replace : {false, true})
+        {
+            compression::StagedExtraction stage(dest, Policy::skip);
+            auto item = stage.open("old");
+            if (!item.skipped_ || item.file_ ||
+                std::distance(fs::directory_iterator(dest), fs::directory_iterator()) != 1)
+                throw std::runtime_error("Skipped file unexpectedly staged");
+            stage.account(377);
+            auto created = stage.open("new");
+            stage.finish(created.file_.get(), {});
+            created.file_.reset();
+            fs::rename(dest / "old", dest / "original");
+            if (replace)
+                std::ofstream(dest / "old") << "new";
+            try
+            {
+                stage.publish([] {});
+                throw std::runtime_error("Skipped target was removed or replaced");
+            }
+            catch (const std::system_error&)
+            {
+                if (stage.published() || fs::exists(dest / "new"))
+                    throw std::runtime_error("Published before validating skipped entries");
+            }
+            if (replace)
+                fs::remove(dest / "old");
+            fs::rename(dest / "original", dest / "old");
+        }
+        compression::StagedExtraction stage(dest, Policy::skip);
+        stage.open("old");
+        stage.account(1ULL << 40);
+        try
+        {
+            stage.account(1);
+            throw std::runtime_error("Skipped bytes bypassed the archive limit");
+        }
+        catch (const compression::ArchiveLimit&)
+        {
+        }
+    }
+
     void checkLinks(const fs::path& root)
     {
         const auto source = root / "link-src";
@@ -71,7 +117,8 @@ namespace
                                   [&](std::span<const char> block)
                                   { content.insert(content.end(), block.begin(), block.end()); });
         const auto dest = root / "restored";
-        compression::StagedExtraction stage(dest, false, {}, compression::ArchiveLinks::strict);
+        compression::StagedExtraction stage(dest, compression::ArchiveConflictPolicy::error, {},
+                                            compression::ArchiveLinks::strict);
         compression::extractArchive(sourceFor(content), dest, "tar", {}, {.stage_ = &stage});
         const auto stats = stage.prepareLinks([] {});
         const auto first = dest / "tools" / body.filename();
@@ -85,10 +132,11 @@ namespace
         // Abort after publishing a link. A partial receipt counts only entries with a body.
         const auto partial = root / "partial";
         {
-            compression::StagedExtraction interrupted(partial, false, {},
+            compression::StagedExtraction interrupted(partial,
+                                                      compression::ArchiveConflictPolicy::error, {},
                                                       compression::ArchiveLinks::strict);
             auto file = interrupted.open("body");
-            file.reset();
+            file.file_.reset();
             interrupted.link("one", "body", false);
             interrupted.link("two", "body", false);
             interrupted.prepareLinks([] {});
@@ -133,6 +181,7 @@ auto main() -> int
     try
     {
         compression::TemporaryDirectory temporary(fs::temp_directory_path());
+        checkSkipped(temporary.location() / "skip");
         checkLinks(temporary.location());
         auto source = temporary.location() / "source";
         fs::create_directories(source / "empty-dir");
@@ -200,6 +249,16 @@ auto main() -> int
             verify(dest, name, expected);
             std::ofstream(dest / "unrelated.txt") << "keep";
             std::ofstream(dest / name, std::ios::binary) << "replace";
+            {
+                compression::StagedExtraction stage(dest, compression::ArchiveConflictPolicy::skip);
+                compression::extractArchive(sourceFor(contents), dest, profile.method_, {},
+                                            {.stage_ = &stage});
+                stage.publish([] {});
+                if (stage.skipped() != compression::ArchiveSkipStats{2, expected.size()} ||
+                    stage.bytes() != expected.size() || stage.files() != 2 || stage.published() ||
+                    fs::file_size(dest / name) != 7)
+                    throw std::runtime_error("Incorrect all-skipped archive");
+            }
             compression::extractArchive(path, dest, profile.method_);
             verify(dest, name, expected);
             if (bytes(dest / "unrelated.txt") != std::vector<char>{'k', 'e', 'e', 'p'})

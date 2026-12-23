@@ -1,6 +1,7 @@
 #include "netdisk-cpp/service/grpc/TaskClient.hpp"
 #include "netdisk-cpp/service/generic/transfer/ArchiveDownload.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
+#include "netdisk-cpp/service/grpc/ArchiveConflict.hpp"
 #include "netdisk-cpp/service/grpc/ArchiveLinks.hpp"
 #include "netdisk-cpp/service/grpc/ArchivePreflight.hpp"
 #include "netdisk/transfer/v1/transfer.grpc.pb.h"
@@ -108,7 +109,8 @@ namespace netdisk::service::grpc
             if (item.peer_protocol() == pb::PEER_GRPC && item.has_confirmed())
             {
                 out.peer_protocol_ = tx::PeerProtocol::grpc;
-                out.confirmed_ = item.confirmed();
+                out.conflict_ =
+                    utils::compression::archiveConflict(item.confirmed(), item.skip_existing());
             }
             else if (item.peer_protocol() == pb::PEER_HTTPS)
                 out.peer_protocol_ = tx::PeerProtocol::https;
@@ -123,7 +125,8 @@ namespace netdisk::service::grpc
                     throw std::runtime_error("Invalid archive pull response");
                 out.pull_protocol_ = pull.protocol() == pb::PEER_GRPC ? tx::PeerProtocol::grpc
                                                                       : tx::PeerProtocol::https;
-                out.confirmed_ = pull.confirmed();
+                out.conflict_ =
+                    utils::compression::archiveConflict(pull.confirmed(), item.skip_existing());
                 out.digest_verified_ = pull.digest_verified();
                 if (pull.has_published_files())
                     out.published_ = pull.published_files();
@@ -135,7 +138,8 @@ namespace netdisk::service::grpc
                     item.has_published_files() || item.has_confirmed())
                     throw std::runtime_error("Invalid verified HTTPS upload");
                 out.verified_https_ = true;
-                out.confirmed_ = verified.confirmed();
+                out.conflict_ =
+                    utils::compression::archiveConflict(verified.confirmed(), item.skip_existing());
                 if (verified.has_published_files())
                     out.published_ = verified.published_files();
             }
@@ -144,10 +148,16 @@ namespace netdisk::service::grpc
                 const auto& r = item.has_archive_pull() ? pull.receipt()
                                 : out.verified_https_   ? verified.receipt()
                                                         : item.archive_receipt();
-                out.receipt_ =
-                    tx::ArchiveReceipt{r.archive_size(),    r.extracted_size(), r.file_count(),
-                                       r.directory_count(), r.sha256(),         linkwire::stats(r)};
+                out.receipt_ = tx::ArchiveReceipt{
+                    r.archive_size(), r.extracted_size(), r.file_count(),    r.directory_count(),
+                    r.sha256(),       linkwire::stats(r), skipwire::stats(r)};
             }
+            if (item.skip_existing() &&
+                out.conflict_ != utils::compression::ArchiveConflictPolicy::skip)
+                throw std::runtime_error("Unexpected skip policy");
+            if (item.has_skipping())
+                out.skipping_ = utils::compression::ArchiveSkipStats{item.skipping().files(),
+                                                                     item.skipping().bytes()};
             if (item.has_published_files())
                 out.published_ = item.published_files();
             out.created_ = item.created_at_ms();
@@ -225,6 +235,10 @@ namespace netdisk::service::grpc
                     if (res.version() != 1 || !res.transfer_tasks())
                         throw TaskRefused("Server does not support background tasks");
                     tx::TaskCapabilities caps;
+                    caps.skip_push_ = res.archive_conflicts().version() == 1 &&
+                                      res.archive_conflicts().background_push();
+                    caps.skip_pull_ = res.archive_conflicts().version() == 1 &&
+                                      res.archive_conflicts().background_pull();
                     caps.linked_push_ = linkwire::supports(res.background_archive_links(), false);
                     caps.linked_pull_ = linkwire::supports(res.background_archive_links(), true);
                     const auto& tree = res.background_archive_tree();
@@ -300,21 +314,26 @@ namespace netdisk::service::grpc
                         auto* target = req.mutable_verified_https_target();
                         target->set_host(in.host_);
                         target->set_port(*in.verified_https_port_);
-                        target->set_confirmed(in.confirmed_);
+                        target->set_confirmed(in.conflict_ ==
+                                              utils::compression::ArchiveConflictPolicy::overwrite);
                     }
                     else if (in.peer_protocol_ == tx::PeerProtocol::grpc)
                     {
                         auto* target = req.mutable_grpc_target();
                         target->set_host(in.host_);
                         target->set_port(in.peer_grpc_port_);
-                        target->set_confirmed(in.confirmed_);
+                        target->set_confirmed(in.conflict_ ==
+                                              utils::compression::ArchiveConflictPolicy::overwrite);
                     }
                     else
                         req.set_host(in.host_);
                     req.set_username(in.username_);
                     req.set_token(in.token_);
                     linkwire::writeSelection(in, req);
-                    req.set_destination(in.destination_);
+                    if (in.conflict_ == utils::compression::ArchiveConflictPolicy::skip)
+                        req.set_skip_existing_destination(in.destination_);
+                    else
+                        req.set_destination(in.destination_);
                     req.set_display_name(in.display_name_);
                     req.set_method(in.method_);
                     req.set_codec(in.codec_);
@@ -342,13 +361,17 @@ namespace netdisk::service::grpc
                         peer->set_method(in.method_);
                         peer->set_codec(in.codec_);
                         peer->set_level(in.level_);
-                        peer->set_confirmed(in.confirmed_);
+                        peer->set_confirmed(in.conflict_ ==
+                                            utils::compression::ArchiveConflictPolicy::overwrite);
                         if (!in.expected_.empty())
                             peer->set_sha256(in.expected_);
                     }
                     else
                         req.set_source(in.source_);
-                    req.set_destination(in.destination_);
+                    if (in.conflict_ == utils::compression::ArchiveConflictPolicy::skip)
+                        req.set_skip_existing_destination(in.destination_);
+                    else
+                        req.set_destination(in.destination_);
                     req.set_display_name(in.display_name_);
                     if (!in.proxy_type_.empty())
                         setProxy(in, *req.mutable_proxy());

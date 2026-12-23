@@ -1,5 +1,6 @@
 #pragma once
 
+#include "netdisk-cpp/utils/compression/ArchiveConflict.hpp"
 #include "netdisk-cpp/utils/compression/ArchiveLinks.hpp"
 
 #include <cstdint>
@@ -31,7 +32,7 @@ namespace netdisk::utils::compression
             std::unique_ptr<State> state_;
 
         public:
-            StagedExtraction(const std::filesystem::path& root, bool confirmed,
+            StagedExtraction(const std::filesystem::path& root, ArchiveConflictPolicy conflict,
                              const std::filesystem::path& protected_directory = {},
                              ArchiveLinks links = ArchiveLinks::off);
             ~StagedExtraction();
@@ -40,8 +41,13 @@ namespace netdisk::utils::compression
                       bool symbolic);
             auto acceptsLinks() const -> bool;
             auto prepareLinks(const std::function<void()>& check) -> ArchiveLinkStats;
-            auto open(const std::filesystem::path& relative)
-                -> std::unique_ptr<std::FILE, decltype(&std::fclose)>;
+            struct ExtractionFile
+            {
+                    std::unique_ptr<std::FILE, decltype(&std::fclose)> file_{nullptr, &std::fclose};
+                    bool skipped_{};
+            };
+            auto open(const std::filesystem::path& relative) -> ExtractionFile;
+            auto skipped() const -> std::optional<ArchiveSkipStats>;
             void account(std::size_t count);
             void finish(std::FILE* file, std::optional<std::int64_t> modified);
             void publish(const std::function<void()>& check);

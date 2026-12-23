@@ -6,7 +6,8 @@ export const states={
 export type Kind=keyof typeof kinds
 export type State=keyof typeof states
 interface LinkStats {symbolic:string;hard:string;copiedSymbolic:string;copiedHard:string;copiedBytes:string}
-interface Receipt {links?:LinkStats;archiveSize:string;extractedSize:string;fileCount:string;directoryCount:string;sha256:string}
+interface SkipStats {files:string;bytes:string}
+interface Receipt {skipped?:SkipStats;links?:LinkStats;archiveSize:string;extractedSize:string;fileCount:string;directoryCount:string;sha256:string}
 export interface Task {
   taskId:string
   instanceId?:string
@@ -20,6 +21,8 @@ export interface Task {
   finishedAtMs?:number
   errorCode?:string
   peerProtocol?:'http'|'grpc'
+  skipExisting?:boolean
+  skipping?:SkipStats
   confirmed?:boolean
   receiptId?:string
   receiptRecovered?:boolean
@@ -72,6 +75,18 @@ export function checkTask(value:any,id?:string):Task{
   const verified=value.verifiedHttpsUpload
   const r=pull?.receipt??verified?.receipt??value.archiveReceipt
   const decimal=(v:unknown)=>typeof v==='string'&&/^\d+$/.test(v)
+  function validSkips(s:SkipStats){
+    return s&&[s.files,s.bytes].every(v=>typeof v==='string'&&/^(0|[1-9]\d{0,19})$/.test(v))&&
+      +s.files<=1000000&&+s.bytes<=2**40&&(+s.files>0||s.bytes==='0')
+  }
+  if(value.skipExisting!==undefined&&(value.skipExisting!==true||!grpc&&!verified&&!pull||
+      value.confirmed||pull?.confirmed||verified?.confirmed||r?.links)||
+      value.skipping!==undefined&&(!pull||!value.skipExisting||!validSkips(value.skipping))||
+      r&&Boolean(value.skipExisting)!==(r.skipped!==undefined)||
+      r?.skipped!==undefined&&(!validSkips(r.skipped)||!decimal(r.fileCount)||!decimal(r.extractedSize)||
+        +r.skipped.files>+r.fileCount||+r.skipped.bytes>+r.extractedSize||
+        +r.skipped.files===+r.fileCount&&+r.skipped.bytes!==+r.extractedSize))
+    throw new Error('跳过统计与任务不一致，请核对归档回执。')
   if(r?.links!==undefined){
     const s=r.links
     if(!s||![s.symbolic,s.hard,s.copiedSymbolic,s.copiedHard,s.copiedBytes].every(decimal)||

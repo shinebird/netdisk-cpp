@@ -79,7 +79,10 @@ namespace netdisk::controller::http::response
             tx::TaskRequest in;
             if (!inspect)
                 in.id_ = obj.at("taskId").as_string();
-            in.destination_ = obj.at("destination").as_string();
+            const bool skip = obj.contains("skipExistingDestination");
+            if (skip)
+                in.conflict_ = utils::compression::ArchiveConflictPolicy::skip;
+            in.destination_ = obj.at(skip ? "skipExistingDestination" : "destination").as_string();
             std::size_t fields = 3;
             if (upload)
             {
@@ -102,7 +105,8 @@ namespace netdisk::controller::http::response
                         in.peer_grpc_port_ = port;
                     }
                     if (auto* confirmed = peer.if_contains("confirmed"))
-                        in.confirmed_ = confirmed->as_bool();
+                        in.conflict_ =
+                            utils::compression::archiveConflict(confirmed->as_bool(), skip);
                 }
                 else
                     in.host_ = obj.at("host").as_string();
@@ -149,7 +153,7 @@ namespace netdisk::controller::http::response
                     level = value->to_number<int>();
                 in.setPullLevel(level);
                 if (auto* confirmed = peer.if_contains("confirmed"))
-                    in.confirmed_ = confirmed->as_bool();
+                    in.conflict_ = utils::compression::archiveConflict(confirmed->as_bool(), skip);
                 if (auto* digest = peer.if_contains("sha256"))
                     in.expected_ = tx::binary(digest->as_string(), 32);
             }

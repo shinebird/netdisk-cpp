@@ -17,7 +17,10 @@ const labels={READY:'预检通过',WARNING:'预检有提醒',BLOCKED:'发现阻�
   <template v-if="report">
     <strong role="status">{{labels[report.status]}} · {{report.errors}} 个错误，{{report.warnings}} 个提醒</strong>
     <p>源端{{report.sourceChecked?'已检查':'未完整检查'}} · 目标端{{report.destinationChecked?'已检查':'未完整检查'}}</p>
-    <p v-if="report.sourceChecked">普通文件 {{report.files}} · 目录 {{report.directories}} · 硬链接 {{report.hardLinks}} · 软链接 {{report.symbolicLinks}} · 跳过 {{report.skipped}}</p>
+    <p v-if="report.sourceChecked">普通文件 {{report.files}} · 目录 {{report.directories}} · 硬链接 {{report.hardLinks}} · 软链接 {{report.symbolicLinks}} · 源端跳过 {{report.skipped}}</p>
+    <p v-if="report.conflictPolicy==='skip'">目标端预计跳过 {{report.estimatedSkippedFiles}} 个文件，{{report.estimatedSkippedBytes}} 字节
+      <span v-if="report.estimatedWriteBytes!==undefined"> · 预计写入 {{report.estimatedWriteBytes}} 字节</span>
+      <span v-else> · 未能估算写入量</span>。仅按路径判断，以传输时的目标状态为准。</p>
     <p v-if="report.sourceChecked">逻辑大小 {{bytes(+report.logicalBytes)}} · 打包前数据 {{bytes(+report.payloadBytes)}} · 已节省 {{bytes(+report.savedBytes)}}<span v-if="report.potentialKnown && +report.potentialSavedBytes > +report.savedBytes"> · 保留硬链接可节省 {{bytes(+report.potentialSavedBytes)}}</span></p>
     <p v-if="report.availableBytes">可用空间 {{bytes(+report.availableBytes)}}<span v-if="+report.fallbackBytes"> · 全部复制额外需要 {{bytes(+report.fallbackBytes)}}</span></p>
     <PreflightIssues v-if="+report.errors||+report.warnings" :report="report"/>

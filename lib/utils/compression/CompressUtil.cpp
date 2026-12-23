@@ -592,9 +592,18 @@ namespace netdisk::utils::compression
                             archive_entry_size_is_set(entry) ? archive_entry_size(entry) : -1,
                             written);
                 };
-                report();
-                auto file = progress.stage_ ? progress.stage_->open(output)
-                                            : parent->replaceFile(output.filename());
+                // A staged open decides whether to keep the target, even for a zero-length entry.
+                if (!progress.stage_)
+                    report();
+                else if (progress.stop_.stop_requested())
+                    throw std::runtime_error("Extraction stopped");
+                auto entry_file =
+                    progress.stage_
+                        ? progress.stage_->open(output)
+                        : StagedExtraction::ExtractionFile{parent->replaceFile(output.filename())};
+                if (progress.stage_)
+                    report();
+                auto& file = entry_file.file_;
                 la_ssize_t size{};
                 while ((size = archive_read_data(reader, buffer.data(), buffer.size())) > 0)
                 {
@@ -603,7 +612,8 @@ namespace netdisk::utils::compression
                     const auto count = static_cast<std::size_t>(size);
                     if (progress.stage_)
                         progress.stage_->account(count);
-                    if (std::fwrite(buffer.data(), 1, count, file.get()) != count)
+                    if (!entry_file.skipped_ &&
+                        std::fwrite(buffer.data(), 1, count, file.get()) != count)
                     {
                         throw std::system_error(errno, std::generic_category(),
                                                 "Write extracted file");
@@ -615,14 +625,14 @@ namespace netdisk::utils::compression
                 {
                     checkRead(ARCHIVE_FATAL, reader);
                 }
-                if (progress.stage_)
+                if (progress.stage_ && !entry_file.skipped_)
                 {
                     std::optional<std::int64_t> modified;
                     if (archive_entry_mtime_is_set(entry))
                         modified = archive_entry_mtime(entry);
                     progress.stage_->finish(file.get(), modified);
                 }
-                if (std::fclose(file.release()) != 0)
+                if (!entry_file.skipped_ && std::fclose(file.release()) != 0)
                 {
                     throw std::system_error(errno, std::generic_category(), "Close extracted file");
                 }

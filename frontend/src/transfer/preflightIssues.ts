@@ -12,6 +12,7 @@ const counters=['files','directories','symbolicLinks','hardLinks','skipped','log
 const flags=['potentialKnown','sourceChecked','destinationChecked','capabilitiesChecked','spaceChecked','incomplete','truncated'] as const
 export type Report=Record<typeof counters[number],string>&Record<typeof flags[number],boolean>&{
   status:'READY'|'WARNING'|'BLOCKED'|'INCOMPLETE'
+  conflictPolicy?:'skip'; estimatedSkippedFiles?:string; estimatedSkippedBytes?:string; estimatedWriteBytes?:string
   availableBytes?:string; issues:Issue[]; issueGroups:Group[]
   issueGroupsComplete:boolean; omittedIssues:string; omittedPaths:string
 }
@@ -60,6 +61,19 @@ export function parseReport(raw:unknown):Report{
   const r={} as Report
   for(const k of counters)r[k]=count(raw[k])
   for(const k of flags)r[k]=flag(raw[k])
+  if(raw.conflictPolicy!==undefined){
+    expect(raw.conflictPolicy==='skip')
+    r.conflictPolicy='skip'
+    r.estimatedSkippedFiles=count(raw.estimatedSkippedFiles)
+    r.estimatedSkippedBytes=count(raw.estimatedSkippedBytes)
+    expect(BigInt(r.estimatedSkippedFiles)<=BigInt(r.files)&&BigInt(r.estimatedSkippedBytes)<=BigInt(r.payloadBytes)&&
+      (r.estimatedSkippedFiles!=='0'||r.estimatedSkippedBytes==='0'))
+    if(raw.estimatedWriteBytes!==undefined){
+      r.estimatedWriteBytes=count(raw.estimatedWriteBytes)
+      expect(r.sourceChecked&&r.destinationChecked&&!r.incomplete&&
+        BigInt(r.estimatedWriteBytes)+BigInt(r.estimatedSkippedBytes)===BigInt(r.payloadBytes))
+    }
+  }else expect(raw.estimatedSkippedFiles===undefined&&raw.estimatedSkippedBytes===undefined&&raw.estimatedWriteBytes===undefined)
   if(raw.availableBytes!==undefined)r.availableBytes=count(raw.availableBytes)
   r.status=+r.errors?'BLOCKED':r.incomplete?'INCOMPLETE':+r.warnings?'WARNING':'READY'
   expect(raw.status===r.status&&Array.isArray(raw.issues)&&raw.issues.length<=100)

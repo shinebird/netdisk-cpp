@@ -195,7 +195,9 @@ namespace netdisk::service::transfer
                 stats_->directories_,
                 digest(),
                 stats_->links_,
-                request_.links_ == compression::ArchiveLinks::copy};
+                {},
+                request_.links_ == compression::ArchiveLinks::copy,
+                request_.conflict_ == compression::ArchiveConflictPolicy::skip};
     }
 
     void ArchiveUploadTransfer::freeze()
@@ -322,7 +324,8 @@ namespace netdisk::service::transfer
                 r.directories_,
                 check_ ? hex(check_->id_) : std::string{},
                 recovered_,
-                r.links_};
+                r.links_,
+                r.skipped_};
     }
     auto runArchiveUpload(const client::ClientOptions& options, work::WorkManager& workers,
                           const client::ArchiveUploadRequest& request,
@@ -349,6 +352,8 @@ namespace netdisk::service::transfer
         auto prepare = [&]
         {
             ArchiveRequest selection{{}, request.method_, request.codec_, request.level_};
+            if (!utils::compression::validConflictPolicy(request.conflict_, request.links_))
+                throw std::invalid_argument("Cannot skip and preserve links");
             selection.links_ = request.links_;
             const auto absolute = [&](const fs::path& path)
             {

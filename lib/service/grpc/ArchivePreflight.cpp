@@ -54,6 +54,14 @@ namespace netdisk::service::grpc
                       netdisk::transfer::v1::ArchivePreflightReport& o)
     {
         o.Clear();
+        if (r.estimated_skipped_)
+        {
+            o.set_skip_existing(true);
+            o.mutable_estimated_skipped()->set_files(r.estimated_skipped_->files_);
+            o.mutable_estimated_skipped()->set_bytes(r.estimated_skipped_->bytes_);
+            if (r.estimated_write_)
+                o.set_estimated_write_bytes(*r.estimated_write_);
+        }
         o.set_issue_groups_complete(r.groups_complete_);
         o.set_omitted_issues(r.omittedIssues());
         o.set_omitted_paths(r.omitted_paths_);
@@ -163,6 +171,14 @@ namespace netdisk::service::grpc
                                        group.code(), group.count(), group.retained());
             }
         }
+        if (o.skip_existing() != o.has_estimated_skipped())
+            throw std::invalid_argument("Invalid policy");
+        if (o.skip_existing())
+            r.estimated_skipped_ = utils::compression::ArchiveSkipStats{
+                o.estimated_skipped().files(), o.estimated_skipped().bytes()};
+        if (o.has_estimated_write_bytes())
+            r.estimated_write_ = o.estimated_write_bytes();
+        r.validateEstimate();
         r.validateIssues(legacy);
         if (o.status() != r.status())
             throw std::runtime_error("Invalid preflight response");

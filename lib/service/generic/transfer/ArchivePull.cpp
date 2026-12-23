@@ -49,7 +49,7 @@ namespace netdisk::service::transfer
                     };
                     Body body{*this, x, *session};
                     detail::ExtractionTarget target{request_.destination_,
-                                                    x.plan_.profile_->method_, request_.confirmed_,
+                                                    x.plan_.profile_->method_, request_.conflict(),
                                                     &options_};
                     target.task_ = session.get();
                     target.links_ = x.request_.links_;
@@ -93,7 +93,8 @@ namespace netdisk::service::transfer
             auto& input = job.request_;
             input.destination_ = localPath(in.destination_);
             input.expected_ = std::move(in.expected_);
-            input.confirmed_ = in.confirmed_;
+            input.confirmed_ = in.conflict_ == utils::compression::ArchiveConflictPolicy::overwrite;
+            input.skip_existing_ = in.conflict_ == utils::compression::ArchiveConflictPolicy::skip;
             auto& selection = input.archive_.emplace().request_;
             // Remote paths are interpreted by the peer in its own filesystem namespace.
             selection = {std::move(in.paths_),     std::move(in.method_),

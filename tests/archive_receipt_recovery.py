@@ -38,6 +38,9 @@ class Record:
         self.sent[key] = dict(archiveSize=str(len(body)), extractedSize="377", fileCount="1",
                               directoryCount="0", sha256=hashlib.sha256(body).hexdigest())
 
+        if self.mode.startswith("skip-") and self.mode != "skip-missing":
+            self.sent[key]["skipped"] = dict(files="1", bytes="377" if self.mode == "skip-ok" else "378")
+
     def lookup(self, key):
         self.queries.append(key)
         if self.mode == "hold":
@@ -96,7 +99,8 @@ def https_peer(record, cert, key):
 
         def do_GET(self):
             assert self.path == "/service/capabilities"
-            self.reply(version=1, uploadArchive=True, archiveReceipts=dict(retentionSeconds=86400),
+            self.reply(version=1, uploadArchive=True, archiveConflicts=dict(version=1, skipExisting=True),
+                       archiveReceipts=dict(retentionSeconds=86400),
                        download=[dict(method="tar", codec="", minLevel=0, maxLevel=0)])
 
         def do_POST(self):
@@ -123,6 +127,9 @@ def https_peer(record, cert, key):
                 self.reply(**record.lookup(query["receiptId"]))
                 return
             assert self.path == "/service/file/upload/archive"
+            if record.mode.startswith("skip-"):
+                assert "Netdisk-Archive-Directory" not in self.headers
+                assert self.headers["Netdisk-Archive-Skip-Existing-Directory"]
             key = self.headers["Netdisk-Archive-Receipt-Id"]
             data = bytearray()
             while size := int(self.rfile.readline(), 16):
@@ -154,11 +161,15 @@ def grpc_peer(record, f, cert, key):
     methods = service.methods_by_name
 
     def caps(_, context):
-        return dict(version=1, upload_archive=True, archive_receipts=dict(retention_seconds=86400),
+        return dict(version=1, upload_archive=True, archive_conflicts=dict(version=1, skip_existing=True),
+                    archive_receipts=dict(retention_seconds=86400),
                     download=[dict(method="tar")])
 
     def upload(requests, context):
-        id_ = next(requests).header.receipt_id
+        header = next(requests).header
+        if record.mode.startswith("skip-"):
+            assert not header.directory and header.skip_existing_directory
+        id_ = header.receipt_id
         data = bytearray()
         commit = None
         for msg in requests:
@@ -191,6 +202,8 @@ def grpc_peer(record, f, cert, key):
             result["receipt"] = dict(archive_size=int(doc["archiveSize"]), extracted_size=int(doc["extractedSize"]),
                                      file_count=int(doc["fileCount"]), directory_count=int(doc["directoryCount"]),
                                      sha256=bytes.fromhex(doc["sha256"]), receipt_id=req.receipt_id)
+            if "skipped" in doc:
+                result["receipt"]["skipped"] = {k: int(v) for k, v in doc["skipped"].items()}
         if "publishedFiles" in doc:
             result["published_files"] = int(doc["publishedFiles"])
         if "errorCode" in doc:
@@ -235,6 +248,8 @@ def exercise(f, args):
                 if wire == "grpc":
                     del body["verifiedHttpsTarget"]
                     body["grpcTarget"] = dict(host=HOST, port=rpc)
+                if mode.startswith("skip-"):
+                    body["skipExistingDestination"] = body.pop("destination")
                 post(f, auth, body)
                 task = wait(f, auth, body["taskId"], state)
                 rid = task["receiptId"]
@@ -255,6 +270,10 @@ def exercise(f, args):
             assert not checked["receiptRecovered"] and record.queries.count(doubt["receiptId"]) == 2
             print("PASS automatic and manual IN_DOUBT remains uncertain", wire)
             submit("ok", "SUCCEEDED", 1)
+            assert submit("skip-ok", "SUCCEEDED", 1)["skipExisting"]
+            submit("skip-missing", "UNCERTAIN", 1)
+            submit("skip-invalid", "UNCERTAIN", 1)
+            print("PASS skip recovery, missing/invalid skip counts and no replay", wire)
             submit("delayed", "SUCCEEDED", 2)
             assert submit("partial", "FAILED", 1)["errorCode"] == "PARTIAL_PUBLICATION"
             assert submit("failed", "FAILED", 1)["errorCode"] == "PEER_REJECTED"

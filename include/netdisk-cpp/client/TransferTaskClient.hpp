@@ -1,5 +1,6 @@
 #pragma once
 #include "netdisk-cpp/service/generic/transfer/ArchivePreflight.hpp"
+#include "netdisk-cpp/utils/compression/ArchiveConflict.hpp"
 
 #include "netdisk-cpp/client/ClientOptions.hpp"
 #include "netdisk-cpp/service/generic/transfer/TaskListUpdate.hpp"
@@ -47,7 +48,7 @@ namespace netdisk::client
             std::optional<int> level_;
             service::transfer::PeerProtocol peer_protocol_{service::transfer::PeerProtocol::https};
             std::uint16_t peer_grpc_port_{};
-            bool confirmed_{};
+            utils::compression::ArchiveConflictPolicy conflict_{};
             TaskProxy proxy_;
             bool verified_https_{};
             bool java_compatible_{};

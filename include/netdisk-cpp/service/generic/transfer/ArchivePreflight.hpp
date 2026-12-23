@@ -1,6 +1,7 @@
 #pragma once
 
 #include "netdisk-cpp/service/generic/transfer/ArchiveDownload.hpp"
+#include "netdisk-cpp/utils/compression/ArchiveConflict.hpp"
 #include "netdisk-cpp/utils/compression/ArchiveEnumeration.hpp"
 #include "netdisk-cpp/utils/filesystem/FileLinks.hpp"
 
@@ -59,6 +60,9 @@ namespace netdisk::service::transfer
             std::vector<PreflightIssue> issues_;
             std::vector<PreflightIssueGroup> groups_;
             bool groups_complete_{true};
+            std::optional<utils::compression::ArchiveSkipStats> estimated_skipped_;
+            std::optional<std::uint64_t> estimated_write_;
+            void validateEstimate() const;
             std::uint64_t omitted_paths_{};
             auto omittedIssues() const -> std::uint64_t;
             void issue(IssueOrigin origin, std::string code, std::string entry = {},
@@ -79,7 +83,8 @@ namespace netdisk::service::transfer
             std::string directory_, method_, codec_;
             std::optional<int> level_;
             utils::compression::ArchiveLinks links_{};
-            bool confirmed_{}, save_{};
+            utils::compression::ArchiveConflictPolicy conflict_{};
+            bool save_{};
     };
     struct PreflightBatch
     {

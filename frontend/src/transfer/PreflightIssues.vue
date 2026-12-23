@@ -5,6 +5,7 @@ import {origins,severities,kinds,type Report,type Group,type Issue} from './pref
 const props=defineProps<{report:Report}>()
 const severity=ref(''),origin=ref(''),code=ref(''),search=ref(''),message=ref('')
 const issues:Record<string,string>={
+  DESTINATION_WILL_SKIP:'将保留已有普通文件',
   DESTINATION_EXISTS:'目标文件已存在',DESTINATION_TYPE_CONFLICT:'目标类型冲突或经过链接',
   SOURCE_MISSING:'源文件缺失',SOURCE_UNREADABLE:'无法读取源项目',SOURCE_DENIED:'无权读取源项目',
   LINK_TARGET_NOT_SELECTED:'链接目标未选中',LINK_CYCLE:'链接成环',LINK_DEPTH_EXCEEDED:'链接层数过多',
@@ -19,6 +20,7 @@ const issues:Record<string,string>={
   DESTINATION_UNAVAILABLE:'目标不可访问',SPACE_UNKNOWN:'无法读取可用空间',TEMPORARY_SPACE_UNKNOWN:'临时空间需求未知'
 }
 const advice:Record<string,string>={
+  DESTINATION_WILL_SKIP:'同名文件的内容可能不同。若需更新，请核实后选择覆盖。',
   DESTINATION_EXISTS:'请核对现有文件。若需保留原文件，请换用空目录。',
   DESTINATION_TYPE_CONFLICT:'请检查冲突位置或选择其他目录。确认覆盖也无法解决类型冲突。',
   LINK_TARGET_NOT_SELECTED:'请将链接目标一并选入归档。',

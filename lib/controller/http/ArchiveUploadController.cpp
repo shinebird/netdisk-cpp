@@ -3,6 +3,7 @@
 #include "netdisk-cpp/service/generic/transfer/ArchiveUpload.hpp"
 #include "netdisk-cpp/service/generic/transfer/TransferTaskService.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
+#include "netdisk-cpp/service/http/ArchiveConflict.hpp"
 #include "netdisk-cpp/service/http/ArchiveDigest.hpp"
 #include "netdisk-cpp/service/http/ArchiveLinks.hpp"
 #include "netdisk-cpp/utils/url/HTTPParamEncodings.hpp"
@@ -62,9 +63,16 @@ namespace netdisk::controller::http
             else
                 require(!req.count("Netdisk-Archive-Linked-Directory") &&
                         !req.count("Netdisk-Archive-Link-Fallback"));
-            auto dest = utils::url::decodeBase64(one(h.links_ == Mode::off
-                                                         ? "Netdisk-Archive-Directory"
-                                                         : "Netdisk-Archive-Linked-Directory"));
+            const bool skip = req.count("Netdisk-Archive-Skip-Existing-Directory");
+            if (skip)
+            {
+                require(!req.count("Netdisk-Archive-Directory") && h.links_ == Mode::off);
+                h.conflict_ = utils::compression::ArchiveConflictPolicy::skip;
+            }
+            auto dest = utils::url::decodeBase64(
+                one(skip                    ? "Netdisk-Archive-Skip-Existing-Directory"
+                    : h.links_ == Mode::off ? "Netdisk-Archive-Directory"
+                                            : "Netdisk-Archive-Linked-Directory"));
             require(dest.has_value());
             h.directory_ = std::move(*dest);
             h.method_ = one("Netdisk-Archive-Method");
@@ -82,7 +90,8 @@ namespace netdisk::controller::http
             {
                 auto flag = one("Netdisk-Archive-Confirmed");
                 require(flag == "true" || flag == "false");
-                h.confirmed_ = flag == "true";
+                require(!skip || flag == "false");
+                h.conflict_ = utils::compression::archiveConflict(flag == "true", skip);
             }
             if (req.count("Netdisk-Archive-Receipt-Id"))
                 h.receipt_id_ = tx::binary(one("Netdisk-Archive-Receipt-Id"), 16);
@@ -125,6 +134,7 @@ namespace netdisk::controller::http
                 {        "sha256",                tx::hex(r.digest_)}
             };
             service::http::linkwire::describe(doc, r.links_);
+            service::http::skipwire::describe(doc, r.skipped_);
             return doc;
         }
         auto describe(const tx::ArchiveStatus& status) -> json::object

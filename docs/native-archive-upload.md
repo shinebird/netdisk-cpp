@@ -27,6 +27,7 @@ netdisk upload --server https://localhost:8443 --username user --protocol grpc -
 | `--destination` | 服务端绝对目录。按需创建缺失的目录，合并已有目录，保留未涉及的其他内容。 |
 | `--method` | 默认 `zip`。选择 `tar` 仅打包，选择 `zstd` 生成压缩的 tar 流。 |
 | `--codec`、`--level` | 选择方法允许的编码器与整数压缩等级，省略时使用配置默认值。 |
+| `--on-conflict` | `error`（默认）、`overwrite` 或 `skip`。见[同名文件处理](#同名文件处理)。 |
 | `--confirmed` | 明确允许替换同名普通文件。默认拒绝覆盖，文件与目录类型冲突时始终拒绝。 |
 | `--resume-mode` | `auto` 和 `off` 均发起一次实时归档。`required`、任务 ID 和续传操作不能与归档上传组合。 |
 
@@ -64,9 +65,37 @@ netdisk upload --server https://localhost:8443 --username user --archive `
 
 两端按归档字节增量计算摘要，服务端将其与提交值比较。客户端再次核对回执的五个值。生产路径无需为计算进度预扫描整个源树，也不会为摘要重读所有解出文件。功能测试另行重读落盘文件并逐个比对 SHA-256。
 
+## 同名文件处理
+
+可先[预检](archive-preflight.md)，核对预计跳过、预计写入和阻塞项。确认后去掉 `--preflight` 执行。预检结束后发生的变化会影响实际结果。
+
+```powershell
+netdisk upload --archive --server https://localhost:8443 --username user --source "D:\资料\项目" --destination "E:\收件" --on-conflict skip --preflight
+```
+
+| 选项 | 归档中有 `项目/说明.txt`，接收目录已有同路径普通文件 |
+| --- | --- |
+| `--on-conflict error` 或省略 | 拒绝此次解包，发布前的冲突不写入新文件 |
+| `--on-conflict overwrite` | 全部校验成功后允许替换，等同原 `--confirmed` |
+| `--on-conflict skip` | 保留已有文件及修改时间，仍解包缺少的文件和目录 |
+
+`--confirmed` 与 `--on-conflict` 互斥。可搭配 `--relative-to`。跳过与 `--preserve-links` 互斥。目录和目录可以合并，文件与目录重名、目标是符号链接或重解析点、归档内路径重复等情况仍然失败。
+
+**skip 只看相对路径和普通文件类型。** 即使文件大小、内容或修改时间不同也会保留原文件。它适合补齐缺失项。若要同步已有文件的更新，请先核对内容，再决定是否覆盖。接收端不读取原文件正文做比较，不为跳过项创建 `.part`。仍会读取完整归档、解码每个条目并计入解包上限。网络流量、解压工作和格式需要的整包暂存不会因此省去。
+
+接收端打开条目时记录已有目标的文件身份，发布前和处理该项时复查。目标被删除、换成另一个文件，或本来缺失的目标在发布前出现，均按冲突处理。原文件被原地编辑不一定改变身份。即使全部文件都跳过，也必须完成正常收尾和原有校验才算成功。
+
+### 统计与兼容
+
+- `fileCount`、`extractedSize` 仍包含全部解出的普通文件和字节。选择跳过后，成功回执另有 `"skipped":{"files":"1","bytes":"377"}`，零项也返回。字节数按归档内的原始正文计算，与接收端已有文件的大小无关。上例说明少写了 377 字节的文件正文。成功时可以从总数中减去跳过数得到实际落盘的文件数及正文量。失败中的 `publishedFiles` 只计实际发布项。
+- 归档 SHA-256 验证传输内容，不保证目标目录与源目录相同。丢失响应后仍按原回执 ID 查询，不能从已存在的文件反推上次上传成功。缺失跳过统计或统计越界时，发送端不接受该成功回执。
+- HTTPS 能力 `archiveConflicts.version=1`、`skipExisting=true`，gRPC 对应 `archive_conflicts` 和 `skip_existing`。接收端不支持时停止，客户端不会切换到覆盖。默认及覆盖仍使用原有字段。
+- HTTPS 选择跳过时用 `Netdisk-Archive-Skip-Existing-Directory` 代替 `Netdisk-Archive-Directory`，编码相同。gRPC 的 `UploadArchiveHeader` 只填 `skip_existing_directory`，不填 `directory` 或 `linked`。两种协议都不能同时确认覆盖。旧接收端因缺少必填的原目标而拒绝执行。gRPC 成功回执的 `skipped` 使用 `ArchiveSkipStats` 的两个整数。
+- [冲突处理回归](../tests/archive_conflicts.py) 可加 `--browser` 验证网页，`--previous` 指向尚未支持此功能的程序。测试在本机 TLS 环境运行，使用独立的源、目标与账号。
+
 ## 发布与失败恢复
 
-1. 服务端边接收边解包。每个普通文件写入其目标父目录中独占创建的 `.netdisk-upload-*.part`。目录可提前创建。7z 解包可能需要随机访问，服务端会额外暂存归档。
+1. 服务端边接收边解包。每个需要落盘的普通文件写入其目标父目录中独占创建的 `.netdisk-upload-*.part`。目录可提前创建。7z 解包可能需要随机访问，服务端会额外暂存归档。
 2. 拒绝归档内的绝对路径、父目录跳转、未经协商的链接、特殊文件、重复条目和保留名称。检查解包目录路径，避免经符号链接或 Windows 重解析点写入。单次归档正文与解出文件总量各上限 1 TiB，条目上限 100 万，条目相对路径按本机编码合计上限 64 MiB，单条上限 32,767 个本机路径字符单元。文件系统和磁盘空间仍可能施加更低限制。
 3. 即使解包器提前读到归档结尾，仍等待完整正文和协议结束标志。确认所有文件关闭成功、归档摘要匹配后，先预检整批暂存文件和目标身份，再逐个复查并在同目录发布。尽量保留普通文件的修改时间。
 4. **整批发布不具备事务原子性。** 发布前失败会清理本次暂存文件，保留原文件。已创建的目录可能留下。发布中途失败时，已经发布的文件保留，能返回错误时附带已发布文件数。强制终止服务进程或外部改动目录可能导致暂存文件残留。
@@ -151,7 +180,7 @@ HTTPS `GET /service/capabilities` 的 `uploadArchive` 与 gRPC `GetCapabilities`
 
 [Transfer.UploadArchive](../proto/netdisk/transfer/v1/transfer.proto) 使用 TLS、Bearer 鉴权和客户端流。
 
-1. 一条 `header` 携带 `directory`、`method`、`codec`、可选 `level` 与 `confirmed`。
+1. 一条 `header` 携带 `directory`（跳过模式改用 `skip_existing_directory`）、`method`、`codec`、可选 `level` 与 `confirmed`。
 2. 按顺序发送非空 `chunk`，每条最多 256 KiB，`offset` 从零按已发送归档字节数递增。
 3. 一条 `commit` 携带 `archive_size` 和 32 字节原始 `sha256`。随后正常半关闭发送方向，等待最终状态和 `UploadArchiveResponse`。
 

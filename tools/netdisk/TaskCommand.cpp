@@ -408,6 +408,8 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
             "Peer account")("peer-protocol", po::value(&peer_protocol),
                             "Server-to-server data protocol: http (HTTPS, default) or grpc")(
             "peer-grpc-port", po::value(&peer_port), "Peer gRPC TLS port (direct only)")(
+            "on-conflict", po::value<std::string>(),
+            "Archive extraction conflicts: error (default), overwrite or skip")(
             "confirmed", "Allow replacement on verified HTTPS or gRPC upload or peer extraction")(
             "method", po::value(&peer.method_), "Archive method (default zip)")(
             "codec", po::value(&peer.codec_), "Archive codec")("level", po::value(&level),
@@ -548,7 +550,6 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
                 throw std::invalid_argument(
                     "Archive pull requires --source and a direct connection");
             peer.directory_ = std::move(cmd.extraction_.directory_);
-            peer.confirmed_ = vm.count("confirmed") != 0;
             if (vm.count("sha256"))
                 cmd.expected_ = tx::binary(vm.at("sha256").as<std::string>(), 32);
         }
@@ -556,8 +557,8 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
         {
             if (vm.count("peer-username") || vm.count("peer-protocol") ||
                 vm.count("peer-grpc-port") || vm.count("method") || vm.count("codec") ||
-                vm.count("level") || vm.count("confirmed") || vm.count("sha256") ||
-                peer.sources_.size() > 1)
+                vm.count("level") || vm.count("confirmed") || vm.count("on-conflict") ||
+                vm.count("sha256") || peer.sources_.size() > 1)
                 throw std::invalid_argument("Multiple paths and archive options require --peer");
             if (!peer.sources_.empty())
                 cmd.extraction_.source_ = std::move(peer.sources_.front());
@@ -588,13 +589,11 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
         {
             if (vm.count("peer-grpc-port") || !proxy.type_.empty())
                 throw std::invalid_argument("Verified HTTPS upload requires a direct HTTPS target");
-            peer.confirmed_ = vm.count("confirmed") != 0;
         }
         else if (peer_protocol == "grpc" && peer_port && peer_port <= 65535 && proxy.type_.empty())
         {
             peer.peer_protocol_ = tx::PeerProtocol::grpc;
             peer.peer_grpc_port_ = static_cast<std::uint16_t>(peer_port);
-            peer.confirmed_ = vm.count("confirmed") != 0;
         }
         else if (peer_protocol != "http" || vm.count("peer-grpc-port") ||
                  (!pull && vm.count("confirmed")))
@@ -603,6 +602,8 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
         peer.links_ =
             archiveLinks(vm, peer.method_,
                          pull || (upload && (peer.verified_https_ || peer_protocol == "grpc")));
+        peer.conflict_ = archiveConflictPolicy(
+            vm, pull || (upload && (peer.verified_https_ || peer_protocol == "grpc")), peer.links_);
         if (vm.count("relative-to"))
         {
             const auto& base = vm.at("relative-to").as<std::string>();

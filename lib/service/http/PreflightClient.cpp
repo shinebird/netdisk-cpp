@@ -143,12 +143,16 @@ namespace netdisk::service::http
                 auto inspect(const tx::DestinationCheck& check, const tx::Manifest& entries)
                     -> cobalt::task<tx::PreflightReport> override
                 {
+                    using Policy = utils::compression::ArchiveConflictPolicy;
+                    const auto* directory =
+                        check.conflict_ == Policy::skip ? "skipExistingDirectory" : "directory";
+                    const bool overwrite = check.conflict_ == Policy::overwrite;
                     json::object body{
-                        {"directory",           check.directory_},
+                        {  directory,           check.directory_},
                         {   "method",              check.method_},
                         {    "codec",               check.codec_},
                         {    "links", tx::linkMode(check.links_)},
-                        {"confirmed",           check.confirmed_},
+                        {"confirmed",                  overwrite},
                         {  "entries",     encodeEntries(entries)}
                     };
                     if (check.level_)

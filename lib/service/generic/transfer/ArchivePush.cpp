@@ -54,7 +54,7 @@ namespace netdisk::service::transfer
             input.method_ = profile->method_;
             input.codec_ = profile->codec_;
             input.level_ = request.level_;
-            input.confirmed_ = request.confirmed_;
+            input.conflict_ = request.conflict_;
             client::ClientOptions options;
             options.server_ = "https://" + request.host_;
             options.username_ = std::move(request.username_);

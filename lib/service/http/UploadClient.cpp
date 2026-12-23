@@ -4,6 +4,7 @@
 #include "netdisk-cpp/core/http/detail/ChunkBuffer.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadTask.hpp"
+#include "netdisk-cpp/service/http/ArchiveConflict.hpp"
 #include "netdisk-cpp/service/http/ArchiveLinks.hpp"
 #include "netdisk-cpp/utils/url/HTTPParamEncodings.hpp"
 
@@ -369,7 +370,8 @@ namespace netdisk::service::http
                                               number(doc.at("fileCount")),
                                               number(doc.at("directoryCount")),
                                               tx::binary(doc.at("sha256").as_string(), 32),
-                                              linkwire::stats(doc)};
+                                              linkwire::stats(doc),
+                                              skipwire::stats(doc)};
         tx::validateStatus(out, id);
         co_return out;
     }
@@ -390,6 +392,8 @@ namespace netdisk::service::http
         auto doc = json::parse(response.body());
         const auto* enabled = doc.as_object().if_contains("uploadArchive");
         if (enabled && *enabled == true && doc.at("version") == 1 &&
+            (x.request_.conflict_ != utils::compression::ArchiveConflictPolicy::skip ||
+             skipwire::supports(doc)) &&
             (!x.plan_.links_ || linkwire::supports(doc.as_object().if_contains("archiveLinks"),
                                                    true, x.plan_.profile_->method_,
                                                    x.request_.links_ == linkwire::Mode::copy)))

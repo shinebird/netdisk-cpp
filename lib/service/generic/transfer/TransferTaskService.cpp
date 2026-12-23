@@ -142,6 +142,9 @@ namespace netdisk::service::transfer
         }
         const bool upload = out.kind_ == TaskKind::batch_upload;
         out.files_ = in.completed_.load();
+        if (!upload && out.conflict_ == utils::compression::ArchiveConflictPolicy::skip)
+            out.skipping_ = utils::compression::ArchiveSkipStats{in.skipped_files_.load(),
+                                                                 in.skipped_bytes_.load()};
         out.transferred_ = upload ? in.total_.load() : in.extra_bytes_.load();
         out.processed_ = upload ? in.extra_bytes_.load() : in.total_.load();
         if (auto total = in.count_.load(); total >= 0)
@@ -165,7 +168,7 @@ namespace netdisk::service::transfer
         const Key key{owner, request.id_};
         const auto kind = request.kind_;
         const auto protocol = request.peer_protocol_;
-        const bool confirmed = request.confirmed_;
+        const auto conflict = request.conflict_;
         const bool grpc = protocol == PeerProtocol::grpc;
         const bool pull = request.pull_port_.has_value();
         const bool verified = request.verified_https_port_.has_value();
@@ -181,7 +184,9 @@ namespace netdisk::service::transfer
              !request.proxy_username_.empty() || !request.proxy_password_.empty()))
             co_return std::unexpected(TaskError::invalid);
         if (!pull && ((grpc && kind != TaskKind::batch_upload) ||
-                      (!grpc && !verified && (confirmed || request.peer_grpc_port_))))
+                      (!grpc && !verified &&
+                       (conflict != utils::compression::ArchiveConflictPolicy::error ||
+                        request.peer_grpc_port_))))
             co_return std::unexpected(TaskError::invalid);
         Operation op;
         try
@@ -241,7 +246,7 @@ namespace netdisk::service::transfer
                 record.info_.peer_protocol_ = protocol;
             if (pull)
                 record.info_.pull_protocol_ = protocol;
-            record.info_.confirmed_ = confirmed;
+            record.info_.conflict_ = conflict;
             record.info_.verified_https_ = verified;
             record.info_.created_ = timestamp();
             return record.info_;
@@ -400,6 +405,7 @@ namespace netdisk::service::transfer
             }
             info.published_ = session->published_;
             info.finished_ = timestamp();
+            info.skipping_.reset();
             info.state_ = result;
             info.error_ = std::move(error);
             return info;

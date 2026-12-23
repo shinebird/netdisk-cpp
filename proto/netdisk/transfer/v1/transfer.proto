@@ -82,6 +82,7 @@ message GetCapabilitiesResponse {
   ArchiveLinkCapabilities background_archive_links = 28;
   FileLinkCapabilities file_links = 29;
   ArchivePreflightCapabilities archive_preflight = 30;
+  ArchiveConflictCapabilities archive_conflicts = 31;
 }
 
 enum ArchiveLinkFallback {
@@ -119,6 +120,19 @@ message LinkedArchiveSelection {
 message LinkedArchiveDestination {
   ArchiveLinkOptions options = 1;
   string directory = 2;
+}
+
+message ArchiveConflictCapabilities {
+  uint32 version = 1;
+  bool skip_existing = 2;
+  bool skip_with_links = 3;
+  bool background_push = 4;
+  bool background_pull = 5;
+}
+
+message ArchiveSkipStats {
+  uint64 files = 1;
+  uint64 bytes = 2;
 }
 
 message ArchiveReceiptCapabilities {
@@ -191,6 +205,8 @@ message StartDownloadAndExtractRequest {
   // Mutually exclusive with source and proxy.
   PeerArchiveSource peer_archive = 5;
   string display_name = 6;
+  // Skip mode omits destination so older peers cannot act on it.
+  optional string skip_existing_destination = 7;
 }
 
 message GrpcBatchUploadTarget {
@@ -226,6 +242,8 @@ message StartBatchUploadRequest {
   // Verified HTTPS or gRPC uploads only. Mutually exclusive with paths.
   ArchiveTreeSelection tree = 15;
   LinkedArchiveSelection linked = 16;
+  // Skip mode omits destination so older peers cannot act on it.
+  optional string skip_existing_destination = 17;
 }
 
 message TaskNamingCapabilities {
@@ -371,6 +389,8 @@ message TransferTask {
   bool hidden = 21;
   string display_name = 22;
   uint32 name_version = 23;
+  bool skip_existing = 24;
+  ArchiveSkipStats skipping = 25;
 }
 
 enum LogoutScope {
@@ -618,6 +638,8 @@ message UploadArchiveHeader {
   bool confirmed = 5;
   optional bytes receipt_id = 6; // Exactly 16 random bytes when negotiated.
   LinkedArchiveDestination linked = 7;
+  // Skip mode omits directory so older peers cannot act on it.
+  optional string skip_existing_directory = 8;
 }
 
 message UploadArchiveCommit {
@@ -641,6 +663,7 @@ message UploadArchiveResponse {
   uint64 directory_count = 4;
   bytes sha256 = 5;
   bytes receipt_id = 6;
+  ArchiveSkipStats skipped = 8;
 }
 
 message ResumableUploadCapabilities {
@@ -853,6 +876,9 @@ message ArchivePreflightReport {
   optional bool issue_groups_complete = 25;
   uint64 omitted_issues = 26;
   uint64 omitted_paths = 27;
+  bool skip_existing = 28;
+  ArchiveSkipStats estimated_skipped = 29;
+  optional uint64 estimated_write_bytes = 30;
 }
 
 message ArchivePreflightEvent {
@@ -869,4 +895,6 @@ message PreflightArchiveDestinationRequest {
   string links = 5;
   bool confirmed = 6;
   repeated ArchiveManifestEntry entries = 7;
+  // Skip mode omits directory so older peers cannot act on it.
+  optional string skip_existing_directory = 8;
 }

@@ -7,6 +7,7 @@
 #include "netdisk-cpp/service/generic/transfer/UploadJournal.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadSource.hpp"
+#include "netdisk-cpp/service/http/ArchiveConflict.hpp"
 #include "netdisk-cpp/service/http/ArchiveLinks.hpp"
 
 #include <filesystem>
@@ -49,6 +50,7 @@ namespace
             {        "sha256",                                    r.sha256_}
         };
         netdisk::service::http::linkwire::describe(doc, r.links_);
+        netdisk::service::http::skipwire::describe(doc, r.skipped_);
         if (!r.receipt_id_.empty())
         {
             doc["receiptId"] = r.receipt_id_;
@@ -80,6 +82,7 @@ namespace
             doc["fileCount"] = std::to_string(r->files_);
             doc["directoryCount"] = std::to_string(r->directories_);
             netdisk::service::http::linkwire::describe(doc, r->links_);
+            netdisk::service::http::skipwire::describe(doc, r->skipped_);
             doc["sha256"] = tx::hex(r->digest_);
         }
         std::cout << json::serialize(doc) << std::endl;
@@ -142,6 +145,8 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
         "source", po::value(&sources)->composing(),
         "Local file or archive source, repeat for multiple paths")(
         "destination", po::value(&directory), "Remote absolute directory")(
+        "on-conflict", po::value<std::string>(),
+        "Archive extraction conflicts: error (default), overwrite or skip")(
         "confirmed", "Explicitly allow replacement")("resume-mode", po::value(&resume),
                                                      "auto (default), required or off")(
         "task", po::value(&task), "Local task ID")("upload-id", po::value(&id), "Remote upload ID")(
@@ -181,8 +186,9 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
     if (query)
     {
         if (vm.count("task") || vm.count("upload-id") || vm.count("resume-mode") ||
-            vm.count("confirmed") || vm.count("archive") || vm.count("source") ||
-            vm.count("destination") || vm.count("state-dir") || receipt_id.size() != 32)
+            vm.count("confirmed") || vm.count("on-conflict") || vm.count("archive") ||
+            vm.count("source") || vm.count("destination") || vm.count("state-dir") ||
+            receipt_id.size() != 32)
             throw std::invalid_argument("Specify --receipt-id without upload options");
         receipt_id = tx::binary(receipt_id, 16);
     }
@@ -192,6 +198,7 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
     if (vm.count("preflight") && (!batch || command != "upload"))
         throw std::invalid_argument("--preflight requires upload --archive");
     archive.links_ = archiveLinks(vm, archive.method_, batch && command == "upload");
+    archive.conflict_ = archiveConflictPolicy(vm, batch && command == "upload", archive.links_);
     if (vm.count("relative-to"))
     {
         const auto& base = vm.at("relative-to").as<std::string>();
@@ -207,7 +214,7 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
                 "Archive uploads cannot be resumed or combined with task operations");
         if (vm.count("level"))
             archive.level_ = level;
-        archive.confirmed_ = vm.count("confirmed") != 0;
+
         archive.directory_ = directory;
     }
     else if (vm.count("method") || vm.count("level") || vm.count("codec"))

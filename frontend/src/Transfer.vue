@@ -16,7 +16,8 @@ const background=ref(false),checking=ref(true)
 const naming=ref(false),name=ref('')
 const canPull=ref(false),pull=ref(false),paths=ref(''),digest=ref('')
 const grpcSupported=ref(false), verifiedSupported=ref(false), peerProtocol=ref<'http'|'grpc'|'verified'|'java'>('http')
-const grpcPort=ref<number>(), confirmed=ref(false)
+const grpcPort=ref<number>(), conflict=ref<'error'|'overwrite'|'skip'>('error')
+const confirmed=computed(()=>conflict.value==='overwrite'),skipSupported=ref(false)
 const kind=props.upload?'BATCH_UPLOAD':'DOWNLOAD_AND_EXTRACT'
 const page=new AbortController()
 const tool=props.upload?'batchUploadFiles':'downloadAndExtract'
@@ -41,8 +42,8 @@ const checkedTransfer=computed(()=>pull.value||peerProtocol.value==='grpc'||peer
 const methods=ref<string[]>([]),preserveLinks=ref(false),copyLinks=ref(false)
 const linked=computed(()=>linkProfiles(profiles.value,methods.value))
 const canPreserve=computed(()=>background.value&&(props.upload||pull.value)&&checkedTransfer.value&&linked.value.length>0)
-watch(preserveLinks,()=>{copyLinks.value=false;confirmed.value=false})
-watch(copyLinks,()=>{confirmed.value=false})
+watch(preserveLinks,()=>{copyLinks.value=false;conflict.value='error'})
+watch(copyLinks,()=>{conflict.value='error'})
 function linkOptions(){
   return preserveLinks.value?{preserveLinks:true,linkFallback:copyLinks.value?'copy':'error'}:{}
 }
@@ -84,11 +85,11 @@ async function credentials(queryCapabilities=false){
   return {headers,remote}
 }
 watch(pull,()=>{
-  peerProtocol.value='http';grpcPort.value=undefined;confirmed.value=false
+  peerProtocol.value='http';grpcPort.value=undefined;conflict.value='error'
   fields.password='';error.value='';notice.value=''
   profiles.value=pull.value?local.value:legacy
 })
-watch(()=>[peerProtocol.value,grpcPort.value,fields.host,fields.dest,fields.username,fields.source,paths.value,keepTree.value,basePath.value],()=>{confirmed.value=false})
+watch(()=>[peerProtocol.value,grpcPort.value,fields.host,fields.dest,fields.username,fields.source,paths.value,keepTree.value,basePath.value],()=>{conflict.value='error'})
 watch(()=>[peerProtocol.value,fields.host,fields.username,fields.password,proxy.useProxy,proxyType.value,proxy.proxy.hostname,proxy.proxy.port,proxyUsername.value,proxyPassword.value],()=>{
   profiles.value=checkedTransfer.value?local.value:peerProtocol.value==='java'?javaProfiles.value:legacy
   probeVersion++;probing.value=false;notice.value=''
@@ -132,10 +133,11 @@ function finish(){busy.value=false;stopping.value=false;disconnect()}
 function sources(){
   return fields.source.replace(/"\s*"/g,'";"').split(/[;\r\n]+/).map(v=>v.trim().replace(/^"(.*)"$/,'$1')).filter(Boolean)
 }
-watch([fields,archive,keepTree,paths,basePath,peerProtocol,grpcPort,pull,confirmed,preserveLinks,copyLinks,digest,proxy,proxyType],check.reset,{deep:true})
+watch([fields,archive,keepTree,paths,basePath,peerProtocol,grpcPort,pull,conflict,preserveLinks,copyLinks,digest,proxy,proxyType],check.reset,{deep:true})
 async function submitBackground(inspect=false){
   try{
-    const input:Record<string,unknown>={destination:fields.dest}
+    const skip=conflict.value==='skip'
+    const input:Record<string,unknown>=skip?{skipExistingDestination:fields.dest}:{destination:fields.dest}
     if(naming.value){
       const label=taskName(name.value)
       if(label===undefined)throw new Error('请使用不超过 64 个字符的单行任务名称。')
@@ -157,6 +159,8 @@ async function submitBackground(inspect=false){
       if(page.signal.aborted)return
       if(verified&&!inspect){
         const {method,codec,level}=archive.value
+        if(skip&&(remote?.archiveConflicts?.version!==1||remote.archiveConflicts.skipExisting!==true))
+          throw new Error('目标网盘不支持跳过已有文件。')
         if(preserveLinks.value&&(!linkMethods(remote?.archiveLinks,true).includes(method)||copyLinks.value&&!remote?.archiveLinks?.copyFallback))
           throw new Error('目标未开启链接恢复或不支持所选链接策略。')
         if(!verifiedProfile(remote).download.some(p=>p.method===method&&p.codec===codec&&p.minLevel<=level&&level<=p.maxLevel))
@@ -257,6 +261,9 @@ function start(inspect=false){
       error.value='基目录和源路径不能包含上级跳转。';return
     }
   }
+  if(conflict.value==='skip'&&(!background.value||!skipSupported.value||!checkedTransfer.value||preserveLinks.value)){
+    error.value='跳过同名文件需要校验传输，并且不能保留链接。';return
+  }
   if(!inspect&&confirmed.value&&checkedTransfer.value&&
     !window.confirm('允许覆盖 '+(pull.value?'当前网盘':fields.host)+' 的 '+fields.dest+' 下的同名文件？'))return
   if(!pull.value&&proxy.useProxy&&(!proxy.proxy.hostname.trim()||!Number.isInteger(proxy.proxy.port)||proxy.proxy.port<1||proxy.proxy.port>65535)){
@@ -285,6 +292,9 @@ onMounted(async()=>{
   verifiedSupported.value=props.upload&&info?.transferTasks===true&&info.backgroundBatchUpload===true&&info.backgroundVerifiedHttpsUpload===true
   if(info&&(canPull.value||props.upload&&(info.batchUploadArchive||grpcSupported.value||verifiedSupported.value)))local.value=info.download
   if(verifiedSupported.value)peerProtocol.value='verified'
+  const policy=info?.archiveConflicts
+  skipSupported.value=policy?.version===1&&policy.skipExisting===true&&
+    (props.upload?policy.backgroundPush:policy.backgroundPull)===true
   check.configure(info?.archivePreflight)
   preflight.value=info?.archivePreflight?.version===1&&info.archivePreflight.peer
   background.value=info?.transferTasks===true&&
@@ -335,7 +345,13 @@ onBeforeUnmount(()=>{page.abort();generation++;probeVersion++;busy.value=false;d
     <p v-if="!grpcSupported">当前发送服务器不支持 gRPC 后台上传。</p>
     <p v-else-if="proxy.useProxy">如需使用 gRPC，请先在传输设置中关闭代理。</p>
   </template>
-  <label v-if="checkedTransfer"><input type="checkbox" v-model="confirmed"> 允许覆盖目标目录中的同名文件</label>
+  <div v-if="checkedTransfer" role="radiogroup" aria-label="同名文件处理">
+    <label><input v-model="conflict" type="radio" value="error"> 遇到同名文件时停止</label>
+    <label><input v-model="conflict" type="radio" value="overwrite"> 允许覆盖目标目录中的同名文件</label>
+    <label v-if="skipSupported"><input v-model="conflict" type="radio" value="skip" :disabled="preserveLinks"> 跳过已有的同名普通文件</label>
+    <small v-if="skipSupported&&preserveLinks">保留链接时无法跳过同名文件。</small>
+    <small v-if="conflict==='skip'">仅按路径判断，不比较文件内容。仍会传输和校验完整归档。</small>
+  </div>
 </div>
 <h2>{{ upload?'文件路径':'下载来源' }}</h2>
 <div v-if="treeSupported&&(upload||pull)" class="tree-choice">

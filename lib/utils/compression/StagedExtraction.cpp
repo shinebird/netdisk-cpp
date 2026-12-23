@@ -118,12 +118,14 @@ namespace netdisk::utils::compression
                 std::optional<Identity> original_, created_;
                 bool symbolic_{};
                 std::optional<std::size_t> target_;
+                bool skipped_{};
                 std::uint64_t size_{};
         };
         void verify(const Directory& dir, const Pending& file)
         {
             const auto name = file.relative_.filename();
-            if (!file.created_ || identify(dir, file.stage_, file.symbolic_) != file.created_)
+            if (!file.skipped_ &&
+                (!file.created_ || identify(dir, file.stage_, file.symbolic_) != file.created_))
                 conflict();
             if (filesystem::reservedUploadPath(dir.path() / name))
                 throw std::system_error(std::make_error_code(std::errc::permission_denied));
@@ -139,7 +141,7 @@ namespace netdisk::utils::compression
     struct StagedExtraction::State
     {
             Directory root_;
-            bool confirmed_;
+            ArchiveConflictPolicy conflict_;
             Path reserved_;
             std::vector<Pending> pending_;
             struct Link
@@ -155,6 +157,7 @@ namespace netdisk::utils::compression
             std::set<Path, Less> names_;
             std::uint64_t directories_{}, bytes_{}, published_{};
             std::size_t path_bytes_{};
+            ArchiveSkipStats skipped_;
 
             void remember(const Path& path)
             {
@@ -173,16 +176,18 @@ namespace netdisk::utils::compression
                 path_bytes_ += length;
             }
     };
-    StagedExtraction::StagedExtraction(const Path& root, bool confirmed,
+    StagedExtraction::StagedExtraction(const Path& root, ArchiveConflictPolicy policy,
                                        const Path& protected_directory, ArchiveLinks links)
     {
+        if (!validConflictPolicy(policy, links))
+            throw InvalidArchive("Cannot skip and preserve links");
         Path reserved;
         if (!protected_directory.empty())
         {
             reserved = fs::weakly_canonical(fs::absolute(protected_directory));
             checkDestination(fs::weakly_canonical(root), reserved);
         }
-        state_ = std::make_unique<State>(Directory(root), confirmed, std::move(reserved));
+        state_ = std::make_unique<State>(Directory(root), policy, std::move(reserved));
         state_->mode_ = links;
     }
     StagedExtraction::~StagedExtraction()
@@ -215,13 +220,20 @@ namespace netdisk::utils::compression
         const Directory directory(state_->root_, name);
         ++state_->directories_;
     }
-    auto StagedExtraction::open(const Path& relative)
-        -> std::unique_ptr<std::FILE, decltype(&std::fclose)>
+    auto StagedExtraction::open(const Path& relative) -> ExtractionFile
     {
         state_->remember(relative);
         Directory parent(state_->root_, relative.parent_path());
         auto target = identify(parent, relative.filename());
-        if (target && !state_->confirmed_)
+        if (target && state_->conflict_ == ArchiveConflictPolicy::skip)
+        {
+            auto& item = state_->pending_.emplace_back(relative, Path{}, target, std::nullopt);
+            item.skipped_ = true;
+            ++state_->files_;
+            ++state_->skipped_.files_;
+            return {.skipped_ = true};
+        }
+        if (target && state_->conflict_ == ArchiveConflictPolicy::error)
             throw ExistingFile("File already exists");
         const Path stage = ".netdisk-upload-" +
                            boost::uuids::to_string(boost::uuids::random_generator()()) + ".part";
@@ -236,14 +248,23 @@ namespace netdisk::utils::compression
             throw std::system_error(errno, std::generic_category());
         entry.created_ = Identity{static_cast<std::uint64_t>(s.st_dev), s.st_ino};
 #endif
-        return file;
+        return {std::move(file)};
+    }
+    auto StagedExtraction::skipped() const -> std::optional<ArchiveSkipStats>
+    {
+        if (state_->conflict_ == ArchiveConflictPolicy::skip)
+            return state_->skipped_;
+        return std::nullopt;
     }
     void StagedExtraction::account(std::size_t count)
     {
         if (count > max_bytes - state_->bytes_)
             throw ArchiveLimit("Extraction limit exceeded");
         state_->bytes_ += count;
-        state_->pending_.back().size_ += count;
+        auto& file = state_->pending_.back();
+        file.size_ += count;
+        if (file.skipped_)
+            state_->skipped_.bytes_ += count;
     }
     void StagedExtraction::finish(std::FILE* file, std::optional<std::int64_t> modified)
     {
@@ -299,7 +320,7 @@ namespace netdisk::utils::compression
             throw InvalidArchive("Missing link target");
         Directory parent(s.root_, name.parent_path());
         auto original = identify(parent, name.filename());
-        if (original && !s.confirmed_)
+        if (original && s.conflict_ != ArchiveConflictPolicy::overwrite)
             throw ExistingFile("File already exists");
         s.links_.push_back({name, std::move(resolved), symbolic, original});
     }
@@ -516,6 +537,8 @@ namespace netdisk::utils::compression
             Directory parent(state_->root_, file.relative_.parent_path(), false);
             std::lock_guard lock(filesystem::publicationMutex());
             verify(parent, file);
+            if (file.skipped_)
+                continue;
             check();
             auto dependency = file.target_;
             while (dependency)

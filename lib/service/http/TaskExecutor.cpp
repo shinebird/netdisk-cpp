@@ -1,5 +1,6 @@
 #include "netdisk-cpp/service/http/TaskExecutor.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
+#include "netdisk-cpp/service/http/ArchiveConflict.hpp"
 #include "netdisk-cpp/service/http/ArchiveLinks.hpp"
 #include "netdisk-cpp/service/http/DownloadAndExtract.hpp"
 #include "netdisk-cpp/service/http/SendBatchUpload.hpp"
@@ -109,22 +110,28 @@ namespace netdisk::service::http
             const bool grpc = *item.peer_protocol_ == transfer::PeerProtocol::grpc;
             out["peerProtocol"] = grpc ? "grpc" : "http";
             if (grpc)
-                out["confirmed"] = item.confirmed_;
+                out["confirmed"] =
+                    item.conflict_ == utils::compression::ArchiveConflictPolicy::overwrite;
         }
+        if (item.conflict_ == utils::compression::ArchiveConflictPolicy::skip)
+            out["skipExisting"] = true;
+        skipwire::describe(out, item.skipping_, "skipping");
         auto* details = &out;
         if (item.pull_protocol_)
         {
             auto& pull = out["archivePull"].emplace_object();
             pull["protocol"] =
                 *item.pull_protocol_ == transfer::PeerProtocol::grpc ? "grpc" : "http";
-            pull["confirmed"] = item.confirmed_;
+            pull["confirmed"] =
+                item.conflict_ == utils::compression::ArchiveConflictPolicy::overwrite;
             pull["digestVerified"] = item.digest_verified_;
             details = &pull;
         }
         else if (item.verified_https_)
         {
             details = &out["verifiedHttpsUpload"].emplace_object();
-            (*details)["confirmed"] = item.confirmed_;
+            (*details)["confirmed"] =
+                item.conflict_ == utils::compression::ArchiveConflictPolicy::overwrite;
         }
         if (item.receipt_)
         {
@@ -136,6 +143,8 @@ namespace netdisk::service::http
                 {"directoryCount",    std::to_string(r.directories_)},
                 {        "sha256",          transfer::hex(r.digest_)}
             };
+            skipwire::describe(
+                (*details)[details == &out ? "archiveReceipt" : "receipt"].as_object(), r.skipped_);
             linkwire::describe(
                 (*details)[details == &out ? "archiveReceipt" : "receipt"].as_object(), r.links_);
         }

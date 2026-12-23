@@ -30,7 +30,7 @@ const display=computed(()=>{
   const matches=new Set(visible.value)
   const cards=props.kind?visible.value.slice(0,5):
     rows.value.filter(t=>matches.has(t)||t.instanceId&&editing.value.has(t.instanceId))
-  return cards.map(t=>({...t,matched:matches.has(t),links:(t.archivePull?.receipt??t.verifiedHttpsUpload?.receipt??t.archiveReceipt)?.links,receipt:t.verifiedHttpsUpload?.receipt??t.archiveReceipt}))
+  return cards.map(t=>({...t,matched:matches.has(t),skipped:(t.archivePull?.receipt??t.verifiedHttpsUpload?.receipt??t.archiveReceipt)?.skipped,links:(t.archivePull?.receipt??t.verifiedHttpsUpload?.receipt??t.archiveReceipt)?.links,receipt:t.verifiedHttpsUpload?.receipt??t.archiveReceipt}))
 })
 const selectable=computed(()=>visible.value.filter(t=>!!t.instanceId))
 const chosen=computed(()=>selectable.value.filter(t=>checked.value.get(t.taskId)===t.instanceId))
@@ -112,6 +112,15 @@ defineExpose({follow})
         <dt v-if="!t.progressIncomplete">{{ t.kind==='BATCH_UPLOAD'?'已读取':'已解包' }}</dt><dd v-if="!t.progressIncomplete">{{ bytes(Number(t.progress.processedBytes)) }}</dd>
         <template v-if="t.progress.receivedFiles!==undefined"><dt>对端接收进度</dt><dd>{{ t.progress.receivedFiles }} 个文件</dd></template>
         <template v-if="t.peerProtocol==='grpc'||t.verifiedHttpsUpload"><dt>同名文件</dt><dd>{{ (t.verifiedHttpsUpload?.confirmed??t.confirmed)?'允许覆盖':'不覆盖' }}</dd></template>
+        <template v-if="t.skipExisting">
+          <dt>同名文件</dt><dd>保留已有普通文件，未比较内容</dd>
+          <template v-if="t.skipped">
+            <dt>实际跳过</dt><dd>{{ t.skipped.files }} 个文件，{{ t.skipped.bytes }} 字节（计入归档总量）</dd>
+          </template>
+          <template v-else-if="t.skipping">
+            <dt>已跳过</dt><dd>{{ t.skipping.files }} 个文件，{{ t.skipping.bytes }} 字节（处理中）</dd>
+          </template>
+        </template>
         <template v-if="t.links">
           <dt>归档内链接</dt><dd>软链接 {{ t.links.symbolic }} 个，硬链接 {{ t.links.hard }} 个</dd>
           <template v-if="t.links.copiedSymbolic!=='0'||t.links.copiedHard!=='0'">

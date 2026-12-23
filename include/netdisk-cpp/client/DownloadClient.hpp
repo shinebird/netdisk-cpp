@@ -27,6 +27,11 @@ namespace netdisk::client
             std::filesystem::path destination_;
             bool confirmed_{};
             std::optional<ArchiveSelection> archive_;
+            bool skip_existing_{};
+            auto conflict() const -> utils::compression::ArchiveConflictPolicy
+            {
+                return utils::compression::archiveConflict(confirmed_, skip_existing_);
+            }
     };
     using DownloadResult = repository::DownloadRecord;
 
@@ -35,6 +40,7 @@ namespace netdisk::client
             std::string format_, filter_, sha256_;
             std::uint64_t archive_size_{}, extracted_size_{}, files_{}, directories_{};
             std::optional<utils::compression::ArchiveLinkStats> links_;
+            std::optional<utils::compression::ArchiveSkipStats> skipped_;
     };
 
     // Direct links have no Netdisk session. The source is a single HTTP(S) URL.

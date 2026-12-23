@@ -21,6 +21,16 @@
 
 普通文件续传、浏览器保存文件、原生客户端本地任务和批量下载链接仍按各自的接口管理。后台归档任务不支持暂停后按归档字节偏移续传。
 
+### 同名文件处理
+
+HTTPS 校验上传、gRPC 上传和远端网盘拉取可在网页中选择「遇到同名文件时停止」「允许覆盖目标目录中的同名文件」或「跳过已有的同名普通文件」。覆盖仍需提交前确认。跳过只比较路径，不比较内容。若已有文件需要更新，请核对后选择覆盖。切换目标、来源或链接策略后，请重新核对选择。
+
+原生 `task upload --https-mode verified`、`task upload --peer-protocol grpc` 及 `task extract --peer` 可附加 [`--on-conflict error|overwrite|skip`](native-archive-upload.md#同名文件处理)。兼容上传、Java 模式、代理上传、服务器本地归档或直链后台解包保持原行为。保留链接与跳过互斥。
+
+控制端依据 `archiveConflicts` 中的 `backgroundPush` 和 `backgroundPull` 展示选项。跳过时使用 `skipExistingDestination` 代替顶层 `destination`，gRPC 对应 `skip_existing_destination`。执行推送还要求目标网盘支持跳过。拉取由当前网盘处理同名文件。预检不替代实际执行时的检查。
+
+跳过模式的任务带 `skipExisting: true`。拉取进度可包含 `skipping`，推送端在收到回执后得知实际跳过量。WSS 和状态查询沿用同一任务。成功时在原回执中查看 `skipped.files` 与 `skipped.bytes`，与源端过滤数量分开。启用 SQLite 时，`uploads.db` 用 `transfer_task_skips` 和 `archive_receipt_skips` 扩展对应记录，随主记录清理。原有任务和回执未记录此策略，按原语义读取。
+
 ### 保留文件软链接和硬链接
 
 服务器间使用 HTTPS 校验上传、gRPC 上传或远端网盘拉取时，可按[文件链接保留](archive-links.md)配置接收端和任务。推送时由目标网盘恢复，拉取时由当前网盘恢复。网页任务详情和原生回执分别显示软、硬链接总数及改为副本的数量。任务历史和回执沿用各自的内存或 SQLite 设置，仅保存计数，不保存链接路径。兼容上传、Java 模式、直链和本地归档解包均不提供此选项。

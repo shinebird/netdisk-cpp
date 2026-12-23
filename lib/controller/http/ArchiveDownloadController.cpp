@@ -270,12 +270,17 @@ namespace netdisk::controller::http::response
                 auto run = [&]
                 {
                     tx::DestinationCheck check;
-                    check.directory_ = obj.at("directory").as_string();
+                    const bool skip = obj.contains("skipExistingDirectory");
+                    if (skip && obj.contains("directory"))
+                        throw std::invalid_argument("Mixed archive destinations");
+                    check.directory_ =
+                        obj.at(skip ? "skipExistingDirectory" : "directory").as_string();
                     check.method_ = obj.at("method").as_string();
                     check.codec_ = obj.at("codec").as_string();
                     if (auto* n = obj.if_contains("level"))
                         check.level_ = n->to_number<int>();
-                    check.confirmed_ = obj.at("confirmed").as_bool();
+                    check.conflict_ =
+                        utils::compression::archiveConflict(obj.at("confirmed").as_bool(), skip);
                     check.links_ = tx::linkMode(obj.at("links").as_string());
                     auto& entries = obj.at("entries").as_array();
                     if (json::serialize(entries).size() > tx::manifest_bytes)

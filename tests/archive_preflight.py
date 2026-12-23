@@ -184,6 +184,11 @@ def check(f, args):
             assert conflict["omittedIssues"] == "11" and conflict["issueGroupsComplete"]
             assert {g["code"]: (g["count"], g["retained"]) for g in conflict["issueGroups"]} == {
                 "WRITE_ACCESS_UNVERIFIED": ("1", "1"), "DESTINATION_EXISTS": ("110", "99")}
+            skipped = report(f, transport, "upload", "--source", many, "--on-conflict", "skip")
+            assert skipped["estimatedSkippedFiles"] == "110" and skipped["estimatedSkippedBytes"] == "0"
+            assert skipped["estimatedWriteBytes"] == "0" and skipped["truncated"]
+            assert any(g["code"] == "DESTINATION_WILL_SKIP" and g["count"] == "110"
+                       for g in skipped["issueGroups"])
             confirmed = report(f, transport, "upload", "--source", many, "--confirmed")
             assert confirmed["issueGroupsComplete"] and confirmed["warnings"] == "111"
             (target / "520").mkdir()

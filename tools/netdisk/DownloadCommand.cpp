@@ -6,6 +6,7 @@
 #include "netdisk-cpp/client/DownloadClient.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadSource.hpp"
+#include "netdisk-cpp/service/http/ArchiveConflict.hpp"
 #include "netdisk-cpp/service/http/ArchiveLinks.hpp"
 
 #include <algorithm>
@@ -91,6 +92,7 @@ namespace
         };
         result["protocol"] = protocol;
         netdisk::service::http::linkwire::describe(result, r.links_);
+        netdisk::service::http::skipwire::describe(result, r.skipped_);
         result["sha256Verified"] = !request.expected_.empty();
         std::cout << json::serialize(result) << std::endl;
     }
@@ -153,7 +155,9 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
         "http (default) or grpc")("grpc-port", po::value(&port), "gRPC TLS port on the same host")(
         "source", po::value(&sources)->composing(),
         "Remote absolute path or HTTP(S) archive URL with --archive --extract, repeatable")(
-        "destination", po::value(&directory), "Local directory")(
+        "destination", po::value(&directory),
+        "Local directory")("on-conflict", po::value<std::string>(),
+                           "Archive extraction conflicts: error (default), overwrite or skip")(
         "confirmed", "Explicitly allow replacement")("resume-mode", po::value(&resume),
                                                      "auto (default), required or off")(
         "task", po::value(&task), "Local task ID")("sha256", po::value(&digest),
@@ -199,6 +203,9 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
         throw std::invalid_argument("--extract requires --archive and cannot use --name");
     const bool direct = std::ranges::any_of(sources, isLink);
     archive.request_.links_ = archiveLinks(vm, archive.request_.method_, batch && !direct, extract);
+    using Policy = netdisk::utils::compression::ArchiveConflictPolicy;
+    const auto conflict = archiveConflictPolicy(vm, batch && extract && command == "download",
+                                                archive.request_.links_);
     if (vm.count("relative-to"))
     {
         const auto& base = vm.at("relative-to").as<std::string>();
@@ -239,7 +246,13 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
         if (direct)
         {
             for (const auto& url : sources)
-                queue.push_back({url, {}, expected, parent, vm.count("confirmed") != 0});
+                queue.push_back({url,
+                                 {},
+                                 expected,
+                                 parent,
+                                 conflict == Policy::overwrite,
+                                 {},
+                                 conflict == Policy::skip});
         }
         else if (batch)
         {
@@ -248,8 +261,13 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
                 archive.request_.level_ = level;
             if (!tx::selectArchive(archive.request_))
                 throw std::invalid_argument("Invalid archive selection, method, codec or level");
-            queue.push_back(
-                {{}, {}, expected, parent, vm.count("confirmed") != 0, std::move(archive)});
+            queue.push_back({{},
+                             {},
+                             expected,
+                             parent,
+                             conflict == Policy::overwrite,
+                             std::move(archive),
+                             conflict == Policy::skip});
         }
         else
             for (const auto& source : sources)

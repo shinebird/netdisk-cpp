@@ -2,6 +2,7 @@
 
 #include "netdisk-cpp/core/work/WorkManager.hpp"
 #include "netdisk-cpp/service/generic/transfer/ArchiveReceiptService.hpp"
+#include "netdisk-cpp/utils/compression/ArchiveConflict.hpp"
 #include "netdisk-cpp/utils/compression/ArchiveLinks.hpp"
 
 #include <cstdint>
@@ -65,7 +66,7 @@ namespace netdisk::service::transfer
         {
                 std::filesystem::path root_;
                 std::string_view method_;
-                bool confirmed_;
+                utils::compression::ArchiveConflictPolicy conflict_{};
                 const client::ClientOptions* client_{};
                 std::string format_, filter_;
                 TaskSession* task_{};

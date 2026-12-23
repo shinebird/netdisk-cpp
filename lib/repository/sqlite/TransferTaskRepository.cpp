@@ -102,6 +102,17 @@ namespace netdisk::repository::sqlite
             q.bind(25, row.revision_);
             if (q.exec() != 1)
                 throw std::runtime_error("Stale transfer task");
+            if (info.conflict_ == utils::compression::ArchiveConflictPolicy::skip && info.receipt_)
+            {
+                const auto& skipped = info.receipt_->skipped_.value();
+                SQLite::Statement save(db, "UPDATE transfer_task_skips SET "
+                                           "skipped_files=?,skipped_bytes=? WHERE sequence=?");
+                save.bind(1, static_cast<std::int64_t>(skipped.files_));
+                save.bind(2, static_cast<std::int64_t>(skipped.bytes_));
+                save.bind(3, row.sequence_);
+                if (save.exec() != 1)
+                    throw std::runtime_error("Missing skip policy");
+            }
             const auto* result = row.check_      ? &row.check_->expected_
                                  : info.receipt_ ? &*info.receipt_
                                                  : nullptr;
@@ -180,7 +191,8 @@ namespace netdisk::repository::sqlite
                 digest_verified,receipt_id,receipt_recovered,t.archive_size,t.extracted_size,t.file_count,
                 t.directory_count,t.sha256,incomplete,c.peer_port,c.peer_fingerprint,c.archive_size,
                 c.extracted_size,c.file_count,c.directory_count,c.sha256,h.sequence,n.display_name,n.name_version,
-l.symbolic,l.hard,l.copied_symbolic,l.copied_hard,l.copied_bytes,l.allow_copy FROM transfer_tasks t
+l.symbolic,l.hard,l.copied_symbolic,l.copied_hard,l.copied_bytes,l.allow_copy,s.sequence,s.skipped_files,s.skipped_bytes FROM transfer_tasks t
+LEFT JOIN transfer_task_skips s ON s.sequence=t.sequence
 LEFT JOIN transfer_task_links l ON l.sequence=t.sequence
                 LEFT JOIN transfer_task_names n ON n.sequence=t.sequence
                 LEFT JOIN transfer_task_hidden h ON h.sequence=t.sequence
@@ -213,7 +225,8 @@ LEFT JOIN transfer_task_links l ON l.sequence=t.sequence
                 if (!q.isColumnNull(13))
                     info.pull_protocol_ = static_cast<PeerProtocol>(number(13));
                 info.verified_https_ = number(14);
-                info.confirmed_ = number(15);
+                info.conflict_ =
+                    utils::compression::archiveConflict(number(15) != 0, !q.isColumnNull(47));
                 info.transferred_ = number(16);
                 info.processed_ = number(17);
                 info.files_ = number(18);
@@ -242,6 +255,23 @@ LEFT JOIN transfer_task_links l ON l.sequence=t.sequence
                     {
                         result->links_ = readLinks(q, 41);
                         result->allow_copy_ = number(46) != 0;
+                    }
+                }
+                if (info.conflict_ == utils::compression::ArchiveConflictPolicy::skip)
+                {
+                    if (row.check_)
+                        row.check_->expected_.expect_skip_ = true;
+                    if (info.receipt_.has_value() == q.isColumnNull(48))
+                        throw std::runtime_error("Inconsistent skip statistics");
+                    if (info.receipt_)
+                    {
+                        auto& receipt = *info.receipt_;
+                        receipt.skipped_ = utils::compression::ArchiveSkipStats{
+                            static_cast<std::uint64_t>(number(48)),
+                            static_cast<std::uint64_t>(number(49))};
+                        if (receipt.links_ ||
+                            !receipt.skipped_->valid(receipt.files_, receipt.extracted_size_))
+                            throw std::runtime_error("Invalid skip statistics");
                     }
                 }
                 info.instance_id_ = newTaskInstance();
@@ -316,6 +346,10 @@ LEFT JOIN transfer_task_links l ON l.sequence=t.sequence
         db.exec(
             "CREATE TABLE IF NOT EXISTS transfer_task_hidden("
             "sequence INTEGER PRIMARY KEY REFERENCES transfer_tasks(sequence) ON DELETE CASCADE)");
+        db.exec(R"sql(CREATE TABLE IF NOT EXISTS transfer_task_skips(
+ sequence INTEGER PRIMARY KEY REFERENCES transfer_tasks(sequence) ON DELETE CASCADE,
+ skipped_files INTEGER CHECK(skipped_files>=0),skipped_bytes INTEGER CHECK(skipped_bytes>=0),
+ CHECK((skipped_files IS NULL)=(skipped_bytes IS NULL))))sql");
         db.exec(R"sql(CREATE TABLE IF NOT EXISTS transfer_task_links(
              sequence INTEGER PRIMARY KEY REFERENCES transfer_tasks(sequence) ON DELETE CASCADE,
              symbolic INTEGER NOT NULL,hard INTEGER NOT NULL,copied_symbolic INTEGER NOT NULL,copied_hard INTEGER NOT NULL,copied_bytes INTEGER NOT NULL,
@@ -343,10 +377,17 @@ LEFT JOIN transfer_task_links l ON l.sequence=t.sequence
         if (info.pull_protocol_)
             q.bind(6, static_cast<int>(*info.pull_protocol_));
         q.bind(7, static_cast<int>(info.verified_https_));
-        q.bind(8, static_cast<int>(info.confirmed_));
+        q.bind(8, static_cast<int>(info.conflict_ ==
+                                   utils::compression::ArchiveConflictPolicy::overwrite));
         if (!q.exec())
             return false;
         row.sequence_ = db.getLastInsertRowid();
+        if (info.conflict_ == utils::compression::ArchiveConflictPolicy::skip)
+        {
+            SQLite::Statement skip(db, "INSERT INTO transfer_task_skips(sequence) VALUES(?)");
+            skip.bind(1, row.sequence_);
+            skip.exec();
+        }
         if (!info.display_name_.empty())
         {
             SQLite::Statement name(

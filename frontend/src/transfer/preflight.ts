@@ -100,6 +100,7 @@ export function usePreflight(){
       const result=await readReport(response.body,source,n=>{
         if(active===a&&!controller.signal.aborted)scanned.value=n
       })
+      if((result.conflictPolicy==='skip')!==Boolean(body&&typeof body==='object'&&'skipExistingDestination' in body))throw new Error()
       if(active===a&&!controller.signal.aborted)report.value=result
     }catch{
       if(active===a&&!controller.signal.aborted)failure.value='未能完成预检，请检查登录状态、两端版本及路径，稍后重试。'

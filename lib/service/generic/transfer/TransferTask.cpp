@@ -9,6 +9,12 @@ namespace netdisk::service::transfer
 {
     auto TaskRequest::validArchiveTree() const -> bool
     {
+        if (!utils::compression::validConflictPolicy(conflict_, links_))
+            return false;
+        if (conflict_ == utils::compression::ArchiveConflictPolicy::skip &&
+            (java_compatible_ || (!pull_port_ && (kind_ != TaskKind::batch_upload ||
+                                                  uploadMode() == UploadMode::legacy_https))))
+            return false;
         if (links_ != utils::compression::ArchiveLinks::off &&
             !utils::compression::supportsLinks(method_))
             return false;
