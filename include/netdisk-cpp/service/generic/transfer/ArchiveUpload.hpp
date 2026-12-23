@@ -1,6 +1,7 @@
 #pragma once
 
 #include "netdisk-cpp/service/generic/transfer/ArchiveExtraction.hpp"
+#include "netdisk-cpp/utils/compression/ArchiveLinks.hpp"
 
 #include <optional>
 #include <string>
@@ -19,6 +20,7 @@ namespace netdisk::service::transfer
             std::optional<std::string> receipt_id_;
             ArchiveReceiptService* receipts_{};
             std::int64_t owner_{};
+            utils::compression::ArchiveLinks links_{};
     };
     using ArchiveUploadSource = ArchiveBodySource;
     auto receiveArchive(core::work::WorkManager& workers, const ArchiveUploadHeader& header,

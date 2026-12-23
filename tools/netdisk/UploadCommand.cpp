@@ -1,9 +1,11 @@
+#include "ArchiveLinkOptions.hpp"
 #include "Commands.hpp"
 #include "TransferCommand.hpp"
 #include "netdisk-cpp/client/UploadClient.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadJournal.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadSource.hpp"
+#include "netdisk-cpp/service/http/ArchiveLinks.hpp"
 
 #include <filesystem>
 #include <iostream>
@@ -44,6 +46,7 @@ namespace
             {"directoryCount",               std::to_string(r.directories_)},
             {        "sha256",                                    r.sha256_}
         };
+        netdisk::service::http::linkwire::describe(doc, r.links_);
         if (!r.receipt_id_.empty())
         {
             doc["receiptId"] = r.receipt_id_;
@@ -74,6 +77,7 @@ namespace
             doc["extractedSize"] = std::to_string(r->extracted_size_);
             doc["fileCount"] = std::to_string(r->files_);
             doc["directoryCount"] = std::to_string(r->directories_);
+            netdisk::service::http::linkwire::describe(doc, r->links_);
             doc["sha256"] = tx::hex(r->digest_);
         }
         std::cout << json::serialize(doc) << std::endl;
@@ -144,6 +148,9 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
     desc.add_options()("receipt-id", po::value(&receipt_id),
                        "Archive receipt ID for receipt query")(
         "archive", "Send files and directories as one archive for remote extraction")(
+        "preserve-links", "Preserve file links in tar archives (default zstd)")(
+        "link-fallback", po::value<std::string>(),
+        "If link creation is unsupported: error (default) or copy")(
         "relative-to", po::value<std::string>(),
         "Keep paths below this local directory in --archive")("method", po::value(&archive.method_),
                                                               "Archive method (default zip)")(
@@ -179,6 +186,7 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
     else if (vm.count("receipt-id"))
         throw std::invalid_argument("--receipt-id requires receipt");
     const bool batch = vm.count("archive") != 0;
+    archive.links_ = archiveLinks(vm, archive.method_, batch && command == "upload");
     if (vm.count("relative-to"))
     {
         const auto& base = vm.at("relative-to").as<std::string>();

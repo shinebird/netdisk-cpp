@@ -88,7 +88,8 @@ namespace netdisk::service::transfer
                     check();
                     compression::StagedExtraction stage(
                         target_.root_, target_.confirmed_,
-                        target_.client_ ? target_.client_->state_dir_ : std::filesystem::path{});
+                        target_.client_ ? target_.client_->state_dir_ : std::filesystem::path{},
+                        target_.links_);
                     utils::Sha256 hash;
                     std::uint64_t bytes{};
                     auto read = [&](std::span<char> output)
@@ -160,6 +161,8 @@ namespace netdisk::service::transfer
                         throw UploadError(Issue::digest, "Archive digest mismatch");
                     ArchiveReceipt result{bytes, stage.bytes(), stage.files(), stage.directories(),
                                           std::move(digest)};
+                    if (stage.acceptsLinks())
+                        result.links_ = stage.prepareLinks([&] { check(); });
                     if (target_.claim_)
                         target_.claim_->publishing(result);
                     try
@@ -332,11 +335,13 @@ namespace netdisk::service::transfer
         };
         Body body{source, request.expected_};
         detail::ExtractionTarget target{request.destination_, method, request.confirmed_, &options};
+        if (request.archive_)
+            target.links_ = request.archive_->request_.links_;
         auto receipt = co_await detail::receiveStaged(
             workers, target, pro::make_proxy_view<ArchiveBodySource>(body), options.stop_);
         co_return client::ExtractionResult{std::move(target.format_), std::move(target.filter_),
                                            hex(receipt.digest_),      receipt.archive_size_,
                                            receipt.extracted_size_,   receipt.files_,
-                                           receipt.directories_};
+                                           receipt.directories_,      receipt.links_};
     }
 } // namespace netdisk::service::transfer

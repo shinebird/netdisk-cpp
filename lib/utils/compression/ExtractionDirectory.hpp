@@ -56,7 +56,7 @@ namespace netdisk::utils::compression::detail
             }
 
         public:
-            explicit ExtractionDirectory(const Path& directory)
+            explicit ExtractionDirectory(const Path& directory, bool create = true)
             {
                 const auto absolute = std::filesystem::absolute(directory).lexically_normal();
                 path_ = absolute.root_path();
@@ -67,7 +67,7 @@ namespace netdisk::utils::compression::detail
                     throw std::system_error(errno, std::generic_category(), "Open extraction root");
                 }
 #endif
-                openDirectories(absolute.relative_path());
+                openDirectories(absolute.relative_path(), create);
             }
 
             // The caller keeps root open throughout extraction. Only pin the entry's

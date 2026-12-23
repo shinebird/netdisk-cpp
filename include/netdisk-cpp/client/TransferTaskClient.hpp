@@ -4,6 +4,7 @@
 #include "netdisk-cpp/service/generic/transfer/TaskListUpdate.hpp"
 #include "netdisk-cpp/service/generic/transfer/TaskManagement.hpp"
 #include "netdisk-cpp/service/generic/transfer/TaskNaming.hpp"
+#include "netdisk-cpp/utils/compression/ArchiveLinks.hpp"
 
 #include <functional>
 #include <memory>
@@ -51,6 +52,7 @@ namespace netdisk::client
             bool java_compatible_{};
             std::string display_name_;
             std::optional<std::string> base_path_;
+            utils::compression::ArchiveLinks links_{};
     };
     using BatchUploadOptions = PeerArchiveOptions;
     struct UnconfirmedTask : std::runtime_error

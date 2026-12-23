@@ -9,7 +9,10 @@ namespace netdisk::service::transfer
 {
     auto TaskRequest::validArchiveTree() const -> bool
     {
-        if (!base_path_)
+        if (links_ != utils::compression::ArchiveLinks::off &&
+            !utils::compression::supportsLinks(method_))
+            return false;
+        if (!base_path_ && links_ == utils::compression::ArchiveLinks::off)
             return true;
         if (java_compatible_ || (!pull_port_ && (kind_ != TaskKind::batch_upload ||
                                                  uploadMode() == UploadMode::legacy_https)))
@@ -20,8 +23,8 @@ namespace netdisk::service::transfer
             return !value.empty() && !value.contains('\0') &&
                    value.find_first_of("\r\n") == value.npos;
         };
-        return valid(*base_path_) && !paths_.empty() && paths_.size() <= archive_tree_selections &&
-               std::ranges::all_of(paths_, valid);
+        return (!base_path_ || valid(*base_path_)) && !paths_.empty() &&
+               paths_.size() <= archive_tree_selections && std::ranges::all_of(paths_, valid);
     }
 
     void TaskRequest::setPullLevel(std::optional<int> level)

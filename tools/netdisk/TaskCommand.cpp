@@ -1,3 +1,4 @@
+#include "ArchiveLinkOptions.hpp"
 #include "Commands.hpp"
 #include "TransferCommand.hpp"
 #include "netdisk-cpp/client/TransferTaskClient.hpp"
@@ -385,6 +386,9 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
             "source", po::value(&peer.sources_)->composing(),
             upload ? "File or directory on --server (repeatable)"
                    : "Local archive, HTTP(S) URL or path on --peer (repeatable with --peer)")(
+            "preserve-links", "Preserve file links in tar archives (default zstd)")(
+            "link-fallback", po::value<std::string>(),
+            "If link creation is unsupported: error (default) or copy")(
             "relative-to", po::value<std::string>(),
             "Keep paths below this directory on the source server")("peer", po::value(&peer.peer_),
                                                                     "Peer server HTTPS origin")(
@@ -581,6 +585,9 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
                  (!pull && vm.count("confirmed")))
             throw std::invalid_argument(
                 "Check --peer-protocol, --peer-grpc-port, --confirmed and proxy options");
+        peer.links_ =
+            archiveLinks(vm, peer.method_,
+                         pull || (upload && (peer.verified_https_ || peer_protocol == "grpc")));
         if (vm.count("relative-to"))
         {
             const auto& base = vm.at("relative-to").as<std::string>();

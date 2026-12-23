@@ -211,6 +211,16 @@ netdisk upload --server https://localhost:8443 --username user --archive --metho
 
 已有目录会合并，默认拒绝覆盖同名文件。`--confirmed` 允许替换同名普通文件。客户端收到并核对完整回执后才报告成功。双方支持[归档回执查询](docs/native-archive-upload.md#查询归档回执)时，最终响应丢失会触发有限次查询，不自动重传。多个文件逐个发布，中途失败可能已发布部分文件。请先检查目标再决定是否重试。实时归档不支持续传。接收端启动时添加 `--archive-receipts sqlite` 可保留回执。若查询返回 `IN_DOUBT`，请按原文件清单逐项核对目标，避免直接重传覆盖。详见[批量压缩上传及双协议接口](docs/native-archive-upload.md)。
 
+### 保留归档内文件链接
+
+上传 LLVM 这类有多个文件别名的目录时，给接收服务加上 `--allow-archive-links`，再在上传命令加上 `--preserve-links`。发送端按文件身份识别硬链接，软链接必须指向同一归档内的文件。下面的命令默认生成 Zstandard 压缩的 tar。
+
+```powershell
+netdisk upload --server https://localhost:8443 --username user --archive --preserve-links --source "D:\LLVM\bin" --destination "E:\工具"
+```
+
+[文件链接保留](docs/archive-links.md)也可用于网盘打包下载、原生解包、服务器间校验上传及远端拉取。默认不启用。需要在不支持链接的目标上复制文件时，解包操作可另加 `--link-fallback copy`。请核对回执中的 `links`。
+
 ### 批量压缩下载
 
 `netdisk download --archive` 可通过 HTTPS 或 gRPC 把多个文件和目录打包成一个归档，默认使用 ZIP。服务端实时生成归档，客户端直接保存，支持现有全部 23 种归档配置。加上 [`--relative-to`](docs/native-archive-download.md#保留目录结构) 可保留所选项相对于远端基目录的路径，让不同目录的同名文件进入同一归档。网页在支持此功能的递归搜索结果中默认保留目录结构。

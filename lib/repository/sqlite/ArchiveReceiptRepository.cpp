@@ -1,4 +1,5 @@
 #include "netdisk-cpp/repository/sqlite/ArchiveReceiptRepository.hpp"
+#include "ArchiveLinkStats.hpp"
 
 #include <stdexcept>
 #include <utility>
@@ -89,6 +90,10 @@ namespace netdisk::repository::sqlite
                 "owner,receipt_id,fingerprint,state,archive_size,extracted_size,file_count,"
                 "directory_count,sha256,published_files,error_code,created,finished,expires FROM "
                 "archive_receipts LIMIT 0");
+        db.exec(R"sql(CREATE TABLE IF NOT EXISTS archive_receipt_links(
+             owner INTEGER NOT NULL,receipt_id BLOB NOT NULL,
+             symbolic INTEGER NOT NULL,hard INTEGER NOT NULL,copied_symbolic INTEGER NOT NULL,copied_hard INTEGER NOT NULL,copied_bytes INTEGER NOT NULL,
+             PRIMARY KEY(owner,receipt_id),FOREIGN KEY(owner,receipt_id) REFERENCES archive_receipts(owner,receipt_id) ON DELETE CASCADE))sql");
         tx.commit();
     }
 
@@ -100,7 +105,8 @@ namespace netdisk::repository::sqlite
             database_->db_,
             "SELECT "
             "state,created,finished,archive_size,extracted_size,file_count,directory_count,sha256,"
-            "published_files,error_code FROM archive_receipts "
+            "published_files,error_code,symbolic,hard,copied_symbolic,copied_hard,copied_bytes "
+            "FROM archive_receipts LEFT JOIN archive_receipt_links USING(owner,receipt_id) "
             "WHERE owner=? AND receipt_id=? AND (expires IS NULL OR expires>?)");
         q.bind(1, owner);
         blob(q, 2, id);
@@ -115,6 +121,8 @@ namespace netdisk::repository::sqlite
         r.finished_ = q.getColumn(2).getInt64();
         if (r.state_ == "COMMITTED")
         {
+            if (!q.isColumnNull(10))
+                r.links_ = readLinks(q, 10);
             r.size_ = q.getColumn(3).getInt64();
             r.extracted_ = q.getColumn(4).getInt64();
             r.files_ = q.getColumn(5).getInt64();
@@ -185,6 +193,14 @@ namespace netdisk::repository::sqlite
         q.bind(13, previous);
         if (q.exec() != 1)
             throw std::runtime_error("Stale archive receipt");
+        if (r.state_ == "COMMITTED" && r.links_)
+        {
+            SQLite::Statement stats(db, "INSERT INTO archive_receipt_links VALUES(?,?,?,?,?,?,?)");
+            stats.bind(1, r.owner_);
+            blob(stats, 2, r.id_);
+            bindLinks(stats, 3, *r.links_);
+            stats.exec();
+        }
         if (r.finished_)
         {
             trim(db, r.owner_);

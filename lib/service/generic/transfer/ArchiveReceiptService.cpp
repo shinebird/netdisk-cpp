@@ -101,6 +101,7 @@ namespace netdisk::service::transfer
         next.extracted_ = receipt.extracted_size_;
         next.files_ = receipt.files_;
         next.directories_ = receipt.directories_;
+        next.links_ = receipt.links_;
         service_.store_->save(next, record_.state_);
         record_ = std::move(next);
     }
@@ -171,8 +172,8 @@ namespace netdisk::service::transfer
                 throw std::runtime_error("Invalid archive receipt error");
             status.state_ = state;
             if (state == committed)
-                status.receipt_ = ArchiveReceipt{row->size_, row->extracted_, row->files_,
-                                                 row->directories_, row->digest_};
+                status.receipt_ = ArchiveReceipt{row->size_,        row->extracted_, row->files_,
+                                                 row->directories_, row->digest_,    row->links_};
             return status;
         }
         throw std::runtime_error("Unknown stored archive receipt state");

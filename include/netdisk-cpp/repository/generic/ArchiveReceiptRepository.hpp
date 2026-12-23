@@ -1,6 +1,7 @@
 #pragma once
 
 #include "netdisk-cpp/repository/generic/StoreCapabilities.hpp"
+#include "netdisk-cpp/utils/compression/ArchiveLinks.hpp"
 
 #include <cstdint>
 #include <optional>
@@ -17,6 +18,7 @@ namespace netdisk::repository
             std::int64_t owner_{}, created_{}, finished_{}, expires_{};
             std::string id_, fingerprint_, state_, digest_, error_;
             std::uint64_t size_{}, extracted_{}, files_{}, directories_{}, published_{};
+            std::optional<utils::compression::ArchiveLinkStats> links_;
     };
 
     inline constexpr int archive_owner_limit = 100;

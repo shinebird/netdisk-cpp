@@ -43,6 +43,20 @@ namespace netdisk::controller::http::response
 
         void readSelection(const json::object& obj, tx::TaskRequest& in)
         {
+            using Mode = utils::compression::ArchiveLinks;
+            if (obj.contains("preserveLinks") || obj.contains("linkFallback"))
+            {
+                if (obj.at("preserveLinks") != true)
+                    throw std::invalid_argument("Invalid link mode");
+                in.links_ = Mode::strict;
+                if (auto* flag = obj.if_contains("linkFallback"))
+                {
+                    if (*flag == "copy")
+                        in.links_ = Mode::copy;
+                    else if (*flag != "error")
+                        throw std::invalid_argument("Invalid link fallback");
+                }
+            }
             const auto* source = &obj;
             if (const auto* tree = obj.if_contains("tree"))
             {
@@ -94,7 +108,7 @@ namespace netdisk::controller::http::response
                 readSelection(obj, in);
                 in.method_ = obj.at("method").as_string();
                 in.level_ = obj.at("level").to_number<int>();
-                fields = 8;
+                fields = 8 + obj.contains("preserveLinks") + obj.contains("linkFallback");
                 if (auto* java = obj.if_contains("javaCompatible"))
                 {
                     in.java_compatible_ = java->as_bool();
@@ -112,8 +126,10 @@ namespace netdisk::controller::http::response
                 const auto& protocol = peer.at("protocol").as_string();
                 if (obj.contains("source") || obj.contains("proxy") ||
                     (protocol != "http" && protocol != "grpc") ||
-                    peer.size() != 7U + peer.contains("level") + peer.contains("codec") +
-                                       peer.contains("confirmed") + peer.contains("sha256"))
+                    peer.size() != 7U + peer.contains("preserveLinks") +
+                                       peer.contains("linkFallback") + peer.contains("level") +
+                                       peer.contains("codec") + peer.contains("confirmed") +
+                                       peer.contains("sha256"))
                     throw std::invalid_argument("Invalid archive source");
                 in.peer_protocol_ =
                     protocol == "grpc" ? tx::PeerProtocol::grpc : tx::PeerProtocol::https;

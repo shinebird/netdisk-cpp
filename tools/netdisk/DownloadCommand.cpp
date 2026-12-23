@@ -1,8 +1,10 @@
+#include "ArchiveLinkOptions.hpp"
 #include "Commands.hpp"
 #include "TransferCommand.hpp"
 #include "netdisk-cpp/client/DownloadClient.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadSource.hpp"
+#include "netdisk-cpp/service/http/ArchiveLinks.hpp"
 
 #include <algorithm>
 #include <filesystem>
@@ -86,6 +88,7 @@ namespace
             {        "sha256",                          r.sha256_}
         };
         result["protocol"] = protocol;
+        netdisk::service::http::linkwire::describe(result, r.links_);
         result["sha256Verified"] = !request.expected_.empty();
         std::cout << json::serialize(result) << std::endl;
     }
@@ -154,6 +157,9 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
         "task", po::value(&task), "Local task ID")("sha256", po::value(&digest),
                                                    "Expected SHA-256 hex for one file or archive")(
         "archive", "Stream files and directories into one archive (no resume)")(
+        "preserve-links", "Preserve file links in tar archives (default zstd)")(
+        "link-fallback", po::value<std::string>(),
+        "If link creation is unsupported: error (default) or copy")(
         "relative-to", po::value<std::string>(),
         "Keep paths below this remote directory in --archive")(
         "extract", "Extract into the destination instead of saving the archive")(
@@ -187,6 +193,7 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
     if (extract && (!batch || vm.count("name")))
         throw std::invalid_argument("--extract requires --archive and cannot use --name");
     const bool direct = std::ranges::any_of(sources, isLink);
+    archive.request_.links_ = archiveLinks(vm, archive.request_.method_, batch && !direct, extract);
     if (vm.count("relative-to"))
     {
         const auto& base = vm.at("relative-to").as<std::string>();

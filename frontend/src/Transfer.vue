@@ -5,7 +5,7 @@ import {taskName} from './transfer/taskTypes'
 import {startTask} from './transfer/taskApi'
 import {archivePreview,archiveSelection} from './transfer/archiveSelection'
 import ArchiveOptions from './ArchiveOptions.vue'
-import {auth,bytes,capabilities,parseCapabilities,encode,legacy,post,saved,type Profile} from './toolApi'
+import {auth,bytes,linkMethods,linkProfiles,capabilities,parseCapabilities,encode,legacy,post,saved,type Profile} from './toolApi'
 const props=defineProps<{upload:boolean}>()
 const emit=defineEmits<{tasks:[supported:boolean]}>()
 const tasks=ref<InstanceType<typeof TransferTasks>>()
@@ -35,6 +35,14 @@ function proxyOptions() {
 watch(proxy,()=>localStorage.setItem('proxyOptions',JSON.stringify(proxy)))
 const profiles=ref<Profile[]>(legacy), local=ref<Profile[]>([]), archive=ref<{method:string;level:number;codec?:string}>({method:'zip',level:9})
 const checkedTransfer=computed(()=>pull.value||peerProtocol.value==='grpc'||peerProtocol.value==='verified')
+const methods=ref<string[]>([]),preserveLinks=ref(false),copyLinks=ref(false)
+const linked=computed(()=>linkProfiles(profiles.value,methods.value))
+const canPreserve=computed(()=>background.value&&(props.upload||pull.value)&&checkedTransfer.value&&linked.value.length>0)
+watch(preserveLinks,()=>{copyLinks.value=false;confirmed.value=false})
+watch(copyLinks,()=>{confirmed.value=false})
+function linkOptions(){
+  return preserveLinks.value?{preserveLinks:true,linkFallback:copyLinks.value?'copy':'error'}:{}
+}
 const treeSupported=ref(false),keepTree=ref(false),basePath=ref('')
 const treeMode=computed(()=>(props.upload||pull.value)&&keepTree.value)
 const selectedPaths=computed(()=>paths.value.split(/\r?\n/).map(p=>p.trim().replace(/^"(.*)"$/,'$1')).filter(Boolean))
@@ -96,9 +104,14 @@ async function probe(){
     const matches:Profile[]=[]
     const verified=peerProtocol.value==='verified'
     if(verified)verifiedProfile(remote)
+    if(preserveLinks.value){
+      const features=remote?.archiveLinks
+      const allowed=linkMethods(features,props.upload)
+      if(!allowed.length||props.upload&&copyLinks.value&&!features?.copyFallback)throw new Error('远端不支持所选链接策略。')
+    }
     if(remote&&(pull.value?remote.downloadArchive:verified||remote.batchUploadArchive))for(const p of local.value){
       const r=remote.download.find(r=>r.method===p.method&&r.codec===p.codec)
-      if(!r)continue
+      if(!r||preserveLinks.value&&!linkMethods(remote.archiveLinks,props.upload).includes(p.method))continue
       const minLevel=Math.max(p.minLevel,r.minLevel),maxLevel=Math.min(p.maxLevel,r.maxLevel)
       if(minLevel<=maxLevel)matches.push({...p,minLevel,maxLevel,defaultLevel:Math.min(maxLevel,Math.max(minLevel,p.defaultLevel))})
     }
@@ -138,10 +151,12 @@ async function submitBackground(){
       if(page.signal.aborted)return
       if(verified){
         const {method,codec,level}=archive.value
+        if(preserveLinks.value&&(!linkMethods(remote?.archiveLinks,true).includes(method)||copyLinks.value&&!remote?.archiveLinks?.copyFallback))
+          throw new Error('目标未开启链接恢复或不支持所选链接策略。')
         if(!verifiedProfile(remote).download.some(p=>p.method===method&&p.codec===codec&&p.minLevel<=level&&level<=p.maxLevel))
           throw new Error('目标不支持所选压缩配置，请重新检测双方支持的压缩格式。')
       }
-      Object.assign(input,target,{username:headers.username,token:headers.Token,...selection,...archive.value})
+      Object.assign(input,target,{username:headers.username,token:headers.Token,...selection,...archive.value,...linkOptions()})
     }else if(pull.value){
       const url=new URL(origin())
       const selected=selectedPaths.value
@@ -151,7 +166,7 @@ async function submitBackground(){
       input.peerArchive={host:url.hostname,protocol:peerProtocol.value,
         port:peerProtocol.value==='grpc'?grpcPort.value:Number(url.port||443),
         username:headers.username,token:headers.Token,...archiveSelection(selected,treeMode.value?basePath.value:undefined),...archive.value,
-        confirmed:confirmed.value,...(digest.value?{sha256:digest.value}:{})}
+        ...linkOptions(),confirmed:confirmed.value,...(digest.value?{sha256:digest.value}:{})}
     }else input.source=fields.source.trim()
     const task=await startTask(kind,input,page.signal)
     if(page.signal.aborted)return
@@ -217,6 +232,9 @@ function start(){
   if(peerProtocol.value==='verified'&&(!verifiedSupported.value||proxy.useProxy)){
     error.value='校验上传需要直连，请关闭代理或手动选择兼容模式。';return
   }
+  if(preserveLinks.value&&(!canPreserve.value||!methods.value.includes(archive.value.method))){
+    error.value='请使用支持链接的 tar 格式和校验传输。';return
+  }
   if(treeMode.value){
     if(!treeSupported.value||!checkedTransfer.value){error.value='请切换到校验上传或 gRPC，或取消保留目录结构。';return}
     if(!basePath.value||!selectedPaths.value.length||selectedPaths.value.length>10000){
@@ -256,6 +274,7 @@ onMounted(async()=>{
   if(verifiedSupported.value)peerProtocol.value='verified'
   background.value=info?.transferTasks===true&&
     (props.upload?info.backgroundBatchUpload:info.backgroundExtraction)===true
+  methods.value=linkMethods(info?.backgroundArchiveLinks,!props.upload)
   const tree=info?.backgroundArchiveTree
   treeSupported.value=background.value&&tree?.version===1&&tree.maxSelections>=10000&&tree.maxRequestBytes>=1024*1024
   naming.value=background.value&&info?.taskNaming?.version===1&&info.taskNaming.rename
@@ -332,10 +351,17 @@ onBeforeUnmount(()=>{page.abort();generation++;probeVersion++;busy.value=false;d
   <small id="nameHint" class="hint">同一账号的其他设备可见，请勿填写密码或令牌。{{ [...(taskName(name)??name)].length }} / 64</small>
 </template>
 <details><summary>传输设置</summary><div class="options">
-<template v-if="upload||pull"><button v-if="local.length&&peerProtocol!=='grpc'&&peerProtocol!=='java'" type="button" :disabled="probing" @click="probe">{{ probing?'正在检测…':'检测双方支持的压缩格式' }}</button><ArchiveOptions :profiles="profiles" :storage-key="pull?'archivePullProfile':'uploadProfile'" @change="archive=$event"/></template>
+<label v-if="canPreserve||preserveLinks"><input type="checkbox" v-model="preserveLinks"> 保留文件软链接和硬链接</label>
+<small v-if="preserveLinks&&!canPreserve" role="alert">当前传输方式或压缩配置不支持链接，请更换设置或取消保留。</small>
+<template v-if="preserveLinks&&canPreserve">
+  <small>请一并选择链接目标。仅支持 tar 系列，接收端须开启链接恢复。</small>
+  <label><input type="checkbox" v-model="copyLinks"> 接收端无法创建链接时允许复制文件</label>
+  <small v-if="copyLinks">复制会额外占用磁盘空间。完成后可在任务详情中核对。</small>
+</template>
+<template v-if="upload||pull"><button v-if="local.length&&peerProtocol!=='grpc'&&peerProtocol!=='java'" type="button" :disabled="probing" @click="probe">{{ probing?'正在检测…':'检测双方支持的压缩格式' }}</button><ArchiveOptions :profiles="preserveLinks&&linked.length?linked:profiles" :storage-key="(pull?'archivePullProfile':'uploadProfile')+(preserveLinks?'Links':'')" @change="archive=$event"/></template>
 <label v-if="pull">归档 SHA-256（可选）<input v-model.trim="digest" pattern="[a-fA-F0-9]{64}" placeholder="64 位十六进制摘要"></label>
 <template v-else><label><input v-model="proxy.useProxy" type="checkbox" :disabled="peerProtocol==='grpc'||(peerProtocol==='verified'&&!proxy.useProxy)"> 使用代理</label><template v-if="proxy.useProxy"><label>代理协议<select v-model="proxyType"><option value="http">HTTP</option><option value="socks5" :disabled="!socksSupported">SOCKS5</option></select></label><div class="pair"><label>代理主机<input v-model.trim="proxy.proxy.hostname" required></label><label>端口<input type="number" v-model.number="proxy.proxy.port" min="1" max="65535" required></label></div><div v-if="proxyType==='socks5'" class="pair"><label>代理用户名（可选）<input v-model="proxyUsername" autocomplete="off" :required="!!proxyPassword"></label><label>代理密码<input type="password" v-model="proxyPassword" autocomplete="off" :required="!!proxyUsername"></label></div></template></template></div></details>
-<p v-if="notice" role="status">{{ notice }}</p><button class="primary start" :disabled="probing||checking||(treeMode&&!checkedTransfer)">{{ upload?'开始上传':'开始下载' }}</button></fieldset></form>
+<p v-if="notice" role="status">{{ notice }}</p><button class="primary start" :disabled="probing||checking||(treeMode&&!checkedTransfer)||(preserveLinks&&!canPreserve)">{{ upload?'开始上传':'开始下载' }}</button></fieldset></form>
 <p v-if="background&&error" role="alert">{{ error }}</p>
 </div>
 <TransferTasks v-if="background" ref="tasks" :kind="kind"/>

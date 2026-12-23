@@ -1,5 +1,6 @@
 #pragma once
 
+#include "netdisk-cpp/utils/compression/ArchiveLinks.hpp"
 #include "netdisk-cpp/utils/ssl/TrustStore.hpp"
 
 #include <cstdint>
@@ -59,6 +60,7 @@ namespace netdisk::client
             std::optional<int> level_;
             bool confirmed_{};
             std::optional<std::filesystem::path> base_path_;
+            utils::compression::ArchiveLinks links_{};
     };
     struct ArchiveUploadResult
     {
@@ -67,6 +69,7 @@ namespace netdisk::client
             std::uint64_t archive_size_{}, extracted_size_{}, files_{}, directories_{};
             std::string receipt_id_;
             bool recovered_{};
+            std::optional<utils::compression::ArchiveLinkStats> links_;
     };
     struct Request
     {

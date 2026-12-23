@@ -51,6 +51,11 @@ namespace netdisk::controller::http::response
             {
                 if (key == "paths" || key == "tree")
                     continue;
+                if (key == "preserveLinks" && value == true)
+                {
+                    request.links_ = utils::compression::ArchiveLinks::strict;
+                    continue;
+                }
                 if (key == "method" && value.is_string())
                     request.method_ = value.as_string();
                 else if (key == "codec" && value.is_string())

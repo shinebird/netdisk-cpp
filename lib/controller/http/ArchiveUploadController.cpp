@@ -4,6 +4,7 @@
 #include "netdisk-cpp/service/generic/transfer/TransferTaskService.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/http/ArchiveDigest.hpp"
+#include "netdisk-cpp/service/http/ArchiveLinks.hpp"
 #include "netdisk-cpp/utils/url/HTTPParamEncodings.hpp"
 
 #include <array>
@@ -49,7 +50,21 @@ namespace netdisk::controller::http
             if (req.count(Field::expect))
                 require(boost::beast::iequals(one("Expect"), "100-continue"));
             tx::ArchiveUploadHeader h;
-            auto dest = utils::url::decodeBase64(one("Netdisk-Archive-Directory"));
+            using Mode = utils::compression::ArchiveLinks;
+            if (req.count("Netdisk-Archive-Links"))
+            {
+                require(one("Netdisk-Archive-Links") == "1" &&
+                        !req.count("Netdisk-Archive-Directory"));
+                const auto fallback = one("Netdisk-Archive-Link-Fallback");
+                require(fallback == "copy" || fallback == "error");
+                h.links_ = fallback == "copy" ? Mode::copy : Mode::strict;
+            }
+            else
+                require(!req.count("Netdisk-Archive-Linked-Directory") &&
+                        !req.count("Netdisk-Archive-Link-Fallback"));
+            auto dest = utils::url::decodeBase64(one(h.links_ == Mode::off
+                                                         ? "Netdisk-Archive-Directory"
+                                                         : "Netdisk-Archive-Linked-Directory"));
             require(dest.has_value());
             h.directory_ = std::move(*dest);
             h.method_ = one("Netdisk-Archive-Method");
@@ -101,7 +116,7 @@ namespace netdisk::controller::http
         };
         auto describe(const tx::ArchiveReceipt& r) -> json::object
         {
-            return {
+            json::object doc{
                 {         "state",                       "COMMITTED"},
                 {   "archiveSize",   std::to_string(r.archive_size_)},
                 { "extractedSize", std::to_string(r.extracted_size_)},
@@ -109,6 +124,8 @@ namespace netdisk::controller::http
                 {"directoryCount",    std::to_string(r.directories_)},
                 {        "sha256",                tx::hex(r.digest_)}
             };
+            service::http::linkwire::describe(doc, r.links_);
+            return doc;
         }
         auto describe(const tx::ArchiveStatus& status) -> json::object
         {
@@ -202,6 +219,9 @@ namespace netdisk::controller::http
             try
             {
                 auto header = fields(body);
+                if (header.links_ != utils::compression::ArchiveLinks::off &&
+                    (!config.tasks_ || !config.tasks_->allow_archive_links_))
+                    throw tx::UploadError(tx::Issue::denied, "Link restoration disabled");
                 header.owner_ = std::any_cast<std::int64_t>(extra_data);
                 if (config.tasks_)
                     header.receipts_ = &config.tasks_->receipts_;

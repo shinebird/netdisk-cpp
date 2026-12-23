@@ -1,5 +1,7 @@
 #include "netdisk-cpp/utils/compression/CompressUtil.hpp"
 #include "ExtractionDirectory.hpp"
+#include "LinkedSource.hpp"
+#include "netdisk-cpp/utils/compression/ArchiveLinks.hpp"
 #include "netdisk-cpp/utils/compression/StagedExtraction.hpp"
 #include "netdisk-cpp/utils/filesystem/TemporaryUpload.hpp"
 
@@ -306,7 +308,7 @@ namespace netdisk::utils::compression
 
         void addEntry(archive* writer, const fs::path& path, const fs::path& relative,
                       const ArchiveProfile& profile, const ExtractionProgress& progress,
-                      bool tree = false)
+                      bool tree = false, std::FILE* verified = nullptr)
         {
             if (tree)
                 checkEntryName(relative);
@@ -352,12 +354,15 @@ namespace netdisk::utils::compression
             check(archive_write_header(writer, entry.get()), writer);
             if (remaining != 0u)
             {
-                std::ifstream input(path, std::ios::binary);
+                std::ifstream input;
+                if (!verified)
+                    input.open(path, std::ios::binary);
                 std::array<char, block_size> buffer;
                 while (remaining != 0u)
                 {
                     auto size = std::min<std::uintmax_t>(remaining, buffer.size());
-                    if (!input.read(buffer.data(), static_cast<std::streamsize>(size)))
+                    if (verified ? std::fread(buffer.data(), 1, size, verified) != size
+                                 : !input.read(buffer.data(), static_cast<std::streamsize>(size)))
                     {
                         throw std::runtime_error(
                             "File changed or could not be read during compression");
@@ -381,6 +386,38 @@ namespace netdisk::utils::compression
             check(archive_write_finish_entry(writer), writer);
             if (!directory && progress.completed_)
                 progress.completed_();
+        }
+
+        void addPlanned(archive* writer, const ArchiveInput& in, const ArchiveProfile& profile,
+                        const ExtractionProgress& progress)
+        {
+            if (progress.stop_.stop_requested())
+                throw std::runtime_error("Compression stopped");
+            auto file = detail::verifySource(in, in.member_ == ArchiveMember::regular);
+            if (in.member_ == ArchiveMember::regular || in.member_ == ArchiveMember::directory)
+            {
+                addEntry(writer, in.source_, in.entry_name_, profile, progress, true, file.get());
+                detail::verifySource(in, false);
+                return;
+            }
+            checkEntryName(in.entry_name_);
+            std::unique_ptr<archive_entry, decltype(&archive_entry_free)> entry(archive_entry_new(),
+                                                                                archive_entry_free);
+            if (!entry)
+                throw std::bad_alloc();
+            const bool symbolic = in.member_ == ArchiveMember::symbolic;
+            archive_entry_copy_pathname_w(entry.get(), in.entry_name_.generic_wstring().c_str());
+            archive_entry_set_filetype(entry.get(), symbolic ? AE_IFLNK : AE_IFREG);
+            archive_entry_set_perm(entry.get(), symbolic ? 0777 : 0644);
+            archive_entry_set_size(entry.get(), 0);
+            if (symbolic)
+                archive_entry_copy_symlink_w(entry.get(), in.target_.generic_wstring().c_str());
+            else
+                archive_entry_copy_hardlink_w(entry.get(), in.target_.generic_wstring().c_str());
+            check(archive_write_header(writer, entry.get()), writer);
+            check(archive_write_finish_entry(writer), writer);
+            if (progress.link_)
+                progress.link_(symbolic);
         }
 
         auto checkedRelativePath(const wchar_t* name) -> fs::path
@@ -502,9 +539,19 @@ namespace netdisk::utils::compression
                 if (utils::filesystem::reservedUploadPath(root / output))
                     throw InvalidArchive("Reserved upload path");
                 const auto type = archive_entry_filetype(entry);
-                if ((archive_entry_symlink_w(entry) != nullptr) ||
-                    (archive_entry_hardlink_w(entry) != nullptr) ||
-                    (type != AE_IFREG && type != AE_IFDIR))
+                const auto* sym = archive_entry_symlink_w(entry);
+                const auto* hard = archive_entry_hardlink_w(entry);
+                if (sym || hard || archive_entry_symlink(entry) || archive_entry_hardlink(entry))
+                {
+                    if (!progress.stage_ || !progress.stage_->acceptsLinks() ||
+                        !supportsLinks(method) || (sym != nullptr) == (hard != nullptr) ||
+                        (sym && type != AE_IFLNK) || (hard && type != AE_IFREG && type != 0) ||
+                        archive_entry_size(entry) != 0)
+                        throw InvalidArchive("Unsupported archive link");
+                    progress.stage_->link(output, fs::path(sym ? sym : hard), sym != nullptr);
+                    continue;
+                }
+                if (type != AE_IFREG && type != AE_IFDIR)
                 {
                     throw InvalidArchive("Unsupported archive entry");
                 }
@@ -739,6 +786,13 @@ namespace netdisk::utils::compression
                   writer.get());
             for (const auto& input : inputs)
             {
+                if (input.member_ != ArchiveMember::original)
+                {
+                    if (!supportsLinks(profile.method_))
+                        throw std::invalid_argument("Links require tar");
+                    addPlanned(writer.get(), input, profile, progress);
+                    continue;
+                }
                 const auto& name = input.entry_name_;
                 const bool tree = input.layout_ == ArchiveLayout::relative;
                 auto verify = [&]
@@ -786,6 +840,13 @@ namespace netdisk::utils::compression
                 }
                 verify();
             }
+            if (!inputs.empty() && inputs.front().member_ != ArchiveMember::original)
+                for (const auto& in : inputs)
+                {
+                    if (progress.stop_.stop_requested())
+                        throw std::runtime_error("Compression stopped");
+                    detail::verifySource(in, false);
+                }
             check(archive_write_close(writer.get()), writer.get());
         }
         catch (...)

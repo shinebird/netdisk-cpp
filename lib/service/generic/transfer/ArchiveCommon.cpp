@@ -97,6 +97,9 @@ namespace netdisk::service::transfer
         if (request.paths_.empty() || (request.base_path_ && (request.base_path_->empty() ||
                                                               request.base_path_->contains('\0'))))
             return std::unexpected(ArchiveError::invalid);
+        const bool links = request.links_ != compression::ArchiveLinks::off;
+        if (links && (!compression::supportsLinks(request.method_) || !request.codec_.empty()))
+            return std::unexpected(ArchiveError::invalid);
         const auto* profile = compression::findProfile(
             request.method_.empty() ? std::string_view("zip") : std::string_view(request.method_),
             request.codec_);
@@ -105,7 +108,7 @@ namespace netdisk::service::transfer
         const auto level = request.level_.value_or(profile->default_level_);
         if (level < profile->min_level_ || level > profile->max_level_)
             return std::unexpected(ArchiveError::invalid);
-        return ArchivePlan{{}, profile, level};
+        return ArchivePlan{{}, profile, level, links};
     }
 
     auto prepareArchive(const ArchiveRequest& request, std::stop_token stop)
@@ -116,6 +119,14 @@ namespace netdisk::service::transfer
             return plan;
         try
         {
+            if (plan->links_)
+            {
+                auto inputs = linkedInputs(request, stop);
+                if (!inputs)
+                    return std::unexpected(inputs.error());
+                plan->inputs_ = std::move(*inputs);
+                return plan;
+            }
             if (request.base_path_)
             {
                 auto inputs = treeInputs(request, stop);

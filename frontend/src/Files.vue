@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import {computed,nextTick,ref,shallowReactive,watch} from 'vue'
+import {linkMethods,linkProfiles} from './toolApi'
 import ArchiveOptions from './ArchiveOptions.vue'
 import {legacy,type Profile} from './toolApi'
 import {useUploads} from './upload/uploadManager'
@@ -23,6 +24,8 @@ const archive=ref<{method:string;level:number;codec?:string}>({method:'zip',leve
 const large=ref<HTMLDialogElement>(),input=ref<HTMLInputElement>(),grid=ref<HTMLElement>()
 const showLarge=ref(false),copyStatus=ref('')
 const searchEnabled=ref(false),archiveTree=ref(false),keepTree=ref(true)
+const preserveLinks=ref(false),methods=ref<string[]>([])
+const linked=computed(()=>linkProfiles(profiles.value,methods.value))
 const archives=ref(false),files=ref(false),previews=ref(false)
 const uploads=useUploads(dir=>directory.refresh(dir))
 const {error:uploadError,ready,step}=uploads
@@ -35,6 +38,8 @@ const directory=useDirectory(uploads.signal,caps=>{
   searchEnabled.value=search?.version===1&&search.maxResults>=1000&&search.maxDepth>=32&&search.maxScanned===1000000
   linksEnabled.value=caps?.batchDownloadLinks===true
   archives.value=caps?.browserArchiveDownload===true
+  methods.value=archives.value?linkMethods(caps?.archiveLinks):[]
+  if(!methods.value.length)preserveLinks.value=false
   const tree=caps?.archiveTree
   archiveTree.value=archives.value&&tree?.version===1&&tree.maxSelections>=1000&&tree.maxRequestBytes>=1024*1024
   files.value=caps?.browserFileDownload===true
@@ -130,9 +135,9 @@ async function exportLinks(path:string){
 }
 function downloadSelection(){
   if(!busy.value&&!stale.value&&selected.size&&!conflict.value)
-    void download(archiveDownload([...selected.keys()],!!first.value?.isDirectory,archive.value,archives.value,archiveBase.value))
+    void download(archiveDownload([...selected.keys()],!!first.value?.isDirectory,archive.value,archives.value,archiveBase.value,preserveLinks.value))
 }
-watch([()=>[...selected.keys()],archive,archiveBase,loading,stale],()=>{
+watch([()=>[...selected.keys()],archive,archiveBase,preserveLinks,loading,stale],()=>{
   copyStatus.value=''
   links.cancel()
   reset()
@@ -172,7 +177,9 @@ function upload(event:Event){
       </select></label>
       <label><input type="checkbox" v-model="desc"> 降序</label>
       <label><input type="checkbox" v-model="checks"> 显示复选框</label>
-      <ArchiveOptions :profiles="profiles" storage-key="downloadProfile" @change="archive=$event"/>
+      <label v-if="linked.length"><input type="checkbox" v-model="preserveLinks"> 打包下载时保留文件软链接和硬链接</label>
+      <small v-if="preserveLinks">请选择链接及其目标。仅支持 tar 系列，解包工具需要支持链接。</small>
+      <ArchiveOptions :profiles="preserveLinks?linked:profiles" :storage-key="preserveLinks?'downloadProfileLinks':'downloadProfile'" @change="archive=$event"/>
     </div></details>
   </div>
   <form v-if="loaded&&!loading" class="searchbar" role="search" @submit.prevent="search" @keydown.esc.prevent="clear">

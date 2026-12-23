@@ -3,7 +3,10 @@
 #include "netdisk-cpp/utils/compression/CompressUtil.hpp"
 #include "netdisk-cpp/utils/filesystem/TemporaryUpload.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cerrno>
+#include <map>
 #include <mutex>
 #include <set>
 #include <system_error>
@@ -13,6 +16,7 @@
 #include <boost/uuid/uuid_io.hpp>
 
 #ifdef _WIN32
+    #include <fcntl.h>
     #include <io.h>
     #include <sys/utime.h>
 #endif
@@ -37,19 +41,20 @@ namespace netdisk::utils::compression
             throw std::system_error(std::make_error_code(std::errc::file_exists));
         }
 #ifdef _WIN32
-        auto identity(HANDLE handle) -> Identity
+        auto identity(HANDLE handle, bool symbolic = false) -> Identity
         {
             BY_HANDLE_FILE_INFORMATION info{};
             if (!GetFileInformationByHandle(handle, &info))
                 throw std::system_error(GetLastError(), std::system_category());
-            if (info.dwFileAttributes &
-                (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE))
+            if ((info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_DEVICE)) ||
+                bool(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != symbolic)
                 conflict();
             return {info.dwVolumeSerialNumber,
                     (std::uint64_t(info.nFileIndexHigh) << 32) | info.nFileIndexLow};
         }
 #endif
-        auto identify(const Directory& parent, const Path& name) -> std::optional<Identity>
+        auto identify(const Directory& parent, const Path& name, bool symbolic = false)
+            -> std::optional<Identity>
         {
 #ifdef _WIN32
             const auto path = parent.path() / name;
@@ -65,7 +70,7 @@ namespace netdisk::utils::compression
                 throw std::system_error(code, std::system_category());
             }
             const std::unique_ptr<void, decltype(&CloseHandle)> close(handle, &CloseHandle);
-            return identity(handle);
+            return identity(handle, symbolic);
 #else
             struct stat s{};
             if (fstatat(parent.descriptor(), name.c_str(), &s, AT_SYMLINK_NOFOLLOW))
@@ -74,7 +79,7 @@ namespace netdisk::utils::compression
                     return {};
                 throw std::system_error(errno, std::generic_category());
             }
-            if (!S_ISREG(s.st_mode))
+            if (symbolic ? !S_ISLNK(s.st_mode) : !S_ISREG(s.st_mode))
                 conflict();
             return Identity{static_cast<std::uint64_t>(s.st_dev), s.st_ino};
 #endif
@@ -111,11 +116,14 @@ namespace netdisk::utils::compression
         {
                 Path relative_, stage_;
                 std::optional<Identity> original_, created_;
+                bool symbolic_{};
+                std::optional<std::size_t> target_;
+                std::uint64_t size_{};
         };
         void verify(const Directory& dir, const Pending& file)
         {
             const auto name = file.relative_.filename();
-            if (!file.created_ || identify(dir, file.stage_) != file.created_)
+            if (!file.created_ || identify(dir, file.stage_, file.symbolic_) != file.created_)
                 conflict();
             if (filesystem::reservedUploadPath(dir.path() / name))
                 throw std::system_error(std::make_error_code(std::errc::permission_denied));
@@ -134,6 +142,16 @@ namespace netdisk::utils::compression
             bool confirmed_;
             Path reserved_;
             std::vector<Pending> pending_;
+            struct Link
+            {
+                    Path name_, target_;
+                    bool symbolic_;
+                    std::optional<Identity> original_;
+            };
+            std::vector<Link> links_;
+            ArchiveLinks mode_{};
+            bool prepared_{};
+            std::size_t files_{};
             std::set<Path, Less> names_;
             std::uint64_t directories_{}, bytes_{}, published_{};
             std::size_t path_bytes_{};
@@ -156,7 +174,7 @@ namespace netdisk::utils::compression
             }
     };
     StagedExtraction::StagedExtraction(const Path& root, bool confirmed,
-                                       const Path& protected_directory)
+                                       const Path& protected_directory, ArchiveLinks links)
     {
         Path reserved;
         if (!protected_directory.empty())
@@ -165,6 +183,7 @@ namespace netdisk::utils::compression
             checkDestination(fs::weakly_canonical(root), reserved);
         }
         state_ = std::make_unique<State>(Directory(root), confirmed, std::move(reserved));
+        state_->mode_ = links;
     }
     StagedExtraction::~StagedExtraction()
     {
@@ -175,7 +194,7 @@ namespace netdisk::utils::compression
             try
             {
                 Directory parent(state_->root_, f.relative_.parent_path(), false);
-                if (identify(parent, f.stage_) != f.created_)
+                if (identify(parent, f.stage_, f.symbolic_) != f.created_)
                     continue;
 #ifdef _WIN32
                 DeleteFileW((parent.path() / f.stage_).c_str());
@@ -208,6 +227,7 @@ namespace netdisk::utils::compression
                            boost::uuids::to_string(boost::uuids::random_generator()()) + ".part";
         auto& entry = state_->pending_.emplace_back(relative, stage, target, std::nullopt);
         auto file = parent.replaceFile(stage, false);
+        ++state_->files_;
 #ifdef _WIN32
         entry.created_ = identity(reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(file.get()))));
 #else
@@ -223,6 +243,7 @@ namespace netdisk::utils::compression
         if (count > max_bytes - state_->bytes_)
             throw ArchiveLimit("Extraction limit exceeded");
         state_->bytes_ += count;
+        state_->pending_.back().size_ += count;
     }
     void StagedExtraction::finish(std::FILE* file, std::optional<std::int64_t> modified)
     {
@@ -241,8 +262,246 @@ namespace netdisk::utils::compression
         (void)futimens(fileno(file), times);
 #endif
     }
+    auto StagedExtraction::acceptsLinks() const -> bool
+    {
+        return state_->mode_ != ArchiveLinks::off;
+    }
+
+    void StagedExtraction::link(const Path& name, const Path& target, bool symbolic)
+    {
+        if (!acceptsLinks() || target.empty() || !target.has_filename() || target.has_root_path())
+            throw InvalidArchive("Invalid archive link");
+        auto& s = *state_;
+        s.remember(name);
+        const auto length = target.native().size() * sizeof(Path::value_type);
+        if (length > max_paths - s.path_bytes_ || target.native().size() > 32767)
+            throw ArchiveLimit("Archive link metadata limit exceeded");
+        s.path_bytes_ += length;
+        Path resolved = symbolic ? name.parent_path() : Path{};
+        bool descending = false;
+        for (const auto& part : target)
+        {
+            if (part == ".")
+                continue;
+            if (part == ".." && symbolic && !descending && !resolved.empty())
+            {
+                resolved = resolved.parent_path();
+                continue;
+            }
+            if (!filesystem::validUploadFileName(part) ||
+                part.native().find_first_of(Path("\\:").native()) != Path::string_type::npos ||
+                filesystem::reservedUploadPath(part))
+                throw InvalidArchive("Invalid link target");
+            resolved /= part;
+            descending = true;
+        }
+        if (!descending)
+            throw InvalidArchive("Missing link target");
+        Directory parent(s.root_, name.parent_path());
+        auto original = identify(parent, name.filename());
+        if (original && !s.confirmed_)
+            throw ExistingFile("File already exists");
+        s.links_.push_back({name, std::move(resolved), symbolic, original});
+    }
+
+    namespace
+    {
+        auto unsupportedLink(std::error_code ec) -> bool
+        {
+#ifdef _WIN32
+            return ec.value() == ERROR_PRIVILEGE_NOT_HELD || ec.value() == ERROR_NOT_SUPPORTED ||
+                   ec.value() == ERROR_INVALID_FUNCTION || ec.value() == ERROR_NOT_SAME_DEVICE ||
+                   ec.value() == ERROR_TOO_MANY_LINKS;
+#else
+            return ec == std::errc::operation_not_supported ||
+                   ec == std::errc::function_not_supported || ec == std::errc::cross_device_link ||
+                   ec == std::errc::too_many_links || ec == std::errc::operation_not_permitted;
+#endif
+        }
+        auto stageLink(const Directory& parent, const Path& name, const Directory& source,
+                       const Path& target, bool symbolic) -> std::error_code
+        {
+#ifdef _WIN32
+            const auto path = parent.path() / name;
+            if (symbolic)
+            {
+                if (CreateSymbolicLinkW(path.c_str(), target.c_str(),
+                                        SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE))
+                    return {};
+                if (GetLastError() == ERROR_INVALID_PARAMETER &&
+                    CreateSymbolicLinkW(path.c_str(), target.c_str(), 0))
+                    return {};
+            }
+            else if (CreateHardLinkW(path.c_str(), (source.path() / target).c_str(), nullptr))
+                return {};
+            return {static_cast<int>(GetLastError()), std::system_category()};
+#else
+            if ((symbolic ? symlinkat(target.c_str(), parent.descriptor(), name.c_str())
+                          : linkat(source.descriptor(), target.c_str(), parent.descriptor(),
+                                   name.c_str(), 0)) == 0)
+                return {};
+            return {errno, std::generic_category()};
+#endif
+        }
+        void copyStage(const Directory& parent, Pending& file, const Directory& source,
+                       const Pending& original, const std::function<void()>& check)
+        {
+            std::unique_ptr<std::FILE, decltype(&std::fclose)> input(nullptr, &std::fclose);
+#ifdef _WIN32
+            auto h = CreateFileW((source.path() / original.stage_).c_str(), GENERIC_READ,
+                                 FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                 FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+            if (h == INVALID_HANDLE_VALUE)
+                conflict();
+            std::unique_ptr<void, decltype(&CloseHandle)> guard(h, &CloseHandle);
+            if (identity(h) != original.created_)
+                conflict();
+            auto fd = _open_osfhandle(reinterpret_cast<intptr_t>(h), _O_RDONLY | _O_BINARY);
+            if (fd < 0)
+                conflict();
+            guard.release();
+            input.reset(_fdopen(fd, "rb"));
+            if (!input)
+            {
+                _close(fd);
+                conflict();
+            }
+#else
+            boost::scope::unique_fd fd(openat(source.descriptor(), original.stage_.c_str(),
+                                              O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
+            struct stat st{};
+            if (!fd.allocated() || fstat(fd.get(), &st) || !S_ISREG(st.st_mode) ||
+                Identity{static_cast<std::uint64_t>(st.st_dev), st.st_ino} != original.created_)
+                conflict();
+            input.reset(fdopen(fd.get(), "rb"));
+            if (!input)
+                conflict();
+            fd.release();
+#endif
+            auto output = parent.replaceFile(file.stage_, false);
+#ifdef _WIN32
+            file.created_ =
+                identity(reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(output.get()))));
+#else
+            if (fstat(fileno(output.get()), &st))
+                conflict();
+            file.created_ = Identity{static_cast<std::uint64_t>(st.st_dev), st.st_ino};
+#endif
+            std::array<char, 65536> buffer;
+            for (auto remaining = original.size_; remaining;)
+            {
+                check();
+                auto count = std::min<std::uint64_t>(remaining, buffer.size());
+                if (fread(buffer.data(), 1, count, input.get()) != count ||
+                    fwrite(buffer.data(), 1, count, output.get()) != count)
+                    throw std::runtime_error("Link copy failed");
+                remaining -= count;
+            }
+            if (fgetc(input.get()) != EOF || ferror(input.get()) || fclose(output.release()))
+                throw std::runtime_error("Cannot finish link copy");
+        }
+    } // namespace
+
+    auto StagedExtraction::prepareLinks(const std::function<void()>& check) -> ArchiveLinkStats
+    {
+        auto& s = *state_;
+        if (!acceptsLinks() || s.prepared_)
+            throw InvalidArchive("Unexpected link preparation");
+        ArchiveLinkStats stats;
+        // Each resolved dependency precedes its aliases. Never look up a target on disk by archive
+        // name.
+        std::map<Path, std::size_t, Less> files;
+        for (std::size_t i = 0; i < s.files_; ++i)
+            files.emplace(s.pending_[i].relative_, i);
+        std::vector<std::size_t> regular(s.files_), depth(s.files_);
+        for (std::size_t i = 0; i < s.files_; ++i)
+            regular[i] = i;
+        std::vector<bool> done(s.links_.size());
+        std::size_t left = s.links_.size();
+        for (unsigned pass = 0; left && pass <= max_link_depth; ++pass)
+        {
+            const auto before = left;
+            for (std::size_t i = 0; i < s.links_.size(); ++i)
+            {
+                if (done[i])
+                    continue;
+                check();
+                const auto& link = s.links_[i];
+                if (link.symbolic_ != (pass != 0))
+                    continue;
+                const auto it = files.find(link.target_);
+                if (it == files.end())
+                    continue;
+                const auto index = it->second;
+                if ((!link.symbolic_ && index >= s.files_) || depth[index] >= max_link_depth)
+                    throw InvalidArchive("Invalid archive link chain");
+                regular.push_back(regular.at(index));
+                depth.push_back(depth.at(index) + link.symbolic_);
+                files.emplace(link.name_, s.pending_.size());
+                Path temp = ".netdisk-upload-" +
+                            boost::uuids::to_string(boost::uuids::random_generator()()) + ".part";
+                auto& item = s.pending_.emplace_back(link.name_, std::move(temp), link.original_,
+                                                     std::nullopt);
+                item.target_ = index;
+                item.symbolic_ = link.symbolic_;
+                done[i] = true;
+                --left;
+            }
+            if (pass && left == before)
+                break;
+        }
+        if (left)
+            throw InvalidArchive("Missing or cyclic archive link target");
+        for (auto& link : s.links_)
+        {
+            check();
+            Directory parent(s.root_, link.name_.parent_path(), false);
+            if (identify(parent, link.name_.filename()) != link.original_)
+                conflict();
+        }
+        for (std::size_t i = s.files_; i < s.pending_.size(); ++i)
+        {
+            check();
+            auto& file = s.pending_[i];
+            const auto& original = s.pending_[regular[i]];
+            const auto& target = s.pending_[*file.target_];
+            Directory parent(s.root_, file.relative_.parent_path(), false);
+            Directory source(s.root_, original.relative_.parent_path(), false);
+            verify(source, original);
+            const bool symbolic = file.symbolic_;
+            ++(symbolic ? stats.symbolic_ : stats.hard_);
+            const auto name =
+                symbolic ? target.relative_.lexically_relative(file.relative_.parent_path())
+                         : original.stage_;
+            if (name.empty())
+                throw InvalidArchive("Invalid archive link path");
+            auto ec = stageLink(parent, file.stage_, source, name, symbolic);
+            if (ec)
+            {
+                if (s.mode_ != ArchiveLinks::copy || !unsupportedLink(ec))
+                    throw std::system_error(ec, "Cannot restore archive link");
+                if (original.size_ > max_bytes - s.bytes_ - stats.copied_bytes_)
+                    throw ArchiveLimit("Link copy limit");
+                file.symbolic_ = false;
+                copyStage(parent, file, source, original, check);
+                ++(symbolic ? stats.copied_symbolic_ : stats.copied_hard_);
+                stats.copied_bytes_ += original.size_;
+            }
+            else
+            {
+                file.created_ = identify(parent, file.stage_, symbolic);
+                if (!file.created_ || (!symbolic && file.created_ != original.created_))
+                    conflict();
+            }
+        }
+        s.prepared_ = true;
+        return stats;
+    }
+
     void StagedExtraction::publish(const std::function<void()>& check)
     {
+        if (acceptsLinks() && !state_->prepared_)
+            throw InvalidArchive("Link validation required");
         if (state_->names_.empty())
             throw InvalidArchive("Empty archive");
         for (const auto& file : state_->pending_)
@@ -258,6 +517,16 @@ namespace netdisk::utils::compression
             std::lock_guard lock(filesystem::publicationMutex());
             verify(parent, file);
             check();
+            auto dependency = file.target_;
+            while (dependency)
+            {
+                const auto& target = state_->pending_.at(*dependency);
+                Directory base(state_->root_, target.relative_.parent_path(), false);
+                if (!target.stage_.empty() || identify(base, target.relative_.filename(),
+                                                       target.symbolic_) != target.created_)
+                    conflict();
+                dependency = target.target_;
+            }
             const auto name = file.relative_.filename();
 #ifdef _WIN32
             auto stage = parent.path() / file.stage_;
@@ -276,16 +545,19 @@ namespace netdisk::utils::compression
                     throw std::system_error(errno, std::generic_category());
                 if (unlinkat(fd, file.stage_.c_str(), 0))
                 {
-                    ++state_->published_;
+                    if (!file.target_)
+                        ++state_->published_;
                     throw std::system_error(errno, std::generic_category());
                 }
             }
 #endif
             file.stage_.clear();
-            ++state_->published_;
+            // publishedFiles uses the same unit as fileCount. All file bodies precede aliases.
+            if (!file.target_)
+                ++state_->published_;
         }
     }
-    auto StagedExtraction::files() const -> std::uint64_t { return state_->pending_.size(); }
+    auto StagedExtraction::files() const -> std::uint64_t { return state_->files_; }
     auto StagedExtraction::directories() const -> std::uint64_t { return state_->directories_; }
     auto StagedExtraction::bytes() const -> std::uint64_t { return state_->bytes_; }
     auto StagedExtraction::published() const -> std::uint64_t { return state_->published_; }

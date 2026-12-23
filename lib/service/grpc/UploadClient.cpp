@@ -2,6 +2,7 @@
 #include "netdisk-cpp/service/generic/transfer/ArchiveUploadTask.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadTask.hpp"
+#include "netdisk-cpp/service/grpc/ArchiveLinks.hpp"
 #include "netdisk/transfer/v1/transfer.grpc.pb.h"
 
 #include <charconv>
@@ -309,9 +310,9 @@ namespace netdisk::service::grpc
                         const auto& r = response.receipt();
                         if (r.receipt_id() != id)
                             throw std::runtime_error("Unexpected archive receipt");
-                        out.receipt_ =
-                            tx::ArchiveReceipt{r.archive_size(), r.extracted_size(), r.file_count(),
-                                               r.directory_count(), r.sha256()};
+                        out.receipt_ = tx::ArchiveReceipt{r.archive_size(), r.extracted_size(),
+                                                          r.file_count(),   r.directory_count(),
+                                                          r.sha256(),       linkwire::stats(r)};
                     }
                     tx::validateStatus(out, id);
                     co_return out;
@@ -329,7 +330,10 @@ namespace netdisk::service::grpc
                             p.min_level() <= x.plan_.level_ && p.max_level() >= x.plan_.level_)
                             match = true;
                     }
-                    if (caps.version() != 1 || !caps.upload_archive() || !match)
+                    if (caps.version() != 1 || !caps.upload_archive() || !match ||
+                        (x.plan_.links_ &&
+                         !linkwire::supports(caps.archive_links(), true, profile.method_,
+                                             x.request_.links_ == linkwire::Mode::copy)))
                     {
                         if (x.task_)
                             x.task_->rejected_ = true;
@@ -344,7 +348,14 @@ namespace netdisk::service::grpc
                     pb::UploadArchiveRequest message;
                     pb::UploadArchiveResponse response;
                     auto* header = message.mutable_header();
-                    header->set_directory(x.request_.directory_);
+                    if (x.plan_.links_)
+                    {
+                        auto* linked = header->mutable_linked();
+                        linked->set_directory(x.request_.directory_);
+                        linkwire::encode(x.request_.links_, *linked->mutable_options());
+                    }
+                    else
+                        header->set_directory(x.request_.directory_);
                     header->set_method(std::string(profile.method_));
                     header->set_codec(std::string(profile.codec_));
                     header->set_level(x.plan_.level_);
@@ -429,9 +440,10 @@ namespace netdisk::service::grpc
                     checkStatus(status);
                     if (!ok || (x.check_ && response.receipt_id() != x.check_->id_))
                         throw std::runtime_error("Archive upload not confirmed");
-                    co_return tx::ArchiveReceipt{response.archive_size(), response.extracted_size(),
-                                                 response.file_count(), response.directory_count(),
-                                                 response.sha256()};
+                    co_return tx::ArchiveReceipt{
+                        response.archive_size(), response.extracted_size(),
+                        response.file_count(),   response.directory_count(),
+                        response.sha256(),       linkwire::stats(response)};
                 }
                 auto exchange(Operation op, Transfer& x) -> cobalt::task<Reply>
                 {

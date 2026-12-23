@@ -41,6 +41,8 @@ namespace netdisk::service::http
                 };
             else
                 body["paths"] = std::move(paths);
+            if (x.plan_.links_)
+                body["preserveLinks"] = true;
             return boost::json::serialize(body);
         }
         void validate(const wire::response<wire::buffer_body>& response, tx::ArchiveTransfer& x)
@@ -48,6 +50,10 @@ namespace netdisk::service::http
             if (response.result() != wire::status::ok)
                 throw std::runtime_error("Archive download failed with HTTP status " +
                                          std::to_string(response.result_int()));
+            if (x.plan_.links_ ? response.count("Netdisk-Archive-Links") != 1 ||
+                                     response["Netdisk-Archive-Links"] != "1"
+                               : response.count("Netdisk-Archive-Links") != 0)
+                throw std::runtime_error("Unexpected archive link mode");
             if (x.request_.base_path_ ? (response.count("Netdisk-Archive-Layout") != 1 ||
                                          response["Netdisk-Archive-Layout"] != "relative")
                                       : response.count("Netdisk-Archive-Layout") != 0)
@@ -84,7 +90,7 @@ namespace netdisk::service::http
                     request.set("Token", token_);
                     request.keep_alive(false);
                     request.body() = encode(x);
-                    if (task_ || x.request_.base_path_)
+                    if (task_ || x.request_.base_path_ || x.plan_.links_)
                     {
                         const auto bytes = request.body().size();
                         if (bytes > tx::archive_request_bytes)
@@ -92,7 +98,8 @@ namespace netdisk::service::http
                         const auto& profile = *x.plan_.profile_;
                         if (!co_await supportsArchiveDownload(
                                 x.options_, token_, profile.method_, profile.codec_, x.plan_.level_,
-                                x.request_.base_path_ ? x.request_.paths_.size() : 0, bytes))
+                                x.request_.base_path_ ? x.request_.paths_.size() : 0, bytes,
+                                x.plan_.links_))
                         {
                             if (task_)
                                 task_->rejected_ = true;

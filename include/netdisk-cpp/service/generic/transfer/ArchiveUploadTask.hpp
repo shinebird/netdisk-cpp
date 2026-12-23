@@ -36,6 +36,7 @@ namespace netdisk::service::transfer
             const core::work::WorkPermit& permit_;
             std::uint64_t sent_{};
             bool eof_{};
+            auto expectedReceipt() const -> ArchiveReceipt;
             void progress(const std::string& phase) const;
 
         public:

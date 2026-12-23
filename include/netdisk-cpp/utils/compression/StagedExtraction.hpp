@@ -1,5 +1,7 @@
 #pragma once
 
+#include "netdisk-cpp/utils/compression/ArchiveLinks.hpp"
+
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
@@ -30,9 +32,14 @@ namespace netdisk::utils::compression
 
         public:
             StagedExtraction(const std::filesystem::path& root, bool confirmed,
-                             const std::filesystem::path& protected_directory = {});
+                             const std::filesystem::path& protected_directory = {},
+                             ArchiveLinks links = ArchiveLinks::off);
             ~StagedExtraction();
             void directory(const std::filesystem::path& relative);
+            void link(const std::filesystem::path& name, const std::filesystem::path& target,
+                      bool symbolic);
+            auto acceptsLinks() const -> bool;
+            auto prepareLinks(const std::function<void()>& check) -> ArchiveLinkStats;
             auto open(const std::filesystem::path& relative)
                 -> std::unique_ptr<std::FILE, decltype(&std::fclose)>;
             void account(std::size_t count);

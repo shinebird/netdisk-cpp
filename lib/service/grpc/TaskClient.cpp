@@ -1,6 +1,7 @@
 #include "netdisk-cpp/service/grpc/TaskClient.hpp"
 #include "netdisk-cpp/service/generic/transfer/ArchiveDownload.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
+#include "netdisk-cpp/service/grpc/ArchiveLinks.hpp"
 #include "netdisk/transfer/v1/transfer.grpc.pb.h"
 
 #include <chrono>
@@ -142,8 +143,9 @@ namespace netdisk::service::grpc
                 const auto& r = item.has_archive_pull() ? pull.receipt()
                                 : out.verified_https_   ? verified.receipt()
                                                         : item.archive_receipt();
-                out.receipt_ = tx::ArchiveReceipt{r.archive_size(), r.extracted_size(),
-                                                  r.file_count(), r.directory_count(), r.sha256()};
+                out.receipt_ =
+                    tx::ArchiveReceipt{r.archive_size(),    r.extracted_size(), r.file_count(),
+                                       r.directory_count(), r.sha256(),         linkwire::stats(r)};
             }
             if (item.has_published_files())
                 out.published_ = item.published_files();
@@ -164,16 +166,6 @@ namespace netdisk::service::grpc
             if (progress.has_received_files())
                 out.received_ = progress.received_files();
             return out;
-        }
-
-        void writeSelection(const tx::TaskRequest& in, auto& request)
-        {
-            if (in.base_path_)
-                request.mutable_tree()->set_base_path(*in.base_path_);
-            auto* paths =
-                in.base_path_ ? request.mutable_tree()->mutable_paths() : request.mutable_paths();
-            for (const auto& path : in.paths_)
-                *paths->Add() = path;
         }
 
         void setProxy(const tx::TaskRequest& in, pb::TransferProxy& out)
@@ -229,6 +221,8 @@ namespace netdisk::service::grpc
                     if (res.version() != 1 || !res.transfer_tasks())
                         throw TaskRefused("Server does not support background tasks");
                     tx::TaskCapabilities caps;
+                    caps.linked_push_ = linkwire::supports(res.background_archive_links(), false);
+                    caps.linked_pull_ = linkwire::supports(res.background_archive_links(), true);
                     const auto& tree = res.background_archive_tree();
                     caps.archive_tree_ = tree.version() == tx::archive_tree_version &&
                                          tree.max_selections() >= tx::archive_tree_selections &&
@@ -348,7 +342,7 @@ namespace netdisk::service::grpc
                             req.set_host(in.host_);
                         req.set_username(in.username_);
                         req.set_token(in.token_);
-                        writeSelection(in, req);
+                        linkwire::writeSelection(in, req);
                         req.set_destination(in.destination_);
                         req.set_display_name(in.display_name_);
                         req.set_method(in.method_);
@@ -372,7 +366,7 @@ namespace netdisk::service::grpc
                             peer->set_port(*in.pull_port_);
                             peer->set_username(in.username_);
                             peer->set_token(in.token_);
-                            writeSelection(in, *peer);
+                            linkwire::writeSelection(in, *peer);
                             peer->set_method(in.method_);
                             peer->set_codec(in.codec_);
                             peer->set_level(in.level_);

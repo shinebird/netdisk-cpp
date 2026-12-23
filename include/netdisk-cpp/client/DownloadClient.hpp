@@ -3,6 +3,7 @@
 #include "netdisk-cpp/core/work/WorkManager.hpp"
 #include "netdisk-cpp/repository/generic/DownloadRepository.hpp"
 #include "netdisk-cpp/service/generic/transfer/ArchiveDownload.hpp"
+#include "netdisk-cpp/utils/compression/ArchiveLinks.hpp"
 
 #include <memory>
 #include <optional>
@@ -33,6 +34,7 @@ namespace netdisk::client
     {
             std::string format_, filter_, sha256_;
             std::uint64_t archive_size_{}, extracted_size_{}, files_{}, directories_{};
+            std::optional<utils::compression::ArchiveLinkStats> links_;
     };
 
     // Direct links have no Netdisk session. The source is a single HTTP(S) URL.

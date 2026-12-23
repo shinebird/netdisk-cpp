@@ -29,6 +29,8 @@ export interface ResumableUpload {
   crossProtocol:boolean
 }
 export interface Capabilities {
+  archiveLinks?:{version:number;createArchive:boolean;extractArchive:boolean;copyFallback:boolean;symbolicLinks:boolean;hardLinks:boolean;methods:string[]}
+  backgroundArchiveLinks?:Capabilities['archiveLinks']
   archiveTree?:{version:number;maxSelections:number;maxRequestBytes:number}
   backgroundArchiveTree?:Capabilities['archiveTree']
   fileSearch?:{version:number;maxResults:number;maxDepth:number;maxScanned:number}
@@ -60,6 +62,13 @@ export interface Capabilities {
   download:Profile[]
   batchDownloadArchive:boolean
   batchUploadArchive:boolean
+}
+export function linkMethods(c:Capabilities['archiveLinks'],restore=false){
+  return c?.version===1&&(restore?c.extractArchive:c.createArchive)===true&&c.symbolicLinks===true&&
+    c.hardLinks===true&&Array.isArray(c.methods)?c.methods:[]
+}
+export function linkProfiles(profiles:Profile[],methods:string[]){
+  return profiles.filter(p=>methods.includes(p.method)).sort((a,b)=>Number(b.method==='zstd')-Number(a.method==='zstd'))
 }
 export function parseCapabilities(data:any):Capabilities|undefined {
     if (data?.version===1 && Array.isArray(data.download) && data.download.length &&

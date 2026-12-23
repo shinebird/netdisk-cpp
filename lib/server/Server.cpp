@@ -285,6 +285,7 @@ namespace netdisk::server
 #ifdef NETDISK_ENABLE_GRPC
         lookups.grpc_ = service::grpc::lookupArchive;
 #endif
+        tasks.allow_archive_links_ = options_.allow_archive_links_;
         tasks.initialize(std::move(stores.tasks_), std::move(lookups));
         tasks.receipts_.initialize(std::move(stores.receipts_));
         tasks.receipts_.cross_ = options_.grpc_port_.has_value();

@@ -5,7 +5,8 @@ export const states={
 }
 export type Kind=keyof typeof kinds
 export type State=keyof typeof states
-interface Receipt {archiveSize:string;extractedSize:string;fileCount:string;directoryCount:string;sha256:string}
+interface LinkStats {symbolic:string;hard:string;copiedSymbolic:string;copiedHard:string;copiedBytes:string}
+interface Receipt {links?:LinkStats;archiveSize:string;extractedSize:string;fileCount:string;directoryCount:string;sha256:string}
 export interface Task {
   taskId:string
   instanceId?:string
@@ -71,6 +72,13 @@ export function checkTask(value:any,id?:string):Task{
   const verified=value.verifiedHttpsUpload
   const r=pull?.receipt??verified?.receipt??value.archiveReceipt
   const decimal=(v:unknown)=>typeof v==='string'&&/^\d+$/.test(v)
+  if(r?.links!==undefined){
+    const s=r.links
+    if(!s||![s.symbolic,s.hard,s.copiedSymbolic,s.copiedHard,s.copiedBytes].every(decimal)||
+      Number(s.symbolic)+Number(s.hard)>1000000||Number(s.copiedSymbolic)>Number(s.symbolic)||
+      Number(s.copiedHard)>Number(s.hard)||Number(s.copiedBytes)>2**40)
+      throw new Error('链接回执无效，请检查目标文件。')
+  }
   if((value.receiptId!==undefined||value.receiptRecovered!==undefined)&&(
       !grpc&&!verified||typeof value.receiptId!=='string'||!/^[a-f0-9]{32}$/.test(value.receiptId)||
       typeof value.receiptRecovered!=='boolean'||value.receiptRecovered&&!['SUCCEEDED','FAILED'].includes(value.state)))

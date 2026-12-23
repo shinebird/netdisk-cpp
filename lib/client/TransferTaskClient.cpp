@@ -708,6 +708,7 @@ namespace netdisk::client
         in.kind_ = pull ? tx::TaskKind::download_and_extract : tx::TaskKind::batch_upload;
         in.paths_ = std::move(request.sources_);
         in.base_path_ = std::move(request.base_path_);
+        in.links_ = request.links_;
         in.destination_ = std::move(request.directory_);
         in.display_name_ = std::move(request.display_name_);
         in.host_ = boost::urls::parse_uri(peer.server_).value().encoded_authority();
@@ -773,6 +774,9 @@ namespace netdisk::client
                                             in.level_ >= p.min_ && in.level_ <= p.max_;
                                  }))
             throw std::invalid_argument("Archive format or level unsupported by executing server");
+        if (in.links_ != utils::compression::ArchiveLinks::off &&
+            !(pull ? x.features_.linked_pull_ : x.features_.linked_push_))
+            throw std::runtime_error("Executing server does not support linked archive tasks");
         if (in.base_path_ && !x.features_.archive_tree_)
             throw std::runtime_error("Executing server does not support relative archive tasks");
         if (!in.validArchiveTree())

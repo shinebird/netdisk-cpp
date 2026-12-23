@@ -15,9 +15,9 @@ function legacyDownload(paths:string[],singleDirectory:boolean,options:Options){
   legacyAttachment(url)
 }
 
-export function archiveDownload(paths:string[],singleDirectory:boolean,options:Options,supported:boolean,basePath?:string):BrowserDownload{
-  if(supported||basePath!==undefined)
-    return {kind:'archive',body:JSON.stringify({...archiveSelection(paths,basePath),...options})}
+export function archiveDownload(paths:string[],singleDirectory:boolean,options:Options,supported:boolean,basePath?:string,preserveLinks=false):BrowserDownload{
+  if(supported||basePath!==undefined||preserveLinks)
+    return {kind:'archive',body:JSON.stringify({...archiveSelection(paths,basePath),...options,...(preserveLinks?{preserveLinks:true}:{})})}
   return {kind:'archive',body:'',
     legacy:()=>legacyDownload(paths,singleDirectory,options)}
 }

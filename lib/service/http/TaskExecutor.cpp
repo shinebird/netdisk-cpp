@@ -1,5 +1,6 @@
 #include "netdisk-cpp/service/http/TaskExecutor.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
+#include "netdisk-cpp/service/http/ArchiveLinks.hpp"
 #include "netdisk-cpp/service/http/DownloadAndExtract.hpp"
 #include "netdisk-cpp/service/http/SendBatchUpload.hpp"
 #include "netdisk-cpp/service/http/TaskMessage.hpp"
@@ -135,6 +136,8 @@ namespace netdisk::service::http
                 {"directoryCount",    std::to_string(r.directories_)},
                 {        "sha256",          transfer::hex(r.digest_)}
             };
+            linkwire::describe(
+                (*details)[details == &out ? "archiveReceipt" : "receipt"].as_object(), r.links_);
         }
         if (item.published_)
             (*details)["publishedFiles"] = std::to_string(*item.published_);

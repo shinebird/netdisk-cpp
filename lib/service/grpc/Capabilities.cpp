@@ -22,6 +22,15 @@ namespace netdisk::service::grpc
         tree.set_version(transfer::archive_tree_version);
         tree.set_max_selections(transfer::archive_tree_selections);
         tree.set_max_request_bytes(transfer::archive_request_bytes);
+        auto& links = *response.mutable_archive_links();
+        links.set_version(1);
+        links.set_create_archive(true);
+        links.set_symbolic_links(true);
+        links.set_hard_links(true);
+        links.set_max_link_depth(utils::compression::max_link_depth);
+        links.set_copy_fallback(true);
+        for (auto method : utils::compression::link_methods)
+            links.add_methods(method);
         response.set_upload_file(true);
         response.set_upload_archive(true);
         for (const auto& profile : utils::compression::archiveProfiles())

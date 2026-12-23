@@ -2,6 +2,7 @@
 
 #include "netdisk-cpp/core/work/WorkManager.hpp"
 #include "netdisk-cpp/service/generic/transfer/ArchiveReceiptService.hpp"
+#include "netdisk-cpp/utils/compression/ArchiveLinks.hpp"
 
 #include <cstdint>
 #include <filesystem>
@@ -69,6 +70,7 @@ namespace netdisk::service::transfer
                 std::string format_, filter_;
                 TaskSession* task_{};
                 ArchiveReceiptService::Claim* claim_{};
+                utils::compression::ArchiveLinks links_{};
         };
         auto receiveStaged(const core::work::WorkPermit& permit, ExtractionTarget& target,
                            pro::proxy_view<ArchiveBodySource> source, std::stop_token stop)

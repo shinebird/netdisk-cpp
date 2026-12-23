@@ -29,6 +29,7 @@ namespace netdisk::service::transfer
             std::string name_;
             std::uint64_t source_{}, files_{}, directories_{}, encoded_{};
             utils::Sha256 digest_;
+            std::optional<compression::ArchiveLinkStats> links_;
     };
     ArchiveUploadTransfer::ArchiveUploadTransfer(const client::ClientOptions& options,
                                                  const client::ArchiveUploadRequest& request,
@@ -86,6 +87,15 @@ namespace netdisk::service::transfer
             }};
         if (task_)
             callbacks.completed_ = [task = task_] { ++task->completed_; };
+        if (plan_.links_)
+        {
+            state->links_.emplace();
+            callbacks.link_ = [state](bool symbolic)
+            {
+                auto& links = *state->links_;
+                ++(symbolic ? links.symbolic_ : links.hard_);
+            };
+        }
         stream_ = std::make_shared<compression::ArchiveStream>(
             std::move(plan_.inputs_), *plan_.profile_, plan_.level_, permit_, executor,
             std::move(callbacks), block);
@@ -177,18 +187,27 @@ namespace netdisk::service::transfer
             task_->check_ = check_;
         progress("preparing");
     }
+    auto ArchiveUploadTransfer::expectedReceipt() const -> ArchiveReceipt
+    {
+        return {sent_,
+                stats_->source_,
+                stats_->files_,
+                stats_->directories_,
+                digest(),
+                stats_->links_,
+                request_.links_ == compression::ArchiveLinks::copy};
+    }
+
     void ArchiveUploadTransfer::freeze()
     {
         if (check_)
-            check_->expected_ = ArchiveReceipt{sent_, stats_->source_, stats_->files_,
-                                               stats_->directories_, digest()};
+            check_->expected_ = expectedReceipt();
     }
     auto ArchiveUploadTransfer::prepareCommit() -> cobalt::task<void>
     {
         if (task_ && task_->prepare_commit_)
         {
-            const ArchiveReceipt expected{sent_, stats_->source_, stats_->files_,
-                                          stats_->directories_, digest()};
+            const auto expected = expectedReceipt();
             co_await task_->prepare_commit_(expected);
         }
     }
@@ -235,7 +254,7 @@ namespace netdisk::service::transfer
                     break;
                 if (!status.finished_)
                     continue;
-                if (!expected_ || (status.receipt_ && status.receipt_ != expected_) ||
+                if (!expected_ || (status.receipt_ && !expected_->matches(*status.receipt_)) ||
                     status.published_ > expected_->files_)
                     break;
                 co_return status;
@@ -288,10 +307,8 @@ namespace netdisk::service::transfer
 
     auto ArchiveUploadTransfer::verify(const ArchiveReceipt& r) const -> client::ArchiveUploadResult
     {
-        if (check_ ? check_->expected_ != r
-                   : (r.digest_ != digest() || r.archive_size_ != sent_ ||
-                      r.extracted_size_ != stats_->source_ || r.files_ != stats_->files_ ||
-                      r.directories_ != stats_->directories_))
+        if (check_ ? (!check_->expected_ || !check_->expected_->matches(r))
+                   : !expectedReceipt().matches(r))
             throw std::runtime_error(
                 "Archive receipt mismatch; check remote files before retrying");
         progress("committed");
@@ -304,7 +321,8 @@ namespace netdisk::service::transfer
                 r.files_,
                 r.directories_,
                 check_ ? hex(check_->id_) : std::string{},
-                recovered_};
+                recovered_,
+                r.links_};
     }
     auto runArchiveUpload(const client::ClientOptions& options, work::WorkManager& workers,
                           const client::ArchiveUploadRequest& request,
@@ -331,10 +349,11 @@ namespace netdisk::service::transfer
         auto prepare = [&]
         {
             ArchiveRequest selection{{}, request.method_, request.codec_, request.level_};
+            selection.links_ = request.links_;
             const auto absolute = [&](const fs::path& path)
             {
                 // Check before absolute() can normalize away parent components.
-                if (request.base_path_ &&
+                if ((request.base_path_ || request.links_ != compression::ArchiveLinks::off) &&
                     (path.empty() || std::find(path.begin(), path.end(), "..") != path.end()))
                     throw std::invalid_argument("Invalid relative archive source");
                 return pathText(fs::absolute(path));

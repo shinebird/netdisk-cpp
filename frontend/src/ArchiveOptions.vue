@@ -6,7 +6,7 @@ const emit=defineEmits<{change:[choice:{method:string;codec?:string;level:number
 const index=ref(0), level=ref(0)
 const profile=computed(()=>props.profiles[index.value] || props.profiles[0])
 watch(()=>props.profiles,profiles=>{
-  const old=saved('compressOptions',{} as Record<string,any>)
+  const old=props.storageKey.endsWith('Links')?{} as Record<string,any>:saved('compressOptions',{} as Record<string,any>)
   const stored=saved(props.storageKey,{method:old.selectedMethod,codec:undefined,level:old[old.selectedMethod]?.selectedLevel})
   index.value=Math.max(0,profiles.findIndex(p=>p.method===stored.method && (p.codec||'')===(stored.codec||'')))
   const p=profile.value

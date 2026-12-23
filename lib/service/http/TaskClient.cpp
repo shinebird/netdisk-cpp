@@ -2,6 +2,7 @@
 #include "TransferConnection.hpp"
 #include "netdisk-cpp/service/generic/transfer/ArchiveDownload.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
+#include "netdisk-cpp/service/http/ArchiveLinks.hpp"
 #include "netdisk-cpp/service/http/UploadClient.hpp"
 
 #include <charconv>
@@ -125,10 +126,12 @@ namespace netdisk::service::http
                 out.confirmed_ = detail->at("confirmed").as_bool();
             }
             if (auto p = detail->if_contains(detail == &doc ? "archiveReceipt" : "receipt"))
-                out.receipt_ =
-                    tx::ArchiveReceipt{bytes(p->at("archiveSize")), bytes(p->at("extractedSize")),
-                                       bytes(p->at("fileCount")), bytes(p->at("directoryCount")),
-                                       tx::binary(p->at("sha256").as_string(), 32)};
+                out.receipt_ = tx::ArchiveReceipt{bytes(p->at("archiveSize")),
+                                                  bytes(p->at("extractedSize")),
+                                                  bytes(p->at("fileCount")),
+                                                  bytes(p->at("directoryCount")),
+                                                  tx::binary(p->at("sha256").as_string(), 32),
+                                                  linkwire::stats(*p)};
             if (auto p = detail->if_contains("publishedFiles"))
                 out.published_ = bytes(*p);
             out.created_ = doc.at("createdAtMs").to_number<std::int64_t>();
@@ -170,6 +173,11 @@ namespace netdisk::service::http
 
         void writeSelection(json::object& obj, const tx::TaskRequest& in)
         {
+            if (in.links_ != linkwire::Mode::off)
+            {
+                obj["preserveLinks"] = true;
+                obj["linkFallback"] = in.links_ == linkwire::Mode::copy ? "copy" : "error";
+            }
             if (in.base_path_)
                 obj["tree"] = json::object{
                     {"basePath",              *in.base_path_},
@@ -359,6 +367,9 @@ namespace netdisk::service::http
                         doc.at("transferTasks") != true)
                         throw TaskRefused("Server does not support background tasks");
                     tx::TaskCapabilities result;
+                    const auto* links = doc.as_object().if_contains("backgroundArchiveLinks");
+                    result.linked_push_ = linkwire::supports(links, false);
+                    result.linked_pull_ = linkwire::supports(links, true);
                     result.archive_tree_ =
                         supportsTree(doc.as_object().if_contains("backgroundArchiveTree"),
                                      tx::archive_tree_selections, tx::archive_request_bytes);
@@ -490,7 +501,7 @@ namespace netdisk::service::http
 
     auto supportsArchiveDownload(const client::ClientOptions& options, const std::string& token,
                                  std::string_view method, std::string_view codec, int level,
-                                 std::size_t tree_entries, std::size_t request_bytes)
+                                 std::size_t tree_entries, std::size_t request_bytes, bool links)
         -> cobalt::task<bool>
     {
         Channel remote(options, token);
@@ -506,6 +517,9 @@ namespace netdisk::service::http
         }
         if (caps.at("version") != 1 || !caps.try_at("downloadArchive") ||
             caps.at("downloadArchive") != true)
+            co_return false;
+        if (links &&
+            !linkwire::supports(caps.as_object().if_contains("archiveLinks"), false, method))
             co_return false;
         if (tree_entries &&
             !supportsTree(caps.as_object().if_contains("archiveTree"), tree_entries, request_bytes))

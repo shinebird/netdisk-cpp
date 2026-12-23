@@ -6,6 +6,7 @@
 #include "netdisk-cpp/service/generic/transfer/BatchDownloadService.hpp"
 #include "netdisk-cpp/service/generic/transfer/TransferTaskService.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
+#include "netdisk-cpp/service/grpc/ArchiveLinks.hpp"
 #include "netdisk-cpp/service/grpc/Capabilities.hpp"
 #include "netdisk-cpp/service/grpc/Download.hpp"
 #include "netdisk-cpp/service/grpc/FileService.hpp"
@@ -316,18 +317,16 @@ namespace netdisk::controller::grpc
             {
                 call.check(stop);
                 tx::ArchiveRequest options;
-                if (request.has_tree())
-                {
-                    if (request.paths_size() != 0)
-                        return std::unexpected(tx::ArchiveError::invalid);
-                    if (request.ByteSizeLong() > tx::archive_request_bytes ||
-                        request.tree().paths().size() >
-                            static_cast<int>(tx::archive_tree_selections))
-                        return std::unexpected(tx::ArchiveError::too_large);
-                    options.base_path_ = request.tree().base_path();
-                }
-                const auto& paths = request.has_tree() ? request.tree().paths() : request.paths();
-                options.paths_.assign(paths.begin(), paths.end());
+                if ((request.has_tree() || request.has_linked()) &&
+                    (request.ByteSizeLong() > tx::archive_request_bytes ||
+                     request.tree().paths_size() > static_cast<int>(tx::archive_tree_selections) ||
+                     request.linked().tree().paths_size() >
+                         static_cast<int>(tx::archive_tree_selections)))
+                    return std::unexpected(tx::ArchiveError::too_large);
+                if (!service::grpc::linkwire::readSelection(options, request,
+                                                            tx::archive_tree_selections) ||
+                    options.links_ == utils::compression::ArchiveLinks::copy)
+                    return std::unexpected(tx::ArchiveError::invalid);
                 options.method_ = request.method();
                 options.codec_ = request.codec();
                 if (request.has_level())
@@ -341,7 +340,8 @@ namespace netdisk::controller::grpc
             call.check(stop);
             v1::DownloadArchiveResponse message;
             auto* header = message.mutable_header();
-            header->set_relative_paths(request.has_tree());
+            header->set_relative_paths(request.has_tree() || request.linked().has_tree());
+            header->set_preserve_links(plan->links_);
             header->set_method(plan->profile_->method_);
             header->set_codec(plan->profile_->codec_);
             header->set_extension(plan->profile_->extension_);
@@ -475,6 +475,15 @@ namespace netdisk::controller::grpc
             out.set_extracted_size(r.extracted_size_);
             out.set_file_count(r.files_);
             out.set_directory_count(r.directories_);
+            if (r.links_)
+            {
+                auto* stats = out.mutable_links();
+                stats->set_symbolic(r.links_->symbolic_);
+                stats->set_hard(r.links_->hard_);
+                stats->set_copied_symbolic(r.links_->copied_symbolic_);
+                stats->set_copied_hard(r.links_->copied_hard_);
+                stats->set_copied_bytes(r.links_->copied_bytes_);
+            }
             out.set_sha256(r.digest_);
         }
         auto uploadArchive(ArchiveUploadReader& reactor, Request& call, std::stop_token stop,
@@ -492,6 +501,18 @@ namespace netdisk::controller::grpc
                 in.directory(), in.method(), in.codec(), {}, in.confirmed()};
             if (in.has_level())
                 header.level_ = in.level();
+            if (in.has_linked())
+            {
+                if (!tasks || !tasks->allow_archive_links_)
+                    co_return ::grpc::Status(::grpc::PERMISSION_DENIED,
+                                             "Link restoration disabled");
+                header.links_ = service::grpc::linkwire::decode(in.linked().options());
+                if (!in.directory().empty() ||
+                    header.links_ == utils::compression::ArchiveLinks::off)
+                    co_return ::grpc::Status(::grpc::INVALID_ARGUMENT,
+                                             "Invalid archive link options");
+                header.directory_ = in.linked().directory();
+            }
             if (in.has_receipt_id())
             {
                 header.receipt_id_ = in.receipt_id();
@@ -761,20 +782,6 @@ namespace netdisk::controller::grpc
             return taskFailure(result.error());
         }
 
-        auto readSelection(tx::TaskRequest& in, const auto& request) -> bool
-        {
-            if (request.has_tree())
-            {
-                if (request.paths_size() ||
-                    request.tree().paths_size() > static_cast<int>(tx::archive_tree_selections))
-                    return false;
-                in.base_path_ = request.tree().base_path();
-            }
-            const auto& paths = request.has_tree() ? request.tree().paths() : request.paths();
-            in.paths_.assign(paths.begin(), paths.end());
-            return true;
-        }
-
         void setProxy(tx::TaskRequest& in, const v1::TransferProxy& proxy)
         {
             in.proxy_type_ = proxy.type();
@@ -943,7 +950,7 @@ namespace netdisk::controller::grpc
                      security::Authentication& authentication, std::string token, bool ready,
                      tx::UploadService* uploads, bool batches, bool sessions, bool tasks,
                      bool persistent, bool persistent_tasks, bool grpc_upload, bool pull,
-                     bool grpc_pull, bool verified_upload) -> cobalt::task<void>
+                     bool grpc_pull, bool verified_upload, bool restore_links) -> cobalt::task<void>
         {
             ::grpc::Status status;
             try
@@ -956,6 +963,8 @@ namespace netdisk::controller::grpc
                     response->set_transfer_tasks(tasks);
                     if (tasks)
                     {
+                        response->mutable_archive_links()->set_extract_archive(restore_links);
+                        *response->mutable_background_archive_links() = response->archive_links();
                         *response->mutable_background_archive_tree() = response->archive_tree();
                         auto* naming = response->mutable_task_naming();
                         naming->set_version(1);
@@ -1038,13 +1047,14 @@ namespace netdisk::controller::grpc
              grpc_upload = tasks_ && tasks_->supportsGrpcUpload(),
              pull = tasks_ && tasks_->supportsPull(),
              grpc_pull = tasks_ && tasks_->supportsGrpcPull(),
+             restore_links = tasks_ && tasks_->allow_archive_links_,
              verified_upload = tasks_ && tasks_->supportsVerifiedHttpsUpload()]() mutable -> void
             {
                 cobalt::spawn(strand,
                               respond(std::move(operation), response, *auth, std::move(token),
                                       ready, uploads, batches, sessions, tasks, persistent,
                                       persistent_tasks, grpc_upload, pull, grpc_pull,
-                                      verified_upload),
+                                      verified_upload, restore_links),
                               asio::detached);
             });
         return result;
@@ -1089,7 +1099,8 @@ namespace netdisk::controller::grpc
                     in.host_ = peer.host();
                     in.username_ = peer.username();
                     in.token_ = peer.token();
-                    if (!readSelection(in, peer))
+                    if (!service::grpc::linkwire::readSelection(in, peer,
+                                                                tx::archive_tree_selections))
                         co_return ::grpc::Status(::grpc::INVALID_ARGUMENT,
                                                  "Invalid archive selection");
                     in.method_ = peer.method();
@@ -1154,7 +1165,8 @@ namespace netdisk::controller::grpc
                     in.host_ = request->host();
                 in.username_ = request->username();
                 in.token_ = request->token();
-                if (!readSelection(in, *request))
+                if (!service::grpc::linkwire::readSelection(in, *request,
+                                                            tx::archive_tree_selections))
                     co_return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Invalid archive selection");
                 in.method_ = request->method();
                 in.codec_ = request->codec();

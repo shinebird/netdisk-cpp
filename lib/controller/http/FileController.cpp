@@ -6,6 +6,7 @@
 #include "netdisk-cpp/service/generic/transfer/ArchiveDownload.hpp"
 #include "netdisk-cpp/service/generic/transfer/TransferTaskService.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
+#include "netdisk-cpp/service/http/ArchiveLinks.hpp"
 #include "netdisk-cpp/service/http/FileService.hpp"
 #include "netdisk-cpp/utils/Config.h"
 #include "netdisk-cpp/utils/filesystem/FileQuery.hpp"
@@ -478,6 +479,8 @@ namespace netdisk::controller::http
                     {                "uploadArchive",                                                 true},
                     {           "batchUploadArchive",                                                 true},
                 };
+                result["archiveLinks"] = service::http::linkwire::capabilities(
+                    config.tasks_ && config.tasks_->allow_archive_links_);
                 result["archiveTree"] = boost::json::object{
                     {        "version",    service::transfer::archive_tree_version},
                     {  "maxSelections", service::transfer::archive_tree_selections},
@@ -491,6 +494,8 @@ namespace netdisk::controller::http
                 };
                 if (config.tasks_)
                 {
+                    result.emplace("backgroundArchiveLinks",
+                                   boost::json::value(result.at("archiveLinks")));
                     result.emplace("backgroundArchiveTree",
                                    boost::json::value(result.at("archiveTree")));
                     result["taskListWebSocket"] = boost::json::object{

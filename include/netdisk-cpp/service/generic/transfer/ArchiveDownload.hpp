@@ -1,5 +1,6 @@
 #pragma once
 
+#include "netdisk-cpp/utils/compression/ArchiveLinks.hpp"
 #include "netdisk-cpp/utils/compression/CompressUtil.hpp"
 
 #include <cstdint>
@@ -29,17 +30,21 @@ namespace netdisk::service::transfer
             std::string method_, codec_;
             std::optional<int> level_;
             std::optional<std::string> base_path_;
+            utils::compression::ArchiveLinks links_{};
     };
     struct ArchivePlan
     {
             std::vector<utils::compression::ArchiveInput> inputs_;
             const utils::compression::ArchiveProfile* profile_{};
             int level_{};
+            bool links_{};
             auto blockSize() const -> utils::compression::TarBlockSize;
     };
     auto archiveNameLess(const std::filesystem::path& left, const std::filesystem::path& right)
         -> bool;
     auto selectArchive(const ArchiveRequest& request) -> std::expected<ArchivePlan, ArchiveError>;
+    auto linkedInputs(const ArchiveRequest& request, std::stop_token stop)
+        -> std::expected<std::vector<utils::compression::ArchiveInput>, ArchiveError>;
     auto treeInputs(const ArchiveRequest& request, std::stop_token stop)
         -> std::expected<std::vector<utils::compression::ArchiveInput>, ArchiveError>;
     auto prepareArchive(const ArchiveRequest& request, std::stop_token stop)

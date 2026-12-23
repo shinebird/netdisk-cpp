@@ -4,6 +4,7 @@
 #include "netdisk-cpp/core/http/detail/ChunkBuffer.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadTask.hpp"
+#include "netdisk-cpp/service/http/ArchiveLinks.hpp"
 #include "netdisk-cpp/utils/url/HTTPParamEncodings.hpp"
 
 #include <charconv>
@@ -363,10 +364,12 @@ namespace netdisk::service::http
         if (out.state_ == committed || fields.contains("sha256") || fields.contains("fileCount") ||
             fields.contains("archiveSize") || fields.contains("extractedSize") ||
             fields.contains("directoryCount"))
-            out.receipt_ =
-                tx::ArchiveReceipt{number(doc.at("archiveSize")), number(doc.at("extractedSize")),
-                                   number(doc.at("fileCount")), number(doc.at("directoryCount")),
-                                   tx::binary(doc.at("sha256").as_string(), 32)};
+            out.receipt_ = tx::ArchiveReceipt{number(doc.at("archiveSize")),
+                                              number(doc.at("extractedSize")),
+                                              number(doc.at("fileCount")),
+                                              number(doc.at("directoryCount")),
+                                              tx::binary(doc.at("sha256").as_string(), 32),
+                                              linkwire::stats(doc)};
         tx::validateStatus(out, id);
         co_return out;
     }
@@ -386,7 +389,10 @@ namespace netdisk::service::http
         }
         auto doc = json::parse(response.body());
         const auto* enabled = doc.as_object().if_contains("uploadArchive");
-        if (enabled && *enabled == true && doc.at("version") == 1)
+        if (enabled && *enabled == true && doc.at("version") == 1 &&
+            (!x.plan_.links_ || linkwire::supports(doc.as_object().if_contains("archiveLinks"),
+                                                   true, x.plan_.profile_->method_,
+                                                   x.request_.links_ == linkwire::Mode::copy)))
         {
             for (const auto& p : doc.at("download").as_array())
             {

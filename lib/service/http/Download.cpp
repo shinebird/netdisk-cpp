@@ -84,6 +84,8 @@ namespace netdisk::service::http
             }
             if (native)
             {
+                if (plan.links_)
+                    fields.set("Netdisk-Archive-Links", "1");
                 if (plan.inputs_.front().layout_ == compression::ArchiveLayout::relative)
                     fields.set("Netdisk-Archive-Layout", "relative");
                 fields.set("Netdisk-Archive-Method", profile->method_);

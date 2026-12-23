@@ -2,6 +2,7 @@
 #include "TransferConnection.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/http/ArchiveDigest.hpp"
+#include "netdisk-cpp/service/http/ArchiveLinks.hpp"
 #include "netdisk-cpp/service/http/UploadClient.hpp"
 #include "netdisk-cpp/utils/url/HTTPParamEncodings.hpp"
 
@@ -61,9 +62,12 @@ namespace netdisk::service::http
                 (x.check_ &&
                  std::string_view(doc.at("receiptId").as_string()) != tx::hex(x.check_->id_)))
                 throw std::runtime_error("Archive upload not confirmed");
-            return {number(doc.at("archiveSize")), number(doc.at("extractedSize")),
-                    number(doc.at("fileCount")), number(doc.at("directoryCount")),
-                    tx::binary(std::string_view(doc.at("sha256").as_string()), 32)};
+            return {number(doc.at("archiveSize")),
+                    number(doc.at("extractedSize")),
+                    number(doc.at("fileCount")),
+                    number(doc.at("directoryCount")),
+                    tx::binary(std::string_view(doc.at("sha256").as_string()), 32),
+                    linkwire::stats(doc)};
         }
         struct ArchivePeer
         {
@@ -89,7 +93,16 @@ namespace netdisk::service::http
                     request.set("username", x.options_.username_);
                     request.set("Token", token_);
                     request.set(wire::field::content_type, "application/octet-stream");
-                    request.set("Netdisk-Archive-Directory",
+                    if (x.plan_.links_)
+                    {
+                        request.set("Netdisk-Archive-Links", "1");
+                        request.set("Netdisk-Archive-Link-Fallback",
+                                    x.request_.links_ == utils::compression::ArchiveLinks::copy
+                                        ? "copy"
+                                        : "error");
+                    }
+                    request.set(x.plan_.links_ ? "Netdisk-Archive-Linked-Directory"
+                                               : "Netdisk-Archive-Directory",
                                 utils::url::encodeBase64(x.request_.directory_).value());
                     request.set("Netdisk-Archive-Method", profile.method_);
                     if (!profile.codec_.empty())

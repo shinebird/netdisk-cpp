@@ -30,7 +30,7 @@ const display=computed(()=>{
   const matches=new Set(visible.value)
   const cards=props.kind?visible.value.slice(0,5):
     rows.value.filter(t=>matches.has(t)||t.instanceId&&editing.value.has(t.instanceId))
-  return cards.map(t=>({...t,matched:matches.has(t),receipt:t.verifiedHttpsUpload?.receipt??t.archiveReceipt}))
+  return cards.map(t=>({...t,matched:matches.has(t),links:(t.archivePull?.receipt??t.verifiedHttpsUpload?.receipt??t.archiveReceipt)?.links,receipt:t.verifiedHttpsUpload?.receipt??t.archiveReceipt}))
 })
 const selectable=computed(()=>visible.value.filter(t=>!!t.instanceId))
 const chosen=computed(()=>selectable.value.filter(t=>checked.value.get(t.taskId)===t.instanceId))
@@ -112,6 +112,12 @@ defineExpose({follow})
         <dt v-if="!t.progressIncomplete">{{ t.kind==='BATCH_UPLOAD'?'已读取':'已解包' }}</dt><dd v-if="!t.progressIncomplete">{{ bytes(Number(t.progress.processedBytes)) }}</dd>
         <template v-if="t.progress.receivedFiles!==undefined"><dt>对端接收进度</dt><dd>{{ t.progress.receivedFiles }} 个文件</dd></template>
         <template v-if="t.peerProtocol==='grpc'||t.verifiedHttpsUpload"><dt>同名文件</dt><dd>{{ (t.verifiedHttpsUpload?.confirmed??t.confirmed)?'允许覆盖':'不覆盖' }}</dd></template>
+        <template v-if="t.links">
+          <dt>归档内链接</dt><dd>软链接 {{ t.links.symbolic }} 个，硬链接 {{ t.links.hard }} 个</dd>
+          <template v-if="t.links.copiedSymbolic!=='0'||t.links.copiedHard!=='0'">
+            <dt>已改为副本</dt><dd>软链接 {{ t.links.copiedSymbolic }} 个，硬链接 {{ t.links.copiedHard }} 个，额外写入 {{ t.links.copiedBytes }} 字节</dd>
+          </template>
+        </template>
         <template v-if="t.archivePull">
           <dt>同名文件</dt><dd>{{ t.archivePull.confirmed?'允许覆盖':'不覆盖' }}</dd>
           <template v-if="t.archivePull.receipt">

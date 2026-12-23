@@ -3,6 +3,7 @@
 #include "netdisk-cpp/service/generic/transfer/ArchiveDownload.hpp"
 #include "netdisk-cpp/service/generic/transfer/BatchDownload.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadSource.hpp"
+#include "netdisk-cpp/utils/compression/StagedExtraction.hpp"
 #include "netdisk-cpp/utils/filesystem/TemporaryUpload.hpp"
 
 #include <algorithm>
@@ -58,6 +59,60 @@ namespace netdisk::service::transfer
             return result;
         }
     } // namespace
+
+    auto linkedInputs(const ArchiveRequest& request, std::stop_token stop)
+        -> std::expected<std::vector<compression::ArchiveInput>, ArchiveError>
+    {
+        if (request.paths_.size() > archive_tree_selections)
+            return std::unexpected(ArchiveError::too_large);
+        std::optional<fs::path> base;
+        if (request.base_path_)
+        {
+            base = cleanPath(files::absolutePath(*request.base_path_));
+            checkBatchPath(*base);
+            if (!fs::is_directory(*base))
+                return std::unexpected(ArchiveError::invalid);
+        }
+        std::vector<compression::ArchiveInput> roots;
+        std::set<fs::path, decltype(&componentLess)> sources(&componentLess), names(&componentLess);
+        for (const auto& value : request.paths_)
+        {
+            if (stop.stop_requested())
+                throw core::work::WorkException(core::work::WorkError::cancelled);
+            const auto path = cleanPath(localPath(value));
+            if (!path.has_filename() || afterPrefix(path, compression::archiveTemporaryRoot()))
+                return std::unexpected(ArchiveError::denied);
+            checkBatchPath(path.parent_path());
+            auto name = path.filename();
+            if (base)
+            {
+                const auto tail = afterPrefix(path, *base);
+                if (!tail || *tail == path.end())
+                    return std::unexpected(ArchiveError::denied);
+                name.clear();
+                for (auto it = *tail; it != path.end(); ++it)
+                    name /= *it;
+            }
+            const auto [pos, added] = sources.emplace(path);
+            if (!added)
+                continue;
+            if ((pos != sources.begin() && afterPrefix(path, *std::prev(pos))) ||
+                (std::next(pos) != sources.end() && afterPrefix(*std::next(pos), path)) ||
+                !names.insert(name).second)
+                return std::unexpected(ArchiveError::conflict);
+            roots.push_back({path, name,
+                             base ? compression::ArchiveLayout::relative
+                                  : compression::ArchiveLayout::top_level});
+        }
+        try
+        {
+            return compression::planLinkedArchive(roots, stop);
+        }
+        catch (const compression::ArchiveLimit&)
+        {
+            return std::unexpected(ArchiveError::too_large);
+        }
+    }
 
     auto treeInputs(const ArchiveRequest& request, std::stop_token stop)
         -> std::expected<std::vector<compression::ArchiveInput>, ArchiveError>

@@ -1,5 +1,6 @@
 #include "netdisk-cpp/service/grpc/ArchiveClient.hpp"
 #include "netdisk-cpp/service/generic/transfer/TransferTask.hpp"
+#include "netdisk-cpp/service/grpc/ArchiveLinks.hpp"
 #include "netdisk/transfer/v1/transfer.grpc.pb.h"
 
 #include <chrono>
@@ -46,6 +47,8 @@ namespace netdisk::service::grpc
                     const auto status = co_await op->wait_for_finish(cobalt::use_op);
                     const auto& tree = response.archive_tree();
                     if (status.ok() && response.version() == 1 && response.download_archive() &&
+                        (!x.plan_.links_ || linkwire::supports(response.archive_links(), false,
+                                                               x.plan_.profile_->method_)) &&
                         (!x.request_.base_path_ ||
                          (tree.version() == tx::archive_tree_version &&
                           tree.max_selections() >= x.request_.paths_.size() &&
@@ -76,18 +79,17 @@ namespace netdisk::service::grpc
                         target, ::grpc::SslCredentials({x.options_.trust_.pem(), {}, {}}), args));
                     pb::DownloadArchiveRequest request;
                     const auto& base = x.request_.base_path_;
-                    if (base)
-                        request.mutable_tree()->set_base_path(*base);
-                    auto* paths =
-                        base ? request.mutable_tree()->mutable_paths() : request.mutable_paths();
-                    for (const auto& path : x.request_.paths_)
-                        *paths->Add() = path;
+                    linkwire::writeSelection(x.request_, request);
+                    if (request.has_linked())
+                        linkwire::encode(linkwire::Mode::strict,
+                                         *request.mutable_linked()->mutable_options());
                     request.set_method(x.plan_.profile_->method_);
                     request.set_codec(x.plan_.profile_->codec_);
                     request.set_level(x.plan_.level_);
-                    if (base && request.ByteSizeLong() > tx::archive_request_bytes)
+                    if ((base || x.plan_.links_) &&
+                        request.ByteSizeLong() > tx::archive_request_bytes)
                         throw std::invalid_argument("Archive request too large");
-                    if (task_ || base)
+                    if (task_ || base || x.plan_.links_)
                         co_await checkCapabilities(*stub, x, request.ByteSizeLong());
                     pb::DownloadArchiveResponse message;
                     auto ex = asio::make_strand(co_await cobalt::this_coro::executor);
@@ -110,7 +112,8 @@ namespace netdisk::service::grpc
                             if (message.has_header())
                             {
                                 const auto& header = message.header();
-                                if (header.relative_paths() != base.has_value())
+                                if (header.relative_paths() != base.has_value() ||
+                                    header.preserve_links() != x.plan_.links_)
                                     throw std::runtime_error("Unexpected archive layout");
                                 if (header.extension() != x.plan_.profile_->extension_)
                                     throw std::runtime_error("Unexpected archive extension");

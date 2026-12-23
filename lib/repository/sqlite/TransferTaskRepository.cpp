@@ -1,4 +1,5 @@
 #include "netdisk-cpp/repository/sqlite/TransferTaskRepository.hpp"
+#include "ArchiveLinkStats.hpp"
 
 #include <algorithm>
 #include <array>
@@ -101,6 +102,24 @@ namespace netdisk::repository::sqlite
             q.bind(25, row.revision_);
             if (q.exec() != 1)
                 throw std::runtime_error("Stale transfer task");
+            const auto* result = row.check_      ? &row.check_->expected_
+                                 : info.receipt_ ? &*info.receipt_
+                                                 : nullptr;
+            if (result && result->links_)
+            {
+                SQLite::Statement stats(
+                    db, "INSERT OR REPLACE INTO transfer_task_links VALUES(?,?,?,?,?,?,?)");
+                stats.bind(1, row.sequence_);
+                bindLinks(stats, 2, *result->links_);
+                stats.bind(7, static_cast<int>(result->allow_copy_));
+                stats.exec();
+            }
+            else if (row.phase_ == TaskPhase::finished)
+            {
+                SQLite::Statement erase(db, "DELETE FROM transfer_task_links WHERE sequence=?");
+                erase.bind(1, row.sequence_);
+                erase.exec();
+            }
             if (row.check_ && row.phase_ == TaskPhase::commit_ready)
             {
                 SQLite::Statement check(db,
@@ -160,7 +179,9 @@ namespace netdisk::repository::sqlite
                 transferred_bytes,processed_bytes,processed_files,total_files,received_files,published_files,
                 digest_verified,receipt_id,receipt_recovered,t.archive_size,t.extracted_size,t.file_count,
                 t.directory_count,t.sha256,incomplete,c.peer_port,c.peer_fingerprint,c.archive_size,
-                c.extracted_size,c.file_count,c.directory_count,c.sha256,h.sequence,n.display_name,n.name_version FROM transfer_tasks t
+                c.extracted_size,c.file_count,c.directory_count,c.sha256,h.sequence,n.display_name,n.name_version,
+l.symbolic,l.hard,l.copied_symbolic,l.copied_hard,l.copied_bytes,l.allow_copy FROM transfer_tasks t
+LEFT JOIN transfer_task_links l ON l.sequence=t.sequence
                 LEFT JOIN transfer_task_names n ON n.sequence=t.sequence
                 LEFT JOIN transfer_task_hidden h ON h.sequence=t.sequence
                 LEFT JOIN transfer_task_checks c ON c.sequence=t.sequence ORDER BY t.sequence)sql");
@@ -212,6 +233,17 @@ namespace netdisk::repository::sqlite
                 if (!q.isColumnNull(31))
                     row.check_ =
                         TaskCheck{static_cast<std::uint16_t>(number(31)), text(32), receipt(q, 33)};
+                if (!q.isColumnNull(41))
+                {
+                    auto* result = row.check_      ? &row.check_->expected_
+                                   : info.receipt_ ? &*info.receipt_
+                                                   : nullptr;
+                    if (result)
+                    {
+                        result->links_ = readLinks(q, 41);
+                        result->allow_copy_ = number(46) != 0;
+                    }
+                }
                 info.instance_id_ = newTaskInstance();
                 info.hidden_ = !q.isColumnNull(38);
                 if (!q.isColumnNull(40))
@@ -284,6 +316,10 @@ namespace netdisk::repository::sqlite
         db.exec(
             "CREATE TABLE IF NOT EXISTS transfer_task_hidden("
             "sequence INTEGER PRIMARY KEY REFERENCES transfer_tasks(sequence) ON DELETE CASCADE)");
+        db.exec(R"sql(CREATE TABLE IF NOT EXISTS transfer_task_links(
+             sequence INTEGER PRIMARY KEY REFERENCES transfer_tasks(sequence) ON DELETE CASCADE,
+             symbolic INTEGER NOT NULL,hard INTEGER NOT NULL,copied_symbolic INTEGER NOT NULL,copied_hard INTEGER NOT NULL,copied_bytes INTEGER NOT NULL,
+             allow_copy INTEGER NOT NULL CHECK(allow_copy IN (0,1))))sql");
         tx.commit();
     }
 

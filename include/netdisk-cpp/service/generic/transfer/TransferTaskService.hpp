@@ -41,6 +41,7 @@ namespace netdisk::service::transfer
     {
         public:
             ArchiveReceiptService receipts_;
+            bool allow_archive_links_{};
             using Operation = std::function<boost::cobalt::task<void>(std::shared_ptr<TaskSession>,
                                                                       core::work::WorkPermit&)>;
             using Prepare = std::function<Operation(TaskRequest)>;

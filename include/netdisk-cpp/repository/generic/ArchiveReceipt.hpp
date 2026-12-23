@@ -1,6 +1,9 @@
 #pragma once
 
+#include "netdisk-cpp/utils/compression/ArchiveLinks.hpp"
+
 #include <cstdint>
+#include <optional>
 #include <string>
 
 namespace netdisk::repository
@@ -9,6 +12,26 @@ namespace netdisk::repository
     {
             std::uint64_t archive_size_{}, extracted_size_{}, files_{}, directories_{};
             std::string digest_;
+            std::optional<utils::compression::ArchiveLinkStats> links_;
+            // Local commit expectation only, not a claim made by a remote receiver.
+            bool allow_copy_{};
+            auto matches(const ArchiveReceipt& actual) const -> bool
+            {
+                if (archive_size_ != actual.archive_size_ ||
+                    extracted_size_ != actual.extracted_size_ || files_ != actual.files_ ||
+                    directories_ != actual.directories_ || digest_ != actual.digest_ ||
+                    links_.has_value() != actual.links_.has_value())
+                    return false;
+                if (!links_)
+                    return true;
+                const auto& result = *actual.links_;
+                return result.valid() && result.symbolic_ == links_->symbolic_ &&
+                       result.hard_ == links_->hard_ &&
+                       (allow_copy_ || (!result.copied_symbolic_ && !result.copied_hard_)) &&
+                       extracted_size_ <= (1ULL << 40) - result.copied_bytes_ &&
+                       result.copied_bytes_ <=
+                           extracted_size_ * (result.copied_symbolic_ + result.copied_hard_);
+            }
             auto operator==(const ArchiveReceipt&) const -> bool = default;
     };
 } // namespace netdisk::repository

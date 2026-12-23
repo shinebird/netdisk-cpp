@@ -1,4 +1,6 @@
+#include "netdisk-cpp/utils/compression/ArchiveLinks.hpp"
 #include "netdisk-cpp/utils/compression/CompressUtil.hpp"
+#include "netdisk-cpp/utils/compression/StagedExtraction.hpp"
 
 #include <algorithm>
 #include <array>
@@ -45,6 +47,85 @@ namespace
             return count;
         };
     }
+
+    void checkLinks(const fs::path& root)
+    {
+        const auto source = root / "link-src";
+        fs::create_directories(source);
+        const auto body = source / fs::path(u8"链接.bin");
+        std::ofstream(body, std::ios::binary) << "body";
+        std::error_code ec;
+        fs::create_hard_link(body, source / "hard", ec);
+        if (ec)
+        {
+            std::cout << "Hard links unavailable: " << ec.message() << '\n';
+            return;
+        }
+        fs::create_symlink(body.filename(), source / "symbolic", ec);
+        const bool symbolic = !ec;
+        const compression::ArchiveInput entry{source, "tools"};
+        const auto inputs = compression::planLinkedArchive(std::span(&entry, 1), {});
+        const auto& profile = *compression::findProfile("tar", {});
+        std::vector<char> content;
+        compression::writeArchive(inputs, profile, profile.default_level_,
+                                  [&](std::span<const char> block)
+                                  { content.insert(content.end(), block.begin(), block.end()); });
+        const auto dest = root / "restored";
+        compression::StagedExtraction stage(dest, false, {}, compression::ArchiveLinks::strict);
+        compression::extractArchive(sourceFor(content), dest, "tar", {}, {.stage_ = &stage});
+        const auto stats = stage.prepareLinks([] {});
+        const auto first = dest / "tools" / body.filename();
+        if (stage.files() != 1 || stage.bytes() != 4 || stats.hard_ != 1 ||
+            stats.symbolic_ != symbolic || fs::exists(first))
+            throw std::runtime_error("Incorrect archive link staging");
+        stage.publish([] {});
+        if (!fs::equivalent(first, dest / "tools/hard") || bytes(first) != bytes(body) ||
+            (symbolic && fs::read_symlink(dest / "tools/symbolic") != body.filename()))
+            throw std::runtime_error("Link relationship lost");
+        // Abort after publishing a link. A partial receipt counts only entries with a body.
+        const auto partial = root / "partial";
+        {
+            compression::StagedExtraction interrupted(partial, false, {},
+                                                      compression::ArchiveLinks::strict);
+            auto file = interrupted.open("body");
+            file.reset();
+            interrupted.link("one", "body", false);
+            interrupted.link("two", "body", false);
+            interrupted.prepareLinks([] {});
+            struct Stop
+            {
+            };
+            try
+            {
+                interrupted.publish(
+                    [&]
+                    {
+                        if (fs::exists(partial / "one"))
+                            throw Stop{};
+                    });
+                throw std::runtime_error("Expected partial archive publication");
+            }
+            catch (const Stop&)
+            {
+                if (interrupted.published() != 1)
+                    throw std::runtime_error("Partial receipt included aliases");
+            }
+        }
+        if (std::distance(fs::directory_iterator(partial), fs::directory_iterator()) != 2 ||
+            !fs::equivalent(partial / "one", partial / "body"))
+            throw std::runtime_error("Incorrect cleanup after partial publication");
+        std::ofstream(body, std::ios::binary) << "changed";
+        try
+        {
+            compression::writeArchive(inputs, profile, profile.default_level_,
+                                      [](std::span<const char>) {});
+        }
+        catch (const std::exception&)
+        {
+            return;
+        }
+        throw std::runtime_error("Stale linked source accepted");
+    }
 } // namespace
 
 auto main() -> int
@@ -52,6 +133,7 @@ auto main() -> int
     try
     {
         compression::TemporaryDirectory temporary(fs::temp_directory_path());
+        checkLinks(temporary.location());
         auto source = temporary.location() / "source";
         fs::create_directories(source / "empty-dir");
         fs::create_directories(source / "sub");

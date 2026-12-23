@@ -153,6 +153,9 @@ namespace netdisk::service::transfer
     auto TransferTaskService::start(std::int64_t owner, TaskRequest request)
         -> cobalt::task<TaskResult>
     {
+        if (request.pull_port_ && request.links_ != utils::compression::ArchiveLinks::off &&
+            !allow_archive_links_)
+            co_return std::unexpected(TaskError::invalid);
         if (!validTaskId(request.id_) || !request.validArchiveTree())
             co_return std::unexpected(TaskError::invalid);
         auto name = normalizedTaskName(request.display_name_);

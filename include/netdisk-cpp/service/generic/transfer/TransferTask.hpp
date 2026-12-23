@@ -1,6 +1,7 @@
 #pragma once
 
 #include "netdisk-cpp/repository/generic/TransferTaskRecord.hpp"
+#include "netdisk-cpp/utils/compression/ArchiveLinks.hpp"
 
 #include "netdisk-cpp/service/generic/transfer/ArchiveReceipt.hpp"
 
@@ -45,6 +46,7 @@ namespace netdisk::service::transfer
             std::string display_name_;
             std::vector<std::string> paths_;
             std::optional<std::string> base_path_;
+            utils::compression::ArchiveLinks links_{};
             std::string host_, username_, token_, method_, codec_;
             int level_{};
             PeerProtocol peer_protocol_{PeerProtocol::https};

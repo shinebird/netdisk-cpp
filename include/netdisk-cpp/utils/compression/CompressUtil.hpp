@@ -8,6 +8,7 @@
 #include <stop_token>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace netdisk::utils::compression
 {
@@ -46,6 +47,7 @@ namespace netdisk::utils::compression
             // The reader reports the detected container and outer compression after probing.
             std::function<void(std::string_view, std::string_view)> detected_;
             std::function<void()> completed_;
+            std::function<void(bool)> link_;
     };
 
     enum class ArchiveLayout : std::uint8_t
@@ -54,6 +56,14 @@ namespace netdisk::utils::compression
         relative
     };
 
+    enum class ArchiveMember : std::uint8_t
+    {
+        original,
+        regular,
+        directory,
+        symbolic,
+        hard
+    };
     struct ArchiveInput
     {
             std::filesystem::path source_;
@@ -61,8 +71,12 @@ namespace netdisk::utils::compression
             std::filesystem::path entry_name_;
             ArchiveLayout layout_ = ArchiveLayout::top_level;
             std::string version_;
+            ArchiveMember member_{};
+            std::filesystem::path target_;
     };
 
+    auto planLinkedArchive(std::span<const ArchiveInput> roots, std::stop_token stop)
+        -> std::vector<ArchiveInput>;
     auto archiveSourceVersion(const std::filesystem::path& source) -> std::string;
     auto archiveTemporaryRoot() -> const std::filesystem::path&;
     auto archiveProfiles() -> std::span<const ArchiveProfile>;

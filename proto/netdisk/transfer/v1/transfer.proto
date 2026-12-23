@@ -71,6 +71,45 @@ message GetCapabilitiesResponse {
   ArchiveTreeCapabilities archive_tree = 25;
   // Combine with the corresponding background upload or pull capability.
   ArchiveTreeCapabilities background_archive_tree = 26;
+  ArchiveLinkCapabilities archive_links = 27;
+  ArchiveLinkCapabilities background_archive_links = 28;
+}
+
+enum ArchiveLinkFallback {
+  ARCHIVE_LINK_FALLBACK_UNSPECIFIED = 0;
+  ARCHIVE_LINK_FALLBACK_ERROR = 1;
+  ARCHIVE_LINK_FALLBACK_COPY = 2;
+}
+message ArchiveLinkOptions {
+  bool preserve = 1;
+  ArchiveLinkFallback fallback = 2;
+}
+message ArchiveLinkCapabilities {
+  uint32 version = 1;
+  bool create_archive = 2;
+  bool extract_archive = 3;
+  bool symbolic_links = 4;
+  bool hard_links = 5;
+  bool copy_fallback = 6;
+  uint32 max_link_depth = 7;
+  repeated string methods = 8;
+}
+message ArchiveLinkStats {
+  uint64 symbolic = 1;
+  uint64 hard = 2;
+  uint64 copied_symbolic = 3;
+  uint64 copied_hard = 4;
+  uint64 copied_bytes = 5;
+}
+// Old implementations see no sources or destination and reject these requests.
+message LinkedArchiveSelection {
+  ArchiveLinkOptions options = 1;
+  repeated string paths = 2;
+  ArchiveTreeSelection tree = 3;
+}
+message LinkedArchiveDestination {
+  ArchiveLinkOptions options = 1;
+  string directory = 2;
 }
 
 message ArchiveReceiptCapabilities {
@@ -132,6 +171,7 @@ message PeerArchiveSource {
   optional bytes sha256 = 11;
   // Only the remote source interprets these paths. Omit paths when using tree.
   ArchiveTreeSelection tree = 12;
+  LinkedArchiveSelection linked = 13;
 }
 
 message StartDownloadAndExtractRequest {
@@ -176,6 +216,7 @@ message StartBatchUploadRequest {
   string display_name = 14;
   // Verified HTTPS or gRPC uploads only. Mutually exclusive with paths.
   ArchiveTreeSelection tree = 15;
+  LinkedArchiveSelection linked = 16;
 }
 
 message TaskNamingCapabilities {
@@ -480,6 +521,7 @@ message DownloadArchiveRequest {
   optional int32 level = 4;
   // Mutually exclusive with paths. Old peers see an empty selection.
   ArchiveTreeSelection tree = 5;
+  LinkedArchiveSelection linked = 6;
 }
 
 message ArchiveHeader {
@@ -488,6 +530,7 @@ message ArchiveHeader {
   int32 level = 3;
   string extension = 4;
   bool relative_paths = 5;
+  bool preserve_links = 6;
 }
 
 message DownloadArchiveResponse {
@@ -536,6 +579,7 @@ message UploadArchiveHeader {
   optional int32 level = 4;
   bool confirmed = 5;
   optional bytes receipt_id = 6; // Exactly 16 random bytes when negotiated.
+  LinkedArchiveDestination linked = 7;
 }
 
 message UploadArchiveCommit {
@@ -552,6 +596,7 @@ message UploadArchiveRequest {
 }
 
 message UploadArchiveResponse {
+  ArchiveLinkStats links = 7;
   uint64 archive_size = 1;
   uint64 extracted_size = 2;
   uint64 file_count = 3;

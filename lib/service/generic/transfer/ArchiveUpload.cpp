@@ -19,7 +19,11 @@ namespace netdisk::service::transfer
             (header.level_ &&
              (*header.level_ < profile->min_level_ || *header.level_ > profile->max_level_)))
             throw UploadError(Issue::invalid, "Invalid archive options");
+        if (header.links_ != compression::ArchiveLinks::off &&
+            !compression::supportsLinks(header.method_))
+            throw UploadError(Issue::invalid, "Links require tar");
         detail::ExtractionTarget target{std::move(root), header.method_, header.confirmed_};
+        target.links_ = header.links_;
         std::optional<ArchiveReceiptService::Claim> claim;
         if (header.receipt_id_)
         {
@@ -35,6 +39,9 @@ namespace netdisk::service::transfer
             }
             hash.add(std::to_string(header.level_.value_or(profile->default_level_)));
             hash.add(header.confirmed_ ? "Y" : "N");
+            if (header.links_ != compression::ArchiveLinks::off)
+                hash.add(header.links_ == compression::ArchiveLinks::copy ? "links1-copy"
+                                                                          : "links1-strict");
             claim.emplace(*header.receipts_, header.owner_, *header.receipt_id_, hash.digest());
             target.claim_ = &*claim;
         }
