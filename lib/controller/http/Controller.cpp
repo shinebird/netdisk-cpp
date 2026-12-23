@@ -95,6 +95,10 @@ namespace netdisk::controller::http
         server.addResponseHandler(get, "/service/capabilities", response::capabilities);
         server.addRequestHandler(get, "/service/file/download", request::download);
         server.addResponseHandler(get, "/service/file/download", response::download);
+        server.addRequestHandler(post, "/service/file/download/delta/plan", request::deltaDownload,
+                                 2400U * 1024U, true);
+        server.addResponseHandler(post, "/service/file/download/delta/plan",
+                                  response::deltaDownload);
         server.addRequestHandler(post, "/service/file/download/archive", request::transferJson,
                                  service::http::ArchiveTickets::request_limit);
         server.addResponseHandler(post, "/service/file/download/archive",
@@ -123,9 +127,10 @@ namespace netdisk::controller::http
         server.addRequestHandler(post, security::archive_save, request::browserDownload, 0);
         server.addResponseHandler(post, security::archive_save,
                                   response::browserArchive(tickets, false));
-        for (const auto route : {"/service/file/uploads/begin", "/service/file/uploads/status",
-                                 "/service/file/uploads/list", "/service/file/uploads/commit",
-                                 "/service/file/uploads/abort"})
+        for (const auto route :
+             {"/service/file/uploads/begin", "/service/file/uploads/status",
+              "/service/file/uploads/list", "/service/file/uploads/commit",
+              "/service/file/uploads/abort", "/service/file/uploads/delta/signatures"})
         {
             server.addRequestHandler(post, route, request::transferJson, 64U * 1024U);
             server.addResponseHandler(post, route, response::resumableUpload);
@@ -133,6 +138,10 @@ namespace netdisk::controller::http
         server.addRequestHandler(post, "/service/file/uploads/write", request::writeUpload,
                                  std::nullopt, true);
         server.addResponseHandler(post, "/service/file/uploads/write", response::resumableUpload);
+        server.addRequestHandler(post, "/service/file/uploads/delta/write", request::writeUpload,
+                                 std::nullopt, true);
+        server.addResponseHandler(post, "/service/file/uploads/delta/write",
+                                  response::resumableUpload);
         server.addRequestHandler(post, "/service/file/upload", request::upload, std::nullopt);
         server.addResponseHandler(post, "/service/file/upload", response::upload);
         server.addRequestHandler(post, "/service/file/upload/archive", request::uploadArchive,

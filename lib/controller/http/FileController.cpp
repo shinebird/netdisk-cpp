@@ -480,6 +480,17 @@ namespace netdisk::controller::http
                     {                "uploadArchive",                                                 true},
                     {           "batchUploadArchive",                                                 true},
                 };
+                result["fileDelta"] = boost::json::object{
+                    {        "version",                                   1},
+                    {         "upload",          config.uploads_ != nullptr},
+                    {       "download",                                true},
+                    {  "weakAlgorithm",                         "rollsum32"},
+                    {"strongAlgorithm",                            "sha256"},
+                    {   "minFileBytes",                             4194304},
+                    {   "maxFileBytes",                      68719476736ULL},
+                    {      "maxBlocks",                               65536},
+                    {"checkpointBytes", service::transfer::checkpoint_bytes}
+                };
                 result["archiveDelta"] = boost::json::object{
                     {           "version",                        1},
                     {"incrementalVersion",                        2},

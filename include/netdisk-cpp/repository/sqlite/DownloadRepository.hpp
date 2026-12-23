@@ -13,6 +13,7 @@ namespace netdisk::repository::sqlite
     class DownloadRepository
     {
             SQLite::Database db_;
+            bool delta_{};
 
         public:
             static auto exists(const std::filesystem::path& directory) -> bool;

@@ -2,6 +2,7 @@
 #include "netdisk-cpp/core/work/WorkManager.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadJournal.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadSource.hpp"
+#include "netdisk-cpp/utils/delta/DeltaCursor.hpp"
 
 #include <stdexcept>
 
@@ -14,6 +15,7 @@ namespace netdisk::service::transfer
         capabilities,
         begin,
         status,
+        signatures,
         write,
         commit,
         abort,
@@ -26,6 +28,9 @@ namespace netdisk::service::transfer
             std::int64_t committed_{};
             unsigned checkpoint_{}, chunk_{};
             bool ordinary_{}, cross_{};
+            bool supports_delta_{};
+            repository::FileDeltaRecord delta_;
+            std::string signatures_;
     };
     struct Retryable : std::runtime_error
     {
@@ -38,6 +43,11 @@ namespace netdisk::service::transfer
             LocalUpload task_;
             std::unique_ptr<UploadSource> source_;
             unsigned chunk_{};
+            unsigned first_block_{};
+            repository::FileDeltaRecord progress_delta_;
+            std::optional<utils::delta::DeltaPlan> plan_;
+            std::vector<utils::delta::DeltaSlice> slices_;
+            std::unique_ptr<utils::delta::DeltaCursor> cursor_;
             void progress(const std::string& phase, std::uint64_t sent,
                           std::uint64_t confirmed) const;
             auto read(std::size_t size) -> boost::cobalt::task<std::string_view>;

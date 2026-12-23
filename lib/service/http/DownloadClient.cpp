@@ -1,6 +1,7 @@
 #include "netdisk-cpp/service/http/DownloadClient.hpp"
 #include "TransferConnection.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
+#include "netdisk-cpp/service/http/FileDelta.hpp"
 #include "netdisk-cpp/utils/url/HTTPParamEncodings.hpp"
 
 #include <limits>
@@ -10,6 +11,7 @@
 #include <boost/beast/core/flat_buffer.hpp>
 #include <boost/beast/http.hpp>
 #include <boost/cobalt.hpp>
+#include <boost/json.hpp>
 #include <boost/url.hpp>
 
 namespace netdisk::service::http
@@ -22,20 +24,20 @@ namespace netdisk::service::http
         namespace cobalt = boost::cobalt;
         using Response = wire::response<wire::buffer_body>;
 
-        auto validate(const Response& head, const repository::DownloadRecord& record)
-            -> std::uint64_t
+        auto validate(const Response& head, const repository::DownloadRecord& record,
+                      std::uint64_t start, std::uint64_t end) -> std::uint64_t
         {
             const auto status = head.result_int();
             if (status == 412 || (status == 416 && !record.version_.empty()))
                 throw tx::FileChanged{};
             if (status == 502 || status == 503 || status == 504)
                 throw tx::DownloadRetryable("HTTPS service unavailable");
-            const auto first = record.confirmed_;
-            if (status != (first ? 206U : 200U))
+            const auto first = end ? start : record.confirmed_;
+            if (status != (first || end ? 206U : 200U))
                 throw std::runtime_error("Unexpected HTTP status " + std::to_string(status));
             if (head.count(wire::field::content_length) != 1 || head.chunked() ||
                 head.count(wire::field::content_encoding) ||
-                head.count(wire::field::content_range) != (first ? 1U : 0U) ||
+                head.count(wire::field::content_range) != (first || end ? 1U : 0U) ||
                 head.count("Netdisk-File-Version") > 1)
                 throw std::runtime_error("Invalid HTTP download headers");
             const auto version = head["Netdisk-File-Version"];
@@ -50,12 +52,12 @@ namespace netdisk::service::http
                                              "netdisk-file", "netdisk-file"))
                     throw std::runtime_error("Expected a regular file download");
             }
-            if (!first)
+            if (!first && !end)
                 return 0;
-            if (record.size_ <= first ||
-                head[wire::field::content_range] != "bytes " + std::to_string(first) + "-" +
-                                                        std::to_string(record.size_ - 1) + "/" +
-                                                        std::to_string(record.size_))
+            if (record.size_ <= first || head[wire::field::content_range] !=
+                                             "bytes " + std::to_string(first) + "-" +
+                                                 std::to_string((end ? end : record.size_) - 1) +
+                                                 "/" + std::to_string(record.size_))
                 throw std::runtime_error("Mismatched Content-Range");
             return first;
         }
@@ -64,6 +66,56 @@ namespace netdisk::service::http
         {
                 const std::string& token_;
                 utils::ssl::ClientTLS tls_;
+                auto plan(tx::DownloadTransfer& x, const tx::FileDeltaQuery& query)
+                    -> cobalt::task<tx::FileDeltaReply>
+                {
+                    const auto ex = co_await cobalt::this_coro::executor;
+                    const auto origin = boost::urls::parse_uri(x.options_.server_).value();
+                    try
+                    {
+                        TransferConnection link(ex, tls_, origin.authority(), x.options_.stop_);
+                        co_await link.connect(true, x.options_.outbound_);
+                        boost::beast::flat_buffer input;
+                        auto fetch = [&](bool caps) -> cobalt::task<std::string>
+                        {
+                            wire::request<wire::string_body> req(
+                                caps ? wire::verb::get : wire::verb::post,
+                                caps ? "/service/capabilities"
+                                     : "/service/file/download/delta/plan",
+                                11);
+                            req.set(wire::field::host, origin.encoded_authority());
+                            req.set("username", x.options_.username_);
+                            req.set("Token", token_);
+                            if (!caps)
+                            {
+                                req.set(wire::field::content_type, "application/octet-stream");
+                                req.body() = delta::encode(query);
+                                req.prepare_payload();
+                            }
+                            co_await wire::async_write(link.stream(), req, cobalt::use_op);
+                            wire::response_parser<wire::string_body> p;
+                            p.body_limit(caps ? 512U * 1024 : 2100U * 1024);
+                            co_await wire::async_read(link.stream(), input, p, cobalt::use_op);
+                            if (p.get().result_int() == 409)
+                                throw tx::FileChanged{};
+                            if (p.get().result_int() != 200)
+                                throw std::runtime_error("HTTPS file delta unavailable");
+                            co_return std::move(p.get().body());
+                        };
+                        auto info = boost::json::parse(co_await fetch(true));
+                        auto d = info.try_at("fileDelta");
+                        if (!d || d->at("version") != 1 || d->at("download") != true ||
+                            d->at("strongAlgorithm") != "sha256" ||
+                            d->at("weakAlgorithm") != "rollsum32")
+                            throw std::runtime_error("File delta unavailable");
+                        auto raw = co_await fetch(false);
+                        co_return delta::reply(raw);
+                    }
+                    catch (const boost::system::system_error&)
+                    {
+                        throw tx::DownloadRetryable("Interrupted delta plan");
+                    }
+                }
                 auto receive(tx::DownloadTransfer& x) -> cobalt::task<void>
                 {
                     const auto& record = x.sink_.record();
@@ -82,7 +134,10 @@ namespace netdisk::service::http
                     request.keep_alive(false);
                     if (!record.version_.empty())
                         request.set("Netdisk-If-Version", record.version_);
-                    if (record.confirmed_)
+                    if (x.range_end_)
+                        request.set(wire::field::range, "bytes=" + std::to_string(x.range_start_) +
+                                                            "-" + std::to_string(x.range_end_ - 1));
+                    else if (record.confirmed_)
                         request.set(wire::field::range,
                                     "bytes=" + std::to_string(record.confirmed_) + "-");
 
@@ -96,10 +151,11 @@ namespace netdisk::service::http
                         parser.body_limit(std::numeric_limits<std::int64_t>::max());
                         co_await wire::async_read_header(socket, input, parser, cobalt::use_op);
                         auto& response = parser.get();
-                        const auto first = validate(response, record);
+                        const auto first = validate(response, record, x.range_start_, x.range_end_);
                         const auto length = parser.content_length().value();
                         const std::string version(response["Netdisk-File-Version"]);
-                        co_await x.begin(first ? record.size_ : length, first, length, version);
+                        co_await x.begin(first || x.range_end_ ? record.size_ : length, first,
+                                         length, version);
                         std::vector<char> block(tx::chunk_bytes);
                         auto& body = response.body();
                         while (!parser.is_done())

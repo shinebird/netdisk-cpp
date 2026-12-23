@@ -1,6 +1,7 @@
 #include "netdisk-cpp/service/generic/transfer/UploadTask.hpp"
 #include "netdisk-cpp/core/work/Worker.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
+#include "netdisk-cpp/utils/delta/BlockSignature.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -29,13 +30,16 @@ namespace netdisk::service::transfer
             require(reply.id_.size() == 16 && (task.id_.empty() || task.id_ == reply.id_) &&
                         task.directory_ == reply.directory_ && task.name_ == reply.name_ &&
                         task.size_ == reply.size_ && reply.offset_ <= task.size_ &&
-                        reply.prefix_.size() == 32,
+                        reply.prefix_.size() == 32 && reply.delta_.enabled_ == task.delta_ &&
+                        (!task.delta_ ||
+                         (reply.delta_.reused_ <= reply.offset_ &&
+                          reply.delta_.literal_ == reply.offset_ - reply.delta_.reused_)),
                     "Mismatched upload status");
         }
         auto result(const LocalUpload& t, const Reply& r) -> Result
         {
             return {r.state_,       t.task_,   hex(r.id_), t.directory_, t.name_,
-                    hex(r.digest_), r.offset_, t.size_,    r.committed_};
+                    hex(r.digest_), r.offset_, t.size_,    r.committed_, r.delta_};
         }
         void openSource(Transfer& x, const std::filesystem::path& path, bool fresh)
         {
@@ -54,6 +58,65 @@ namespace netdisk::service::transfer
             t.identity_ = x.source_->identity();
             t.source_ = pathText(std::filesystem::absolute(path));
         }
+        auto prepareDelta(Transport transport, Transfer& x, const Reply& status)
+            -> cobalt::task<void>
+        {
+            namespace delta = utils::delta;
+            if (!x.plan_)
+            {
+                if (status.delta_.fallback_)
+                    x.plan_.emplace();
+                else
+                {
+                    x.progress("signing", status.offset_, status.offset_);
+                    std::string signatures;
+                    std::uint64_t basis{}, blocks{};
+                    do
+                    {
+                        x.first_block_ =
+                            static_cast<unsigned>(signatures.size() / delta::signature_bytes);
+                        auto page = co_await transport->exchange(Operation::signatures, x);
+                        require(page.size_ >= delta::min_size && page.size_ <= delta::max_size &&
+                                    (!basis || basis == page.size_),
+                                "Invalid basis");
+                        basis = page.size_;
+                        blocks = (basis - 1) / delta::blockSize(basis) + 1;
+                        require(page.signatures_.size() ==
+                                    std::min<std::uint64_t>(delta::page_blocks,
+                                                            blocks - x.first_block_) *
+                                        delta::signature_bytes,
+                                "Invalid signature page");
+                        signatures += page.signatures_;
+                    }
+                    while (signatures.size() < blocks * delta::signature_bytes);
+                    x.progress("matching", status.offset_, status.offset_);
+                    auto match = [&]
+                    { return x.source_->match(basis, signatures, x.options_.stop_); };
+                    x.plan_ = co_await work::run(x.workers_, work::WorkKind::file, match,
+                                                 x.options_.stop_);
+                    if (!x.plan_->ops_.empty())
+                        x.cursor_ = std::make_unique<delta::DeltaCursor>(*x.plan_);
+                }
+            }
+            if (status.offset_)
+                require(x.plan_->digest_ == status.delta_.digest_ &&
+                            status.delta_.fallback_ == !x.cursor_,
+                        "Delta source changed");
+            auto at = x.source_->offset();
+            auto left = x.source_->data().size();
+            x.slices_.clear();
+            if (x.cursor_)
+                x.cursor_->seek(at);
+            while (left)
+            {
+                auto n = std::min<std::uint64_t>(left, x.chunk_);
+                auto slice =
+                    x.cursor_ ? x.cursor_->next(n).value() : delta::DeltaSlice{false, at, at, n};
+                x.slices_.push_back(slice);
+                at += slice.length_;
+                left -= slice.length_;
+            }
+        }
         auto delay(unsigned ms) -> cobalt::task<void>
         {
             boost::asio::steady_timer timer(co_await cobalt::this_coro::executor,
@@ -65,7 +128,11 @@ namespace netdisk::service::transfer
                             std::uint64_t confirmed) const
     {
         if (options_.progress_)
-            options_.progress_({phase, task_.task_, task_.name_, sent, confirmed, task_.size_});
+        {
+            client::Progress p{phase, task_.task_, task_.name_, sent, confirmed, task_.size_};
+            p.delta_ = progress_delta_;
+            options_.progress_(p);
+        }
     }
     void Transfer::check() const
     {
@@ -116,12 +183,17 @@ namespace netdisk::service::transfer
                 t.name_ = pathText(request.source_.filename());
                 t.directory_ = request.directory_;
                 t.confirmed_ = request.confirmed_;
+                t.delta_ = request.delta_;
                 require(!t.directory_.empty(), "Destination required");
             }
         };
         co_await work::run(x.workers_, work::WorkKind::file, setup, stop);
         x.check();
         auto caps = co_await transport->exchange(Operation::capabilities, x);
+        if (t.delta_)
+            require(caps.supports_delta_ && caps.checkpoint_ &&
+                        options.mode_ != client::ResumeMode::off,
+                    "File delta unavailable");
         if (fresh && (options.mode_ == client::ResumeMode::off || !caps.checkpoint_))
         {
             require(options.mode_ != client::ResumeMode::required && caps.ordinary_,
@@ -167,8 +239,12 @@ namespace netdisk::service::transfer
                     t.name_ = s.name_;
                     t.directory_ = s.directory_;
                     t.size_ = s.size_;
+                    t.delta_ = s.delta_.enabled_;
+                    if (t.delta_)
+                        require(caps.supports_delta_, "File delta unavailable");
                 }
                 validate(t, s);
+                x.progress_delta_ = s.delta_;
                 if (t.id_.empty())
                 {
                     t.id_ = s.id_;
@@ -249,8 +325,14 @@ namespace netdisk::service::transfer
                 if (s.state_ == "READY")
                 {
                     require(s.prefix_ == t.digest_, "Full file digest mismatch");
+                    if (t.delta_ && !s.delta_.fallback_)
+                        require(s.delta_.digest_ == t.digest_, "Delta source mismatch");
                     x.progress("commit", t.size_, t.size_);
                     auto receipt = co_await transport->exchange(Operation::commit, x);
+                    require(receipt.delta_.enabled_ == t.delta_ &&
+                                (!t.delta_ || (receipt.delta_.reused_ == s.delta_.reused_ &&
+                                               receipt.delta_.literal_ == s.delta_.literal_)),
+                            "Wrong delta receipt");
                     require(receipt.id_ == t.id_ && receipt.size_ == t.size_ &&
                                 receipt.digest_ == t.digest_ && receipt.committed_ > 0,
                             "Invalid upload receipt");
@@ -258,8 +340,11 @@ namespace netdisk::service::transfer
                     co_return result(t, receipt);
                 }
                 require(t.digest_.empty() && x.source_, "Unexpected server offset");
+                if (t.delta_)
+                    co_await prepareDelta(transport, x, s);
                 auto next = co_await transport->exchange(Operation::write, x);
                 validate(t, next);
+                x.progress_delta_ = next.delta_;
                 x.source_->accept(next.offset_, next.prefix_);
                 x.progress("confirmed", next.offset_, next.offset_);
                 current = std::move(next);

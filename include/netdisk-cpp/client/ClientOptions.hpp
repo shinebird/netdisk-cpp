@@ -1,4 +1,5 @@
 #pragma once
+#include "netdisk-cpp/repository/generic/FileDeltaRecord.hpp"
 
 #include "netdisk-cpp/service/generic/network/tcp/OutboundOptions.hpp"
 #include "netdisk-cpp/utils/compression/ArchiveConflict.hpp"
@@ -53,6 +54,7 @@ namespace netdisk::client
             std::uint64_t directories_{};
             std::optional<utils::compression::ArchiveSkipStats> skipping_;
             std::optional<std::uint64_t> compared_;
+            repository::FileDeltaRecord delta_;
     };
     struct ClientOptions
     {
@@ -96,11 +98,13 @@ namespace netdisk::client
             std::filesystem::path source_;
             std::string directory_, task_, upload_id_;
             bool confirmed_{};
+            bool delta_{};
     };
     struct Result
     {
             std::string state_, task_, upload_id_, directory_, name_, sha256_;
             std::uint64_t offset_{}, size_{};
             std::int64_t committed_at_{};
+            repository::FileDeltaRecord delta_;
     };
 } // namespace netdisk::client

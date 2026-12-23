@@ -144,6 +144,17 @@ namespace netdisk::tools
             throw std::runtime_error("Missing password");
         return value;
     }
+    void describeDelta(boost::json::object& doc, const repository::FileDeltaRecord& d)
+    {
+        if (d.enabled_)
+            doc["delta"] = boost::json::object{
+                {       "version",                             1},
+                {      "fallback",                   d.fallback_},
+                {   "reusedBytes",     std::to_string(d.reused_)},
+                {  "literalBytes",    std::to_string(d.literal_)},
+                {"signatureBytes", std::to_string(d.signatures_)}
+            };
+    }
     void Display::operator()(const client::Progress& p)
     {
         const auto now = Clock::now();
@@ -171,6 +182,11 @@ namespace netdisk::tools
             {                                       "confirmed", p.confirmed_},
             {                                  "bytesPerSecond",         rate}
         };
+        if (p.delta_.enabled_)
+        {
+            describeDelta(info, p.delta_);
+            info["logicalBytes"] = p.sent_;
+        }
         if (p.archive_upload_)
         {
             info["currentFile"] = p.name_;

@@ -23,6 +23,7 @@ namespace netdisk::controller::http
         NETDISK_CONTROLLER_REQUEST(batchItem);
         NETDISK_CONTROLLER_REQUEST(batchDownloadZip);
         NETDISK_CONTROLLER_REQUEST(download);
+        NETDISK_CONTROLLER_REQUEST(deltaDownload);
         NETDISK_CONTROLLER_REQUEST(upload);
         NETDISK_CONTROLLER_REQUEST(uploadArchive);
         NETDISK_CONTROLLER_REQUEST(writeUpload);
@@ -43,6 +44,7 @@ namespace netdisk::controller::http
         NETDISK_CONTROLLER_RESPONSE(batchLinks);
         NETDISK_CONTROLLER_RESPONSE(batchItem);
         NETDISK_CONTROLLER_RESPONSE(download);
+        NETDISK_CONTROLLER_RESPONSE(deltaDownload);
         NETDISK_CONTROLLER_RESPONSE(downloadArchive);
         NETDISK_CONTROLLER_RESPONSE(archivePreflight);
         auto browserArchive(std::shared_ptr<service::http::ArchiveTickets> tickets, bool prepare)

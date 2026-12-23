@@ -63,10 +63,24 @@ namespace netdisk::service::grpc
                                          std::to_string(static_cast<int>(status.error_code())));
             }
         }
+        void stats(const pb::FileDeltaStats& in, Reply& r)
+        {
+            if (in.version() != 1)
+                throw std::runtime_error("Invalid delta version");
+            r.delta_ = {true,
+                        in.fallback(),
+                        in.reused_bytes(),
+                        in.literal_bytes(),
+                        in.signature_bytes(),
+                        {},
+                        in.source_sha256()};
+        }
         auto receipt(const pb::UploadReceipt& response) -> Reply
         {
             Reply r;
             r.id_ = response.upload_id();
+            if (response.has_delta())
+                stats(response.delta(), r);
             r.size_ = r.offset_ = response.bytes_written();
             r.committed_ = response.committed_at_ms();
             r.digest_ = response.sha256();
@@ -77,6 +91,8 @@ namespace netdisk::service::grpc
         {
             Reply r;
             r.id_ = response.upload_id();
+            if (response.has_delta())
+                stats(response.delta(), r);
             r.state_ = response.state();
             r.name_ = response.file_name();
             r.directory_ = response.directory();
@@ -172,6 +188,7 @@ namespace netdisk::service::grpc
                             Transfer& x, Out& output) -> cobalt::task<void>
                 {
                     constexpr bool plain = std::is_same_v<In, pb::UploadFileRequest>;
+                    constexpr bool delta = std::is_same_v<In, pb::WriteUploadDeltaRequest>;
                     auto ex = asio::make_strand(co_await cobalt::this_coro::executor);
                     auto op = agrpc::make_reactor<agrpc::ClientWriteReactor<In>>(ex);
                     authenticate(op->context());
@@ -185,6 +202,11 @@ namespace netdisk::service::grpc
                     {
                         msg.mutable_header()->set_upload_id(task.id_);
                         msg.mutable_header()->set_offset(start);
+                        if constexpr (delta)
+                        {
+                            msg.mutable_header()->set_fallback(!x.cursor_);
+                            msg.mutable_header()->set_source_sha256(x.plan_->digest_);
+                        }
                     }
                     auto send = [&]() -> cobalt::task<bool>
                     {
@@ -199,25 +221,54 @@ namespace netdisk::service::grpc
                     {
                         ok = co_await send();
                         std::uint64_t sent = 0;
-                        while (ok && sent < length)
+                        if constexpr (delta)
                         {
-                            x.check();
-                            std::string_view bytes;
-                            if constexpr (plain)
-                                bytes = co_await x.read(tx::chunk_bytes);
-                            else
-                                bytes = x.source_->data().substr(static_cast<std::size_t>(sent),
-                                                                 x.chunk_);
-                            auto* chunk = msg.mutable_chunk();
-                            chunk->set_offset(start + sent);
-                            chunk->set_data(bytes.data(), bytes.size());
-                            ok = co_await send();
-                            if (ok)
+                            for (auto& s : x.slices_)
                             {
-                                sent += bytes.size();
-                                x.progress("sending", start + sent, start);
+                                if (!ok)
+                                    break;
+                                x.check();
+                                if (s.copy_)
+                                {
+                                    auto& op = *msg.mutable_copy();
+                                    op.set_output_offset(s.output_offset_);
+                                    op.set_basis_offset(s.source_offset_);
+                                    op.set_length(s.length_);
+                                }
+                                else
+                                {
+                                    auto& part = *msg.mutable_literal();
+                                    part.set_offset(s.output_offset_);
+                                    part.set_data(x.source_->data().data() + sent, s.length_);
+                                }
+                                ok = co_await send();
+                                if (ok)
+                                {
+                                    sent += s.length_;
+                                    x.progress("sending", start + sent, start);
+                                }
                             }
                         }
+                        else
+                            while (ok && sent < length)
+                            {
+                                x.check();
+                                std::string_view bytes;
+                                if constexpr (plain)
+                                    bytes = co_await x.read(tx::chunk_bytes);
+                                else
+                                    bytes = x.source_->data().substr(static_cast<std::size_t>(sent),
+                                                                     x.chunk_);
+                                auto* chunk = msg.mutable_chunk();
+                                chunk->set_offset(start + sent);
+                                chunk->set_data(bytes.data(), bytes.size());
+                                ok = co_await send();
+                                if (ok)
+                                {
+                                    sent += bytes.size();
+                                    x.progress("sending", start + sent, start);
+                                }
+                            }
                         if (ok)
                         {
                             x.check();
@@ -494,6 +545,10 @@ namespace netdisk::service::grpc
                             throw std::runtime_error("Unsupported gRPC version");
                         Reply r;
                         r.ordinary_ = caps.upload_file();
+                        const auto& d = caps.file_delta();
+                        r.supports_delta_ = d.version() == 1 && d.upload() &&
+                                            d.weak_algorithm() == "rollsum32" &&
+                                            d.strong_algorithm() == "sha256";
                         if (caps.has_resumable_upload())
                         {
                             auto& c = caps.resumable_upload();
@@ -524,18 +579,36 @@ namespace netdisk::service::grpc
                         co_await unary(&Stub::async::CommitUpload, input, out);
                         co_return receipt(out);
                     }
+                    if (op == Operation::signatures)
+                    {
+                        pb::FileSignatureRequest input;
+                        input.set_upload_id(t.id_);
+                        input.set_first_block(x.first_block_);
+                        pb::FileSignatures page;
+                        co_await unary(&Stub::async::GetUploadSignatures, input, page);
+                        if (page.first_block() != x.first_block_)
+                            throw std::runtime_error("Invalid signature page");
+                        Reply r;
+                        r.size_ = page.basis_size();
+                        r.signatures_ = std::move(*page.mutable_signatures());
+                        co_return r;
+                    }
                     pb::UploadStatus out;
                     if (op == Operation::begin)
                     {
                         pb::BeginUploadRequest input;
                         input.set_request_id(tx::binary(t.task_, 16));
                         input.set_digest_mode(pb::STREAMING);
+                        input.set_delta(t.delta_);
                         setFile(t, *input.mutable_file());
                         co_await unary(&Stub::async::BeginUpload, input, out);
                     }
                     else if (op == Operation::write)
                     {
-                        co_await stream(&Stub::async::WriteUpload, x, out);
+                        if (t.delta_)
+                            co_await stream(&Stub::async::WriteUploadDelta, x, out);
+                        else
+                            co_await stream(&Stub::async::WriteUpload, x, out);
                     }
                     else
                     {

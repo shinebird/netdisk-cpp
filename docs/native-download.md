@@ -2,6 +2,8 @@
 
 `netdisk download` 将服务器上的普通文件保存到本地目录。客户端支持 HTTPS 和 gRPC，两者共享进度、文件校验和发布流程。服务端无需打开 `--resumable-upload`。下载进度只保存在客户端。
 
+原生命令行需要复用同名旧文件中的数据时，见[普通文件块级差异传输](file-delta.md)。
+
 ## 新建任务
 
 ```powershell

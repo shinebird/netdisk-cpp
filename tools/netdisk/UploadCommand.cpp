@@ -105,18 +105,19 @@ namespace
     }
     void output(const client::Result& r)
     {
-        std::cout << json::serialize(json::object{
-                         {          "state",                  r.state_},
-                         {           "task",                   r.task_},
-                         {       "uploadId",              r.upload_id_},
-                         {      "directory",              r.directory_},
-                         {       "fileName",                   r.name_},
-                         {       "fileSize",   std::to_string(r.size_)},
-                         {"committedOffset", std::to_string(r.offset_)},
-                         {         "sha256",                 r.sha256_},
-                         {  "committedAtMs",           r.committed_at_}
-        })
-                  << std::endl;
+        json::object doc{
+            {          "state",                  r.state_},
+            {           "task",                   r.task_},
+            {       "uploadId",              r.upload_id_},
+            {      "directory",              r.directory_},
+            {       "fileName",                   r.name_},
+            {       "fileSize",   std::to_string(r.size_)},
+            {"committedOffset", std::to_string(r.offset_)},
+            {         "sha256",                 r.sha256_},
+            {  "committedAtMs",           r.committed_at_}
+        };
+        netdisk::tools::describeDelta(doc, r.delta_);
+        std::cout << json::serialize(doc) << std::endl;
     }
     auto process(client::UploadClient& api, std::string secret,
                  const std::vector<client::Request>& queue, Display& display) -> cobalt::task<void>
@@ -161,7 +162,7 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
         "work-mode", po::value(&mode), "auto, compact, dedicated or shared");
     desc.add_options()("receipt-id", po::value(&receipt_id),
                        "Archive receipt ID for receipt query")(
-        "delta", "Reuse unchanged blocks in overwrite-if-different incremental archives")(
+        "delta", "Reuse blocks in resumable files or overwrite-if-different archives")(
         "incremental", "Omit identical files during verified tar transfers")(
         "compare-content", "Preflight only: hash same-size regular files on both sides")(
         "preflight", "Inspect an archive without transferring file data")(
@@ -205,17 +206,20 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
     }
     else if (vm.count("receipt-id"))
         throw std::invalid_argument("--receipt-id requires receipt");
+    const bool fileDelta = vm.count("delta") && !vm.count("archive");
+    if (fileDelta && (command != "upload" || resume == "off"))
+        throw std::invalid_argument("--delta requires a new resumable file transfer");
     const bool batch = vm.count("archive") != 0;
     if (vm.count("preflight") && (!batch || command != "upload"))
         throw std::invalid_argument("--preflight requires upload --archive");
     archive.links_ = archiveLinks(vm, archive.method_, batch && command == "upload");
     archive.conflict_ = archiveConflictPolicy(vm, batch && command == "upload", archive.links_);
-    archive.delta_ = vm.count("delta") != 0;
+    archive.delta_ = batch && vm.count("delta") != 0;
     if (archive.delta_ &&
         archive.conflict_ !=
             netdisk::utils::compression::ArchiveConflictPolicy::overwrite_if_different)
         throw std::invalid_argument("--delta requires --on-conflict overwrite-if-different");
-    archive.incremental_ = vm.count("incremental") != 0 || vm.count("delta") != 0;
+    archive.incremental_ = vm.count("incremental") != 0 || (batch && vm.count("delta") != 0);
     if (archive.incremental_ &&
         (vm.count("preflight") || vm.count("compare-content") || !batch ||
          !comparesExisting(archive.conflict_) ||
@@ -254,6 +258,7 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
             std::cout << json::serialize(json::object{
                              {     "task",                 t.task_},
                              { "uploadId",          tx::hex(t.id_)},
+                             {    "delta",                t.delta_},
                              {   "server",               t.server_},
                              { "username",             t.username_},
                              {   "source",               t.source_},
@@ -283,7 +288,8 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
                                  directory,
                                  {},
                                  {},
-                                 vm.count("confirmed") != 0});
+                                 vm.count("confirmed") != 0,
+                                 fileDelta});
     }
     else if (!query)
     {

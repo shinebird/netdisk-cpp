@@ -2,6 +2,8 @@
 #include "netdisk-cpp/service/generic/transfer/UploadJournal.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadSource.hpp"
+#include "netdisk-cpp/utils/compression/ContentDigest.hpp"
+#include "netdisk-cpp/utils/delta/BlockSignature.hpp"
 #include "netdisk-cpp/utils/filesystem/TemporaryUpload.hpp"
 
 #include <algorithm>
@@ -182,6 +184,16 @@ namespace netdisk::service::transfer
                   "Staging file changed");
             fs::remove(path);
         }
+        auto basisVersion(const DownloadRecord& r) -> std::string
+        {
+            const auto path = target(r);
+            if (!fs::exists(fs::symlink_status(path)))
+                return {};
+            check(!files::reservedUploadPath(path), "Reserved download basis");
+            auto info = files::uploadSnapshot(path, true);
+            check(info.has_value(), "Invalid download basis");
+            return info->version();
+        }
         void checkTarget(const DownloadRecord& r)
         {
             const auto path = target(r);
@@ -252,6 +264,12 @@ namespace netdisk::service::transfer
         r.expected_ = request_.expected_;
         check(r.expected_.empty() || r.expected_.size() == 32, "Invalid expected digest");
         r.overwrite_ = request_.confirmed_;
+        if (request_.delta_ && !request_.archive_)
+        {
+            check(options_.mode_ != client::ResumeMode::off, "Delta requires resumable download");
+            r.delta_.enabled_ = true;
+            r.delta_.basis_ = basisVersion(r);
+        }
         checkTarget(r);
         r.protocol_ = options_.protocol_ == client::Protocol::grpc ? "grpc" : "http";
         r.grpc_port_ = options_.grpc_port_;
@@ -344,6 +362,72 @@ namespace netdisk::service::transfer
         r.grpc_port_ = options_.grpc_port_;
     }
 
+    auto DownloadSink::signatures() -> FileDeltaQuery
+    {
+        auto& r = record_;
+        FileDeltaQuery q{r.remote_, r.version_};
+        check(basisVersion(r) == r.delta_.basis_, "Download basis changed");
+        if (r.delta_.basis_.empty())
+            return q;
+        auto size = fs::file_size(target(r));
+        if (size < utils::delta::min_size || size > utils::delta::max_size)
+            return q;
+        q.basis_size_ = size;
+        auto version = utils::compression::contentVersion(target(r), size);
+        basis_ = utils::compression::openContent(target(r), version, size);
+        auto blocks = (size - 1) / utils::delta::blockSize(size) + 1;
+        q.signatures_.reserve(blocks * utils::delta::signature_bytes);
+        for (std::size_t first = 0; first < blocks; first += utils::delta::page_blocks)
+            q.signatures_ += utils::delta::signatures(basis_.get(), size, first, options_.stop_);
+        check(basisVersion(r) == r.delta_.basis_, "Download basis changed");
+        return q;
+    }
+
+    auto DownloadSink::plan(const FileDeltaQuery& q, const FileDeltaReply& reply)
+        -> utils::delta::DeltaPlan
+    {
+        auto& r = record_;
+        auto& d = r.delta_;
+        if (journal_ && (reply.version_ != r.version_ || reply.size_ != r.size_))
+            throw FileChanged{};
+        check(reply.version_.size() == 64 &&
+                  reply.version_.find_first_not_of("0123456789abcdef") == std::string::npos,
+              "Invalid delta version");
+        auto result = downloadSlices(reply, q.basis_size_);
+        if (journal_)
+            check(d.digest_ == result.digest_ && d.fallback_ == result.ops_.empty(),
+                  "Download plan changed");
+        else
+        {
+            d.digest_ = result.digest_;
+            d.fallback_ = result.ops_.empty();
+            d.signatures_ = q.signatures_.size();
+        }
+        check(d.digest_.empty() || r.expected_.empty() || d.digest_ == r.expected_,
+              "Unexpected remote digest");
+        copied_ = d.reused_;
+        begin(reply.size_, reply.version_);
+        return result;
+    }
+
+    void DownloadSink::copy(std::uint64_t basis, std::uint64_t length)
+    {
+        check(basis_ != nullptr, "Missing download basis");
+        utils::delta::seek(basis_.get(), basis);
+        auto buffer = std::make_unique_for_overwrite<char[]>(chunk_bytes);
+        while (length)
+        {
+            // Account only bytes belonging to this checkpoint, even after an unaligned literal.
+            auto n = std::min<std::uint64_t>(
+                {length, chunk_bytes, checkpoint_bytes - written_ % checkpoint_bytes});
+            if (std::fread(buffer.get(), 1, n, basis_.get()) != n)
+                ioFailure();
+            copied_ += n;
+            append(written_, {buffer.get(), n});
+            length -= n;
+        }
+    }
+
     void DownloadSink::begin(std::uint64_t size, const std::string& version)
     {
         auto& r = record_;
@@ -378,6 +462,11 @@ namespace netdisk::service::transfer
         auto next = record_;
         next.prefix_ = hash_.digest();
         next.confirmed_ = written_;
+        if (next.delta_.enabled_)
+        {
+            next.delta_.reused_ = copied_;
+            next.delta_.literal_ = written_ - copied_;
+        }
         if (final)
         {
             next.digest_ = next.prefix_;
@@ -411,7 +500,8 @@ namespace netdisk::service::transfer
     void DownloadSink::finish()
     {
         check(file_ && written_ == record_.size_, "Short download");
-        if (!record_.expected_.empty() && hash_.digest() != record_.expected_)
+        if ((!record_.expected_.empty() && hash_.digest() != record_.expected_) ||
+            (!record_.delta_.digest_.empty() && hash_.digest() != record_.delta_.digest_))
         {
             state("FAILED");
             throw std::runtime_error("SHA-256 mismatch");
@@ -422,6 +512,7 @@ namespace netdisk::service::transfer
 
     void DownloadSink::publish()
     {
+        basis_.reset();
         check(!options_.stop_.stop_requested(), "Download stopped");
         if (std::fclose(file_.release()))
             ioFailure();
@@ -434,8 +525,13 @@ namespace netdisk::service::transfer
             check(info.id_ == record_.identity_ && info.size_ == record_.size_,
                   "Staging file changed");
             checkTarget(record_);
+            if (record_.delta_.enabled_)
+                check(basisVersion(record_) == record_.delta_.basis_, "Download basis changed");
             check(!options_.stop_.stop_requested(), "Download stopped");
-            check(files::publishUpload(path, dest, record_.overwrite_), "File already exists");
+            check(files::publishUpload(path, dest,
+                                       record_.overwrite_ && (!record_.delta_.enabled_ ||
+                                                              !record_.delta_.basis_.empty())),
+                  "File already exists");
             if (!path.empty())
                 fs::remove(path);
         }
@@ -447,6 +543,7 @@ namespace netdisk::service::transfer
     }
     void DownloadSink::pause(bool stale)
     {
+        basis_.reset();
         file_.reset();
         if (journal_ && record_.state_ == "DOWNLOADING")
             state(stale ? "STALE" : "PAUSED");

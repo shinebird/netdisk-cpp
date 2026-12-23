@@ -13,7 +13,7 @@ netdisk upload --archive --server https://localhost:8443 --username user --sourc
 netdisk download --archive --extract --server https://localhost:8443 --username user --source "E:\备份\项目" --destination "D:\恢复" --method tar --on-conflict overwrite-if-different --delta --protocol grpc --grpc-port 8444
 ```
 
-单个文件也用 `--archive`。下载必须直接解包，因为差异归档只有变化的数据和常规整文件，脱离接收端旧文件和计划不能独立还原。普通文件上传、断点续传和任意 URL 下载保持原行为。
+单个文件也用 `--archive`。下载必须直接解包，因为差异归档只有变化的数据和常规整文件，脱离接收端旧文件和计划不能独立还原。若只传普通文件且需要断点续传，可使用独立的[普通文件块级差异传输](file-delta.md)。任意 URL 下载不参与协商。
 
 ```powershell
 netdisk task upload --server https://localhost:8443 --username user --peer https://peer.example:8443 --peer-username user --https-mode verified --source "D:\项目" --directory "E:\备份" --method tar --on-conflict overwrite-if-different --delta --wait

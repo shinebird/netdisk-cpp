@@ -2,6 +2,7 @@
 
 #include "netdisk-cpp/client/DownloadClient.hpp"
 #include "netdisk-cpp/service/generic/transfer/DownloadJournal.hpp"
+#include "netdisk-cpp/service/generic/transfer/FileDelta.hpp"
 #include "netdisk-cpp/utils/Sha256.hpp"
 
 #include <cstdio>
@@ -24,6 +25,8 @@ namespace netdisk::service::transfer
             repository::DownloadRecord record_;
             std::unique_ptr<DownloadJournal> journal_;
             std::unique_ptr<std::FILE, decltype(&std::fclose)> file_{nullptr, std::fclose};
+            std::unique_ptr<std::FILE, decltype(&std::fclose)> basis_{nullptr, std::fclose};
+            std::uint64_t copied_{};
             utils::Sha256 hash_;
             std::uint64_t written_{};
             void prepareTarget(const std::filesystem::path& name);
@@ -39,6 +42,9 @@ namespace netdisk::service::transfer
             }
             ~DownloadSink();
             void prepare();
+            auto signatures() -> FileDeltaQuery;
+            auto plan(const FileDeltaQuery&, const FileDeltaReply&) -> utils::delta::DeltaPlan;
+            void copy(std::uint64_t basis, std::uint64_t length);
             void beginArchive(const std::string& filename);
             void appendArchive(std::uint64_t offset, std::string_view block);
             void discard();

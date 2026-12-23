@@ -1,5 +1,6 @@
 #include "netdisk-cpp/service/generic/transfer/UploadSource.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
+#include "netdisk-cpp/utils/delta/BlockSignature.hpp"
 
 #include <algorithm>
 #include <format>
@@ -109,6 +110,15 @@ namespace netdisk::service::transfer
         }
         if (confirmed_.digest() != digest)
             throw std::runtime_error("Source prefix mismatch");
+    }
+    auto UploadSource::match(std::uint64_t basis, std::string_view signatures, std::stop_token stop)
+        -> utils::delta::DeltaPlan
+    {
+        check();
+        auto plan = utils::delta::match(file_.get(), size_, basis, signatures, stop);
+        check();
+        utils::delta::seek(file_.get(), offset_ + block_.size());
+        return plan;
     }
     void UploadSource::prepare(std::size_t limit)
     {

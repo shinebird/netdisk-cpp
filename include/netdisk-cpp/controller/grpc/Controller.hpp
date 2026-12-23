@@ -182,6 +182,16 @@ namespace netdisk::controller::grpc
                                      transfer::v1::RevokeBatchDownloadLinksResponse* response)
                 -> ::grpc::ServerUnaryReactor* override;
 
+            auto GetUploadSignatures(::grpc::CallbackServerContext*,
+                                     const transfer::v1::FileSignatureRequest*,
+                                     transfer::v1::FileSignatures*)
+                -> ::grpc::ServerUnaryReactor* override;
+            auto WriteUploadDelta(::grpc::CallbackServerContext*, transfer::v1::UploadStatus*)
+                -> ::grpc::ServerReadReactor<transfer::v1::WriteUploadDeltaRequest>* override;
+            auto PlanDeltaDownload(::grpc::CallbackServerContext*,
+                                   const transfer::v1::FilePlanRequest*,
+                                   transfer::v1::FilePlanReply*)
+                -> ::grpc::ServerUnaryReactor* override;
             auto BeginUpload(::grpc::CallbackServerContext* context,
                              const transfer::v1::BeginUploadRequest* request,
                              transfer::v1::UploadStatus* response)

@@ -49,10 +49,45 @@ namespace netdisk::service::http
                 throw std::runtime_error("Invalid upload length");
             return n;
         }
+        void decodeDelta(const json::value& doc, Reply& r)
+        {
+            if (auto d = doc.try_at("delta"))
+            {
+                if (d->at("version") != 1)
+                    throw std::runtime_error("Invalid delta version");
+                r.delta_.enabled_ = true;
+                r.delta_.fallback_ = d->at("fallback").as_bool();
+                r.delta_.reused_ = number(d->at("reusedBytes"));
+                r.delta_.literal_ = number(d->at("literalBytes"));
+                r.delta_.signatures_ = number(d->at("signatureBytes"));
+                auto digest = text(d->at("sourceSha256"));
+                if (!digest.empty())
+                    r.delta_.digest_ = tx::binary(digest, 32);
+            }
+        }
+        auto deltaBody(const Transfer& x) -> std::string
+        {
+            std::string data;
+            auto add = [&](std::uint64_t n)
+            {
+                for (int shift = 56; shift >= 0; shift -= 8)
+                    data.push_back(static_cast<char>(n >> shift));
+            };
+            for (auto& op : x.slices_)
+            {
+                add(op.copy_ ? op.source_offset_ : UINT64_MAX);
+                add(op.length_);
+                if (!op.copy_)
+                    data.append(x.source_->data().substr(op.output_offset_ - x.source_->offset(),
+                                                         op.length_));
+            }
+            return data;
+        }
         auto receipt(const json::value& doc) -> Reply
         {
             Reply r;
             r.state_ = "COMMITTED";
+            decodeDelta(doc, r);
             r.id_ = tx::binary(text(doc.at("uploadId")), 16);
             r.size_ = r.offset_ = number(doc.at("bytesWritten"));
             r.digest_ = tx::binary(text(doc.at("sha256")), 32);
@@ -67,6 +102,10 @@ namespace netdisk::service::http
                 if (doc.at("version") != 1)
                     throw std::runtime_error("Unsupported server version");
                 r.ordinary_ = true;
+                if (auto d = doc.try_at("fileDelta"))
+                    r.supports_delta_ = d->at("version") == 1 && d->at("upload") == true &&
+                                        d->at("weakAlgorithm") == "rollsum32" &&
+                                        d->at("strongAlgorithm") == "sha256";
                 if (auto caps = doc.try_at("resumableUpload"))
                 {
                     r.checkpoint_ = caps->at("checkpointBytes").to_number<unsigned>();
@@ -80,6 +119,7 @@ namespace netdisk::service::http
             if (op == Operation::commit)
                 return receipt(doc);
             r.state_ = text(doc.at("state"));
+            decodeDelta(doc, r);
             r.id_ = tx::binary(text(doc.at("uploadId")), 16);
             r.directory_ = text(doc.at("directory"));
             r.name_ = text(doc.at("fileName"));
@@ -170,7 +210,7 @@ namespace netdisk::service::http
                             sent += co_await asio::async_write(
                                 socket, asio::buffer(bytes),
                                 core::http::detail::WriteRemaining(bytes.size()), cobalt::use_op);
-                            if (x)
+                            if (x && !x->task_.delta_)
                             {
                                 const auto start = ordinary ? 0 : x->source_->offset();
                                 x->progress("sending", start + sent, start);
@@ -234,6 +274,15 @@ namespace netdisk::service::http
                         header.set("Upload-Offset", std::to_string(x.source_->offset()));
                         header.set("Upload-Part-Length", std::to_string(body.size()));
                         header.set("Upload-Part-SHA256", tx::hex(x.source_->part()));
+                        if (t.delta_)
+                        {
+                            header.target("/service/file/uploads/delta/write");
+                            header.set("Upload-Delta-Mode", x.cursor_ ? "copy" : "literal");
+                            if (x.cursor_)
+                                header.set("Upload-Source-SHA256", tx::hex(x.plan_->digest_));
+                            control = deltaBody(x);
+                            body = control;
+                        }
                         header.content_length(body.size());
                     }
                     else
@@ -250,11 +299,18 @@ namespace netdisk::service::http
                                 { "confirmed",            t.confirmed_},
                                 {"digestMode",             "STREAMING"}
                             };
+                            if (t.delta_)
+                                data["delta"] = true;
                         }
                         else
                         {
                             data["uploadId"] = tx::hex(t.id_);
-                            if (op == Operation::commit)
+                            if (op == Operation::signatures)
+                            {
+                                header.target("/service/file/uploads/delta/signatures");
+                                data["firstBlock"] = std::to_string(x.first_block_);
+                            }
+                            else if (op == Operation::commit)
                             {
                                 header.target("/service/file/uploads/commit");
                                 data["sha256"] = tx::hex(t.digest_);
@@ -300,6 +356,16 @@ namespace netdisk::service::http
                     if (code != 200)
                         throw std::runtime_error("Upload HTTP " + std::to_string(code));
                     auto doc = json::parse(response.body());
+                    if (op == Operation::signatures)
+                    {
+                        if (number(doc.at("firstBlock")) != x.first_block_)
+                            throw std::runtime_error("Invalid signature offset");
+                        Reply page;
+                        page.size_ = number(doc.at("basisSize"));
+                        auto raw = text(doc.at("signatures"));
+                        page.signatures_ = tx::binary(raw, raw.size() / 2);
+                        co_return page;
+                    }
                     if (op == Operation::ordinary)
                     {
                         if (doc == false)

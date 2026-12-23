@@ -1,5 +1,6 @@
 #pragma once
 #include "netdisk-cpp/utils/Sha256.hpp"
+#include "netdisk-cpp/utils/delta/DeltaPlan.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -26,6 +27,8 @@ namespace netdisk::service::transfer
             explicit UploadSource(const std::filesystem::path& path);
             void check() const;
             void restore(std::uint64_t offset, std::string_view digest, std::stop_token stop);
+            auto match(std::uint64_t basis, std::string_view signatures, std::stop_token stop)
+                -> utils::delta::DeltaPlan;
             void prepare(std::size_t limit);
             void accept(std::uint64_t end, std::string_view digest);
             auto ordinary(std::size_t limit) -> std::string_view;

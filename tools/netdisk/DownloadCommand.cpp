@@ -35,21 +35,22 @@ namespace
 
     void output(const client::DownloadResult& r)
     {
-        std::cout << json::serialize(json::object{
-                         {           "task",                      r.task_},
-                         {          "state",                     r.state_},
-                         {         "server",                    r.server_},
-                         {       "username",                  r.username_},
-                         {       "protocol",                  r.protocol_},
-                         {       "grpcPort",                 r.grpc_port_},
-                         {         "source",                    r.remote_},
-                         {           "path",                    r.target_},
-                         {       "fileSize",      std::to_string(r.size_)},
-                         {"confirmedOffset", std::to_string(r.confirmed_)},
-                         {        "version",                   r.version_},
-                         {         "sha256",           tx::hex(r.digest_)}
-        })
-                  << std::endl;
+        json::object doc{
+            {           "task",                      r.task_},
+            {          "state",                     r.state_},
+            {         "server",                    r.server_},
+            {       "username",                  r.username_},
+            {       "protocol",                  r.protocol_},
+            {       "grpcPort",                 r.grpc_port_},
+            {         "source",                    r.remote_},
+            {           "path",                    r.target_},
+            {       "fileSize",      std::to_string(r.size_)},
+            {"confirmedOffset", std::to_string(r.confirmed_)},
+            {        "version",                   r.version_},
+            {         "sha256",           tx::hex(r.digest_)}
+        };
+        netdisk::tools::describeDelta(doc, r.delta_);
+        std::cout << json::serialize(doc) << std::endl;
     }
 
     void outputArchive(const client::DownloadResult& r, const client::ArchiveSelection& archive)
@@ -165,7 +166,7 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
         "resume-mode", po::value(&resume), "auto (default), required or off")(
         "task", po::value(&task), "Local task ID")("sha256", po::value(&digest),
                                                    "Expected SHA-256 hex for one file or archive")(
-        "delta", "Reuse unchanged blocks in overwrite-if-different incremental archives")(
+        "delta", "Reuse blocks in resumable files or overwrite-if-different archives")(
         "incremental", "Omit identical files during verified tar transfers")(
         "compare-content", "Preflight only: hash same-size regular files on both sides")(
         "preflight", "Inspect an archive without transferring file data")(
@@ -202,6 +203,9 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
         std::cout << desc << '\n';
         return 0;
     }
+    const bool fileDelta = vm.count("delta") && !vm.count("archive");
+    if (fileDelta && (command != "download" || resume == "off"))
+        throw std::invalid_argument("--delta requires a new resumable file transfer");
     const bool batch = vm.count("archive") != 0;
     if (vm.count("preflight") && (!batch || command != "download"))
         throw std::invalid_argument("--preflight requires download --archive");
@@ -213,11 +217,11 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
     using Policy = netdisk::utils::compression::ArchiveConflictPolicy;
     const auto conflict = archiveConflictPolicy(vm, batch && extract && command == "download",
                                                 archive.request_.links_);
-    const bool delta = vm.count("delta") != 0;
+    const bool delta = batch && vm.count("delta") != 0;
     if (delta &&
         conflict != netdisk::utils::compression::ArchiveConflictPolicy::overwrite_if_different)
         throw std::invalid_argument("--delta requires --on-conflict overwrite-if-different");
-    const bool incremental = vm.count("incremental") != 0 || vm.count("delta") != 0;
+    const bool incremental = vm.count("incremental") != 0 || (batch && vm.count("delta") != 0);
     if (incremental &&
         (vm.count("preflight") || vm.count("compare-content") || vm.count("sha256") || !batch ||
          !extract || direct || !comparesExisting(conflict) ||
@@ -292,7 +296,10 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
         }
         else
             for (const auto& source : sources)
+            {
                 queue.push_back({source, {}, expected, parent, vm.count("confirmed") != 0});
+                queue.back().delta_ = fileDelta;
+            }
     }
     else
     {

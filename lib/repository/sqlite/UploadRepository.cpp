@@ -10,11 +10,26 @@ namespace netdisk::repository::sqlite
         {
             statement.bind(index, value.data(), static_cast<int>(value.size()));
         }
+        void saveDelta(SQLite::Database& db, const UploadRecord& r)
+        {
+            const auto& d = r.delta_;
+            if (!d.enabled_)
+                return;
+            SQLite::Statement q(db, "INSERT OR REPLACE INTO upload_delta VALUES(?,?,?,?,?,?)");
+            blob(q, 1, r.id_);
+            q.bind(2, static_cast<int>(d.fallback_));
+            q.bind(3, static_cast<std::int64_t>(d.reused_));
+            q.bind(4, static_cast<std::int64_t>(d.literal_));
+            q.bind(5, static_cast<std::int64_t>(d.signatures_));
+            blob(q, 6, d.digest_);
+            q.exec();
+        }
         const std::string select_record =
             "SELECT s.id,request_id,directory,name,expected,prefix,identity,stamp,original,state,"
             "owner,created,expires,size,offset,generation,confirmed,COALESCE(r.digest,''),"
-            "COALESCE(r.committed,0) FROM upload_sessions s LEFT JOIN upload_receipts r ON "
-            "s.id=r.id ";
+            "COALESCE(r.committed,0),d.fallback,d.reused,d.literal,d.signatures,d.source_digest "
+            "FROM upload_sessions s LEFT JOIN upload_receipts r ON "
+            "s.id=r.id LEFT JOIN upload_delta d ON s.id=d.upload_id ";
 
         auto read(SQLite::Statement& query) -> UploadRecord
         {
@@ -32,6 +47,19 @@ namespace netdisk::repository::sqlite
             r.confirmed_ = query.getColumn(16).getInt() != 0;
             r.digest_ = query.getColumn(17).getString();
             r.committed_ = query.getColumn(18).getInt64();
+            if (!query.getColumn(19).isNull())
+            {
+                auto& d = r.delta_;
+                d.enabled_ = true;
+                d.fallback_ = query.getColumn(19).getInt() != 0;
+                d.reused_ = query.getColumn(20).getInt64();
+                d.literal_ = query.getColumn(21).getInt64();
+                d.signatures_ = query.getColumn(22).getInt64();
+                d.digest_ = query.getColumn(23).getString();
+                if (d.reused_ > r.offset_ || d.literal_ != r.offset_ - d.reused_ ||
+                    (r.offset_ && !d.fallback_ && d.digest_.size() != 32))
+                    throw std::runtime_error("Invalid upload delta progress");
+            }
             return r;
         }
     } // namespace
@@ -116,6 +144,7 @@ namespace netdisk::repository::sqlite
     {
         std::lock_guard lock(database_->mutex_);
         auto& db = database_->db_;
+        SQLite::Transaction tx(db);
         SQLite::Statement q(
             db, "INSERT INTO upload_sessions VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
         blob(q, 1, r.id_);
@@ -136,6 +165,8 @@ namespace netdisk::repository::sqlite
         q.bind(16, static_cast<std::int64_t>(r.generation_));
         q.bind(17, static_cast<int>(r.confirmed_));
         q.exec();
+        saveDelta(db, r);
+        tx.commit();
     }
 
     void UploadRepository::save(const UploadRecord& r)
@@ -158,6 +189,7 @@ namespace netdisk::repository::sqlite
         q.bind(10, static_cast<std::int64_t>(r.generation_));
         if (q.exec() != 1)
             throw std::runtime_error("Stale upload generation");
+        saveDelta(db, r);
         if (r.state_ == "COMMITTED")
         {
             SQLite::Statement receipt(db, "INSERT INTO upload_receipts VALUES(?,?,?)");

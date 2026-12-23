@@ -6,10 +6,12 @@
 #include <chrono>
 
 #include <boost/asio/io_context.hpp>
+#include <boost/json/object.hpp>
 #include <boost/program_options.hpp>
 
 namespace netdisk::tools
 {
+    void describeDelta(boost::json::object& doc, const repository::FileDeltaRecord& delta);
     void addNetworkOptions(boost::program_options::options_description& desc, bool control = false);
     void readNetworkOptions(client::ClientOptions& options,
                             const boost::program_options::variables_map& vm, bool control = false);

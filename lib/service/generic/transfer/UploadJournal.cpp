@@ -89,6 +89,8 @@ namespace netdisk::service::transfer
         t.server_ = field("server");
         t.username_ = field("username");
         t.confirmed_ = data.at("confirmed").as_bool();
+        if (data.try_at("delta"))
+            t.delta_ = data.at("delta").as_bool();
         t.protocol_ = mode == "grpc" ? client::Protocol::grpc : client::Protocol::http;
         t.grpc_port_ = data.at("grpcPort").to_number<std::uint16_t>();
         t.directory_ = field("directory");
@@ -143,6 +145,7 @@ namespace netdisk::service::transfer
             {    "source",                                               t.source_},
             {  "fileSize",                                                 t.size_},
             {  "identity",                                             t.identity_},
+            {     "delta",                                                t.delta_},
             { "confirmed",                                            t.confirmed_},
             {    "sha256",                                          hex(t.digest_)},
             {"digestMode",                                             "STREAMING"}

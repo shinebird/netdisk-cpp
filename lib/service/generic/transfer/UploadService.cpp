@@ -1,5 +1,7 @@
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/utils/Sha256.hpp"
+#include "netdisk-cpp/utils/compression/ContentDigest.hpp"
+#include "netdisk-cpp/utils/delta/BlockSignature.hpp"
 #include "netdisk-cpp/utils/filesystem/TemporaryUpload.hpp"
 
 #include <algorithm>
@@ -67,6 +69,22 @@ namespace netdisk::service::transfer
             return fs::exists(fs::symlink_status(p)) ? snapshot(p).version() : std::string{};
         }
 
+        auto eligible(std::uint64_t size) -> bool
+        {
+            return size >= utils::delta::min_size && size <= utils::delta::max_size;
+        }
+        auto basisFile(const UploadRecord& r, std::uint64_t& size)
+        {
+            const auto p = target(r);
+            auto info = snapshot(p);
+            require(!r.original_.empty() && info.version() == r.original_ && eligible(info.size_),
+                    Issue::conflict, "Upload basis changed");
+            size = info.size_;
+            auto file = utils::compression::openContent(
+                p, utils::compression::contentVersion(p, size), size);
+            require(original(p) == r.original_, Issue::conflict, "Upload basis changed");
+            return file;
+        }
         using Hash = utils::Sha256;
 
         [[noreturn]] void ioError() { throw std::system_error(errno, std::generic_category()); }
@@ -272,7 +290,7 @@ namespace netdisk::service::transfer
         {
             require(found->directory_ == b.directory_ && found->name_ == b.name_ &&
                         found->size_ == b.size_ && found->confirmed_ == b.confirmed_ &&
-                        found->expected_ == b.expected_,
+                        found->expected_ == b.expected_ && found->delta_.enabled_ == b.delta_,
                     Issue::conflict, "Request ID reused with different metadata");
             s.status(*found);
             return *found;
@@ -295,6 +313,10 @@ namespace netdisk::service::transfer
         r.created_ = now();
         r.expires_ = r.created_ + session_seconds * 1000LL;
         r.original_ = std::move(prior);
+        r.delta_.enabled_ = b.delta_;
+        if (b.delta_)
+            r.delta_.fallback_ =
+                r.original_.empty() || !eligible(r.size_) || !eligible(snapshot(dir / name).size_);
         r.prefix_ = Hash().digest();
         r.state_ = r.size_ ? "OPEN" : "READY";
         auto p = stage(r);
@@ -351,11 +373,31 @@ namespace netdisk::service::transfer
         return page;
     }
 
+    auto UploadService::signatures(std::int64_t owner, const std::string& id, unsigned first,
+                                   std::stop_token stop) -> SignaturePage
+    {
+        auto r = get(owner, id);
+        require(r.delta_.enabled_ && r.state_ == "OPEN" && first % utils::delta::page_blocks == 0);
+        if (r.delta_.fallback_)
+        {
+            require(!first);
+            return {};
+        }
+        SignaturePage result;
+        auto file = basisFile(r, result.size_);
+        require(first <= (result.size_ - 1) / utils::delta::blockSize(result.size_));
+        result.bytes_ = utils::delta::signatures(file.get(), result.size_, first, stop);
+        require(original(target(r)) == r.original_, Issue::conflict, "Upload basis changed");
+        return result;
+    }
+
     struct UploadWriter::State
     {
             Sessions& sessions_;
             UploadRecord record_;
             File file_{nullptr, std::fclose};
+            File basis_{nullptr, std::fclose};
+            std::uint64_t basis_size_{}, copied_{};
             Hash prefix_, part_;
             std::uint64_t pending_{};
             bool confirmed_{};
@@ -402,7 +444,8 @@ namespace netdisk::service::transfer
     UploadWriter::UploadWriter(std::unique_ptr<State> state) : state_(std::move(state)) {}
     UploadWriter::~UploadWriter() = default;
 
-    auto UploadService::open(std::int64_t owner, const std::string& id, std::uint64_t offset)
+    auto UploadService::open(std::int64_t owner, const std::string& id, std::uint64_t offset,
+                             bool delta, std::string_view digest, bool fallback)
         -> std::unique_ptr<UploadWriter>
     {
         auto& s = *sessions_;
@@ -411,11 +454,30 @@ namespace netdisk::service::transfer
         s.available(r);
         require(r.state_ == "OPEN" && offset == r.offset_, Issue::conflict,
                 "Check committedOffset");
+        require(r.delta_.enabled_ == delta && (delta || (digest.empty() && !fallback)));
+        if (delta)
+        {
+            require(fallback ? digest.empty() : digest.size() == 32);
+            if (r.offset_ || r.delta_.fallback_)
+                require(fallback == r.delta_.fallback_ && digest == r.delta_.digest_,
+                        Issue::conflict, "Changed delta plan");
+            r.delta_.digest_ = digest;
+            r.delta_.fallback_ = fallback;
+        }
         // The in-memory lease fences writers. Advance the durable generation at checkpoint.
         s.active_.insert(id);
         lock.unlock();
         try
         {
+            if (delta && original(target(r)) != r.original_)
+                throw UploadError(Issue::conflict, "Upload basis changed");
+            if (delta && !offset && !r.original_.empty() && eligible(r.size_))
+            {
+                auto size = snapshot(target(r)).size_;
+                if (eligible(size))
+                    r.delta_.signatures_ = ((size - 1) / utils::delta::blockSize(size) + 1) *
+                                           utils::delta::signature_bytes;
+            }
             auto state = std::make_unique<UploadWriter::State>(s, std::move(r));
             return std::unique_ptr<UploadWriter>(new UploadWriter(std::move(state)));
         }
@@ -444,6 +506,32 @@ namespace netdisk::service::transfer
         w.prefix_.add(bytes);
         w.pending_ += bytes.size();
     }
+    void UploadWriter::copy(std::uint64_t output, std::uint64_t basis, std::uint64_t length,
+                            const std::function<void()>& check)
+    {
+        auto& w = *state_;
+        auto& r = w.record_;
+        require(r.delta_.enabled_ && !r.delta_.fallback_ && length &&
+                output == r.offset_ + w.pending_ && length <= checkpoint_bytes - w.pending_ &&
+                length <= r.size_ - output);
+        if (!w.basis_)
+            w.basis_ = basisFile(r, w.basis_size_);
+        require(basis < w.basis_size_ && length <= w.basis_size_ - basis);
+        utils::delta::seek(w.basis_.get(), basis);
+        auto buffer = std::make_unique_for_overwrite<char[]>(chunk_bytes);
+        while (length)
+        {
+            check();
+            auto n = std::min<std::uint64_t>(length, chunk_bytes);
+            if (std::fread(buffer.get(), 1, n, w.basis_.get()) != n)
+                ioError();
+            append(output, {buffer.get(), n}, check);
+            w.copied_ += n;
+            output += n;
+            length -= n;
+        }
+    }
+
     void UploadWriter::checkpoint(std::uint64_t offset, std::uint64_t length,
                                   std::string_view digest)
     {
@@ -453,6 +541,15 @@ namespace netdisk::service::transfer
         const auto prefix = w.prefix_.digest();
         require((offset == 0 ? prefix : w.part_.digest()) == digest, Issue::digest,
                 "Part digest mismatch");
+        if (r.delta_.enabled_)
+        {
+            require(original(target(r)) == r.original_, Issue::conflict, "Upload basis changed");
+            r.delta_.reused_ += w.copied_;
+            r.delta_.literal_ += length - w.copied_;
+            w.copied_ = 0;
+            if (offset + length == r.size_ && !r.delta_.fallback_)
+                require(r.delta_.digest_ == prefix, Issue::digest, "Delta source digest mismatch");
+        }
         sync(w.file_);
         const auto info = snapshot(stage(r));
         require(info.identity_ == r.identity_ && info.size_ == offset + length, Issue::conflict,

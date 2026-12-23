@@ -46,6 +46,9 @@ service Transfer {
   rpc RenameTransferTask(RenameTransferTaskRequest) returns (TransferTask);
   rpc StopTransferTask(TransferTaskReference) returns (TransferTask);
 
+  rpc GetUploadSignatures(FileSignatureRequest) returns (FileSignatures);
+  rpc WriteUploadDelta(stream WriteUploadDeltaRequest) returns (UploadStatus);
+  rpc PlanDeltaDownload(FilePlanRequest) returns (FilePlanReply);
   rpc BeginUpload(BeginUploadRequest) returns (UploadStatus);
   rpc GetUploadStatus(UploadReference) returns (UploadStatus);
   rpc ListUploads(ListUploadsRequest) returns (ListUploadsResponse);
@@ -92,6 +95,7 @@ message GetCapabilitiesResponse {
   ArchiveIncrementalCapabilities archive_incremental = 32;
   uint32 outbound_version = 33;
   ArchiveDeltaCapabilities archive_delta = 34;
+  FileDeltaCapabilities file_delta = 35;
 }
 
 message ArchiveDeltaCapabilities {
@@ -788,6 +792,67 @@ message UploadArchiveResponse {
   ArchiveIncrementalStats incremental = 12;
 }
 
+message FileDeltaCapabilities {
+  uint32 version = 1;
+  bool upload = 2;
+  bool download = 3;
+  string weak_algorithm = 4;
+  string strong_algorithm = 5;
+  uint64 min_file_bytes = 6;
+  uint64 max_file_bytes = 7;
+  uint32 max_blocks = 8;
+  uint32 checkpoint_bytes = 9;
+}
+
+message FileDeltaStats {
+  uint32 version = 1;
+  uint64 reused_bytes = 2;
+  uint64 literal_bytes = 3;
+  uint64 signature_bytes = 4;
+  bool fallback = 5;
+  bytes source_sha256 = 6;
+}
+
+message FileSignatureRequest {
+  bytes upload_id = 1;
+  uint32 first_block = 2;
+}
+
+message FileSignatures {
+  uint64 basis_size = 1;
+  bytes signatures = 2;
+  uint32 first_block = 3;
+}
+
+message FileDeltaCopy {
+  uint64 output_offset = 1;
+  uint64 basis_offset = 2;
+  uint64 length = 3;
+}
+
+message WriteUploadDeltaRequest {
+  oneof payload {
+    WriteUploadHeader header = 1;
+    FileDeltaCopy copy = 2;
+    UploadChunk literal = 3;
+    UploadPartDigest part_digest = 4;
+  }
+}
+
+message FilePlanRequest {
+  string path = 1;
+  string if_version = 2;
+  uint64 basis_size = 3;
+  bytes signatures = 4;
+}
+
+message FilePlanReply {
+  string version = 1;
+  uint64 file_size = 2;
+  // Empty for sequential fallback.
+  bytes instructions = 3;
+}
+
 message ResumableUploadCapabilities {
   uint32 max_chunk_bytes = 1;
   uint64 checkpoint_bytes = 2;
@@ -808,6 +873,7 @@ message BeginUploadRequest {
   UploadHeader file = 2;
   bytes sha256 = 3; // 32 bytes for PRECOMPUTED only.
   DigestMode digest_mode = 4;
+  bool delta = 5;
 }
 
 message UploadReference {
@@ -817,6 +883,8 @@ message UploadReference {
 message WriteUploadHeader {
   bytes upload_id = 1;
   optional uint64 offset = 2;
+  bytes source_sha256 = 3;
+  bool fallback = 4;
 }
 
 // End each part (up to 8 MiB) with its digest, even for the final short part.
@@ -844,6 +912,7 @@ message UploadReceipt {
   uint64 bytes_written = 2;
   bytes sha256 = 3;
   int64 committed_at_ms = 4;
+  FileDeltaStats delta = 5;
 }
 
 message UploadStatus {
@@ -858,6 +927,7 @@ message UploadStatus {
   string file_name = 9;
   DigestMode digest_mode = 10;
   uint64 verified_bytes = 11;
+  FileDeltaStats delta = 12;
 }
 
 message ListUploadsRequest {

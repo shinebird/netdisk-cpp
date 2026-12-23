@@ -28,6 +28,8 @@
 
 构建和安装只生成一个程序。旧脚本如需继续使用 `netdisk-upload upload` 或 `netdisk-upload resume` 等命令，可在同目录手动为这个程序创建名为 `netdisk-upload` 的硬链接，Windows 下保留 `.exe`。程序按启动文件名识别旧语法。升级时请确认链接仍指向新版本。
 
+原生命令行需要复用同名旧文件中的数据时，见[普通文件块级差异传输](file-delta.md)。
+
 ### 新建任务
 
 ```powershell

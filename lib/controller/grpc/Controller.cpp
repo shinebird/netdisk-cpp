@@ -5,6 +5,7 @@
 #include "netdisk-cpp/service/generic/transfer/ArchiveUpload.hpp"
 #include "netdisk-cpp/service/generic/transfer/BatchDownloadService.hpp"
 #include "netdisk-cpp/service/generic/transfer/ContentPreflight.hpp"
+#include "netdisk-cpp/service/generic/transfer/FileDelta.hpp"
 #include "netdisk-cpp/service/generic/transfer/TransferTaskService.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/grpc/ArchiveConflict.hpp"
@@ -920,12 +921,23 @@ namespace netdisk::controller::grpc
             co_return co_await work::run(call.workers_, work::WorkKind::file, invoke, stop);
         }
 
+        void stats(const repository::FileDeltaRecord& d, v1::FileDeltaStats& out)
+        {
+            out.set_version(1);
+            out.set_fallback(d.fallback_);
+            out.set_reused_bytes(d.reused_);
+            out.set_literal_bytes(d.literal_);
+            out.set_signature_bytes(d.signatures_);
+            out.set_source_sha256(d.digest_);
+        }
         void receipt(const tx::UploadRecord& r, v1::UploadReceipt& out)
         {
             out.set_upload_id(r.id_);
             out.set_bytes_written(r.size_);
             out.set_sha256(r.digest_);
             out.set_committed_at_ms(r.committed_);
+            if (r.delta_.enabled_)
+                stats(r.delta_, *out.mutable_delta());
         }
         void describe(const tx::UploadRecord& r, v1::UploadStatus& out)
         {
@@ -941,6 +953,8 @@ namespace netdisk::controller::grpc
             out.set_file_name(r.name_);
             out.set_digest_mode(r.expected_.empty() ? v1::STREAMING : v1::PRECOMPUTED);
             out.set_verified_bytes(r.state_ == "VERIFYING" ? r.verified_ : r.offset_);
+            if (r.delta_.enabled_)
+                stats(r.delta_, *out.mutable_delta());
         }
         auto
         control(Request& call, std::stop_token stop, tx::UploadService* uploads,
@@ -962,6 +976,74 @@ namespace netdisk::controller::grpc
             };
             co_await work::run(call.workers_, work::WorkKind::file, invoke, stop);
             co_return ::grpc::Status::OK;
+        }
+        using DeltaReader = agrpc::ServerReadReactor<v1::WriteUploadDeltaRequest>;
+        auto writeDelta(DeltaReader& reactor, Request& call, std::stop_token stop,
+                        tx::UploadService* uploads, v1::UploadStatus& response)
+            -> cobalt::task<::grpc::Status>
+        {
+            if (!uploads)
+                co_return ::grpc::Status(::grpc::PERMISSION_DENIED, "Resumable upload disabled");
+            if (!uploads->writers_.try_acquire())
+                throw work::WorkException(work::WorkError::busy);
+            boost::scope::scope_exit release([&] { uploads->writers_.release(); });
+            const auto active = call.workers_.trackTransfer();
+            std::unique_ptr<tx::UploadWriter> writer;
+            ::grpc::Status result;
+            v1::WriteUploadDeltaRequest input;
+            v1::UploadPartDigest part;
+            try
+            {
+                unsigned count{};
+                auto check = [&] { call.check(stop); };
+                for (;;)
+                {
+                    input.Clear();
+                    reactor.initiate_read(input);
+                    const bool ok = co_await reactor.wait_for_read(cobalt::use_op);
+                    check();
+                    if (!ok)
+                        break;
+                    auto accept = [&]
+                    {
+                        check();
+                        if (part.length() || ++count > 4098)
+                            throw tx::UploadError(tx::Issue::invalid, "Excess delta records");
+                        if (!writer && input.has_header() && input.header().has_offset())
+                        {
+                            auto& header = input.header();
+                            writer = uploads->open(call.owner_, header.upload_id(), header.offset(),
+                                                   true, header.source_sha256(), header.fallback());
+                        }
+                        else if (writer && input.has_copy())
+                            writer->copy(input.copy().output_offset(), input.copy().basis_offset(),
+                                         input.copy().length(), check);
+                        else if (writer && input.has_literal())
+                            writer->append(input.literal().offset(), input.literal().data(), check);
+                        else if (writer && input.has_part_digest() && input.part_digest().length())
+                            part = input.part_digest();
+                        else
+                            throw tx::UploadError(tx::Issue::invalid, "Invalid delta sequence");
+                    };
+                    co_await work::run(call.workers_, work::WorkKind::file, accept, stop);
+                }
+                if (!writer || !part.length())
+                    throw tx::UploadError(tx::Issue::invalid, "Incomplete delta");
+                auto finish = [&]
+                {
+                    check();
+                    writer->checkpoint(part.offset(), part.length(), part.sha256());
+                    describe(writer->finish(), response);
+                };
+                co_await work::run(call.workers_, work::WorkKind::file, finish, stop);
+            }
+            catch (...)
+            {
+                result = failure();
+            }
+            auto cleanup = [&] { writer.reset(); };
+            co_await work::run(call.workers_, work::WorkKind::file, cleanup);
+            co_return result;
         }
         using PartReader = agrpc::ServerReadReactor<v1::WriteUploadRequest>;
         auto writeParts(PartReader& reactor, Request& call, std::stop_token stop,
@@ -1077,6 +1159,16 @@ namespace netdisk::controller::grpc
                     response->set_background_grpc_pull(grpc_pull);
                     response->set_session_logout(sessions);
                     response->set_logout_all_sessions(sessions);
+                    auto* delta = response->mutable_file_delta();
+                    delta->set_version(1);
+                    delta->set_upload(uploads != nullptr);
+                    delta->set_download(true);
+                    delta->set_weak_algorithm("rollsum32");
+                    delta->set_strong_algorithm("sha256");
+                    delta->set_min_file_bytes(4194304);
+                    delta->set_max_file_bytes(68719476736ULL);
+                    delta->set_max_blocks(65536);
+                    delta->set_checkpoint_bytes(tx::checkpoint_bytes);
                     if (uploads)
                     {
                         auto* caps = response->mutable_resumable_upload();
@@ -2062,6 +2154,73 @@ namespace netdisk::controller::grpc
             });
     }
 
+    auto TransferController::PlanDeltaDownload(::grpc::CallbackServerContext* context,
+                                               const v1::FilePlanRequest* request,
+                                               v1::FilePlanReply* response)
+        -> ::grpc::ServerUnaryReactor*
+    {
+        return startCall<agrpc::ServerUnaryReactor>(
+            executor_,
+            {*context, authentication_, workers_, ready_.load(), bearer(*context),
+             Permission::download_file},
+            [response, request](agrpc::ServerUnaryReactor&, Request& call,
+                                std::stop_token stop) -> cobalt::task<::grpc::Status>
+            {
+                auto active = call.workers_.trackTransfer();
+                asio::random_access_file file(co_await cobalt::this_coro::executor);
+                auto plan = [&]
+                {
+                    call.check(stop);
+                    auto r = tx::planDownload(file,
+                                              {request->path(), request->if_version(),
+                                               request->basis_size(), request->signatures()},
+                                              stop);
+                    response->set_version(r.version_);
+                    response->set_file_size(r.size_);
+                    response->set_instructions(std::move(r.instructions_));
+                };
+                co_await work::run(call.workers_, work::WorkKind::file, plan, stop);
+                co_return ::grpc::Status::OK;
+            });
+    }
+    auto TransferController::GetUploadSignatures(::grpc::CallbackServerContext* context,
+                                                 const v1::FileSignatureRequest* request,
+                                                 v1::FileSignatures* response)
+        -> ::grpc::ServerUnaryReactor*
+    {
+        return startCall<agrpc::ServerUnaryReactor>(
+            executor_,
+            {*context, authentication_, workers_, ready_.load(), bearer(*context),
+             Permission::upload_file},
+            [uploads = resumable_, response, request](agrpc::ServerUnaryReactor&, Request& call,
+                                                      std::stop_token stop)
+            {
+                return control(call, stop, uploads,
+                               [request, response, stop](tx::UploadService& service,
+                                                         std::int64_t owner,
+                                                         const std::function<void()>& check)
+                               {
+                                   auto page = service.signatures(owner, request->upload_id(),
+                                                                  request->first_block(), stop);
+                                   check();
+                                   response->set_first_block(request->first_block());
+                                   response->set_basis_size(page.size_);
+                                   response->set_signatures(std::move(page.bytes_));
+                               });
+            });
+    }
+    auto TransferController::WriteUploadDelta(::grpc::CallbackServerContext* context,
+                                              v1::UploadStatus* response)
+        -> ::grpc::ServerReadReactor<v1::WriteUploadDeltaRequest>*
+    {
+        return startCall<DeltaReader>(
+            executor_,
+            {*context, authentication_, workers_, ready_.load(), bearer(*context),
+             Permission::upload_file},
+            [uploads = resumable_, response](DeltaReader& reactor, Request& call,
+                                             std::stop_token stop)
+            { return writeDelta(reactor, call, stop, uploads, *response); });
+    }
     auto TransferController::BeginUpload(::grpc::CallbackServerContext* context,
                                          const transfer::v1::BeginUploadRequest* request,
                                          transfer::v1::UploadStatus* response)
@@ -2085,10 +2244,11 @@ namespace netdisk::controller::grpc
                             (in.digest_mode() == v1::PRECOMPUTED ? in.sha256().size() != 32
                                                                  : !in.sha256().empty()))
                             throw tx::UploadError(tx::Issue::invalid, "Invalid upload header");
-                        describe(service.begin(owner,
-                                               {in.request_id(), file.directory(), file.file_name(),
-                                                in.sha256(), file.file_size(), file.confirmed()}),
-                                 *response);
+                        describe(
+                            service.begin(owner, {in.request_id(), file.directory(),
+                                                  file.file_name(), in.sha256(), file.file_size(),
+                                                  file.confirmed(), in.delta()}),
+                            *response);
                     });
             });
     }

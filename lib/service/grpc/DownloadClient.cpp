@@ -62,6 +62,40 @@ namespace netdisk::service::grpc
                 stub_ = pb::Transfer::NewStub(createChannel(options));
             }
 
+            template <class In, class Out>
+            auto unary(void (Stub::async::*method)(::grpc::ClientContext*, const In*, Out*,
+                                                   ::grpc::ClientUnaryReactor*),
+                       const In& in, Out& out, std::stop_token stop) -> cobalt::task<void>
+            {
+                auto ex = asio::make_strand(co_await cobalt::this_coro::executor);
+                auto op = agrpc::make_reactor<agrpc::ClientUnaryReactor>(ex);
+                op->context().AddMetadata("authorization", "Bearer " + token_);
+                op->start(method, stub_->async(), in, out);
+                std::stop_callback cancel(stop, [&] { op->context().TryCancel(); });
+                auto status = co_await op->wait_for_finish(cobalt::use_op);
+                checkDownload(status, true);
+            }
+            auto plan(tx::DownloadTransfer& x, const tx::FileDeltaQuery& query)
+                -> cobalt::task<tx::FileDeltaReply>
+            {
+                pb::GetCapabilitiesRequest info;
+                pb::GetCapabilitiesResponse caps;
+                co_await unary(&Stub::async::GetCapabilities, info, caps, x.options_.stop_);
+                auto& d = caps.file_delta();
+                if (d.version() != 1 || !d.download() || d.weak_algorithm() != "rollsum32" ||
+                    d.strong_algorithm() != "sha256")
+                    throw std::runtime_error("File delta unavailable");
+                pb::FilePlanRequest in;
+                pb::FilePlanReply out;
+                in.set_path(query.path_);
+                in.set_if_version(query.version_);
+                in.set_basis_size(query.basis_size_);
+                in.set_signatures(query.signatures_);
+                co_await unary(&Stub::async::PlanDeltaDownload, in, out, x.options_.stop_);
+                co_return tx::FileDeltaReply{out.version(), out.file_size(),
+                                             std::move(*out.mutable_instructions())};
+            }
+
             auto receive(tx::DownloadTransfer& x) -> cobalt::task<void>
             {
                 const auto& record = x.sink_.record();
@@ -69,7 +103,12 @@ namespace netdisk::service::grpc
                 request.set_path(record.remote_);
                 if (!record.version_.empty())
                     request.set_if_version(record.version_);
-                if (record.confirmed_)
+                if (x.range_end_)
+                {
+                    request.mutable_range()->set_first(x.range_start_);
+                    request.mutable_range()->set_last(x.range_end_ - 1);
+                }
+                else if (record.confirmed_)
                     request.mutable_range()->set_first(record.confirmed_);
                 pb::DownloadFileResponse message;
                 auto ex = asio::make_strand(co_await cobalt::this_coro::executor);

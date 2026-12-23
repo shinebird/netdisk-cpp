@@ -46,6 +46,44 @@ namespace netdisk::repository::sqlite
         {
             q.bind(index, bytes.data(), static_cast<int>(bytes.size()));
         }
+        void saveDelta(SQLite::Database& db, const DownloadRecord& r)
+        {
+            const auto& d = r.delta_;
+            if (!d.enabled_)
+                return;
+            SQLite::Statement q(db, "INSERT OR REPLACE INTO download_delta VALUES(?,?,?,?,?,?,?)");
+            q.bind(1, r.task_);
+            q.bind(2, static_cast<int>(d.fallback_));
+            q.bind(3, static_cast<std::int64_t>(d.reused_));
+            q.bind(4, static_cast<std::int64_t>(d.literal_));
+            q.bind(5, static_cast<std::int64_t>(d.signatures_));
+            blob(q, 6, d.digest_);
+            q.bind(7, d.basis_);
+            q.exec();
+        }
+        auto loadDelta(SQLite::Database& db, DownloadRecord r, bool supported) -> DownloadRecord
+        {
+            if (!supported)
+                return r;
+            SQLite::Statement q(db, "SELECT fallback,reused,literal,signatures,source_digest,basis "
+                                    "FROM download_delta WHERE task_id=?");
+            q.bind(1, r.task_);
+            if (q.executeStep())
+            {
+                auto& d = r.delta_;
+                d.enabled_ = true;
+                d.fallback_ = q.getColumn(0).getInt() != 0;
+                d.reused_ = q.getColumn(1).getInt64();
+                d.literal_ = q.getColumn(2).getInt64();
+                d.signatures_ = q.getColumn(3).getInt64();
+                d.digest_ = q.getColumn(4).getString();
+                d.basis_ = q.getColumn(5).getString();
+                if (d.reused_ > r.confirmed_ || d.literal_ != r.confirmed_ - d.reused_ ||
+                    (!d.fallback_ && (d.digest_.size() != 32 || d.basis_.empty())))
+                    throw std::runtime_error("Invalid download delta progress");
+            }
+            return r;
+        }
     } // namespace
 
     auto DownloadRepository::exists(const std::filesystem::path& directory) -> bool
@@ -60,7 +98,11 @@ namespace netdisk::repository::sqlite
     {
         db_.exec("PRAGMA busy_timeout=5000");
         if (mode == OpenMode::existing)
+        {
+            delta_ = db_.tableExists("download_delta");
             return;
+        }
+        db_.exec("PRAGMA foreign_keys=ON");
         db_.exec("PRAGMA synchronous=FULL");
         db_.exec(
             "CREATE TABLE IF NOT EXISTS download_task("
@@ -75,6 +117,12 @@ namespace netdisk::repository::sqlite
             "grpc_port INTEGER NOT NULL CHECK(grpc_port BETWEEN 0 AND 65535),"
             "overwrite INTEGER NOT NULL CHECK(overwrite IN (0,1)),"
             "updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')))");
+        db_.exec(
+            "CREATE TABLE IF NOT EXISTS download_delta(task_id TEXT PRIMARY KEY REFERENCES "
+            "download_task(task_id) ON DELETE CASCADE,"
+            "fallback INTEGER NOT NULL,reused INTEGER NOT NULL,literal INTEGER NOT NULL,signatures "
+            "INTEGER NOT NULL,source_digest BLOB NOT NULL,basis TEXT NOT NULL)");
+        delta_ = true;
     }
 
     auto DownloadRepository::load(const std::string& task) -> DownloadRecord
@@ -83,7 +131,7 @@ namespace netdisk::repository::sqlite
         q.bind(1, task);
         if (!q.executeStep())
             throw std::runtime_error("Unknown download task");
-        return read(q);
+        return loadDelta(db_, read(q), delta_);
     }
     auto DownloadRepository::list() -> std::vector<DownloadRecord>
     {
@@ -91,11 +139,12 @@ namespace netdisk::repository::sqlite
                                      " FROM download_task ORDER BY updated_at DESC,task_id");
         std::vector<DownloadRecord> rows;
         while (q.executeStep())
-            rows.push_back(read(q));
+            rows.push_back(loadDelta(db_, read(q), delta_));
         return rows;
     }
     void DownloadRepository::insert(const DownloadRecord& r)
     {
+        SQLite::Transaction tx(db_);
         SQLite::Statement q(db_, "INSERT INTO download_task(" + columns +
                                      ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
         int i = 1;
@@ -111,9 +160,12 @@ namespace netdisk::repository::sqlite
         q.bind(15, static_cast<int>(r.grpc_port_));
         q.bind(16, static_cast<int>(r.overwrite_));
         q.exec();
+        saveDelta(db_, r);
+        tx.commit();
     }
     void DownloadRepository::save(const DownloadRecord& r)
     {
+        SQLite::Transaction tx(db_);
         SQLite::Statement q(
             db_,
             "UPDATE download_task SET confirmed_bytes=?,prefix_sha256=?,final_sha256=?,state=?,"
@@ -129,6 +181,8 @@ namespace netdisk::repository::sqlite
         q.bind(8, r.identity_);
         if (q.exec() != 1)
             throw std::runtime_error("Download record changed");
+        saveDelta(db_, r);
+        tx.commit();
     }
     void DownloadRepository::erase(const std::string& task)
     {

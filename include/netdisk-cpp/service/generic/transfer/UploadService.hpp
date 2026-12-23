@@ -6,6 +6,7 @@
 #include <memory>
 #include <semaphore>
 #include <stdexcept>
+#include <stop_token>
 #include <string_view>
 
 namespace netdisk::service::transfer
@@ -45,6 +46,12 @@ namespace netdisk::service::transfer
             std::string request_, directory_, name_, expected_;
             std::uint64_t size_{};
             bool confirmed_{};
+            bool delta_{};
+    };
+    struct SignaturePage
+    {
+            std::uint64_t size_{};
+            std::string bytes_;
     };
     struct Sessions;
     class UploadWriter
@@ -58,6 +65,8 @@ namespace netdisk::service::transfer
             ~UploadWriter();
             void append(std::uint64_t offset, std::string_view bytes,
                         const std::function<void()>& check);
+            void copy(std::uint64_t output, std::uint64_t basis, std::uint64_t length,
+                      const std::function<void()>& check);
             void checkpoint(std::uint64_t offset, std::uint64_t length, std::string_view digest);
             auto finish() const -> UploadRecord;
     };
@@ -76,7 +85,10 @@ namespace netdisk::service::transfer
             auto get(std::int64_t owner, const std::string& id) -> UploadRecord;
             auto list(std::int64_t owner, const std::string& state, const std::string& after,
                       unsigned limit) -> UploadPage;
-            auto open(std::int64_t owner, const std::string& id, std::uint64_t offset)
+            auto signatures(std::int64_t owner, const std::string& id, unsigned first,
+                            std::stop_token stop) -> SignaturePage;
+            auto open(std::int64_t owner, const std::string& id, std::uint64_t offset,
+                      bool delta = false, std::string_view digest = {}, bool fallback = false)
                 -> std::unique_ptr<UploadWriter>;
             auto commit(std::int64_t owner, const std::string& id, const std::string& digest,
                         const std::function<void()>& check) -> UploadRecord;

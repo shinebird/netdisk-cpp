@@ -45,6 +45,10 @@ namespace netdisk::repository::sqlite
             check.getColumn(1).getString() != users)
             throw std::runtime_error("Incompatible uploads.db or user database");
         check.reset();
+        db_.exec("CREATE TABLE IF NOT EXISTS upload_delta(upload_id BLOB PRIMARY KEY REFERENCES "
+                 "upload_sessions(id) ON DELETE CASCADE,"
+                 "fallback INTEGER NOT NULL,reused INTEGER NOT NULL,literal INTEGER NOT "
+                 "NULL,signatures INTEGER NOT NULL,source_digest BLOB NOT NULL)");
         // Obtain and retain SQLite's exclusive lock before either listener becomes ready.
         db_.exec("UPDATE upload_meta SET version=1");
         tx.commit();

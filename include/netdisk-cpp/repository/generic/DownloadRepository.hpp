@@ -1,5 +1,7 @@
 #pragma once
 
+#include "netdisk-cpp/repository/generic/FileDeltaRecord.hpp"
+
 #include <cstdint>
 #include <filesystem>
 #include <string>
@@ -16,6 +18,7 @@ namespace netdisk::repository
             std::uint64_t size_{}, confirmed_{};
             std::uint16_t grpc_port_{};
             bool overwrite_{};
+            FileDeltaRecord delta_;
     };
 
     PRO_DEF_MEM_DISPATCH(LoadDownload, load);

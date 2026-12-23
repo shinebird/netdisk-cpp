@@ -1,5 +1,7 @@
 #pragma once
 
+#include "netdisk-cpp/repository/generic/FileDeltaRecord.hpp"
+
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -19,6 +21,7 @@ namespace netdisk::repository
             std::string digest_;
             // Only populated while a worker is replaying the persisted prefix.
             std::uint64_t verified_{};
+            FileDeltaRecord delta_;
     };
 
     struct UploadPage

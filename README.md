@@ -178,6 +178,10 @@ netdisk stat --server https://localhost:8443 --username user --protocol grpc --g
 
 服务端在目标目录创建独占临时文件，收齐字节、收到提交并读到流末尾后关闭文件，再发布到目标路径。发布前发现取消、超时或写入失败时清理临时文件，保留原目标。若发布成功但客户端没有收到回执，文件可能已经生效，请先核对目标内容。重试需要从头上传，请勿自动开启覆盖。此接口只处理单个普通文件。传输目录或多个文件时可使用 `UploadArchive`。
 
+### 普通文件块级差异传输
+
+原生 `netdisk upload` 和 `netdisk download` 支持 [`--delta`](docs/file-delta.md)。适合更新本地和远端已经存在的同名大文件，上传需要服务端开启对应协议的续传。替换已有目标仍须 `--confirmed`。中断后按普通文件的 `resume --task` 操作，可从同一实例的另一协议继续。归档模式的 `--archive --delta` 仍使用独立的归档计划和冲突策略。
+
 ### 普通文件断点续传和幂等回执
 
 原来的 HTTPS 上传和 gRPC `UploadFile` 仍按单次上传处理。要启用[续传接口](docs/resumable-upload.md)，在上述命令中添加 `--resumable-upload http`，或添加 `--resumable-upload both` 以允许同一用户跨协议续传。关闭 gRPC 构建时仍可启用 HTTP。**服务进程需要对可执行文件所在目录有写权限**，启用时在该目录创建或打开 `uploads.db`。它与保存用户的数据库分开。正文保存在目标目录，提交时在原目录发布。

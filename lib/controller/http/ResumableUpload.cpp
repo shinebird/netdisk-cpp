@@ -2,6 +2,7 @@
 #include "netdisk-cpp/core/http/StreamSource.hpp"
 #include "netdisk-cpp/core/work/Worker.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
+#include "netdisk-cpp/service/http/FileDelta.hpp"
 
 #include <charconv>
 #include <span>
@@ -92,14 +93,29 @@ namespace netdisk::controller::http
             require(result.ptr == end && result.ec == std::errc{});
             return n;
         }
+        void stats(json::object& out, const tx::UploadRecord& r)
+        {
+            const auto& d = r.delta_;
+            if (d.enabled_)
+                out["delta"] = json::object{
+                    {       "version",                             1},
+                    {      "fallback",                   d.fallback_},
+                    {  "sourceSha256",            tx::hex(d.digest_)},
+                    {"signatureBytes", std::to_string(d.signatures_)},
+                    {   "reusedBytes",     std::to_string(d.reused_)},
+                    {  "literalBytes",    std::to_string(d.literal_)}
+                };
+        }
         auto receipt(const tx::UploadRecord& r) -> json::object
         {
-            return {
+            json::object result{
                 {     "uploadId",          tx::hex(r.id_)},
                 { "bytesWritten", std::to_string(r.size_)},
                 {       "sha256",      tx::hex(r.digest_)},
                 {"committedAtMs",            r.committed_}
             };
+            stats(result, r);
+            return result;
         }
         auto describe(const tx::UploadRecord& r) -> json::object
         {
@@ -116,6 +132,7 @@ namespace netdisk::controller::http
                 {  "verifiedBytes",
                  std::to_string(r.state_ == "VERIFYING" ? r.verified_ : r.offset_)   }
             };
+            stats(result, r);
             if (!r.digest_.empty())
                 result["receipt"] = receipt(r);
             return result;
@@ -139,6 +156,8 @@ namespace netdisk::controller::http
                 const auto mode = field("digestMode", true);
                 require(!data.contains("digestMode") || mode == "STREAMING" ||
                         mode == "PRECOMPUTED");
+                const auto* delta = data.if_contains("delta");
+                require(!delta || delta->is_bool());
                 const auto* confirmed = data.if_contains("confirmed");
                 require(!confirmed || confirmed->is_bool());
                 require((mode == "PRECOMPUTED") == data.contains("sha256"));
@@ -146,7 +165,8 @@ namespace netdisk::controller::http
                     owner,
                     {tx::binary(field("requestId"), 16), field("directory"), field("fileName"),
                      mode == "PRECOMPUTED" ? tx::binary(field("sha256"), 32) : std::string{},
-                     number(field("fileSize")), confirmed && confirmed->as_bool()}));
+                     number(field("fileSize")), confirmed && confirmed->as_bool(),
+                     delta && delta->as_bool()}));
             }
             if (op == "list")
             {
@@ -166,6 +186,18 @@ namespace netdisk::controller::http
                 };
             }
             auto id = tx::binary(field("uploadId"), 16);
+            if (op == "signatures")
+            {
+                auto first = number(field("firstBlock"));
+                require(first < 65536);
+                auto page = service.signatures(owner, id, static_cast<unsigned>(first),
+                                               config.workers().stopToken());
+                return {
+                    {"firstBlock",      std::to_string(first)},
+                    { "basisSize", std::to_string(page.size_)},
+                    {"signatures",       tx::hex(page.bytes_)}
+                };
+            }
             if (op == "status")
                 return describe(service.get(owner, id));
             if (op == "abort")
@@ -184,6 +216,13 @@ namespace netdisk::controller::http
 
     namespace request
     {
+        NETDISK_CONTROLLER_REQUEST(deltaDownload)
+        {
+            http::request_parser<http::string_body> body{std::move(parser)};
+            co_await http::async_read(stream, buffer, body, boost::cobalt::use_op);
+            extra_data = std::move(body.get().body());
+            co_return pro::make_proxy<core::http::proxy::Request>(std::move(body.get()));
+        }
         NETDISK_CONTROLLER_REQUEST(writeUpload)
         {
             const auto owner = std::any_cast<std::int64_t>(extra_data);
@@ -202,8 +241,24 @@ namespace netdisk::controller::http
                 auto id = tx::binary(header("Upload-Id"), 16);
                 auto offset = number(header("Upload-Offset"));
                 auto digest = tx::binary(header("Upload-Part-SHA256"), 32);
+                const bool delta =
+                    body.get().target().starts_with("/service/file/uploads/delta/write");
+                std::string sourceDigest;
+                bool fallback = false;
+                if (delta)
+                {
+                    auto mode = header("Upload-Delta-Mode");
+                    require(mode == "copy" || mode == "literal");
+                    fallback = mode == "literal";
+                    if (!fallback)
+                        sourceDigest = tx::binary(header("Upload-Source-SHA256"), 32);
+                    require(body.content_length() &&
+                            *body.content_length() <= tx::checkpoint_bytes + 65536);
+                }
                 auto length = body.content_length();
-                if (!length || body.get().count("Upload-Part-Length"))
+                if (delta)
+                    length = number(header("Upload-Part-Length"));
+                else if (!length || body.get().count("Upload-Part-Length"))
                 {
                     auto declared = number(header("Upload-Part-Length"));
                     require(!length || declared == *length);
@@ -214,7 +269,8 @@ namespace netdisk::controller::http
                     throw tx::UploadError(tx::Issue::limit, "Too many uploads");
                 boost::scope::scope_exit release([&] { service->writers_.release(); });
                 auto active = config.workers().trackTransfer();
-                auto open = [&] { writer = service->open(owner, id, offset); };
+                auto open = [&]
+                { writer = service->open(owner, id, offset, delta, sourceDigest, fallback); };
                 co_await work::run(config.workers(), work::WorkKind::file, open);
                 if (boost::beast::iequals(body.get()[http::field::expect], "100-continue"))
                 {
@@ -229,25 +285,77 @@ namespace netdisk::controller::http
                 std::uint64_t used{};
                 std::size_t filled = 0;
                 // One request carries precisely one part. Drain the parser before checkpointing.
-                while (const auto n = co_await source(block.subspan(filled)))
+                if (delta)
                 {
-                    require(n <= *length - used - filled);
-                    filled += n;
-                    if (filled < block.size() && used + filled < *length)
-                        continue;
-                    auto append = [&]
+                    // Each record has a big-endian basis offset (all bits set for literals)
+                    // and a length. The output offset advances contiguously.
+                    auto exact = [&](std::span<char> dest) -> boost::cobalt::task<void>
                     {
-                        writer->append(offset + used, {block.data(), filled},
-                                       [&]
-                                       {
-                                           if (config.workers().stopToken().stop_requested())
-                                               throw work::WorkException(work::WorkError::stopping);
-                                       });
+                        while (!dest.empty())
+                        {
+                            auto n = co_await source(dest);
+                            require(n && n <= dest.size());
+                            dest = dest.subspan(n);
+                        }
                     };
-                    co_await work::run(config.workers(), work::WorkKind::file, append);
-                    used += filled;
-                    filled = 0;
+                    auto check = [&]
+                    {
+                        if (config.workers().stopToken().stop_requested())
+                            throw work::WorkException(work::WorkError::stopping);
+                    };
+                    unsigned records{};
+                    while (used < *length)
+                    {
+                        require(++records <= 4096);
+                        co_await exact(block.first(16));
+                        auto integer = [&](unsigned pos)
+                        {
+                            std::uint64_t val{};
+                            for (unsigned j = 0; j < 8; ++j)
+                                val = (val << 8) | static_cast<unsigned char>(block[pos + j]);
+                            return val;
+                        };
+                        auto from = integer(0), n = integer(8);
+                        require(n && n <= *length - used);
+                        if (from == UINT64_MAX)
+                        {
+                            require(n <= block.size());
+                            co_await exact(block.first(n));
+                        }
+                        auto apply = [&]
+                        {
+                            check();
+                            if (from == UINT64_MAX)
+                                writer->append(offset + used, {block.data(), n}, check);
+                            else
+                                writer->copy(offset + used, from, n, check);
+                        };
+                        co_await work::run(config.workers(), work::WorkKind::file, apply);
+                        used += n;
+                    }
+                    require((co_await source(block)) == 0);
                 }
+                else
+                    while (const auto n = co_await source(block.subspan(filled)))
+                    {
+                        require(n <= *length - used - filled);
+                        filled += n;
+                        if (filled < block.size() && used + filled < *length)
+                            continue;
+                        auto append = [&]
+                        {
+                            writer->append(offset + used, {block.data(), filled},
+                                           [&]
+                                           {
+                                               if (config.workers().stopToken().stop_requested())
+                                                   throw work::WorkException(
+                                                       work::WorkError::stopping);
+                                           });
+                        };
+                        co_await work::run(config.workers(), work::WorkKind::file, append);
+                        used += filled;
+                        filled = 0;
+                    }
                 require(body.is_done() && used == *length);
                 auto finish = [&]
                 {
@@ -276,6 +384,36 @@ namespace netdisk::controller::http
     } // namespace request
     namespace response
     {
+        NETDISK_CONTROLLER_RESPONSE(deltaDownload)
+        {
+            Reply reply;
+            try
+            {
+                auto active = config.workers().trackTransfer();
+                boost::asio::random_access_file file(co_await boost::cobalt::this_coro::executor);
+                auto invoke = [&]
+                {
+                    auto query =
+                        service::http::delta::query(std::any_cast<const std::string&>(extra_data));
+                    return service::http::delta::encode(
+                        tx::planDownload(file, query, config.workers().stopToken()));
+                };
+                reply.body_ = co_await work::run(config.workers(), work::WorkKind::file, invoke);
+                reply.status_ = Status::ok;
+            }
+            catch (const std::invalid_argument&)
+            {
+                reply = fail(Status::bad_request, "Invalid file plan");
+            }
+            catch (...)
+            {
+                reply = failure();
+            }
+            co_await connection.staticBodyReply(
+                reply.status_, reply.body_, reply.body_.size(),
+                reply.status_ == Status::ok ? "application/octet-stream" : "application/json",
+                config);
+        }
         NETDISK_CONTROLLER_RESPONSE(resumableUpload)
         {
             Reply reply;
