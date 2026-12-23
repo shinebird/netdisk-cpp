@@ -1,5 +1,7 @@
 # 服务器后台传输任务
 
+`task verify` 核实历史传输回执。如需重新读取当前文件，请使用[独立完整性核验](integrity-verification.md)。
+
 创建网络任务可指定 `--limit-rate`，运行中可在任务中心或用 `netdisk task limit` 调整。详见[限速接口和版本检查](transfer-limits.md#后台任务)。
 
 ## 在网页上使用

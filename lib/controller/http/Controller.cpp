@@ -71,6 +71,13 @@ namespace netdisk::controller::http
             server.addRequestHandler(post, route, request::transferJson, 1024U * 1024U);
             server.addResponseHandler(post, route, response::archivePreflight);
         }
+        for (const auto route : {"/service/file/verify/open", "/service/file/verify/status",
+                                 "/service/file/verify/cancel", "/service/file/verify/run",
+                                 "/service/file/verify/scan", "/service/file/verify/digests"})
+        {
+            server.addRequestHandler(post, route, request::transferJson, 1024U * 1024U);
+            server.addResponseHandler(post, route, response::integrityVerification);
+        }
         server.addRequestHandler(post, "/service/file/search", request::transferJson, 256U * 1024U);
         server.addResponseHandler(post, "/service/file/search", response::fileSearch);
         server.addRequestHandler(post, "/service/file/list", request::transferJson, 256U * 1024U);

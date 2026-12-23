@@ -16,6 +16,8 @@ import {explain,FileError} from './files/fileApi'
 import {getFileInfo} from './files/fileList'
 import {linkLabel,special,useSelectionLinks} from './files/fileLinks'
 import {usePreflight} from './transfer/preflight'
+import IntegrityPanel from './integrity/IntegrityPanel.vue'
+import type {IntegritySupport} from './integrity/integrityApi'
 import PreflightResult from './transfer/PreflightResult.vue'
 import {archivePreview,archiveSelection} from './transfer/archiveSelection'
 import {archiveConflict,containing,useFileSearch} from './files/fileSearch'
@@ -29,6 +31,7 @@ const showLarge=ref(false),copyStatus=ref('')
 const searchEnabled=ref(false),archiveTree=ref(false),keepTree=ref(true)
 const preserveLinks=ref(false),methods=ref<string[]>([])
 const linked=computed(()=>linkProfiles(profiles.value,methods.value))
+const integrity=ref<IntegritySupport>()
 const check=usePreflight(),preflight=ref(false)
 const archives=ref(false),files=ref(false),previews=ref(false)
 const uploads=useUploads(dir=>directory.refresh(dir))
@@ -41,6 +44,7 @@ const directory=useDirectory(uploads.signal,caps=>{
   const search=caps?.fileSearch
   searchEnabled.value=search?.version===1&&search.maxResults>=1000&&search.maxDepth>=32&&search.maxScanned===1000000
   linksEnabled.value=caps?.batchDownloadLinks===true
+  integrity.value=caps?.integrityVerification
   check.configure(caps?.archivePreflight)
   preflight.value=caps?.archivePreflight?.version===1&&caps.archivePreflight.source
   archives.value=caps?.browserArchiveDownload===true
@@ -345,6 +349,7 @@ function upload(event:Event){
     </button>
     <button v-if="preparing" @click="cancelPreparation">取消准备</button>
   </div>
+  <IntegrityPanel v-if="first&&!stale" :key="first.absolutePath" :support="integrity" :source="first.absolutePath" :folder="first.isDirectory"/>
   <PreflightResult :check="check" :disabled="!!preparing||!!conflict||!preflight||!archives" @retry="inspectSelection"/>
   <p v-if="comparison" role="status">{{ comparison }}</p>
   <p v-if="conflict" role="alert">{{ conflict }}</p>

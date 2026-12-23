@@ -1,5 +1,6 @@
 #include "netdisk-cpp/server/Server.hpp"
 #include "netdisk-cpp/client/ArchivePreflight.hpp"
+#include "netdisk-cpp/client/IntegrityClient.hpp"
 #include "netdisk-cpp/service/generic/transfer/TransferResourceManager.hpp"
 #include "netdisk-cpp/utils/ssl/HelloRecord.hpp"
 
@@ -307,6 +308,13 @@ namespace netdisk::server
 #endif
         tasks.hello_bytes_ = options_.hello_bytes_;
         tasks.allow_archive_links_ = options_.allow_archive_links_;
+        tasks.integrity_.peer_ = [this](service::integrity::Context& c,
+                                        const service::integrity::Request& q,
+                                        service::integrity::Partner p, std::int64_t owner)
+        {
+            return client::verifyPeer(c, q, std::move(p), owner, options_.trust_,
+                                      options_.tls_verify_peer_, options_.hello_bytes_);
+        };
         tasks.inspect_peer_ = [this, &workers](service::transfer::TaskRequest input,
                                                std::stop_token stop,
                                                service::transfer::PreflightSession& progress)

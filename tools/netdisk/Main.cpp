@@ -14,6 +14,8 @@ namespace
     void printUsage()
     {
         std::cout << "Usage: netdisk [serve] --http-port PORT --database-path PATH [options]\n"
+                     "       netdisk verify --mode MODE --source PATH (--destination PATH | "
+                     "--sha256 HEX)\n"
                      "       netdisk ls [--path PATH] [options]\n"
                      "       netdisk find --path PATH --name TEXT [options]\n"
                      "       netdisk stat --path PATH [options]\n"
@@ -48,6 +50,19 @@ int main(int argc, char** argv)
         }
         if (args.front() == "ls" || args.front() == "stat" || args.front() == "find")
             return netdisk::tools::runFileCommand(std::move(args));
+        if (args.front() == "verify")
+        {
+            args.erase(args.begin());
+            try
+            {
+                return netdisk::tools::runVerify(std::move(args));
+            }
+            catch (const std::exception& e)
+            {
+                std::cerr << "netdisk verify: " << e.what() << '\n';
+                return 3;
+            }
+        }
         if (args.front() == "task")
         {
             args.erase(args.begin());

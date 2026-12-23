@@ -558,6 +558,18 @@ namespace netdisk::controller::http
                     {  "maxSelections", service::transfer::archive_tree_selections},
                     {"maxRequestBytes",   service::transfer::archive_request_bytes}
                 };
+                if (config.tasks_)
+                    result["integrityVerification"] = boost::json::object{
+                        {          "version",        1},
+                        {        "algorithm", "sha256"},
+                        {             "file",     true},
+                        {        "directory",     true},
+                        {            "links",     true},
+                        {             "peer",     true},
+                        {"progressWebSocket",     true},
+                        {       "maxEntries",  1000000},
+                        {        "maxIssues",     1000}
+                    };
                 result["archivePreflight"] = boost::json::object{
                     {            "version",                                    1},
                     {             "source",                                 true},

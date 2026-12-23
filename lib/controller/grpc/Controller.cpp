@@ -15,6 +15,7 @@
 #include "netdisk-cpp/service/grpc/Capabilities.hpp"
 #include "netdisk-cpp/service/grpc/Download.hpp"
 #include "netdisk-cpp/service/grpc/FileService.hpp"
+#include "netdisk-cpp/service/grpc/Integrity.hpp"
 #include "netdisk-cpp/service/grpc/Upload.hpp"
 
 #include <chrono>
@@ -1949,6 +1950,221 @@ namespace netdisk::controller::grpc
     {
         return incrementalCall(context, request, response, "cancel");
     }
+    auto TransferController::OpenIntegrityVerification(
+        ::grpc::CallbackServerContext* context, const transfer::v1::OpenIntegrityRequest* request,
+        transfer::v1::IntegrityProgress* response) -> ::grpc::ServerUnaryReactor*
+    {
+        using Reactor = agrpc::ServerUnaryReactor;
+        return startCall<Reactor>(
+            executor_,
+            {*context, authentication_, workers_, ready_.load(), bearer(*context),
+             Permission::download_file},
+            [tasks = tasks_, request, response](
+                Reactor&, Request& call, std::stop_token stop) -> cobalt::task<::grpc::Status>
+            {
+                namespace ig = service::integrity;
+                namespace codec = service::grpc::integrity_wire;
+                if (!tasks)
+                    co_return ::grpc::Status(::grpc::UNAVAILABLE, "Verification unavailable");
+                call.check(stop);
+                ig::require(request->ByteSizeLong() <= 1024 * 1024);
+                auto& registry = tasks->integrity_;
+
+                codec::encode(registry.open(call.owner_), *response);
+                co_return ::grpc::Status::OK;
+            });
+    }
+
+    auto TransferController::RunIntegrityVerification(::grpc::CallbackServerContext* context,
+                                                      const transfer::v1::IntegrityRequest* request,
+                                                      transfer::v1::IntegrityReport* response)
+        -> ::grpc::ServerUnaryReactor*
+    {
+        using Reactor = agrpc::ServerUnaryReactor;
+        return startCall<Reactor>(
+            executor_,
+            {*context, authentication_, workers_, ready_.load(), bearer(*context),
+             Permission::download_file},
+            [tasks = tasks_, request, response](
+                Reactor&, Request& call, std::stop_token stop) -> cobalt::task<::grpc::Status>
+            {
+                namespace ig = service::integrity;
+                namespace codec = service::grpc::integrity_wire;
+                if (!tasks)
+                    co_return ::grpc::Status(::grpc::UNAVAILABLE, "Verification unavailable");
+                call.check(stop);
+                ig::require(request->ByteSizeLong() <= 1024 * 1024);
+                auto& registry = tasks->integrity_;
+                auto id = tx::hex(request->verification_id());
+                ig::Partner partner;
+                auto q = codec::parse(*request, partner);
+                ig::Run run(registry, tasks->preflight_, call.workers_, call.owner_, id, stop);
+                if (partner.host_.empty())
+                    co_await ig::verify(run.context_, q);
+                else
+                    co_await registry.peer_(run.context_, q, std::move(partner), call.owner_);
+                codec::encode(run.context_.report_, *response);
+                run.complete(false);
+                co_return ::grpc::Status::OK;
+            });
+    }
+
+    auto TransferController::ScanIntegrityEntries(::grpc::CallbackServerContext* context,
+                                                  const transfer::v1::IntegrityScan* request)
+        -> ::grpc::ServerWriteReactor<transfer::v1::IntegrityBatch>*
+    {
+        using Reactor = agrpc::ServerWriteReactor<v1::IntegrityBatch>;
+        return startCall<Reactor>(
+            executor_,
+            {*context, authentication_, workers_, ready_.load(), bearer(*context),
+             Permission::download_file},
+            [tasks = tasks_, request](Reactor& reactor, Request& call,
+                                      std::stop_token stop) -> cobalt::task<::grpc::Status>
+            {
+                namespace ig = service::integrity;
+                namespace codec = service::grpc::integrity_wire;
+                if (!tasks)
+                    co_return ::grpc::Status(::grpc::UNAVAILABLE, "Verification unavailable");
+                call.check(stop);
+                ig::require(request->ByteSizeLong() <= 1024 * 1024);
+                auto& registry = tasks->integrity_;
+                auto id = tx::hex(request->verification_id());
+                auto& resources = call.workers_.transfers_;
+
+                ig::Run run(registry, tasks->preflight_, call.workers_, call.owner_, id, stop);
+                stop = run.context_.stop_;
+                std::stop_callback interrupt(stop, [&] { call.context_.TryCancel(); });
+                co_await run.start(request->root());
+                for (;;)
+                {
+                    call.check(stop);
+                    auto batch = co_await run.next();
+                    v1::IntegrityBatch message;
+                    codec::encode(batch, message);
+                    ig::require(message.ByteSizeLong() <= ig::batch_bytes);
+                    if (resources)
+                        co_await resources->charge(call.owner_, tx::Direction::send,
+                                                   message.ByteSizeLong(), stop);
+                    if (batch.last_)
+                        run.complete(true);
+                    reactor.initiate_write(message);
+                    if (!co_await reactor.wait_for_write(cobalt::use_op))
+                        throw work::WorkException(work::WorkError::cancelled);
+                    if (batch.last_)
+                        break;
+                }
+                co_return ::grpc::Status::OK;
+            });
+    }
+
+    auto TransferController::GetIntegrityDigests(::grpc::CallbackServerContext* context,
+                                                 const transfer::v1::IntegritySelection* request)
+        -> ::grpc::ServerWriteReactor<transfer::v1::IntegrityBatch>*
+    {
+        using Reactor = agrpc::ServerWriteReactor<v1::IntegrityBatch>;
+        return startCall<Reactor>(
+            executor_,
+            {*context, authentication_, workers_, ready_.load(), bearer(*context),
+             Permission::download_file},
+            [tasks = tasks_, request](Reactor& reactor, Request& call,
+                                      std::stop_token stop) -> cobalt::task<::grpc::Status>
+            {
+                namespace ig = service::integrity;
+                namespace codec = service::grpc::integrity_wire;
+                if (!tasks)
+                    co_return ::grpc::Status(::grpc::UNAVAILABLE, "Verification unavailable");
+                call.check(stop);
+                ig::require(request->ByteSizeLong() <= 1024 * 1024);
+                auto& registry = tasks->integrity_;
+                auto id = tx::hex(request->verification_id());
+                auto& resources = call.workers_.transfers_;
+                ig::Selection selection{id, tx::hex(request->manifest_token()),
+                                        request->selected_entries()};
+                if (resources)
+                    co_await resources->charge(call.owner_, tx::Direction::receive,
+                                               request->ByteSizeLong(), stop);
+                ig::Run run(registry, tasks->preflight_, call.workers_, call.owner_, id, stop,
+                            &selection);
+                stop = run.context_.stop_;
+                std::stop_callback interrupt(stop, [&] { call.context_.TryCancel(); });
+                co_await run.start(std::string{});
+                for (;;)
+                {
+                    call.check(stop);
+                    auto batch = co_await run.next();
+                    v1::IntegrityBatch message;
+                    codec::encode(batch, message);
+                    ig::require(message.ByteSizeLong() <= ig::batch_bytes);
+                    if (resources)
+                        co_await resources->charge(call.owner_, tx::Direction::send,
+                                                   message.ByteSizeLong(), stop);
+                    if (batch.last_)
+                        run.complete(true);
+                    reactor.initiate_write(message);
+                    if (!co_await reactor.wait_for_write(cobalt::use_op))
+                        throw work::WorkException(work::WorkError::cancelled);
+                    if (batch.last_)
+                        break;
+                }
+                co_return ::grpc::Status::OK;
+            });
+    }
+
+    auto TransferController::GetIntegrityStatus(::grpc::CallbackServerContext* context,
+                                                const transfer::v1::IntegrityReference* request,
+                                                transfer::v1::IntegrityProgress* response)
+        -> ::grpc::ServerUnaryReactor*
+    {
+        using Reactor = agrpc::ServerUnaryReactor;
+        return startCall<Reactor>(
+            executor_,
+            {*context, authentication_, workers_, ready_.load(), bearer(*context),
+             Permission::download_file},
+            [tasks = tasks_, request, response](
+                Reactor&, Request& call, std::stop_token stop) -> cobalt::task<::grpc::Status>
+            {
+                namespace ig = service::integrity;
+                namespace codec = service::grpc::integrity_wire;
+                if (!tasks)
+                    co_return ::grpc::Status(::grpc::UNAVAILABLE, "Verification unavailable");
+                call.check(stop);
+                ig::require(request->ByteSizeLong() <= 1024 * 1024);
+                auto& registry = tasks->integrity_;
+                auto id = tx::hex(request->verification_id());
+                auto session = registry.find(call.owner_, id);
+
+                codec::encode(session->status(true), *response);
+                co_return ::grpc::Status::OK;
+            });
+    }
+
+    auto TransferController::CancelIntegrityVerification(
+        ::grpc::CallbackServerContext* context, const transfer::v1::IntegrityReference* request,
+        transfer::v1::IntegrityProgress* response) -> ::grpc::ServerUnaryReactor*
+    {
+        using Reactor = agrpc::ServerUnaryReactor;
+        return startCall<Reactor>(
+            executor_,
+            {*context, authentication_, workers_, ready_.load(), bearer(*context),
+             Permission::download_file},
+            [tasks = tasks_, request, response](
+                Reactor&, Request& call, std::stop_token stop) -> cobalt::task<::grpc::Status>
+            {
+                namespace ig = service::integrity;
+                namespace codec = service::grpc::integrity_wire;
+                if (!tasks)
+                    co_return ::grpc::Status(::grpc::UNAVAILABLE, "Verification unavailable");
+                call.check(stop);
+                ig::require(request->ByteSizeLong() <= 1024 * 1024);
+                auto& registry = tasks->integrity_;
+                auto id = tx::hex(request->verification_id());
+                auto session = registry.find(call.owner_, id);
+                session->cancel();
+                codec::encode(session->status(true), *response);
+                co_return ::grpc::Status::OK;
+            });
+    }
+
     auto TransferController::OpenArchivePreflight(
         ::grpc::CallbackServerContext* context,
         const transfer::v1::OpenArchivePreflightRequest* request,

@@ -1,5 +1,7 @@
 # netdisk-cpp
 
+[独立文件及目录完整性核验](docs/integrity-verification.md) 提供只读的 `netdisk verify` 和网页核验入口，可比较 SHA-256、目录结构及软硬链接，支持本机、HTTPS、gRPC 和两台网盘之间的核验。
+
 [传输限速与并发控制](docs/transfer-limits.md) 说明 HTTPS 与 gRPC 共用的服务端上限、原生命令 `--limit-rate` 和 `--jobs`、网页并发及后台任务调速。默认不限速，普通文件客户端默认串行。
 
 [上传与下载性能调优指南](docs/transfer-performance.md) 记录了 HTTP 流式传输的分块与 TLS 缓冲配置、选型依据、对照实验和回归检查方法。

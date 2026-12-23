@@ -1,6 +1,7 @@
 #include "netdisk-cpp/controller/websocket/TransferTasks.hpp"
 #include "netdisk-cpp/core/websocket/Message.hpp"
 #include "netdisk-cpp/service/http/ArchivePreflight.hpp"
+#include "netdisk-cpp/service/http/Integrity.hpp"
 #include "netdisk-cpp/service/http/TaskMessage.hpp"
 
 #include <chrono>
@@ -24,9 +25,9 @@ namespace netdisk::controller::websocket
 
     namespace
     {
-        auto watchPreflight(service::transfer::PreflightRegistry& sessions,
-                            core::websocket::Socket& socket,
-                            const core::websocket::Identity& identity, const std::string& id)
+        auto watchProgress(service::transfer::PreflightRegistry& sessions,
+                           service::integrity::Registry* integrity, core::websocket::Socket& socket,
+                           const core::websocket::Identity& identity, const std::string& id)
             -> cobalt::task<void>
         {
             using namespace std::chrono_literals;
@@ -50,31 +51,46 @@ namespace netdisk::controller::websocket
                     if (identity.logout_.stop_requested() ||
                         std::chrono::system_clock::now() >= identity.expires_)
                         co_return;
-                    service::transfer::PreflightProgress p;
+                    std::uint64_t current{};
+                    bool terminal{};
+                    json::object message;
                     try
                     {
-                        p = sessions.find(identity.owner_, id)->snapshot();
+                        if (integrity)
+                        {
+                            auto p = integrity->find(identity.owner_, id)->status();
+                            current = p.sequence_;
+                            terminal = p.terminal();
+                            if (current != sequence)
+                                message = service::http::integrity_wire::encode(p);
+                        }
+                        else
+                        {
+                            auto p = sessions.find(identity.owner_, id)->snapshot();
+                            current = p.sequence_;
+                            terminal = p.terminal();
+                            if (current != sequence)
+                                message = service::http::encodeProgress(p);
+                        }
                     }
                     catch (const std::exception&)
                     {
                         co_return;
                     }
                     auto now = std::chrono::steady_clock::now();
-                    if (p.sequence_ != sequence || now >= heartbeat)
+                    if (current != sequence || now >= heartbeat)
                     {
-                        json::object message;
-                        if (p.sequence_ == sequence)
+                        if (current == sequence)
                             message["type"] = "heartbeat";
                         else
                         {
-                            message = service::http::encodeProgress(p);
-                            message["type"] = "preflight";
-                            sequence = p.sequence_;
+                            message["type"] = integrity ? "integrity" : "preflight";
+                            sequence = current;
                         }
                         auto text = json::serialize(message);
                         auto [error, n] = co_await socket.async_write(
                             asio::buffer(text), asio::as_tuple(cobalt::use_op));
-                        if (error || p.terminal())
+                        if (error || terminal)
                             co_return;
                         heartbeat = now + 10s;
                     }
@@ -91,12 +107,14 @@ namespace netdisk::controller::websocket
         {
             if (!value.is_object() || !value.as_object().contains("version") ||
                 value.at("version") != 1 || !value.as_object().contains("action") ||
-                (value.at("action") != "subscribe" && value.at("action") != "subscribePreflight"))
+                (value.at("action") != "subscribe" && value.at("action") != "subscribePreflight" &&
+                 value.at("action") != "subscribeIntegrity"))
                 return false;
-            const bool preflight = value.at("action") == "subscribePreflight";
-            if (preflight && (!value.as_object().contains("preflightId") ||
-                              !value.at("preflightId").is_string() ||
-                              value.at("preflightId").as_string().size() != 32))
+            const bool preflight = value.at("action") != "subscribe";
+            const auto key =
+                value.at("action") == "subscribeIntegrity" ? "verificationId" : "preflightId";
+            if (preflight && (!value.as_object().contains(key) || !value.at(key).is_string() ||
+                              value.at(key).as_string().size() != 32))
                 return false;
             // A ticket cookie may have been replaced by a concurrent login in another tab.
             if (!identity.browser_user_.empty())
@@ -127,10 +145,12 @@ namespace netdisk::controller::websocket
         if (!socket.got_text() || ec || !validRequest(command, identity))
             co_return co_await socket.async_close(ws::close_code::policy_error, cobalt::use_op);
         socket.set_option(ws::stream_base::timeout::suggested(beast::role_type::server));
-        if (command.at("action") == "subscribePreflight")
+        if (command.at("action") != "subscribe")
         {
-            const std::string id(command.at("preflightId").as_string());
-            co_return co_await watchPreflight(tasks->sessions_, socket, identity, id);
+            const bool verify = command.at("action") == "subscribeIntegrity";
+            const std::string id(command.at(verify ? "verificationId" : "preflightId").as_string());
+            co_return co_await watchProgress(
+                tasks->sessions_, verify ? &tasks->integrity_ : nullptr, socket, identity, id);
         }
         auto subscription = co_await tasks->subscribe(identity.owner_);
         if (!subscription)

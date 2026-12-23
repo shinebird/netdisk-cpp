@@ -1,5 +1,6 @@
 #pragma once
 
+#include "netdisk-cpp/service/generic/integrity/IntegritySession.hpp"
 #include "netdisk-cpp/service/generic/transfer/ArchiveIncremental.hpp"
 #include "netdisk-cpp/service/generic/transfer/PreflightSession.hpp"
 
@@ -46,6 +47,7 @@ namespace netdisk::service::transfer
             ArchiveReceiptService receipts_;
             PreflightBudget preflight_;
             PreflightRegistry sessions_;
+            integrity::Registry integrity_;
             IncrementalRegistry incremental_;
             std::function<boost::cobalt::task<PreflightReport>(TaskRequest, std::stop_token,
                                                                PreflightSession&)>

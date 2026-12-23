@@ -63,6 +63,7 @@ namespace netdisk::service::transfer
 
     void TransferTaskService::cleanup()
     {
+        integrity_.cleanup();
         incremental_.cleanup();
         store_->purge(timestamp());
         observer_.changed();
@@ -769,6 +770,7 @@ namespace netdisk::service::transfer
 
     void TransferTaskService::beginDrain()
     {
+        integrity_.drain();
         sessions_.drain();
         incremental_.drain();
         draining_ = true;

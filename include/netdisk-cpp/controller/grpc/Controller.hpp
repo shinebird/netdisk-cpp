@@ -154,6 +154,28 @@ namespace netdisk::controller::grpc
                                           const transfer::v1::ArchiveIncrementalFrame* request,
                                           transfer::v1::ArchiveIncrementalFrame* response)
                 -> ::grpc::ServerUnaryReactor* override;
+            auto OpenIntegrityVerification(::grpc::CallbackServerContext*,
+                                           const transfer::v1::OpenIntegrityRequest*,
+                                           transfer::v1::IntegrityProgress*)
+                -> ::grpc::ServerUnaryReactor* override;
+            auto RunIntegrityVerification(::grpc::CallbackServerContext*,
+                                          const transfer::v1::IntegrityRequest*,
+                                          transfer::v1::IntegrityReport*)
+                -> ::grpc::ServerUnaryReactor* override;
+            auto ScanIntegrityEntries(::grpc::CallbackServerContext*,
+                                      const transfer::v1::IntegrityScan*)
+                -> ::grpc::ServerWriteReactor<transfer::v1::IntegrityBatch>* override;
+            auto GetIntegrityDigests(::grpc::CallbackServerContext*,
+                                     const transfer::v1::IntegritySelection*)
+                -> ::grpc::ServerWriteReactor<transfer::v1::IntegrityBatch>* override;
+            auto GetIntegrityStatus(::grpc::CallbackServerContext*,
+                                    const transfer::v1::IntegrityReference*,
+                                    transfer::v1::IntegrityProgress*)
+                -> ::grpc::ServerUnaryReactor* override;
+            auto CancelIntegrityVerification(::grpc::CallbackServerContext*,
+                                             const transfer::v1::IntegrityReference*,
+                                             transfer::v1::IntegrityProgress*)
+                -> ::grpc::ServerUnaryReactor* override;
             auto OpenArchivePreflight(::grpc::CallbackServerContext* context,
                                       const transfer::v1::OpenArchivePreflightRequest* request,
                                       transfer::v1::ArchivePreflightStatus* response)

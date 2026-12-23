@@ -4,6 +4,8 @@ import RateInput from './transfer/RateInput.vue'
 import TransferTasks from './TransferTasks.vue'
 import {taskName} from './transfer/taskTypes'
 import {usePreflight} from './transfer/preflight'
+import IntegrityPanel from './integrity/IntegrityPanel.vue'
+import type {IntegritySupport} from './integrity/integrityApi'
 import PreflightResult from './transfer/PreflightResult.vue'
 import {startTask} from './transfer/taskApi'
 import {archivePreview,archiveSelection} from './transfer/archiveSelection'
@@ -12,6 +14,7 @@ import {auth,bytes,linkMethods,linkProfiles,capabilities,parseCapabilities,encod
 const props=defineProps<{upload:boolean}>()
 const emit=defineEmits<{tasks:[supported:boolean]}>()
 const tasks=ref<InstanceType<typeof TransferTasks>>()
+const integrity=ref<IntegritySupport>()
 const check=usePreflight(),preflight=ref(false)
 const background=ref(false),checking=ref(true)
 const naming=ref(false),name=ref(''),rateControl=ref(false),rate=ref<number>()
@@ -366,6 +369,7 @@ onMounted(async()=>{
   differentSupported.value=skipSupported.value&&policy?.overwriteIfDifferent===true
   const caps=info?.archivePreflight
   contentSupported.value=caps?.contentVersion===1&&caps.contentPeer===true&&caps.contentAlgorithm==='sha256'
+  integrity.value=info?.integrityVerification
   check.configure(info?.archivePreflight)
   preflight.value=info?.archivePreflight?.version===1&&info.archivePreflight.peer
   background.value=info?.transferTasks===true&&
@@ -501,6 +505,9 @@ onBeforeUnmount(()=>{page.abort();generation++;probeVersion++;busy.value=false;d
 </div></details>
 <p v-if="notice" role="status">{{ notice }}</p><button v-if="preflight&&background" type="button" :disabled="probing||checking||check.running.value" @click="start(true)">归档预检</button>
 <button class="primary start" :disabled="check.running.value||probing||checking||(treeMode&&!checkedTransfer)||(preserveLinks&&!canPreserve)">{{ upload?'开始上传':'开始下载' }}</button></fieldset></form>
+<IntegrityPanel :support="integrity" :host="upload||pull?fields.host:undefined" :account="fields.username"
+  :port="peerProtocol==='grpc'?grpcPort:undefined" :network="()=>({...proxyOptions(),...helloOptions()})"
+  :source="upload&&sources().length===1?sources()[0]:undefined"/>
 <PreflightResult :check="check" :disabled="busy||probing||checking||!preflight||!background" @retry="start(true)"/>
 <p v-if="background&&error" role="alert">{{ error }}</p>
 </div>

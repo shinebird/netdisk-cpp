@@ -1,5 +1,7 @@
 # 原生客户端远端文件查询
 
+使用 [netdisk verify](integrity-verification.md) 比较现有文件或目录的完整内容与链接关系。
+
 `netdisk ls` 列出远端目录的直接子项，`netdisk find` 按名称查找，`netdisk stat` 查询单个文件或目录的属性。三条命令只读，不创建本地任务。查看本机未完成的传输仍使用 `netdisk upload list` 和 `netdisk download list`。
 
 ## 使用方法

@@ -18,6 +18,12 @@ service Transfer {
   rpc SealArchiveIncremental(ArchiveIncrementalFrame) returns (ArchiveIncrementalFrame);
   rpc GetArchiveIncrementalStatus(ArchiveIncrementalFrame) returns (ArchiveIncrementalFrame);
   rpc CancelArchiveIncremental(ArchiveIncrementalFrame) returns (ArchiveIncrementalFrame);
+  rpc OpenIntegrityVerification(OpenIntegrityRequest) returns (IntegrityProgress);
+  rpc RunIntegrityVerification(IntegrityRequest) returns (IntegrityReport);
+  rpc ScanIntegrityEntries(IntegrityScan) returns (stream IntegrityBatch);
+  rpc GetIntegrityDigests(IntegritySelection) returns (stream IntegrityBatch);
+  rpc GetIntegrityStatus(IntegrityReference) returns (IntegrityProgress);
+  rpc CancelIntegrityVerification(IntegrityReference) returns (IntegrityProgress);
   rpc OpenArchivePreflight(OpenArchivePreflightRequest) returns (ArchivePreflightStatus);
   rpc GetArchivePreflightStatus(ArchivePreflightReference) returns (ArchivePreflightStatus);
   rpc CancelArchivePreflight(ArchivePreflightReference) returns (ArchivePreflightStatus);
@@ -114,6 +120,7 @@ message GetCapabilitiesResponse {
   DeltaPreflightCapabilities delta_preflight = 36;
   ArchiveResumeCapabilities archive_resume = 37;
   bool task_rate_limit = 38;
+  IntegrityCapabilities integrity_verification = 39;
 }
 
 message ArchiveDeltaCapabilities {
@@ -1286,4 +1293,113 @@ message PreflightFileReply {
   optional uint64 available_bytes = 4;
   bytes signatures = 5;
   string issue = 6;
+}
+
+message IntegrityCapabilities {
+  uint32 version = 1;
+  string algorithm = 2;
+  bool file = 3;
+  bool directory = 4;
+  bool links = 5;
+  bool peer = 6;
+  bool progress_web_socket = 7;
+  uint32 max_entries = 8;
+  uint32 max_issues = 9;
+}
+message OpenIntegrityRequest {}
+message IntegrityReference { bytes verification_id = 1; }
+message IntegrityRequest {
+  bytes verification_id = 1;
+  string source = 2;
+  string destination = 3;
+  bytes expected_sha256 = 4;
+  bool ignore_extra = 5;
+  bool content_only = 6;
+  optional uint32 report_limit = 7;
+  OutboundOptions peer = 8;
+  string peer_username = 9;
+  string peer_token = 10;
+  uint32 peer_grpc_port = 11;
+}
+message IntegrityScan {
+  bytes verification_id = 1;
+  string root = 2;
+}
+message IntegritySelection {
+  bytes verification_id = 1;
+  bytes manifest_token = 2;
+  bytes selected_entries = 3;
+}
+message IntegrityEntry {
+  uint64 index = 1;
+  string relative_path = 2;
+  string kind = 3;
+  uint64 size = 4;
+  uint32 hard_link_group = 5;
+  string link_target = 6;
+}
+message IntegrityDigest {
+  uint64 index = 1;
+  bytes sha256 = 2;
+  uint64 bytes_read = 3;
+  string error = 4;
+}
+message IntegrityBatch {
+  bytes verification_id = 1;
+  bytes manifest_token = 2;
+  uint32 sequence = 3;
+  repeated IntegrityEntry entries = 4;
+  repeated IntegrityDigest digests = 5;
+  bool last = 6;
+  uint64 count = 7;
+  string error = 8;
+}
+message IntegrityProgress {
+  bytes verification_id = 1;
+  string state = 2;
+  string phase = 3;
+  uint64 sequence = 4;
+  string result = 5;
+  uint64 source_entries = 6;
+  uint64 destination_entries = 7;
+  uint64 candidate_files = 8;
+  uint64 compared_files = 9;
+  uint64 source_hashed_bytes = 10;
+  uint64 destination_hashed_bytes = 11;
+  uint64 differences = 12;
+  uint64 errors = 13;
+}
+message IntegrityIssue {
+  string code = 1;
+  string path = 2;
+  string severity = 3;
+}
+message IntegrityReport {
+  uint32 version = 1;
+  string result = 2;
+  bool complete = 3;
+  string algorithm = 4;
+  bytes actual_sha256 = 5;
+  bool truncated = 6;
+  repeated IntegrityIssue issues = 7;
+  uint64 source_entries = 8;
+  uint64 destination_entries = 9;
+  uint64 candidate_files = 10;
+  uint64 compared_files = 11;
+  uint64 source_hashed_bytes = 12;
+  uint64 destination_hashed_bytes = 13;
+  uint64 differences = 14;
+  uint64 errors = 15;
+  uint64 source_files = 16;
+  uint64 destination_files = 17;
+  uint64 source_directories = 18;
+  uint64 destination_directories = 19;
+  uint64 matched_files = 20;
+  uint64 missing_files = 21;
+  uint64 extra_files = 22;
+  uint64 size_mismatches = 23;
+  uint64 type_mismatches = 24;
+  uint64 content_mismatches = 25;
+  uint64 link_mismatches = 26;
+  uint64 warnings = 27;
 }

@@ -1,4 +1,4 @@
-add_library(NetdiskServiceGRPC STATIC ChannelFactory.cpp ArchivePreflight.cpp PreflightClient.cpp FileClient.cpp TaskClient.cpp UploadClient.cpp DownloadClient.cpp ArchiveClient.cpp Capabilities.cpp FileService.cpp Download.cpp Upload.cpp)
+add_library(NetdiskServiceGRPC STATIC Integrity.cpp IntegrityClient.cpp ChannelFactory.cpp ArchivePreflight.cpp PreflightClient.cpp FileClient.cpp TaskClient.cpp UploadClient.cpp DownloadClient.cpp ArchiveClient.cpp Capabilities.cpp FileService.cpp Download.cpp Upload.cpp)
 add_library(Netdisk::Service::GRPC ALIAS NetdiskServiceGRPC)
 target_include_directories(NetdiskServiceGRPC PUBLIC "${CMAKE_SOURCE_DIR}/include")
 target_link_libraries(NetdiskServiceGRPC PUBLIC Netdisk::TransferProto Boost::cobalt

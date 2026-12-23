@@ -37,6 +37,16 @@ namespace netdisk::service::grpc
         delta.set_max_batch_bytes(transfer::manifest_bytes);
         for (auto name : utils::compression::link_methods)
             delta.add_methods(std::string(name));
+        auto& integrity = *response.mutable_integrity_verification();
+        integrity.set_version(1);
+        integrity.set_algorithm("sha256");
+        integrity.set_file(true);
+        integrity.set_directory(true);
+        integrity.set_links(true);
+        integrity.set_peer(true);
+        integrity.set_progress_web_socket(true);
+        integrity.set_max_entries(1000000);
+        integrity.set_max_issues(1000);
         auto& check = *response.mutable_archive_preflight();
         check.set_version(1);
         check.set_source(true);

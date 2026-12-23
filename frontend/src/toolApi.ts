@@ -38,6 +38,7 @@ export interface Capabilities {
   archiveDelta?:{version:number;incrementalVersion:number;weakAlgorithm:string;strongAlgorithm:string;upload:boolean;download:boolean;backgroundPush:boolean;backgroundPull:boolean}
   archiveIncremental?:{version:number;algorithm:string;methods:string[];upload:boolean;download:boolean;backgroundPush:boolean;backgroundPull:boolean}
   archiveConflicts?:{version:number;skipExisting:boolean;skipIdentical?:boolean;overwriteIfDifferent?:boolean;skipWithLinks:boolean;backgroundPush:boolean;backgroundPull:boolean}
+  integrityVerification?:{version:number;algorithm:string;file:boolean;directory:boolean;links:boolean;peer:boolean;progressWebSocket:boolean;maxEntries:number;maxIssues:number}
   archivePreflight?:{version:number;contentVersion?:number;contentPeer?:boolean;contentAlgorithm?:string;source:boolean;destination:boolean;peer:boolean;sessionVersion?:number;cancellation?:boolean;progressWebSocket?:boolean}
   fileLinks?:{version:number;inspect:boolean;compare:boolean}
   fileSearch?:{version:number;maxResults:number;maxDepth:number;maxScanned:number}
