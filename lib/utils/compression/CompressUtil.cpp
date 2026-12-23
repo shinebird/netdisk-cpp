@@ -1,12 +1,14 @@
 #include "netdisk-cpp/utils/compression/CompressUtil.hpp"
 #include "ExtractionDirectory.hpp"
 #include "LinkedSource.hpp"
+#include "netdisk-cpp/utils/compression/ArchiveEnumeration.hpp"
 #include "netdisk-cpp/utils/compression/ArchiveLinks.hpp"
 #include "netdisk-cpp/utils/compression/StagedExtraction.hpp"
 #include "netdisk-cpp/utils/filesystem/TemporaryUpload.hpp"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <clocale>
 #include <cwctype>
@@ -741,9 +743,15 @@ namespace netdisk::utils::compression
         throw std::invalid_argument("Unsupported archive source");
     }
 
+    namespace
+    {
+        std::atomic<const fs::path*> temporary_root{};
+    }
+    auto existingArchiveRoot() noexcept -> const fs::path* { return temporary_root.load(); }
     auto archiveTemporaryRoot() -> const fs::path&
     {
         static TemporaryDirectory temporary(fs::canonical(fs::temp_directory_path()));
+        temporary_root.store(&temporary.location());
         return temporary.location();
     }
 
@@ -758,6 +766,66 @@ namespace netdisk::utils::compression
             }
         }
         return nullptr;
+    }
+
+    auto ArchiveEnumeration::next() -> std::optional<ArchiveInput>
+    {
+        while (!inputs_.empty())
+        {
+            const auto& root = inputs_.front();
+            if (root.member_ != ArchiveMember::original)
+            {
+                inputs_ = inputs_.subspan(1);
+                return root;
+            }
+            const bool tree = root.layout_ == ArchiveLayout::relative;
+            auto verify = [&]
+            {
+                if (tree && archiveSourceVersion(root.source_) != root.version_)
+                    throw std::runtime_error("Archive source changed");
+            };
+            if (!active_)
+            {
+                verify();
+                source_ = tree ? root.source_ : fs::canonical(root.source_);
+                if (filesystem::reservedUploadPath(source_))
+                    throw std::system_error(std::make_error_code(std::errc::permission_denied));
+                const auto& name = root.entry_name_;
+                if ((tree && name.empty()) ||
+                    (!tree && !name.empty() &&
+                     (name != name.filename() || name == "." || name == "..")))
+                    throw std::invalid_argument("Invalid archive name");
+                active_ = true;
+                if (fs::is_regular_file(source_))
+                    return ArchiveInput{source_, name.empty() ? source_.filename() : name,
+                                        root.layout_};
+                if (!fs::is_directory(source_))
+                    throw std::invalid_argument("Unsupported archive input");
+                it_ = fs::recursive_directory_iterator(source_);
+                if (!name.empty())
+                    return ArchiveInput{source_, name, root.layout_};
+            }
+            if (std::exchange(advance_, false))
+                ++it_;
+            if (it_ != fs::recursive_directory_iterator{})
+            {
+                advance_ = true;
+                const auto& path = it_->path();
+                const auto* temp = existingArchiveRoot();
+                if ((tree && linkOrJunction(path)) || (temp && path == *temp) ||
+                    filesystem::reservedUploadPath(path))
+                {
+                    it_.disable_recursion_pending();
+                    return ArchiveInput{};
+                }
+                return ArchiveInput{path, root.entry_name_ / path.lexically_relative(source_),
+                                    root.layout_};
+            }
+            verify();
+            active_ = false;
+            inputs_ = inputs_.subspan(1);
+        }
+        return {};
     }
 
     void writeArchive(const fs::path& input, const ArchiveProfile& profile, int level,
@@ -784,61 +852,20 @@ namespace netdisk::utils::compression
         {
             check(archive_write_open(writer.get(), &output, nullptr, Output::write, nullptr),
                   writer.get());
-            for (const auto& input : inputs)
+            ArchiveEnumeration cursor(inputs);
+            while (auto input = cursor.next())
             {
-                if (input.member_ != ArchiveMember::original)
+                if (input->entry_name_.empty())
+                    continue;
+                if (input->member_ != ArchiveMember::original)
                 {
                     if (!supportsLinks(profile.method_))
                         throw std::invalid_argument("Links require tar");
-                    addPlanned(writer.get(), input, profile, progress);
-                    continue;
+                    addPlanned(writer.get(), *input, profile, progress);
                 }
-                const auto& name = input.entry_name_;
-                const bool tree = input.layout_ == ArchiveLayout::relative;
-                auto verify = [&]
-                {
-                    if (tree && archiveSourceVersion(input.source_) != input.version_)
-                        throw std::runtime_error("Archive source changed");
-                };
-                verify();
-                const auto source = tree ? input.source_ : fs::canonical(input.source_);
-                if (utils::filesystem::reservedUploadPath(source))
-                    throw std::system_error(std::make_error_code(std::errc::permission_denied));
-                if (!tree && !name.empty() &&
-                    (name != name.filename() || name == "." || name == ".."))
-                {
-                    throw std::invalid_argument("Invalid top-level archive name");
-                }
-                if (tree && name.empty())
-                    throw std::invalid_argument("Missing relative archive name");
-                if (fs::is_regular_file(source))
-                {
-                    addEntry(writer.get(), source, name.empty() ? source.filename() : name, profile,
-                             progress, tree);
-                    verify();
-                    continue;
-                }
-                if (!fs::is_directory(source))
-                {
-                    throw std::invalid_argument("Unsupported archive input");
-                }
-                if (!name.empty())
-                {
-                    addEntry(writer.get(), source, name, profile, progress, tree);
-                }
-                for (fs::recursive_directory_iterator it(source), end; it != end; ++it)
-                {
-                    if ((tree && linkOrJunction(it->path())) ||
-                        it->path() == archiveTemporaryRoot() ||
-                        utils::filesystem::reservedUploadPath(it->path()))
-                    {
-                        it.disable_recursion_pending();
-                        continue;
-                    }
-                    addEntry(writer.get(), it->path(), name / it->path().lexically_relative(source),
-                             profile, progress, tree);
-                }
-                verify();
+                else
+                    addEntry(writer.get(), input->source_, input->entry_name_, profile, progress,
+                             input->layout_ == ArchiveLayout::relative);
             }
             if (!inputs.empty() && inputs.front().member_ != ArchiveMember::original)
                 for (const auto& in : inputs)

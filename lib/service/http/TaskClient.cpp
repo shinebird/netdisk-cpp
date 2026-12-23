@@ -3,6 +3,7 @@
 #include "netdisk-cpp/service/generic/transfer/ArchiveDownload.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/http/ArchiveLinks.hpp"
+#include "netdisk-cpp/service/http/ArchivePreflight.hpp"
 #include "netdisk-cpp/service/http/UploadClient.hpp"
 
 #include <charconv>
@@ -322,12 +323,13 @@ namespace netdisk::service::http
                     std::stop_callback cancel(options_.stop_,
                                               [s = stop_]() mutable { s.request_stop(); });
                     boost::asio::steady_timer deadline(ex, std::chrono::seconds(60));
-                    deadline.async_wait(
-                        [s = stop_](boost::system::error_code ec) mutable
-                        {
-                            if (!ec)
-                                s.request_stop();
-                        });
+                    if (!path.starts_with("/service/transfer/preflight/"))
+                        deadline.async_wait(
+                            [s = stop_](boost::system::error_code ec) mutable
+                            {
+                                if (!ec)
+                                    s.request_stop();
+                            });
                     try
                     {
                         auto& stream = connection_->stream();
@@ -450,6 +452,16 @@ namespace netdisk::service::http
                     co_return results;
                 }
 
+                auto preflight(const tx::TaskRequest& in) -> cobalt::task<tx::PreflightReport>
+                {
+                    const auto path = in.kind_ == tx::TaskKind::batch_upload
+                                          ? "/service/transfer/preflight/upload"
+                                          : "/service/transfer/preflight/extract";
+                    auto body = encode(in);
+                    body.erase("taskId");
+                    auto doc = co_await request(path, body);
+                    co_return decodeReport(doc.as_object());
+                }
                 auto call(TaskAction action, const tx::TaskRequest& in)
                     -> cobalt::task<tx::TaskList>
                 {

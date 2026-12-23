@@ -1,4 +1,5 @@
 #pragma once
+#include "netdisk-cpp/service/generic/transfer/ArchivePreflight.hpp"
 
 #include "netdisk-cpp/client/ClientOptions.hpp"
 #include "netdisk-cpp/service/generic/transfer/TaskListUpdate.hpp"
@@ -75,6 +76,10 @@ namespace netdisk::client
             auto operator=(const TransferTaskClient&) -> TransferTaskClient& = delete;
 
             auto login(std::string password) -> boost::cobalt::task<void>;
+            auto inspectExtraction(ExtractionOptions request)
+                -> boost::cobalt::task<service::transfer::PreflightReport>;
+            auto inspectArchive(PeerArchiveOptions request, bool pull, std::string expected = {})
+                -> boost::cobalt::task<service::transfer::PreflightReport>;
             auto startExtraction(ExtractionOptions request) -> boost::cobalt::task<TaskSnapshot>;
             auto startPull(PeerArchiveOptions request, std::string expected = {})
                 -> boost::cobalt::task<TaskSnapshot>;

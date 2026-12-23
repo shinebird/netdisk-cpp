@@ -1,6 +1,8 @@
 #include "ArchiveLinkOptions.hpp"
 #include "Commands.hpp"
+#include "Preflight.hpp"
 #include "TransferCommand.hpp"
+#include "netdisk-cpp/client/ArchivePreflight.hpp"
 #include "netdisk-cpp/client/DownloadClient.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadSource.hpp"
@@ -156,6 +158,7 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
                                                      "auto (default), required or off")(
         "task", po::value(&task), "Local task ID")("sha256", po::value(&digest),
                                                    "Expected SHA-256 hex for one file or archive")(
+        "preflight", "Inspect archive metadata only, without transferring data")(
         "archive", "Stream files and directories into one archive (no resume)")(
         "preserve-links", "Preserve file links in tar archives (default zstd)")(
         "link-fallback", po::value<std::string>(),
@@ -189,6 +192,8 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
         return 0;
     }
     const bool batch = vm.count("archive") != 0;
+    if (vm.count("preflight") && (!batch || command != "download"))
+        throw std::invalid_argument("--preflight requires download --archive");
     const bool extract = vm.count("extract") != 0;
     if (extract && (!batch || vm.count("name")))
         throw std::invalid_argument("--extract requires --archive and cannot use --name");
@@ -313,6 +318,24 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
     if (vm.count("tls-ca-file"))
         options.trust_ = netdisk::utils::ssl::TrustStore(vm.at("tls-ca-file").as<std::string>());
     TransferRuntime runtime(options, mode);
+    if (vm.count("preflight"))
+    {
+        int code = 0;
+        auto run = [&]() -> cobalt::task<void>
+        {
+            auto secret = direct ? std::string{} : password(vm.count("password-stdin") != 0);
+            for (auto& req : queue)
+            {
+                auto report = co_await client::inspectDownload(options, runtime.workers_,
+                                                               std::move(secret), req, extract);
+                auto result = netdisk::tools::outputPreflight(report);
+                if (code != 1 && result)
+                    code = result;
+            }
+        };
+        auto rc = runtime.run(run());
+        return rc ? rc : code;
+    }
     if (direct)
         return runtime.run(extractUrls(options, runtime.workers_, queue, display));
     client::DownloadClient api(options, runtime.workers_);

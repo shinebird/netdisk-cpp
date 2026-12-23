@@ -73,6 +73,7 @@ namespace netdisk::utils::compression
             std::string version_;
             ArchiveMember member_{};
             std::filesystem::path target_;
+            std::uint64_t linked_size_{};
     };
 
     auto planLinkedArchive(std::span<const ArchiveInput> roots, std::stop_token stop)

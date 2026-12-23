@@ -1,5 +1,6 @@
 #include "ArchiveLinkOptions.hpp"
 #include "Commands.hpp"
+#include "Preflight.hpp"
 #include "TransferCommand.hpp"
 #include "netdisk-cpp/client/TransferTaskClient.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
@@ -81,7 +82,7 @@ namespace
             client::ExtractionOptions extraction_;
             client::PeerArchiveOptions peer_;
             std::string expected_;
-            bool wait_{}, watch_list_{};
+            bool preflight_{}, wait_{}, watch_list_{};
             std::string visibility_{"all"}, operation_, state_;
             std::vector<std::string> ids_;
             tx::TaskManagementAction management_{};
@@ -242,6 +243,17 @@ namespace
     auto run(client::TransferTaskClient& api, Command& cmd, int& code) -> cobalt::task<void>
     {
         co_await api.login(std::move(cmd.password_));
+        if (cmd.preflight_)
+        {
+            tx::PreflightReport report;
+            if (cmd.action_ == "upload" || !cmd.peer_.peer_.empty())
+                report = co_await api.inspectArchive(std::move(cmd.peer_), cmd.action_ == "extract",
+                                                     std::move(cmd.expected_));
+            else
+                report = co_await api.inspectExtraction(std::move(cmd.extraction_));
+            code = netdisk::tools::outputPreflight(report);
+            co_return;
+        }
         if (cmd.action_ == "manage")
         {
             code = co_await manage(api, cmd);
@@ -373,9 +385,9 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
             "peer-username", po::value(&peer.username_), "Original peer account");
     if (create)
     {
-        desc.add_options()("directory",
-                           po::value(upload ? &peer.directory_ : &cmd.extraction_.directory_),
-                           "Destination directory on receiving server")(
+        desc.add_options()("preflight", "Check archive metadata only, without starting a task")(
+            "directory", po::value(upload ? &peer.directory_ : &cmd.extraction_.directory_),
+            "Destination directory on receiving server")(
             "wait", "Wait for completion. Interrupting detaches without stopping the task")(
             "proxy-type", po::value(&proxy.type_), "http or socks5 on the server data path")(
             "proxy-host", po::value(&proxy.host_),
@@ -489,6 +501,9 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
                 throw std::invalid_argument("Unknown task state");
         }
     }
+    cmd.preflight_ = vm.count("preflight") != 0;
+    if (cmd.preflight_ && vm.count("wait"))
+        throw std::invalid_argument("--preflight cannot wait for a task");
     if (vm.count("watch-mode"))
     {
         if (cmd.action_ == "list" && !cmd.watch_list_)

@@ -44,6 +44,7 @@ namespace netdisk::controller::http
         NETDISK_CONTROLLER_RESPONSE(batchItem);
         NETDISK_CONTROLLER_RESPONSE(download);
         NETDISK_CONTROLLER_RESPONSE(downloadArchive);
+        NETDISK_CONTROLLER_RESPONSE(archivePreflight);
         auto browserArchive(std::shared_ptr<service::http::ArchiveTickets> tickets, bool prepare)
             -> core::http::ResponseHandler;
         auto browserFile(std::shared_ptr<service::http::FileDownloads> files, bool prepare)

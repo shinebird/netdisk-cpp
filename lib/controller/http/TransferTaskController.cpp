@@ -1,6 +1,7 @@
 #include "netdisk-cpp/controller/http/FileController.hpp"
 #include "netdisk-cpp/service/generic/transfer/ArchiveDownload.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
+#include "netdisk-cpp/service/http/ArchivePreflight.hpp"
 #include "netdisk-cpp/service/http/TaskMessage.hpp"
 
 #include <stdexcept>
@@ -72,10 +73,12 @@ namespace netdisk::controller::http::response
                 in.paths_.emplace_back(item.as_string());
         }
 
-        auto parseTask(const json::object& obj, bool upload) -> tx::TaskRequest
+        auto parseTask(const json::object& obj, bool upload, bool inspect = false)
+            -> tx::TaskRequest
         {
             tx::TaskRequest in;
-            in.id_ = obj.at("taskId").as_string();
+            if (!inspect)
+                in.id_ = obj.at("taskId").as_string();
             in.destination_ = obj.at("destination").as_string();
             std::size_t fields = 3;
             if (upload)
@@ -172,7 +175,7 @@ namespace netdisk::controller::http::response
                 ++fields;
                 in.display_name_ = name->as_string();
             }
-            if (obj.size() != fields)
+            if (obj.size() != fields - (inspect ? 1 : 0))
                 throw std::invalid_argument("Unexpected field");
             return in;
         }
@@ -211,7 +214,33 @@ namespace netdisk::controller::http::response
             status = service_unavailable;
         else if (auto* obj = value.if_object(); obj && !target.contains('?'))
         {
-            if (target == "/service/transfer/manage")
+            if (target == "/service/transfer/preflight/upload" ||
+                target == "/service/transfer/preflight/extract")
+            {
+                try
+                {
+                    auto input = parseTask(*obj, target.ends_with("/upload"), true);
+                    if (tasks->inspect_peer_)
+                    {
+                        tx::PreflightPermit permit(tasks->preflight_, owner);
+                        auto report = co_await tasks->inspect_peer_(std::move(input),
+                                                                    config.workers().stopToken());
+                        result = service::http::encodeReport(report);
+                        status = ok;
+                    }
+                    else
+                        status = service_unavailable;
+                }
+                catch (const core::work::WorkException&)
+                {
+                    status = service_unavailable;
+                }
+                catch (const std::exception&)
+                {
+                    status = bad_request;
+                }
+            }
+            else if (target == "/service/transfer/manage")
             {
                 if (auto input = parseManagement(*obj))
                 {

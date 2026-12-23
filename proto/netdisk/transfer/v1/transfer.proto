@@ -13,6 +13,10 @@ service Transfer {
   // One header, then contiguous chunks. Only a final OK confirms completion.
   rpc DownloadFile(DownloadFileRequest) returns (stream DownloadFileResponse);
   // Generated on demand. Only a final OK completes the archive.
+  rpc PreflightArchiveSource(PreflightArchiveSourceRequest) returns (stream ArchivePreflightEvent);
+  rpc PreflightArchiveDestination(PreflightArchiveDestinationRequest) returns (ArchivePreflightReport);
+  rpc PreflightBatchUpload(StartBatchUploadRequest) returns (ArchivePreflightReport);
+  rpc PreflightDownloadAndExtract(StartDownloadAndExtractRequest) returns (ArchivePreflightReport);
   rpc DownloadArchive(DownloadArchiveRequest) returns (stream DownloadArchiveResponse);
   // Header, contiguous chunks, commit, then half-close. Only OK confirms publication.
   rpc UploadFile(stream UploadFileRequest) returns (UploadFileResponse);
@@ -74,6 +78,7 @@ message GetCapabilitiesResponse {
   ArchiveLinkCapabilities archive_links = 27;
   ArchiveLinkCapabilities background_archive_links = 28;
   FileLinkCapabilities file_links = 29;
+  ArchivePreflightCapabilities archive_preflight = 30;
 }
 
 enum ArchiveLinkFallback {
@@ -744,3 +749,74 @@ message ListBatchDownloadLinksRequest {}
 message ListBatchDownloadLinksResponse { repeated BatchDownloadInfo batches = 1; }
 message RevokeBatchDownloadLinksRequest { string batch_id = 1; }
 message RevokeBatchDownloadLinksResponse {}
+
+// Read-only metadata inspection. A report never authorizes a later transfer.
+message ArchivePreflightCapabilities {
+  uint32 version = 1;
+  bool source = 2;
+  bool destination = 3;
+  uint32 max_issues = 4;
+  uint32 max_batch_entries = 5;
+  uint32 max_batch_bytes = 6;
+  bool peer = 7;
+}
+
+message PreflightArchiveSourceRequest {
+  DownloadArchiveRequest selection = 1;
+  bool include_manifest = 2;
+}
+
+message ArchiveManifestEntry {
+  string name = 1;
+  string kind = 2;
+  string target = 3;
+  uint64 size = 4;
+}
+
+message ArchivePreflightIssue {
+  string severity = 1;
+  string code = 2;
+  string entry = 3;
+}
+
+message ArchivePreflightReport {
+  string status = 1;
+  uint64 directories = 2;
+  uint64 files = 3;
+  uint64 symbolic = 4;
+  uint64 hard = 5;
+  uint64 logical = 6;
+  uint64 payload = 7;
+  uint64 saved = 8;
+  uint64 potential = 9;
+  uint64 skipped = 10;
+  uint64 fallback = 11;
+  uint64 errors = 12;
+  uint64 warnings = 13;
+  uint64 scanned = 14;
+  bool source = 15;
+  bool destination = 16;
+  bool capabilities = 17;
+  bool space = 18;
+  bool incomplete = 19;
+  bool truncated = 20;
+  bool potential_known = 21;
+  optional uint64 available_bytes = 22;
+  repeated ArchivePreflightIssue issues = 23;
+}
+
+message ArchivePreflightEvent {
+  uint64 scanned = 1;
+  repeated ArchiveManifestEntry entries = 2;
+  ArchivePreflightReport summary = 3;
+}
+
+message PreflightArchiveDestinationRequest {
+  string directory = 1;
+  string method = 2;
+  string codec = 3;
+  optional int32 level = 4;
+  string links = 5;
+  bool confirmed = 6;
+  repeated ArchiveManifestEntry entries = 7;
+}

@@ -7,6 +7,7 @@
 #include "netdisk-cpp/service/generic/transfer/TransferTaskService.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/grpc/ArchiveLinks.hpp"
+#include "netdisk-cpp/service/grpc/ArchivePreflight.hpp"
 #include "netdisk-cpp/service/grpc/Capabilities.hpp"
 #include "netdisk-cpp/service/grpc/Download.hpp"
 #include "netdisk-cpp/service/grpc/FileService.hpp"
@@ -962,6 +963,7 @@ namespace netdisk::controller::grpc
                     service::grpc::getCapabilities(*response);
                     response->set_batch_download_links(batches);
                     response->set_transfer_tasks(tasks);
+                    response->mutable_archive_preflight()->set_peer(tasks);
                     if (tasks)
                     {
                         response->mutable_archive_links()->set_extract_archive(restore_links);
@@ -1061,6 +1063,42 @@ namespace netdisk::controller::grpc
         return result;
     }
 
+    static auto readTask(const transfer::v1::StartDownloadAndExtractRequest* request,
+                         tx::TaskRequest& in, bool start) -> ::grpc::Status
+    {
+        if ((start ? request->task_id().size() != 16 : !request->task_id().empty()) ||
+            request->ByteSizeLong() > 1024U * 1024U ||
+            (request->has_proxy() && request->proxy().type().empty()))
+            return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Invalid task request");
+
+        in.id_ = tx::hex(request->task_id());
+        in.destination_ = request->destination();
+        in.display_name_ = request->display_name();
+        setProxy(in, request->proxy());
+        in.source_ = request->source();
+        if (request->has_peer_archive())
+        {
+            const auto& peer = request->peer_archive();
+            if (!in.source_.empty() || request->has_proxy() ||
+                (peer.protocol() != v1::PEER_HTTPS && peer.protocol() != v1::PEER_GRPC) ||
+                (peer.has_sha256() && peer.sha256().size() != 32))
+                return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Invalid archive source");
+            in.peer_protocol_ =
+                peer.protocol() == v1::PEER_GRPC ? tx::PeerProtocol::grpc : tx::PeerProtocol::https;
+            in.pull_port_ = peer.port();
+            in.host_ = peer.host();
+            in.username_ = peer.username();
+            in.token_ = peer.token();
+            if (!service::grpc::linkwire::readSelection(in, peer, tx::archive_tree_selections))
+                return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Invalid archive selection");
+            in.method_ = peer.method();
+            in.codec_ = peer.codec();
+            in.setPullLevel(peer.has_level() ? std::optional(peer.level()) : std::nullopt);
+            in.confirmed_ = peer.confirmed();
+            in.expected_ = peer.sha256();
+        }
+        return ::grpc::Status::OK;
+    }
     auto TransferController::StartDownloadAndExtract(
         ::grpc::CallbackServerContext* context,
         const transfer::v1::StartDownloadAndExtractRequest* request,
@@ -1077,44 +1115,59 @@ namespace netdisk::controller::grpc
                 if (!tasks)
                     co_return ::grpc::Status(::grpc::UNAVAILABLE, "Task service unavailable");
                 call.check(stop);
-                if (request->task_id().size() != 16 || request->ByteSizeLong() > 1024U * 1024U ||
-                    (request->has_proxy() && request->proxy().type().empty()))
-                    co_return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Invalid task request");
                 tx::TaskRequest in;
-                in.id_ = tx::hex(request->task_id());
-                in.destination_ = request->destination();
-                in.display_name_ = request->display_name();
-                setProxy(in, request->proxy());
-                in.source_ = request->source();
-                if (request->has_peer_archive())
-                {
-                    const auto& peer = request->peer_archive();
-                    if (!in.source_.empty() || request->has_proxy() ||
-                        (peer.protocol() != v1::PEER_HTTPS && peer.protocol() != v1::PEER_GRPC) ||
-                        (peer.has_sha256() && peer.sha256().size() != 32))
-                        co_return ::grpc::Status(::grpc::INVALID_ARGUMENT,
-                                                 "Invalid archive source");
-                    in.peer_protocol_ = peer.protocol() == v1::PEER_GRPC ? tx::PeerProtocol::grpc
-                                                                         : tx::PeerProtocol::https;
-                    in.pull_port_ = peer.port();
-                    in.host_ = peer.host();
-                    in.username_ = peer.username();
-                    in.token_ = peer.token();
-                    if (!service::grpc::linkwire::readSelection(in, peer,
-                                                                tx::archive_tree_selections))
-                        co_return ::grpc::Status(::grpc::INVALID_ARGUMENT,
-                                                 "Invalid archive selection");
-                    in.method_ = peer.method();
-                    in.codec_ = peer.codec();
-                    in.setPullLevel(peer.has_level() ? std::optional(peer.level()) : std::nullopt);
-                    in.confirmed_ = peer.confirmed();
-                    in.expected_ = peer.sha256();
-                }
+                auto valid = readTask(request, in, true);
+                if (!valid.ok())
+                    co_return valid;
                 auto result = co_await tasks->start(call.owner_, std::move(in));
                 co_return taskReply(std::move(result), *response);
             });
     }
 
+    static auto readTask(const transfer::v1::StartBatchUploadRequest* request, tx::TaskRequest& in,
+                         bool start) -> ::grpc::Status
+    {
+        if ((start ? request->task_id().size() != 16 : !request->task_id().empty()) ||
+            request->ByteSizeLong() > 1024U * 1024U ||
+            (request->has_proxy() && request->proxy().type().empty()) || !request->has_level())
+            return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Invalid task request");
+
+        in.id_ = tx::hex(request->task_id());
+        in.destination_ = request->destination();
+        in.display_name_ = request->display_name();
+        setProxy(in, request->proxy());
+        in.kind_ = tx::TaskKind::batch_upload;
+        in.java_compatible_ = request->java_compatible();
+        if (request->has_verified_https_target())
+        {
+            if (!request->host().empty() || request->has_proxy() || request->has_grpc_target())
+                return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Invalid HTTPS target");
+            const auto& target = request->verified_https_target();
+            in.host_ = target.host();
+            in.verified_https_port_ = target.port();
+            in.confirmed_ = target.confirmed();
+        }
+        else if (request->has_grpc_target())
+        {
+            if (!request->host().empty() || request->has_proxy())
+                return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Invalid gRPC target");
+            const auto& target = request->grpc_target();
+            in.peer_protocol_ = tx::PeerProtocol::grpc;
+            in.host_ = target.host();
+            in.peer_grpc_port_ = target.port();
+            in.confirmed_ = target.confirmed();
+        }
+        else
+            in.host_ = request->host();
+        in.username_ = request->username();
+        in.token_ = request->token();
+        if (!service::grpc::linkwire::readSelection(in, *request, tx::archive_tree_selections))
+            return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Invalid archive selection");
+        in.method_ = request->method();
+        in.codec_ = request->codec();
+        in.level_ = request->level();
+        return ::grpc::Status::OK;
+    }
     auto TransferController::StartBatchUpload(::grpc::CallbackServerContext* context,
                                               const transfer::v1::StartBatchUploadRequest* request,
                                               transfer::v1::TransferTask* response)
@@ -1131,47 +1184,10 @@ namespace netdisk::controller::grpc
                 if (!tasks)
                     co_return ::grpc::Status(::grpc::UNAVAILABLE, "Task service unavailable");
                 call.check(stop);
-                if (request->task_id().size() != 16 || request->ByteSizeLong() > 1024U * 1024U ||
-                    (request->has_proxy() && request->proxy().type().empty()) ||
-                    !request->has_level())
-                    co_return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Invalid task request");
                 tx::TaskRequest in;
-                in.id_ = tx::hex(request->task_id());
-                in.destination_ = request->destination();
-                in.display_name_ = request->display_name();
-                setProxy(in, request->proxy());
-                in.kind_ = tx::TaskKind::batch_upload;
-                in.java_compatible_ = request->java_compatible();
-                if (request->has_verified_https_target())
-                {
-                    if (!request->host().empty() || request->has_proxy() ||
-                        request->has_grpc_target())
-                        co_return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Invalid HTTPS target");
-                    const auto& target = request->verified_https_target();
-                    in.host_ = target.host();
-                    in.verified_https_port_ = target.port();
-                    in.confirmed_ = target.confirmed();
-                }
-                else if (request->has_grpc_target())
-                {
-                    if (!request->host().empty() || request->has_proxy())
-                        co_return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Invalid gRPC target");
-                    const auto& target = request->grpc_target();
-                    in.peer_protocol_ = tx::PeerProtocol::grpc;
-                    in.host_ = target.host();
-                    in.peer_grpc_port_ = target.port();
-                    in.confirmed_ = target.confirmed();
-                }
-                else
-                    in.host_ = request->host();
-                in.username_ = request->username();
-                in.token_ = request->token();
-                if (!service::grpc::linkwire::readSelection(in, *request,
-                                                            tx::archive_tree_selections))
-                    co_return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Invalid archive selection");
-                in.method_ = request->method();
-                in.codec_ = request->codec();
-                in.level_ = request->level();
+                auto valid = readTask(request, in, true);
+                if (!valid.ok())
+                    co_return valid;
                 auto result = co_await tasks->start(call.owner_, std::move(in));
                 co_return taskReply(std::move(result), *response);
             });
@@ -1393,6 +1409,142 @@ namespace netdisk::controller::grpc
             });
     }
 
+    auto TransferController::PreflightDownloadAndExtract(
+        ::grpc::CallbackServerContext* context,
+        const transfer::v1::StartDownloadAndExtractRequest* request,
+        transfer::v1::ArchivePreflightReport* response) -> ::grpc::ServerUnaryReactor*
+    {
+        return startCall<agrpc::ServerUnaryReactor>(
+            executor_,
+            {*context, authentication_, workers_, ready_.load(), bearer(*context),
+             Permission::download_file},
+            [tasks = tasks_, request,
+             response](agrpc::ServerUnaryReactor&, Request& call,
+                       std::stop_token stop) -> cobalt::task<::grpc::Status>
+            {
+                if (!tasks || !tasks->inspect_peer_)
+                    co_return ::grpc::Status(::grpc::UNAVAILABLE, "Preflight unavailable");
+                call.check(stop);
+                tx::TaskRequest in;
+                auto valid = readTask(request, in, false);
+                if (!valid.ok())
+                    co_return valid;
+                tx::PreflightPermit permit(tasks->preflight_, call.owner_);
+                auto report = co_await tasks->inspect_peer_(std::move(in), stop);
+                service::grpc::encodeReport(report, *response);
+                co_return ::grpc::Status::OK;
+            });
+    }
+    auto
+    TransferController::PreflightBatchUpload(::grpc::CallbackServerContext* context,
+                                             const transfer::v1::StartBatchUploadRequest* request,
+                                             transfer::v1::ArchivePreflightReport* response)
+        -> ::grpc::ServerUnaryReactor*
+    {
+        return startCall<agrpc::ServerUnaryReactor>(
+            executor_,
+            {*context, authentication_, workers_, ready_.load(), bearer(*context),
+             Permission::upload_file},
+            [tasks = tasks_, request,
+             response](agrpc::ServerUnaryReactor&, Request& call,
+                       std::stop_token stop) -> cobalt::task<::grpc::Status>
+            {
+                if (!tasks || !tasks->inspect_peer_)
+                    co_return ::grpc::Status(::grpc::UNAVAILABLE, "Preflight unavailable");
+                call.check(stop);
+                tx::TaskRequest in;
+                auto valid = readTask(request, in, false);
+                if (!valid.ok())
+                    co_return valid;
+                tx::PreflightPermit permit(tasks->preflight_, call.owner_);
+                auto report = co_await tasks->inspect_peer_(std::move(in), stop);
+                service::grpc::encodeReport(report, *response);
+                co_return ::grpc::Status::OK;
+            });
+    }
+    auto TransferController::PreflightArchiveSource(
+        ::grpc::CallbackServerContext* context,
+        const transfer::v1::PreflightArchiveSourceRequest* request)
+        -> ::grpc::ServerWriteReactor<transfer::v1::ArchivePreflightEvent>*
+    {
+        using Writer = agrpc::ServerWriteReactor<v1::ArchivePreflightEvent>;
+        return startCall<Writer>(
+            executor_,
+            {*context, authentication_, workers_, ready_.load(), bearer(*context),
+             Permission::download_file},
+            [tasks = tasks_, request](Writer& reactor, Request& call,
+                                      std::stop_token stop) -> cobalt::task<::grpc::Status>
+            {
+                if (!tasks)
+                    co_return ::grpc::Status(::grpc::UNAVAILABLE, "Preflight unavailable");
+                tx::PreflightPermit permit(tasks->preflight_, call.owner_);
+                const auto& input = request->selection();
+                tx::ArchiveRequest options;
+                if (input.ByteSizeLong() > tx::archive_request_bytes ||
+                    !service::grpc::linkwire::readSelection(options, input,
+                                                            tx::archive_tree_selections) ||
+                    options.links_ == utils::compression::ArchiveLinks::copy)
+                    co_return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Invalid archive selection");
+                options.method_ = input.method();
+                options.codec_ = input.codec();
+                if (input.has_level())
+                    options.level_ = input.level();
+                tx::PreflightScan scan(std::move(options));
+                for (;;)
+                {
+                    call.check(stop);
+                    auto run = [&] { return scan.next(stop); };
+                    auto batch = co_await work::run(call.workers_, work::WorkKind::file, run, stop);
+                    v1::ArchivePreflightEvent message;
+                    message.set_scanned(batch.scanned_);
+                    if (batch.summary_)
+                        service::grpc::encodeReport(*batch.summary_, *message.mutable_summary());
+                    else if (request->include_manifest())
+                        service::grpc::encodeEntries(batch.entries_, *message.mutable_entries());
+                    reactor.initiate_write(message);
+                    if (!(co_await reactor.wait_for_write(cobalt::use_op)))
+                        throw work::WorkException(work::WorkError::cancelled);
+                    if (batch.summary_)
+                        co_return ::grpc::Status::OK;
+                }
+            });
+    }
+    auto TransferController::PreflightArchiveDestination(
+        ::grpc::CallbackServerContext* context,
+        const transfer::v1::PreflightArchiveDestinationRequest* request,
+        transfer::v1::ArchivePreflightReport* response) -> ::grpc::ServerUnaryReactor*
+    {
+        return startCall<agrpc::ServerUnaryReactor>(
+            executor_,
+            {*context, authentication_, workers_, ready_.load(), bearer(*context),
+             Permission::upload_file},
+            [tasks = tasks_, request,
+             response](agrpc::ServerUnaryReactor&, Request& call,
+                       std::stop_token stop) -> cobalt::task<::grpc::Status>
+            {
+                if (!tasks)
+                    co_return ::grpc::Status(::grpc::UNAVAILABLE, "Preflight unavailable");
+                tx::PreflightPermit permit(tasks->preflight_);
+                auto run = [&]
+                {
+                    if (request->ByteSizeLong() > 1024U * 1024U ||
+                        request->ByteSizeLong() - request->directory().size() > tx::manifest_bytes)
+                        throw std::invalid_argument("Manifest too large");
+                    tx::DestinationCheck check{request->directory(), request->method(),
+                                               request->codec()};
+                    if (request->has_level())
+                        check.level_ = request->level();
+                    check.links_ = tx::linkMode(request->links());
+                    check.confirmed_ = request->confirmed();
+                    return tx::inspectDestination(check,
+                                                  service::grpc::decodeEntries(request->entries()),
+                                                  tasks->allow_archive_links_, stop);
+                };
+                auto result = co_await work::run(call.workers_, work::WorkKind::file, run, stop);
+                service::grpc::encodeReport(result, *response);
+                co_return ::grpc::Status::OK;
+            });
+    }
     auto TransferController::SearchFiles(::grpc::CallbackServerContext* context,
                                          const transfer::v1::SearchFilesRequest* request)
         -> ::grpc::ServerWriteReactor<transfer::v1::SearchFilesResponse>*

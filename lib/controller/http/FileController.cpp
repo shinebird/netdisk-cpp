@@ -486,6 +486,15 @@ namespace netdisk::controller::http
                     {  "maxSelections", service::transfer::archive_tree_selections},
                     {"maxRequestBytes",   service::transfer::archive_request_bytes}
                 };
+                result["archivePreflight"] = boost::json::object{
+                    {        "version",                        1},
+                    {         "source",                     true},
+                    {    "destination",                     true},
+                    {           "peer", config.tasks_ != nullptr},
+                    {      "maxIssues",                      100},
+                    {"maxBatchEntries",                      256},
+                    {  "maxBatchBytes",                   262144}
+                };
                 result["fileLinks"] = boost::json::object{
                     {"version",    1},
                     {"inspect", true},

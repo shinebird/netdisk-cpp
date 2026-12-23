@@ -3,6 +3,8 @@
 #include "netdisk-cpp/service/generic/transfer/UploadSource.hpp"
 #include "netdisk-cpp/utils/filesystem/UploadPath.hpp"
 
+#include "netdisk-cpp/utils/compression/ArchiveEnumeration.hpp"
+
 #include <map>
 
 #ifdef _WIN32
@@ -111,7 +113,7 @@ namespace netdisk::service::transfer
         return ArchivePlan{{}, profile, level, links};
     }
 
-    auto prepareArchive(const ArchiveRequest& request, std::stop_token stop)
+    auto prepareArchive(const ArchiveRequest& request, std::stop_token stop, bool diagnostics)
         -> std::expected<ArchivePlan, ArchiveError>
     {
         auto plan = selectArchive(request);
@@ -148,6 +150,12 @@ namespace netdisk::service::transfer
                 return std::unexpected(inputs.error());
             plan->inputs_ = std::move(*inputs);
             return plan;
+        }
+        catch (const compression::LinkError&)
+        {
+            if (diagnostics)
+                throw;
+            return std::unexpected(ArchiveError::invalid);
         }
         catch (const std::invalid_argument&)
         {

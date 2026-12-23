@@ -1,4 +1,5 @@
 #pragma once
+#include "netdisk-cpp/service/generic/transfer/ArchivePreflight.hpp"
 
 #include "netdisk-cpp/service/generic/transfer/TaskManagement.hpp"
 #include "netdisk-cpp/service/generic/transfer/TaskNaming.hpp"
@@ -50,6 +51,7 @@ namespace netdisk::service::transfer
     PRO_DEF_MEM_DISPATCH(QueryTaskFeatures, features);
     PRO_DEF_MEM_DISPATCH(RenameTask, rename);
     PRO_DEF_MEM_DISPATCH(ManageTasks, manage);
+    PRO_DEF_MEM_DISPATCH(PreflightTask, preflight);
     PRO_DEF_MEM_DISPATCH(CallTask, call);
     struct TaskTransport
         : pro::facade_builder::add_convention<QueryTaskFeatures,
@@ -58,8 +60,10 @@ namespace netdisk::service::transfer
                              boost::cobalt::task<TaskSnapshot>(const RenameTaskRequest&)>::
                   add_convention<ManageTasks, boost::cobalt::task<TaskManagementResults>(
                                                   const TaskManagementRequest&)>::
-                      add_convention<CallTask, boost::cobalt::task<TaskList>(
-                                                   TaskAction, const TaskRequest&)>::build
+                      add_convention<PreflightTask,
+                                     boost::cobalt::task<PreflightReport>(const TaskRequest&)>::
+                          add_convention<CallTask, boost::cobalt::task<TaskList>(
+                                                       TaskAction, const TaskRequest&)>::build
     {
     };
     using TaskChannel = pro::proxy<TaskTransport>;

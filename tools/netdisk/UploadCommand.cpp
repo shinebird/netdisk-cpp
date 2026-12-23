@@ -1,6 +1,8 @@
 #include "ArchiveLinkOptions.hpp"
 #include "Commands.hpp"
+#include "Preflight.hpp"
 #include "TransferCommand.hpp"
+#include "netdisk-cpp/client/ArchivePreflight.hpp"
 #include "netdisk-cpp/client/UploadClient.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadJournal.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
@@ -147,6 +149,7 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
         "work-mode", po::value(&mode), "auto, compact, dedicated or shared");
     desc.add_options()("receipt-id", po::value(&receipt_id),
                        "Archive receipt ID for receipt query")(
+        "preflight", "Inspect archive metadata only, without transferring data")(
         "archive", "Send files and directories as one archive for remote extraction")(
         "preserve-links", "Preserve file links in tar archives (default zstd)")(
         "link-fallback", po::value<std::string>(),
@@ -186,6 +189,8 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
     else if (vm.count("receipt-id"))
         throw std::invalid_argument("--receipt-id requires receipt");
     const bool batch = vm.count("archive") != 0;
+    if (vm.count("preflight") && (!batch || command != "upload"))
+        throw std::invalid_argument("--preflight requires upload --archive");
     archive.links_ = archiveLinks(vm, archive.method_, batch && command == "upload");
     if (vm.count("relative-to"))
     {
@@ -303,6 +308,19 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
     if (vm.count("tls-ca-file"))
         options.trust_ = netdisk::utils::ssl::TrustStore(vm.at("tls-ca-file").as<std::string>());
     TransferRuntime runtime(options, mode);
+    if (vm.count("preflight"))
+    {
+        int code = 0;
+        auto run = [&]() -> cobalt::task<void>
+        {
+            auto secret = password(vm.count("password-stdin") != 0);
+            auto report = co_await client::inspectUpload(options, runtime.workers_,
+                                                         std::move(secret), archive);
+            code = netdisk::tools::outputPreflight(report);
+        };
+        auto rc = runtime.run(run());
+        return rc ? rc : code;
+    }
     client::UploadClient api(options, runtime.workers_);
     std::cerr << "Signing in to " << server << " as " << username << '\n';
     auto secret = password(vm.count("password-stdin") != 0);

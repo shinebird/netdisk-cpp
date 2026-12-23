@@ -14,6 +14,13 @@ namespace netdisk::service::grpc
         file_links.set_version(1);
         file_links.set_inspect(true);
         file_links.set_compare(true);
+        auto& check = *response.mutable_archive_preflight();
+        check.set_version(1);
+        check.set_source(true);
+        check.set_destination(true);
+        check.set_max_issues(100);
+        check.set_max_batch_entries(256);
+        check.set_max_batch_bytes(262144);
         auto& search = *response.mutable_file_search();
         search.set_version(1);
         search.set_max_results(files::max_results);

@@ -3,6 +3,7 @@
 #include "netdisk-cpp/service/generic/transfer/ArchiveDownload.hpp"
 #include "netdisk-cpp/service/generic/transfer/BatchDownload.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadSource.hpp"
+#include "netdisk-cpp/utils/compression/ArchiveEnumeration.hpp"
 #include "netdisk-cpp/utils/compression/StagedExtraction.hpp"
 #include "netdisk-cpp/utils/filesystem/TemporaryUpload.hpp"
 
@@ -80,7 +81,8 @@ namespace netdisk::service::transfer
             if (stop.stop_requested())
                 throw core::work::WorkException(core::work::WorkError::cancelled);
             const auto path = cleanPath(localPath(value));
-            if (!path.has_filename() || afterPrefix(path, compression::archiveTemporaryRoot()))
+            if (!path.has_filename() || (compression::existingArchiveRoot() &&
+                                         afterPrefix(path, *compression::existingArchiveRoot())))
                 return std::unexpected(ArchiveError::denied);
             checkBatchPath(path.parent_path());
             auto name = path.filename();
@@ -122,8 +124,8 @@ namespace netdisk::service::transfer
         const auto root = fs::canonical(base);
         if (!fs::is_directory(root))
             return std::unexpected(ArchiveError::invalid);
-        const auto& temporary = compression::archiveTemporaryRoot();
-        if (afterPrefix(root, temporary))
+        const auto* temporary = compression::existingArchiveRoot();
+        if (temporary && afterPrefix(root, *temporary))
             return std::unexpected(ArchiveError::denied);
 
         std::vector<compression::ArchiveInput> inputs;
@@ -144,7 +146,7 @@ namespace netdisk::service::transfer
             checkBatchPath(path);
             auto source = fs::canonical(path);
             const auto first = afterPrefix(source, root);
-            if (!first || *first == source.end() || afterPrefix(source, temporary))
+            if (!first || *first == source.end() || (temporary && afterPrefix(source, *temporary)))
                 return std::unexpected(ArchiveError::denied);
             fs::path parent;
             for (auto it = source.begin(); it != *first; ++it)

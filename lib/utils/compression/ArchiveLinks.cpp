@@ -2,6 +2,7 @@
 #include "../filesystem/FileIdentity.hpp"
 #include "ExtractionDirectory.hpp"
 #include "LinkedSource.hpp"
+#include "netdisk-cpp/utils/compression/ArchiveEnumeration.hpp"
 #include "netdisk-cpp/utils/compression/StagedExtraction.hpp"
 #include "netdisk-cpp/utils/filesystem/TemporaryUpload.hpp"
 
@@ -41,6 +42,7 @@ namespace netdisk::utils::compression
         {
                 std::string id_, version_;
                 bool multiple_{};
+                std::uint64_t size_{};
                 detail::InputFile file_{nullptr, &std::fclose};
         };
 
@@ -68,6 +70,7 @@ namespace netdisk::utils::compression
                 (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_DEVICE | FILE_ATTRIBUTE_REPARSE_POINT))
                 invalid();
             info.multiple_ = s.nNumberOfLinks > 1;
+            info.size_ = (static_cast<std::uint64_t>(s.nFileSizeHigh) << 32) | s.nFileSizeLow;
             if (auto key = filesystem::fileIdentity(h))
                 info.id_ = std::move(*key);
             else
@@ -104,6 +107,7 @@ namespace netdisk::utils::compression
             if (fstat(fd.get(), &s) || !S_ISREG(s.st_mode))
                 invalid();
             info.multiple_ = s.st_nlink > 1;
+            info.size_ = s.st_size;
             info.id_ = filesystem::fileIdentity(s);
             info.version_ =
                 info.id_ + std::format(":{}:{}:{}:{}:{}", s.st_size, s.st_mtim.tv_sec,
@@ -151,6 +155,14 @@ namespace netdisk::utils::compression
         }
     } // namespace
 
+    auto inspectArchiveFile(const ArchiveInput& input) -> ArchiveFileInfo
+    {
+        auto file = inspect(input.source_, true);
+        if (input.member_ == Kind::regular && file.version_ != input.version_)
+            throw LinkError("SOURCE_CHANGED", input.entry_name_);
+        return {file.size_, std::move(file.id_), file.multiple_};
+    }
+
     auto detail::verifySource(const ArchiveInput& input, bool read) -> InputFile
     {
         const auto& path = input.source_;
@@ -197,7 +209,9 @@ namespace netdisk::utils::compression
             [&](const Path& path, const Path& name, ArchiveLayout layout, bool explicit_source)
         {
             check();
-            if (path == archiveTemporaryRoot() || filesystem::reservedUploadPath(path))
+            if ((existingArchiveRoot() && path == *existingArchiveRoot()) ||
+                (fs::is_symlink(fs::symlink_status(path)) ? filesystem::protectedEntryName(path)
+                                                          : filesystem::reservedUploadPath(path)))
             {
                 if (explicit_source)
                     throw std::system_error(std::make_error_code(std::errc::permission_denied));
@@ -252,6 +266,7 @@ namespace netdisk::utils::compression
             else
             {
                 auto info = inspect(path, false);
+                e.linked_size_ = info.size_;
                 e.version_ = std::move(info.version_);
                 if (info.multiple_)
                 {
@@ -282,7 +297,7 @@ namespace netdisk::utils::compression
             }
         }
         // Validate the complete graph before translating source paths to archive paths.
-        for (const auto& e : entries)
+        for (auto& e : entries)
         {
             check();
             if (e.member_ != Kind::symbolic)
@@ -291,12 +306,17 @@ namespace netdisk::utils::compression
             for (unsigned depth = 0; target->member_ == Kind::symbolic; ++depth)
             {
                 auto it = names.find(target->target_);
-                if (depth >= max_link_depth || it == names.end())
-                    invalid();
+                if (it == names.end())
+                    throw LinkError("LINK_TARGET_NOT_SELECTED", e.entry_name_);
+                if (depth >= max_link_depth)
+                    throw LinkError("LINK_DEPTH_EXCEEDED", e.entry_name_);
                 target = &entries[it->second];
+                if (target == &e)
+                    throw LinkError("LINK_CYCLE", e.entry_name_);
             }
+            e.linked_size_ = target->linked_size_;
             if (target->member_ == Kind::directory)
-                invalid();
+                throw LinkError("UNSUPPORTED_LINK", e.entry_name_);
         }
         for (auto& e : entries)
         {

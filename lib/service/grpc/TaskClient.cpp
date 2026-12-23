@@ -2,6 +2,7 @@
 #include "netdisk-cpp/service/generic/transfer/ArchiveDownload.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/grpc/ArchiveLinks.hpp"
+#include "netdisk-cpp/service/grpc/ArchivePreflight.hpp"
 #include "netdisk/transfer/v1/transfer.grpc.pb.h"
 
 #include <chrono>
@@ -195,8 +196,9 @@ namespace netdisk::service::grpc
                     auto ex = boost::asio::make_strand(co_await cobalt::this_coro::executor);
                     auto op = agrpc::make_reactor<agrpc::ClientUnaryReactor>(ex);
                     op->context().AddMetadata("authorization", "Bearer " + token_);
-                    op->context().set_deadline(std::chrono::system_clock::now() +
-                                               std::chrono::seconds(60));
+                    if constexpr (!std::is_same_v<Out, pb::ArchivePreflightReport>)
+                        op->context().set_deadline(std::chrono::system_clock::now() +
+                                                   std::chrono::seconds(60));
                     op->start(method, stub_->async(), in, out);
                     std::stop_callback cancel(stop_, [&] { op->context().TryCancel(); });
                     checkStatus(co_await op->wait_for_finish(cobalt::use_op));
@@ -285,6 +287,86 @@ namespace netdisk::service::grpc
                     co_return results;
                 }
 
+                static auto uploadRequest(const tx::TaskRequest& in, const std::string& id)
+                    -> pb::StartBatchUploadRequest
+                {
+                    pb::StartBatchUploadRequest req;
+                    req.set_java_compatible(in.java_compatible_);
+                    req.set_task_id(id);
+                    if (in.verified_https_port_)
+                    {
+                        auto* target = req.mutable_verified_https_target();
+                        target->set_host(in.host_);
+                        target->set_port(*in.verified_https_port_);
+                        target->set_confirmed(in.confirmed_);
+                    }
+                    else if (in.peer_protocol_ == tx::PeerProtocol::grpc)
+                    {
+                        auto* target = req.mutable_grpc_target();
+                        target->set_host(in.host_);
+                        target->set_port(in.peer_grpc_port_);
+                        target->set_confirmed(in.confirmed_);
+                    }
+                    else
+                        req.set_host(in.host_);
+                    req.set_username(in.username_);
+                    req.set_token(in.token_);
+                    linkwire::writeSelection(in, req);
+                    req.set_destination(in.destination_);
+                    req.set_display_name(in.display_name_);
+                    req.set_method(in.method_);
+                    req.set_codec(in.codec_);
+                    req.set_level(in.level_);
+                    if (!in.proxy_type_.empty())
+                        setProxy(in, *req.mutable_proxy());
+                    return req;
+                }
+                static auto extractionRequest(const tx::TaskRequest& in, const std::string& id)
+                    -> pb::StartDownloadAndExtractRequest
+                {
+                    pb::StartDownloadAndExtractRequest req;
+                    req.set_task_id(id);
+                    if (in.pull_port_)
+                    {
+                        auto* peer = req.mutable_peer_archive();
+                        peer->set_protocol(in.peer_protocol_ == tx::PeerProtocol::grpc
+                                               ? pb::PEER_GRPC
+                                               : pb::PEER_HTTPS);
+                        peer->set_host(in.host_);
+                        peer->set_port(*in.pull_port_);
+                        peer->set_username(in.username_);
+                        peer->set_token(in.token_);
+                        linkwire::writeSelection(in, *peer);
+                        peer->set_method(in.method_);
+                        peer->set_codec(in.codec_);
+                        peer->set_level(in.level_);
+                        peer->set_confirmed(in.confirmed_);
+                        if (!in.expected_.empty())
+                            peer->set_sha256(in.expected_);
+                    }
+                    else
+                        req.set_source(in.source_);
+                    req.set_destination(in.destination_);
+                    req.set_display_name(in.display_name_);
+                    if (!in.proxy_type_.empty())
+                        setProxy(in, *req.mutable_proxy());
+                    return req;
+                }
+                auto preflight(const tx::TaskRequest& in) -> cobalt::task<tx::PreflightReport>
+                {
+                    pb::ArchivePreflightReport res;
+                    if (in.kind_ == tx::TaskKind::batch_upload)
+                    {
+                        auto req = uploadRequest(in, {});
+                        co_await unary(&Stub::async::PreflightBatchUpload, req, res);
+                    }
+                    else
+                    {
+                        auto req = extractionRequest(in, {});
+                        co_await unary(&Stub::async::PreflightDownloadAndExtract, req, res);
+                    }
+                    co_return decodeReport(res);
+                }
                 auto call(TaskAction action, const tx::TaskRequest& in)
                     -> cobalt::task<tx::TaskList>
                 {
@@ -321,65 +403,12 @@ namespace netdisk::service::grpc
                     }
                     else if (in.kind_ == tx::TaskKind::batch_upload)
                     {
-                        pb::StartBatchUploadRequest req;
-                        req.set_java_compatible(in.java_compatible_);
-                        req.set_task_id(id);
-                        if (in.verified_https_port_)
-                        {
-                            auto* target = req.mutable_verified_https_target();
-                            target->set_host(in.host_);
-                            target->set_port(*in.verified_https_port_);
-                            target->set_confirmed(in.confirmed_);
-                        }
-                        else if (in.peer_protocol_ == tx::PeerProtocol::grpc)
-                        {
-                            auto* target = req.mutable_grpc_target();
-                            target->set_host(in.host_);
-                            target->set_port(in.peer_grpc_port_);
-                            target->set_confirmed(in.confirmed_);
-                        }
-                        else
-                            req.set_host(in.host_);
-                        req.set_username(in.username_);
-                        req.set_token(in.token_);
-                        linkwire::writeSelection(in, req);
-                        req.set_destination(in.destination_);
-                        req.set_display_name(in.display_name_);
-                        req.set_method(in.method_);
-                        req.set_codec(in.codec_);
-                        req.set_level(in.level_);
-                        if (!in.proxy_type_.empty())
-                            setProxy(in, *req.mutable_proxy());
+                        auto req = uploadRequest(in, id);
                         co_await unary(&Stub::async::StartBatchUpload, req, res);
                     }
                     else
                     {
-                        pb::StartDownloadAndExtractRequest req;
-                        req.set_task_id(id);
-                        if (in.pull_port_)
-                        {
-                            auto* peer = req.mutable_peer_archive();
-                            peer->set_protocol(in.peer_protocol_ == tx::PeerProtocol::grpc
-                                                   ? pb::PEER_GRPC
-                                                   : pb::PEER_HTTPS);
-                            peer->set_host(in.host_);
-                            peer->set_port(*in.pull_port_);
-                            peer->set_username(in.username_);
-                            peer->set_token(in.token_);
-                            linkwire::writeSelection(in, *peer);
-                            peer->set_method(in.method_);
-                            peer->set_codec(in.codec_);
-                            peer->set_level(in.level_);
-                            peer->set_confirmed(in.confirmed_);
-                            if (!in.expected_.empty())
-                                peer->set_sha256(in.expected_);
-                        }
-                        else
-                            req.set_source(in.source_);
-                        req.set_destination(in.destination_);
-                        req.set_display_name(in.display_name_);
-                        if (!in.proxy_type_.empty())
-                            setProxy(in, *req.mutable_proxy());
+                        auto req = extractionRequest(in, id);
                         co_await unary(&Stub::async::StartDownloadAndExtract, req, res);
                     }
                     result.push_back(decode(res));

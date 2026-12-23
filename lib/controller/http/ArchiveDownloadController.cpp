@@ -1,7 +1,10 @@
 #include "netdisk-cpp/controller/http/FileController.hpp"
 #include "netdisk-cpp/controller/http/security/VerifyUserToken.hpp"
+#include "netdisk-cpp/core/http/StreamSource.hpp"
 #include "netdisk-cpp/core/work/Worker.hpp"
 #include "netdisk-cpp/service/generic/transfer/ArchiveDownload.hpp"
+#include "netdisk-cpp/service/generic/transfer/TransferTaskService.hpp"
+#include "netdisk-cpp/service/http/ArchivePreflight.hpp"
 #include "netdisk-cpp/service/http/ArchiveTickets.hpp"
 #include "netdisk-cpp/service/http/FileService.hpp"
 
@@ -161,6 +164,98 @@ namespace netdisk::controller::http::response
             return prepare ? prepareArchive(*tickets, connection, config, extra)
                            : saveArchive(*tickets, connection, config, extra);
         };
+    }
+
+    NETDISK_CONTROLLER_RESPONSE(archivePreflight)
+    {
+        namespace json = boost::json;
+        namespace cobalt = boost::cobalt;
+        auto* tasks = config.tasks_;
+        if (!tasks)
+            co_return co_await connection.errorReply(wire::status::service_unavailable,
+                                                     "Preflight unavailable", config);
+        auto stop = config.workers().stopToken();
+        auto& value = std::any_cast<const json::value&>(extra_data);
+        auto target = connection.getRequestProxy()->target();
+        auto status = wire::status::bad_request;
+        bool streaming = false;
+        try
+        {
+            auto& obj = value.as_object();
+            if (target == "/service/file/archive/preflight/source")
+            {
+                auto request = parseArchive(obj.at("selection"));
+                if (!request)
+                    throw std::invalid_argument("Invalid selection");
+                const bool manifest =
+                    obj.contains("includeManifest") && obj.at("includeManifest").as_bool();
+                tx::PreflightPermit permit(tasks->preflight_, connection.user_id_);
+                tx::PreflightScan scan(std::move(*request));
+                bool done = false;
+                auto next = [&]() -> cobalt::task<std::optional<std::string>>
+                {
+                    if (done)
+                        co_return std::nullopt;
+                    auto run = [&]
+                    {
+                        auto batch = scan.next(stop);
+                        json::object line{
+                            {"scanned", std::to_string(batch.scanned_)}
+                        };
+                        if (batch.summary_)
+                        {
+                            line["summary"] = service::http::encodeReport(*batch.summary_);
+                            done = true;
+                        }
+                        else if (manifest)
+                            line["entries"] = service::http::encodeEntries(batch.entries_);
+                        return json::serialize(line) + "\n";
+                    };
+                    co_return co_await work::run(config.workers(), work::WorkKind::file, run, stop);
+                };
+                streaming = true;
+                co_return co_await connection.streamReply(
+                    wire::status::ok, core::http::fromChunks<std::string>(next), std::nullopt,
+                    "application/x-ndjson", config);
+            }
+            if (target == "/service/file/archive/preflight/destination")
+            {
+                tx::PreflightPermit permit(tasks->preflight_);
+                auto run = [&]
+                {
+                    tx::DestinationCheck check;
+                    check.directory_ = obj.at("directory").as_string();
+                    check.method_ = obj.at("method").as_string();
+                    check.codec_ = obj.at("codec").as_string();
+                    if (auto* n = obj.if_contains("level"))
+                        check.level_ = n->to_number<int>();
+                    check.confirmed_ = obj.at("confirmed").as_bool();
+                    check.links_ = tx::linkMode(obj.at("links").as_string());
+                    auto& entries = obj.at("entries").as_array();
+                    if (json::serialize(entries).size() > tx::manifest_bytes)
+                        throw std::invalid_argument("Manifest too large");
+                    return tx::inspectDestination(check, service::http::decodeEntries(entries),
+                                                  tasks->allow_archive_links_, stop);
+                };
+                auto report = co_await work::run(config.workers(), work::WorkKind::file, run, stop);
+                auto body = json::serialize(service::http::encodeReport(report));
+                streaming = true;
+                co_return co_await connection.staticBodyReply(wire::status::ok, body, body.size(),
+                                                              "application/json", config);
+            }
+        }
+        catch (const work::WorkException&)
+        {
+            if (streaming)
+                throw;
+            status = wire::status::service_unavailable;
+        }
+        catch (const std::exception&)
+        {
+            if (streaming)
+                throw;
+        }
+        co_await connection.errorReply(status, "Invalid archive preflight", config);
     }
 
     NETDISK_CONTROLLER_RESPONSE(downloadArchive)

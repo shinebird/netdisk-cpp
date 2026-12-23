@@ -15,7 +15,9 @@ import {useFilePreview} from './files/filePreview'
 import {explain,FileError} from './files/fileApi'
 import {getFileInfo} from './files/fileList'
 import {linkLabel,special,useSelectionLinks} from './files/fileLinks'
-import {archivePreview} from './transfer/archiveSelection'
+import {usePreflight} from './transfer/preflight'
+import PreflightResult from './transfer/PreflightResult.vue'
+import {archivePreview,archiveSelection} from './transfer/archiveSelection'
 import {archiveConflict,containing,useFileSearch} from './files/fileSearch'
 import {date,drive,size,title,useFileTable} from './files/fileTable'
 
@@ -27,6 +29,7 @@ const showLarge=ref(false),copyStatus=ref('')
 const searchEnabled=ref(false),archiveTree=ref(false),keepTree=ref(true)
 const preserveLinks=ref(false),methods=ref<string[]>([])
 const linked=computed(()=>linkProfiles(profiles.value,methods.value))
+const check=usePreflight(),preflight=ref(false)
 const archives=ref(false),files=ref(false),previews=ref(false)
 const uploads=useUploads(dir=>directory.refresh(dir))
 const {error:uploadError,ready,step}=uploads
@@ -38,6 +41,7 @@ const directory=useDirectory(uploads.signal,caps=>{
   const search=caps?.fileSearch
   searchEnabled.value=search?.version===1&&search.maxResults>=1000&&search.maxDepth>=32&&search.maxScanned===1000000
   linksEnabled.value=caps?.batchDownloadLinks===true
+  preflight.value=caps?.archivePreflight?.version===1&&caps.archivePreflight.source
   archives.value=caps?.browserArchiveDownload===true
   methods.value=archives.value?linkMethods(caps?.archiveLinks):[]
   if(!methods.value.length)preserveLinks.value=false
@@ -146,12 +150,18 @@ async function exportLinks(path:string){
   await nextTick()
   document.getElementById('batch-links')?.scrollIntoView({block:'nearest'})
 }
+function inspectSelection(){
+  const selection={...archiveSelection([...selected.keys()],archiveBase.value),...archive.value,...(preserveLinks.value?{preserveLinks:true}:{})}
+  void check.inspect('source',{selection})
+}
 function downloadSelection(){
+  check.reset()
   if(!busy.value&&!stale.value&&selected.size&&!conflict.value)
     void download(archiveDownload([...selected.keys()],!!first.value?.isDirectory,archive.value,archives.value,archiveBase.value,preserveLinks.value))
 }
 watch([()=>[...selected.keys()],archive,archiveBase,preserveLinks,loading,stale],()=>{
   copyStatus.value=''
+  check.reset()
   links.cancel()
   reset()
 })
@@ -323,11 +333,13 @@ function upload(event:Event){
       {{ preparing==='file'?'正在准备下载…':'下载' }}
     </button>
     <button v-if="first?.isDirectory" :disabled="!!preparing||!!links.busy.value" @click="exportLinks(first.absolutePath)">获取批量下载链接</button>
+    <button v-if="preflight&&archives" :disabled="!!preparing||!!conflict||check.running.value" @click="inspectSelection">归档预检</button>
     <button v-if="archives||batch||first?.isDirectory" :disabled="!!preparing||!!conflict" @click="downloadSelection">
       {{ preparing==='archive'?'正在准备压缩包…':'下载压缩包' }}
     </button>
     <button v-if="preparing" @click="cancelPreparation">取消准备</button>
   </div>
+  <PreflightResult :check="check"/>
   <p v-if="comparison" role="status">{{ comparison }}</p>
   <p v-if="conflict" role="alert">{{ conflict }}</p>
   <p v-if="first?.isDirectory&&!linksEnabled" class="upload-tip">旧版批量下载链接含登录信息，请勿分享。</p>

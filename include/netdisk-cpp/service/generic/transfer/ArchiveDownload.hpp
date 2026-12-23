@@ -47,8 +47,8 @@ namespace netdisk::service::transfer
         -> std::expected<std::vector<utils::compression::ArchiveInput>, ArchiveError>;
     auto treeInputs(const ArchiveRequest& request, std::stop_token stop)
         -> std::expected<std::vector<utils::compression::ArchiveInput>, ArchiveError>;
-    auto prepareArchive(const ArchiveRequest& request, std::stop_token stop)
-        -> std::expected<ArchivePlan, ArchiveError>;
+    auto prepareArchive(const ArchiveRequest& request, std::stop_token stop,
+                        bool diagnostics = false) -> std::expected<ArchivePlan, ArchiveError>;
     // The original browser route accepts an empty list and skips missing inputs.
     auto legacyArchiveInputs(const std::vector<std::filesystem::path>& paths, std::stop_token stop)
         -> std::expected<std::vector<utils::compression::ArchiveInput>, ArchiveError>;

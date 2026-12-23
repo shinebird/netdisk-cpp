@@ -2,6 +2,8 @@
 import {computed,nextTick,onMounted,onBeforeUnmount,reactive,ref,watch} from 'vue'
 import TransferTasks from './TransferTasks.vue'
 import {taskName} from './transfer/taskTypes'
+import {usePreflight} from './transfer/preflight'
+import PreflightResult from './transfer/PreflightResult.vue'
 import {startTask} from './transfer/taskApi'
 import {archivePreview,archiveSelection} from './transfer/archiveSelection'
 import ArchiveOptions from './ArchiveOptions.vue'
@@ -9,6 +11,7 @@ import {auth,bytes,linkMethods,linkProfiles,capabilities,parseCapabilities,encod
 const props=defineProps<{upload:boolean}>()
 const emit=defineEmits<{tasks:[supported:boolean]}>()
 const tasks=ref<InstanceType<typeof TransferTasks>>()
+const check=usePreflight(),preflight=ref(false)
 const background=ref(false),checking=ref(true)
 const naming=ref(false),name=ref('')
 const canPull=ref(false),pull=ref(false),paths=ref(''),digest=ref('')
@@ -129,7 +132,8 @@ function finish(){busy.value=false;stopping.value=false;disconnect()}
 function sources(){
   return fields.source.replace(/"\s*"/g,'";"').split(/[;\r\n]+/).map(v=>v.trim().replace(/^"(.*)"$/,'$1')).filter(Boolean)
 }
-async function submitBackground(){
+watch([fields,archive,keepTree,paths,basePath,peerProtocol,grpcPort,pull,confirmed,preserveLinks,copyLinks,digest,proxy,proxyType],check.reset,{deep:true})
+async function submitBackground(inspect=false){
   try{
     const input:Record<string,unknown>={destination:fields.dest}
     if(naming.value){
@@ -147,9 +151,11 @@ async function submitBackground(){
         :verified?{verifiedHttpsTarget:{host:url.hostname,port:Number(url.port||443),confirmed:confirmed.value}}
         :{host:fields.host.trim(),...(peerProtocol.value==='java'?{javaCompatible:true}:{})}
       const selection=archiveSelection(treeMode.value?selectedPaths.value:sources(),treeMode.value?basePath.value:undefined)
-      const {headers,remote}=await credentials(verified)
+      const {headers,remote}=inspect&&(peerProtocol.value==='java'||proxy.useProxy)
+        ?{headers:{username:fields.username,Token:''},remote:undefined}
+        :await credentials(verified&&!inspect)
       if(page.signal.aborted)return
-      if(verified){
+      if(verified&&!inspect){
         const {method,codec,level}=archive.value
         if(preserveLinks.value&&(!linkMethods(remote?.archiveLinks,true).includes(method)||copyLinks.value&&!remote?.archiveLinks?.copyFallback))
           throw new Error('目标未开启链接恢复或不支持所选链接策略。')
@@ -168,6 +174,11 @@ async function submitBackground(){
         username:headers.username,token:headers.Token,...archiveSelection(selected,treeMode.value?basePath.value:undefined),...archive.value,
         ...linkOptions(),confirmed:confirmed.value,...(digest.value?{sha256:digest.value}:{})}
     }else input.source=fields.source.trim()
+    if(inspect){
+      busy.value=false
+      await check.inspect(props.upload?'upload':'extract',input)
+      return
+    }
     const task=await startTask(kind,input,page.signal)
     if(page.signal.aborted)return
     tasks.value?.follow(task)
@@ -221,8 +232,10 @@ async function connect(run:number){
     }
   }catch(e){error.value=message(e);phase.value='连接失败';finish()}
 }
-function start(){
-  if(busy.value)return
+function start(inspect=false){
+  if(busy.value||check.running.value)return
+  if(inspect&&(!background.value||!preflight.value))return
+  check.reset()
   error.value='';notice.value=''
   if(peerProtocol.value==='grpc'){
     if(!background.value||!grpcSupported.value||(!pull.value&&proxy.useProxy)){error.value='使用 gRPC 需要执行端支持，并且只能直连。';return}
@@ -244,14 +257,14 @@ function start(){
       error.value='基目录和源路径不能包含上级跳转。';return
     }
   }
-  if(confirmed.value&&checkedTransfer.value&&
+  if(!inspect&&confirmed.value&&checkedTransfer.value&&
     !window.confirm('允许覆盖 '+(pull.value?'当前网盘':fields.host)+' 的 '+fields.dest+' 下的同名文件？'))return
   if(!pull.value&&proxy.useProxy&&(!proxy.proxy.hostname.trim()||!Number.isInteger(proxy.proxy.port)||proxy.proxy.port<1||proxy.proxy.port>65535)){
     error.value='请在传输设置中填写代理地址和有效端口';return
   }
   try{if(!pull.value)proxyOptions()}catch(e){error.value=message(e);return}
   busy.value=true;started.value=false;session.value=undefined;stats.value={};phase.value='正在建立连接'
-  if(background.value)void submitBackground()
+  if(background.value)void submitBackground(inspect)
   else connect(++generation)
 }
 async function stop(){
@@ -272,6 +285,7 @@ onMounted(async()=>{
   verifiedSupported.value=props.upload&&info?.transferTasks===true&&info.backgroundBatchUpload===true&&info.backgroundVerifiedHttpsUpload===true
   if(info&&(canPull.value||props.upload&&(info.batchUploadArchive||grpcSupported.value||verifiedSupported.value)))local.value=info.download
   if(verifiedSupported.value)peerProtocol.value='verified'
+  preflight.value=info?.archivePreflight?.version===1&&info.archivePreflight.peer
   background.value=info?.transferTasks===true&&
     (props.upload?info.backgroundBatchUpload:info.backgroundExtraction)===true
   methods.value=linkMethods(info?.backgroundArchiveLinks,!props.upload)
@@ -285,7 +299,7 @@ onBeforeUnmount(()=>{page.abort();generation++;probeVersion++;busy.value=false;d
 </script>
 <template>
 <div class="heading"><h1>{{ upload?'批量上传':'下载并解压' }}</h1></div>
-<div class="transfer-layout"><div style="min-width:0"><form class="card transfer-form" @submit.prevent="start"><fieldset :disabled="busy">
+<div class="transfer-layout"><div style="min-width:0"><form class="card transfer-form" @submit.prevent="start()"><fieldset :disabled="busy">
 <div class="options" v-if="canPull">
   <label>来源类型<select v-model="pull">
     <option :value="false">HTTP(S) 直链或本机归档</option>
@@ -361,7 +375,9 @@ onBeforeUnmount(()=>{page.abort();generation++;probeVersion++;busy.value=false;d
 <template v-if="upload||pull"><button v-if="local.length&&peerProtocol!=='grpc'&&peerProtocol!=='java'" type="button" :disabled="probing" @click="probe">{{ probing?'正在检测…':'检测双方支持的压缩格式' }}</button><ArchiveOptions :profiles="preserveLinks&&linked.length?linked:profiles" :storage-key="(pull?'archivePullProfile':'uploadProfile')+(preserveLinks?'Links':'')" @change="archive=$event"/></template>
 <label v-if="pull">归档 SHA-256（可选）<input v-model.trim="digest" pattern="[a-fA-F0-9]{64}" placeholder="64 位十六进制摘要"></label>
 <template v-else><label><input v-model="proxy.useProxy" type="checkbox" :disabled="peerProtocol==='grpc'||(peerProtocol==='verified'&&!proxy.useProxy)"> 使用代理</label><template v-if="proxy.useProxy"><label>代理协议<select v-model="proxyType"><option value="http">HTTP</option><option value="socks5" :disabled="!socksSupported">SOCKS5</option></select></label><div class="pair"><label>代理主机<input v-model.trim="proxy.proxy.hostname" required></label><label>端口<input type="number" v-model.number="proxy.proxy.port" min="1" max="65535" required></label></div><div v-if="proxyType==='socks5'" class="pair"><label>代理用户名（可选）<input v-model="proxyUsername" autocomplete="off" :required="!!proxyPassword"></label><label>代理密码<input type="password" v-model="proxyPassword" autocomplete="off" :required="!!proxyUsername"></label></div></template></template></div></details>
-<p v-if="notice" role="status">{{ notice }}</p><button class="primary start" :disabled="probing||checking||(treeMode&&!checkedTransfer)||(preserveLinks&&!canPreserve)">{{ upload?'开始上传':'开始下载' }}</button></fieldset></form>
+<p v-if="notice" role="status">{{ notice }}</p><button v-if="preflight&&background" type="button" :disabled="probing||checking||check.running.value" @click="start(true)">归档预检</button>
+<button class="primary start" :disabled="check.running.value||probing||checking||(treeMode&&!checkedTransfer)||(preserveLinks&&!canPreserve)">{{ upload?'开始上传':'开始下载' }}</button></fieldset></form>
+<PreflightResult :check="check"/>
 <p v-if="background&&error" role="alert">{{ error }}</p>
 </div>
 <TransferTasks v-if="background" ref="tasks" :kind="kind"/>

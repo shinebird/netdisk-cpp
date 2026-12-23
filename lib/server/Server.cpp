@@ -1,4 +1,6 @@
 #include "netdisk-cpp/server/Server.hpp"
+#include "netdisk-cpp/client/ArchivePreflight.hpp"
+
 #include "netdisk-cpp/controller/generic/security/UserAuthenticator.hpp"
 #include "netdisk-cpp/controller/http/Controller.hpp"
 #include "netdisk-cpp/controller/http/security/AuthorizationManager.hpp"
@@ -286,6 +288,12 @@ namespace netdisk::server
         lookups.grpc_ = service::grpc::lookupArchive;
 #endif
         tasks.allow_archive_links_ = options_.allow_archive_links_;
+        tasks.inspect_peer_ =
+            [this, &workers](service::transfer::TaskRequest input, std::stop_token stop)
+        {
+            return client::inspectPeer(workers, options_.trust_, options_.tls_verify_peer_,
+                                       options_.allow_archive_links_, std::move(input), stop);
+        };
         tasks.initialize(std::move(stores.tasks_), std::move(lookups));
         tasks.receipts_.initialize(std::move(stores.receipts_));
         tasks.receipts_.cross_ = options_.grpc_port_.has_value();

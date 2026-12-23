@@ -203,6 +203,10 @@ netdisk download resume --task TASK --protocol grpc --grpc-port 8444
 
 默认不覆盖已有文件。按 Ctrl+C 暂停，再将示例中的 `TASK` 替换为列表中的任务 ID。已知完整文件摘要时，可用 `--sha256` 指定预期值。详见[原生下载与跨协议续传](docs/native-download.md)。
 
+### 归档传输预检
+
+执行 `upload --archive`、`download --archive`、`task upload` 或 `task extract` 前，可加 `--preflight` 查看源文件、链接节省量、目标冲突与可用空间。网页在文件列表或批量传输页点击「归档预检」。预检只查元数据，不发送文件正文，也不创建后台任务。直链和 Java 兼容模式只能检查部分内容。详见[预检结果和检查范围](docs/archive-preflight.md)。
+
 ### 批量压缩上传
 
 `netdisk upload --archive` 可通过 HTTPS 或 gRPC 把多个本地文件和目录打包发送，由服务端解包到目标目录。默认使用 ZIP，保留目录层级和空目录。要保留所选项相对于本机某个目录的路径，加上 [`--relative-to`](docs/native-archive-upload.md#保留目录结构)。
@@ -283,6 +287,7 @@ python -B tests/native_archive_extract.py build/grpc-functional/tools/netdisk/ne
 [批量压缩上传测试](tests/native_archive_upload.py) 使用本机 TLS 验证两端回执、逐文件摘要、空目录、中断、并发竞争和停机。gRPC 测试需要 `protoc`、`grpcio` 和 `protobuf`。关闭 gRPC 时去掉 `--grpc` 和 `--lifecycle` 及其路径。无控制台时去掉 `--signals`。
 
 ```sh
+python -B tests/archive_preflight.py build/grpc-functional/tools/netdisk/netdisk --grpc --browser
 python -B tests/native_archive_upload.py build/grpc-functional/tools/netdisk/netdisk --grpc --signals --lifecycle build/grpc-functional/netdisk-server-test
 python -B tests/archive_receipts.py build/grpc-functional/tools/netdisk/netdisk --grpc --history
 python -B tests/archive_receipts.py build/grpc-functional/tools/netdisk/netdisk --grpc --sqlite --history

@@ -13,7 +13,12 @@ try{
   await page.getByLabel('用户名').fill('user')
   await page.getByLabel('密码').fill(process.env.NETDISK_TEST_PASSWORD)
   await Promise.all([page.waitForURL('**/user/files'),page.getByRole('button',{name:'登录'}).click()])
-  if(mode==='links'){
+  const checking=mode==='preflight'
+  const requests=[]
+  if(checking)page.on('request',r=>{
+    if(/\/service\/(transfer\/(upload|extract)|file\/download\/archive\/prepare)$/.test(r.url()))requests.push(r.url())
+  })
+  if(mode==='links'||checking){
     await page.getByLabel('目录路径').fill(base)
     await page.getByRole('button',{name:'转到',exact:true}).click()
     await page.locator('.crumb').filter({hasText:base}).waitFor()
@@ -25,15 +30,23 @@ try{
     await page.getByLabel('压缩格式').selectOption({label:'TAR'})
     await page.getByText('列表设置').tap()
     await page.getByLabel('选择 '+basename(first),{exact:true}).check()
-    const [prepared,file]=await Promise.all([
-      page.waitForResponse('**/service/file/download/archive/prepare'),
-      page.waitForEvent('download'),
-      page.getByRole('button',{name:'下载压缩包',exact:true}).tap()
-    ])
-    assert.equal(prepared.status(),200)
-    assert.equal(prepared.request().postDataJSON().preserveLinks,true)
-    await file.saveAs(join(root,'browser.tar'))
-    console.log('PASS browser linked archive ticket and download')
+    if(checking){
+      await page.getByRole('button',{name:'归档预检'}).tap()
+      await page.getByText(/预检通过/).waitFor()
+      await page.getByText(/硬链接 1 · 软链接 2/).waitFor()
+      await page.getByLabel('选择 '+basename(first),{exact:true}).uncheck()
+      await page.getByText(/预检通过/).waitFor({state:'hidden'})
+    }else{
+      const [prepared,file]=await Promise.all([
+        page.waitForResponse('**/service/file/download/archive/prepare'),
+        page.waitForEvent('download'),
+        page.getByRole('button',{name:'下载压缩包',exact:true}).tap()
+      ])
+      assert.equal(prepared.status(),200)
+      assert.equal(prepared.request().postDataJSON().preserveLinks,true)
+      await file.saveAs(join(root,'browser.tar'))
+      console.log('PASS browser linked archive ticket and download')
+    }
   }
   for(const push of [true,false]){
     const op=push?'upload':'extract'
@@ -49,7 +62,7 @@ try{
     await tree.check()
     await page.getByLabel(push?'源服务器基目录':'远端网盘基目录').fill(base)
     const input=page.getByLabel(push?'源文件及目录':'远端文件及目录')
-    const links=mode==='links'
+    const links=mode==='links'||checking
     const paths=links?[first]:[first,second,empty]
     await input.fill(paths.join('\n'))
     const start=page.getByRole('button',{name:push?'开始上传':'开始下载'})
@@ -78,6 +91,15 @@ try{
       await page.getByLabel('接收端无法创建链接时允许复制文件').check()
       assert.equal(await page.getByLabel('压缩格式').locator('option:checked').innerText(),'ZSTD')
     }else await page.getByText('甲/同名;1.txt',{exact:true}).waitFor()
+    if(checking){
+      await page.getByRole('button',{name:'归档预检'}).tap()
+      await page.getByText(/预检有提醒/).waitFor()
+      await page.getByText(/硬链接 1 · 软链接 2/).waitFor()
+      assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth))
+      await page.getByLabel('保存路径').fill(join(root,'changed'))
+      await page.getByText(/预检有提醒/).waitFor({state:'hidden'})
+      continue
+    }
     const sent=page.waitForRequest('**/service/transfer/'+op)
     await start.tap()
     const request=(await sent).postDataJSON()
@@ -95,6 +117,7 @@ try{
     assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth))
   }
   assert.deepEqual(errors,[])
-  console.log(mode==='links'?'PASS mobile archive upload, pull and link receipts':
+  assert.deepEqual(requests,[])
+  console.log(checking?'PASS archive preflight, invalidation, no submission':mode==='links'?'PASS mobile archive upload, pull and link receipts':
     'PASS mobile relative archive upload and pull, compatibility switches and semicolons')
 }finally{await close()}

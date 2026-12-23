@@ -1,0 +1,498 @@
+#include "netdisk-cpp/service/generic/transfer/ArchivePreflight.hpp"
+#include "netdisk-cpp/core/work/WorkManager.hpp"
+#include "netdisk-cpp/service/generic/transfer/UploadSource.hpp"
+#include "netdisk-cpp/utils/compression/StagedExtraction.hpp"
+#include "netdisk-cpp/utils/filesystem/FileLinks.hpp"
+#include "netdisk-cpp/utils/filesystem/TemporaryUpload.hpp"
+
+#include <algorithm>
+#include <limits>
+#include <stdexcept>
+
+namespace netdisk::service::transfer
+{
+    namespace fs = std::filesystem;
+    namespace archive = utils::compression;
+    namespace disk = utils::filesystem;
+    namespace
+    {
+        void check(std::stop_token stop)
+        {
+            if (stop.stop_requested())
+                throw core::work::WorkException(core::work::WorkError::cancelled);
+        }
+        void add(std::uint64_t& n, std::uint64_t amount)
+        {
+            if (amount > std::numeric_limits<std::uint64_t>::max() - n)
+                throw archive::ArchiveLimit("Size overflow");
+            n += amount;
+        }
+        auto nameOf(const fs::path& path) -> std::string
+        {
+            auto u = path.generic_u8string();
+            return {u.begin(), u.end()};
+        }
+        auto clean(const fs::path& path) -> bool
+        {
+            if (path.empty() || path.has_root_path())
+                return false;
+            for (const auto& part : path)
+                if (!disk::validUploadFileName(part) || disk::protectedEntryName(part) ||
+                    part.native().find_first_of(fs::path("\\:").native()) !=
+                        fs::path::string_type::npos)
+                    return false;
+            return true;
+        }
+    } // namespace
+    PreflightPermit::PreflightPermit(PreflightBudget& budget, std::optional<std::int64_t> owner)
+        : budget_(budget), owner_(owner)
+    {
+        std::lock_guard lock(budget.mutex_);
+        if (owner ? (budget.owners_.size() >= 4 || !budget.owners_.insert(*owner).second)
+                  : budget.destinations_ >= 8)
+            throw core::work::WorkException(core::work::WorkError::busy);
+        if (!owner)
+            ++budget.destinations_;
+    }
+    PreflightPermit::~PreflightPermit()
+    {
+        std::lock_guard lock(budget_.mutex_);
+        if (owner_)
+            budget_.owners_.erase(*owner_);
+        else
+            --budget_.destinations_;
+    }
+    auto unavailablePreflight(std::string code) -> PreflightReport
+    {
+        PreflightReport report;
+        report.incomplete_ = true;
+        report.issue(std::move(code), {}, true);
+        return report;
+    }
+    auto linkMode(utils::compression::ArchiveLinks mode) -> std::string
+    {
+        using enum utils::compression::ArchiveLinks;
+        return mode == off ? "off" : mode == strict ? "error" : "copy";
+    }
+    auto linkMode(std::string_view name) -> utils::compression::ArchiveLinks
+    {
+        using enum utils::compression::ArchiveLinks;
+        if (name == "off")
+            return off;
+        if (name == "error")
+            return strict;
+        if (name == "copy")
+            return copy;
+        throw std::invalid_argument("Invalid link mode");
+    }
+    auto PreflightReport::status() const -> std::string_view
+    {
+        if (errors_)
+            return "BLOCKED";
+        if (incomplete_)
+            return "INCOMPLETE";
+        return warnings_ ? "WARNING" : "READY";
+    }
+    void PreflightReport::issue(std::string code, std::string entry, bool warning)
+    {
+        ++(warning ? warnings_ : errors_);
+        if (issues_.size() >= issue_limit)
+        {
+            truncated_ = true;
+            return;
+        }
+        if (entry.size() > 256)
+        {
+            entry.clear();
+            truncated_ = true;
+        }
+        issues_.push_back({warning ? "WARNING" : "ERROR", std::move(code), std::move(entry)});
+    }
+    void PreflightReport::merge(const PreflightReport& r)
+    {
+        add(errors_, r.errors_);
+        add(warnings_, r.warnings_);
+        incomplete_ |= r.incomplete_;
+        truncated_ |= r.truncated_;
+        destination_ |= r.destination_;
+        capabilities_ |= r.capabilities_;
+        if (r.available_)
+            available_ = std::min(available_.value_or(*r.available_), *r.available_);
+        space_ = available_.has_value();
+        for (auto& i : r.issues_)
+            if (issues_.size() < issue_limit)
+                issues_.push_back(i);
+            else
+                truncated_ = true;
+    }
+    void PreflightReport::finish(bool copy)
+    {
+        if (!available_)
+            return;
+        if (payload_ > *available_)
+            issue("INSUFFICIENT_SPACE", {}, true);
+        else if (copy && fallback_ > *available_ - payload_)
+            issue("FALLBACK_SPACE", {}, true);
+    }
+
+    void PreflightScan::prepare(std::stop_token stop)
+    {
+        if (selection_.paths_.size() > archive_tree_selections)
+            throw archive::ArchiveLimit("Too many paths");
+        if (!selectArchive(selection_))
+        {
+            report_.issue("UNSUPPORTED_PROFILE");
+            return;
+        }
+        report_.capabilities_ = true;
+        std::set<fs::path, decltype(&archiveNameLess)> paths(&archiveNameLess);
+        for (auto& value : selection_.paths_)
+        {
+            check(stop);
+            const auto path = localPath(value).lexically_normal();
+            if (!path.is_absolute())
+            {
+                report_.issue("INVALID_SOURCE");
+                continue;
+            }
+            if (!paths.insert(path).second)
+                report_.issue("DUPLICATE_SELECTION", nameOf(path.filename()), true);
+        }
+        for (const auto& path : paths)
+        {
+            for (auto parent = path.parent_path(); parent != path;)
+            {
+                if (paths.contains(parent))
+                {
+                    report_.issue("OVERLAPPING_SELECTION", nameOf(path.filename()));
+                    break;
+                }
+                if (parent == parent.root_path())
+                    break;
+                parent = parent.parent_path();
+            }
+        }
+        if (report_.errors_)
+            return;
+        auto plan = prepareArchive(selection_, stop, true);
+        if (!plan)
+        {
+            switch (plan.error())
+            {
+            case ArchiveError::conflict:
+                report_.issue("DUPLICATE_ARCHIVE_NAME");
+                break;
+            case ArchiveError::missing:
+                report_.issue("SOURCE_MISSING");
+                break;
+            case ArchiveError::denied:
+                report_.issue("SOURCE_DENIED");
+                break;
+            case ArchiveError::too_large:
+                throw archive::ArchiveLimit("Plan too large");
+            default:
+                report_.issue(selection_.links_ != archive::ArchiveLinks::off ? "UNSUPPORTED_LINK"
+                              : selection_.base_path_                         ? "INVALID_BASE_PATH"
+                                                                              : "INVALID_SOURCE");
+            }
+            return;
+        }
+        plan_ = std::move(*plan);
+        cursor_.emplace(plan_->inputs_);
+    }
+    auto PreflightScan::inspect(const archive::ArchiveInput& input) -> std::optional<ManifestEntry>
+    {
+        using enum archive::ArchiveMember;
+        auto& r = report_;
+        if (input.entry_name_.empty())
+        {
+            ++r.skipped_;
+            return {};
+        }
+        ManifestEntry e{nameOf(input.entry_name_), {}, nameOf(input.target_)};
+        if (!clean(input.entry_name_))
+        {
+            r.issue("INVALID_ENTRY", e.name_);
+            return {};
+        }
+        auto kind = input.member_;
+        if (kind == original)
+        {
+            auto st = fs::symlink_status(input.source_);
+            if (fs::is_directory(st))
+                kind = directory;
+            else if (fs::is_regular_file(st))
+                kind = regular;
+            else
+            {
+                if (input.layout_ == archive::ArchiveLayout::relative)
+                    r.issue("UNSUPPORTED_ENTRY", e.name_);
+                else
+                    ++r.skipped_;
+                return {};
+            }
+        }
+        if (kind == directory)
+        {
+            e.kind_ = "DIRECTORY";
+            ++r.directories_;
+        }
+        else if (kind == symbolic || kind == hard)
+        {
+            e.size_ = input.linked_size_;
+            add(r.fallback_, e.size_);
+            if (kind == symbolic)
+            {
+                e.kind_ = "SYMBOLIC_LINK";
+                ++r.symbolic_;
+            }
+            else
+            {
+                e.kind_ = "HARD_LINK";
+                ++r.hard_;
+                add(r.logical_, e.size_);
+                add(r.saved_, e.size_);
+                add(r.potential_, e.size_);
+            }
+        }
+        else
+        {
+            auto file = archive::inspectArchiveFile(input);
+            e.kind_ = "REGULAR";
+            e.size_ = file.size_;
+            ++r.files_;
+            add(r.logical_, e.size_);
+            add(r.payload_, e.size_);
+            if (!plan_->links_ && file.multiple_)
+            {
+                if (file.identity_.empty())
+                    r.potential_known_ = false;
+                else if (!ids_.insert(file.identity_).second)
+                    add(r.potential_, e.size_);
+                else if ((budget_ += 128 + file.identity_.size()) > 256UZ * 1024 * 1024)
+                    throw archive::ArchiveLimit("Identity budget");
+            }
+        }
+        return e;
+    }
+    auto PreflightScan::next(std::stop_token stop) -> PreflightBatch
+    {
+        PreflightBatch batch;
+        std::size_t bytes = 512;
+        auto& r = report_;
+        try
+        {
+            check(stop);
+            if (!cursor_ && !done_)
+                prepare(stop);
+            if (!cursor_)
+                done_ = true;
+            for (unsigned n = 0; !done_ && n < 512 && batch.entries_.size() < manifest_batch; ++n)
+            {
+                check(stop);
+                if (!pending_)
+                {
+                    auto entry = cursor_->next();
+                    if (!entry)
+                    {
+                        r.source_ = !r.errors_;
+                        done_ = true;
+                        break;
+                    }
+                    if (r.scanned_ == 1000000)
+                        throw archive::ArchiveLimit("Entries");
+                    ++r.scanned_;
+                    try
+                    {
+                        pending_ = inspect(*entry);
+                    }
+                    catch (const std::system_error&)
+                    {
+                        r.issue("SOURCE_UNREADABLE", nameOf(entry->entry_name_));
+                    }
+                    if (!pending_)
+                        continue;
+                }
+                auto cost = 128 + 6 * (pending_->name_.size() + pending_->target_.size());
+                if (bytes + cost > manifest_bytes)
+                {
+                    if (batch.entries_.empty())
+                        throw archive::ArchiveLimit("Manifest entry");
+                    break;
+                }
+                bytes += cost;
+                batch.entries_.push_back(std::move(*pending_));
+                pending_.reset();
+            }
+        }
+        catch (const archive::ArchiveLimit&)
+        {
+            r.incomplete_ = true;
+            r.issue("INSPECTION_LIMIT", {}, true);
+            done_ = true;
+        }
+        catch (const archive::LinkError& e)
+        {
+            r.issue(e.what(), nameOf(e.entry_));
+            done_ = true;
+        }
+        catch (const core::work::WorkException&)
+        {
+            throw;
+        }
+        catch (const std::exception&)
+        {
+            check(stop);
+            r.issue("SOURCE_UNREADABLE");
+            done_ = true;
+        }
+        batch.scanned_ = r.scanned_;
+        if (done_ && batch.entries_.empty())
+        {
+            if (r.skipped_)
+                r.issue("SKIPPED_ENTRIES", {}, true);
+            if (!r.source_)
+                r.incomplete_ = true;
+            batch.summary_ = std::move(r);
+        }
+        return batch;
+    }
+
+    auto inspectDestination(const DestinationCheck& request, const Manifest& entries, bool restore,
+                            std::stop_token stop) -> PreflightReport
+    {
+        using Kind = disk::EntryKind;
+        PreflightReport report;
+        if (entries.size() > manifest_batch)
+            throw std::invalid_argument("Manifest too large");
+        const auto directory = localPath(request.directory_);
+        if (request.directory_.contains('\0') || !directory.is_absolute())
+            throw std::invalid_argument("Absolute destination required");
+        if (!request.save_ &&
+            !selectArchive(ArchiveRequest{
+                {"entry"}, request.method_, request.codec_, request.level_, {}, request.links_}))
+            report.issue("UNSUPPORTED_PROFILE");
+        if (!request.save_ && request.links_ != archive::ArchiveLinks::off && !restore)
+            report.issue("UNSUPPORTED_LINK_RESTORE");
+        report.capabilities_ = true;
+        auto probe = [](const fs::path& p) -> std::optional<Kind>
+        {
+            try
+            {
+                return disk::inspectEntry(p).links_.kind_;
+            }
+            catch (const std::system_error& e)
+            {
+                if (e.code() == std::errc::no_such_file_or_directory)
+                    return {};
+                throw;
+            }
+        };
+        bool missing = false;
+        try
+        {
+            auto parent = directory.root_path();
+            if (probe(parent) != Kind::directory)
+            {
+                report.issue("DESTINATION_UNAVAILABLE");
+                return report;
+            }
+            for (const auto& part : directory.relative_path())
+            {
+                check(stop);
+                if (part.empty() || part == ".")
+                    continue;
+                if (!clean(part))
+                    throw std::invalid_argument("Invalid destination");
+                if (missing)
+                    continue;
+                const auto type = probe(parent / part);
+                if (!type)
+                {
+                    missing = true;
+                    continue;
+                }
+                if (type != Kind::directory)
+                {
+                    report.issue("DESTINATION_TYPE_CONFLICT");
+                    return report;
+                }
+                parent /= part;
+            }
+            std::error_code ec;
+            const auto space = fs::space(parent, ec);
+            if (!ec && space.available != static_cast<std::uintmax_t>(-1))
+            {
+                report.available_ = space.available;
+                report.space_ = true;
+            }
+            else
+                report.issue("SPACE_UNKNOWN", {}, true);
+        }
+        catch (const std::system_error&)
+        {
+            report.issue("DESTINATION_UNAVAILABLE");
+            return report;
+        }
+        if (entries.empty())
+        {
+            report.issue("WRITE_ACCESS_UNVERIFIED", {}, true);
+            if (!request.save_ && request.links_ != archive::ArchiveLinks::off)
+                report.issue("LINK_CREATION_UNVERIFIED", {}, true);
+            if (request.method_ == "7z")
+                report.issue("TEMPORARY_SPACE_UNKNOWN", {}, true);
+        }
+        for (const auto& e : entries)
+        {
+            check(stop);
+            const auto name = localPath(e.name_);
+            const bool symbolic = e.kind_ == "SYMBOLIC_LINK";
+            const bool link = symbolic || e.kind_ == "HARD_LINK";
+            if (e.name_.contains('\0') || e.target_.contains('\0') || !clean(name) ||
+                e.name_.contains('\\') || (link && request.links_ == archive::ArchiveLinks::off) ||
+                (!link && (e.kind_ != "DIRECTORY" && e.kind_ != "REGULAR")) ||
+                (!link && !e.target_.empty()))
+                throw std::invalid_argument("Invalid manifest");
+            if (link)
+            {
+                const auto target = localPath(e.target_);
+                const auto resolved =
+                    symbolic ? (name.parent_path() / target).lexically_normal() : target;
+                if (target.empty() || target.has_root_path() || e.target_.contains('\\') ||
+                    !clean(resolved))
+                    throw std::invalid_argument("Invalid link target");
+            }
+            if (missing)
+                continue;
+            auto current = directory;
+            try
+            {
+                for (auto it = name.begin(); it != name.end(); ++it)
+                {
+                    check(stop);
+                    current /= *it;
+                    const auto kind = probe(current);
+                    if (!kind)
+                        break;
+                    if (std::next(it) != name.end() || e.kind_ == "DIRECTORY")
+                    {
+                        if (*kind == Kind::directory)
+                            continue;
+                        report.issue("DESTINATION_TYPE_CONFLICT", e.name_);
+                        break;
+                    }
+                    if (*kind != Kind::regular)
+                        report.issue("DESTINATION_TYPE_CONFLICT", e.name_);
+                    else
+                        report.issue("DESTINATION_EXISTS", e.name_, request.confirmed_);
+                }
+            }
+            catch (const std::system_error&)
+            {
+                report.issue("DESTINATION_UNAVAILABLE", e.name_);
+            }
+        }
+        report.destination_ = true;
+        return report;
+    }
+} // namespace netdisk::service::transfer
