@@ -3,6 +3,7 @@
 #include "Preflight.hpp"
 #include "TransferCommand.hpp"
 #include "netdisk-cpp/client/ArchivePreflight.hpp"
+#include "netdisk-cpp/client/DeltaPreflight.hpp"
 #include "netdisk-cpp/client/DownloadClient.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadSource.hpp"
@@ -169,7 +170,7 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
         "delta", "Reuse blocks in resumable files or overwrite-if-different archives")(
         "incremental", "Omit identical files during verified tar transfers")(
         "compare-content", "Preflight only: hash same-size regular files on both sides")(
-        "preflight", "Inspect an archive without transferring file data")(
+        "preflight", "Inspect an archive or delta transfer without sending file data")(
         "archive", "Stream files and directories into one archive (no resume)")(
         "preserve-links", "Preserve file links in tar archives (default zstd)")(
         "link-fallback", po::value<std::string>(),
@@ -207,8 +208,8 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
     if (fileDelta && (command != "download" || resume == "off"))
         throw std::invalid_argument("--delta requires a new resumable file transfer");
     const bool batch = vm.count("archive") != 0;
-    if (vm.count("preflight") && (!batch || command != "download"))
-        throw std::invalid_argument("--preflight requires download --archive");
+    if (vm.count("preflight") && ((!batch && !fileDelta) || command != "download"))
+        throw std::invalid_argument("--preflight requires download --archive or --delta");
     const bool extract = vm.count("extract") != 0;
     if (extract && (!batch || vm.count("name")))
         throw std::invalid_argument("--extract requires --archive and cannot use --name");
@@ -223,8 +224,8 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
         throw std::invalid_argument("--delta requires --on-conflict overwrite-if-different");
     const bool incremental = vm.count("incremental") != 0 || (batch && vm.count("delta") != 0);
     if (incremental &&
-        (vm.count("preflight") || vm.count("compare-content") || vm.count("sha256") || !batch ||
-         !extract || direct || !comparesExisting(conflict) ||
+        (vm.count("compare-content") || vm.count("sha256") || !batch || !extract || direct ||
+         !comparesExisting(conflict) ||
          !netdisk::utils::compression::supportsIncremental(archive.request_.method_)))
         throw std::invalid_argument("--incremental requires direct verified tar transfer with "
                                     "skip-identical or overwrite-if-different");
@@ -380,6 +381,14 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
         {
             auto secret = direct ? std::string{} : password(vm.count("password-stdin") != 0);
             netdisk::tools::readProxyPassword(options, vm.count("password-stdin") != 0);
+            if (fileDelta)
+            {
+                auto report = co_await client::inspectFiles(options, runtime.workers_,
+                                                            std::move(secret), {}, queue);
+                code = netdisk::tools::outputPreflight(report);
+                co_return;
+            }
+
             for (auto& req : queue)
             {
                 auto report = co_await client::inspectDownload(options, runtime.workers_,

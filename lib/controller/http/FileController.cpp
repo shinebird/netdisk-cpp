@@ -480,6 +480,16 @@ namespace netdisk::controller::http
                     {                "uploadArchive",                                                 true},
                     {           "batchUploadArchive",                                                 true},
                 };
+                result["deltaPreflight"] = boost::json::object{
+                    {        "version",                          1},
+                    {     "fileUpload", config.uploads_ != nullptr},
+                    {   "fileDownload",                       true},
+                    {  "archiveUpload",   config.tasks_ != nullptr},
+                    {"archiveDownload",   config.tasks_ != nullptr},
+                    {    "archivePeer",   config.tasks_ != nullptr},
+                    {"storageEstimate",                       true},
+                    {"trafficEstimate",                       true}
+                };
                 result["fileDelta"] = boost::json::object{
                     {        "version",                                   1},
                     {         "upload",          config.uploads_ != nullptr},

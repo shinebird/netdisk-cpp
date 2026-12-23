@@ -620,7 +620,7 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
             throw std::invalid_argument("--delta requires --on-conflict overwrite-if-different");
         peer.incremental_ = vm.count("incremental") != 0 || vm.count("delta") != 0;
         if (peer.incremental_ &&
-            (vm.count("preflight") || vm.count("compare-content") || vm.count("sha256") ||
+            (vm.count("compare-content") || vm.count("sha256") ||
 
              (!pull && (!upload || (!peer.verified_https_ && peer_protocol != "grpc"))) ||
              !comparesExisting(peer.conflict_) ||

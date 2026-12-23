@@ -5,6 +5,7 @@
 #include "netdisk-cpp/service/http/ArchivePreflight.hpp"
 
 #include <array>
+#include <charconv>
 #include <stdexcept>
 
 #include <boost/asio/strand.hpp>
@@ -59,6 +60,7 @@ namespace netdisk::service::http
                     if (!session_id_.empty())
                         req.set("Netdisk-Preflight-Id", session_id_);
                     req.body() = json::serialize(body);
+                    tx::accumulate(exchange_bytes_, req.body().size());
                     req.prepare_payload();
                     req.keep_alive(!source);
                     auto& socket = connection_->stream();
@@ -66,7 +68,9 @@ namespace netdisk::service::http
                     if (source)
                         parser.body_limit(boost::none);
                     else
-                        parser.body_limit(tx::manifest_bytes);
+                        parser.body_limit(route.starts_with("/service/file/uploads/")
+                                              ? 320U * 1024
+                                              : tx::manifest_bytes);
                     co_await wire::async_read_header(socket, input_, parser, cobalt::use_op);
                     const auto& reply = parser.get();
                     if (reply.result() == wire::status::not_implemented ||
@@ -81,6 +85,62 @@ namespace netdisk::service::http
                         throw std::runtime_error("Invalid HTTPS preflight response");
                     input_.reserve(65536);
                     co_return true;
+                }
+                auto probe(const tx::FileProbe& q) -> cobalt::task<tx::FileProbeReply> override
+                {
+                    wire::response_parser<wire::buffer_body> parser;
+                    std::string path = "/service/file/uploads/delta/preflight";
+                    json::object body;
+                    if (q.action_ == "open")
+                        body = {
+                            { "fileName",                 q.name_},
+                            {"directory",            q.directory_},
+                            {"confirmed",            q.confirmed_},
+                            { "fileSize", std::to_string(q.size_)}
+                        };
+                    else
+                    {
+                        path += "/signatures";
+                        body = {
+                            {"preflightId",           tx::hex(q.id_)},
+                            { "firstBlock", std::to_string(q.first_)},
+                            {     "action",                q.action_}
+                        };
+                    }
+                    if (!co_await send(false, body, parser, false, path))
+                        throw std::runtime_error("PEER_UNSUPPORTED");
+                    auto source = core::http::fromHttpBody(connection_->stream(), input_, parser);
+                    std::array<char, 16384> block;
+                    std::string text;
+                    while (auto n = co_await source(block))
+                        text.append(block.data(), n);
+                    if (!parser.get().keep_alive())
+                        connection_.reset();
+                    tx::accumulate(exchange_bytes_, text.size());
+                    auto value = json::parse(text);
+                    auto& o = value.as_object();
+                    tx::FileProbeReply r;
+                    r.exists_ = o.at("exists").as_bool();
+                    r.issue_ = o.at("issue").as_string();
+                    if (r.issue_.empty())
+                        r.id_ = tx::binary(o.at("preflightId").as_string(), 16);
+                    auto read = [](const json::value& v)
+                    {
+                        std::string_view s = v.as_string();
+                        std::uint64_t n{};
+                        auto end = s.data() + s.size();
+                        auto result = std::from_chars(s.data(), end, n);
+                        if (result.ec != std::errc{} || result.ptr != end)
+                            throw std::invalid_argument("Invalid byte count");
+                        return n;
+                    };
+                    r.basis_ = read(o.at("basisSize"));
+                    if (auto a = o.if_contains("availableBytes"))
+                        r.available_ = read(*a);
+                    auto& sig = o.at("signatures").as_string();
+                    if (!sig.empty())
+                        r.signatures_ = tx::binary(sig, sig.size() / 2);
+                    co_return r;
                 }
                 auto exchange(std::string_view action, const tx::IncrementalFrame& frame)
                     -> cobalt::task<tx::IncrementalFrame> override
@@ -99,7 +159,11 @@ namespace netdisk::service::http
                         text.append(block.data(), n);
                     if (!parser.get().keep_alive())
                         connection_.reset();
-                    co_return decodeFrame(json::parse(text).as_object());
+                    tx::accumulate(exchange_bytes_, text.size());
+                    auto result = decodeFrame(json::parse(text).as_object());
+                    for (auto size : {frame.page_.size(), result.page_.size()})
+                        tx::accumulate(encoded_pages_, ((size + 2) / 3) * 4);
+                    co_return result;
                 }
                 auto scan(const tx::ArchiveRequest& selection, const tx::ManifestSink& sink)
                     -> cobalt::task<tx::PreflightReport> override

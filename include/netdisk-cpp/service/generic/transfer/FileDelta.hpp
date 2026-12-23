@@ -17,9 +17,11 @@ namespace netdisk::service::transfer
             std::string version_;
             std::uint64_t size_{};
             std::string instructions_;
+            std::string reason_;
+            std::uint64_t scanned_{}, exchange_{};
     };
     auto planDownload(boost::asio::random_access_file& handle, const FileDeltaQuery& query,
                       std::stop_token stop) -> FileDeltaReply;
-    auto downloadSlices(const FileDeltaReply& reply, std::uint64_t basis)
-        -> utils::delta::DeltaPlan;
+    auto downloadSlices(const FileDeltaReply& reply, std::uint64_t basis,
+                        std::string* reason = nullptr) -> utils::delta::DeltaPlan;
 } // namespace netdisk::service::transfer

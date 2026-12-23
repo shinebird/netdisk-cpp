@@ -75,12 +75,15 @@ namespace netdisk::service::grpc
                 auto status = co_await op->wait_for_finish(cobalt::use_op);
                 checkDownload(status, true);
             }
-            auto plan(tx::DownloadTransfer& x, const tx::FileDeltaQuery& query)
-                -> cobalt::task<tx::FileDeltaReply>
+            auto calculate(const client::ClientOptions& options, bool preview,
+                           const tx::FileDeltaQuery& query) -> cobalt::task<tx::FileDeltaReply>
             {
                 pb::GetCapabilitiesRequest info;
                 pb::GetCapabilitiesResponse caps;
-                co_await unary(&Stub::async::GetCapabilities, info, caps, x.options_.stop_);
+                co_await unary(&Stub::async::GetCapabilities, info, caps, options.stop_);
+                if (preview && (!caps.delta_preflight().file_download() ||
+                                caps.delta_preflight().version() != 1))
+                    throw std::runtime_error("PEER_UNSUPPORTED");
                 auto& d = caps.file_delta();
                 if (d.version() != 1 || !d.download() || d.weak_algorithm() != "rollsum32" ||
                     d.strong_algorithm() != "sha256")
@@ -91,11 +94,20 @@ namespace netdisk::service::grpc
                 in.set_if_version(query.version_);
                 in.set_basis_size(query.basis_size_);
                 in.set_signatures(query.signatures_);
-                co_await unary(&Stub::async::PlanDeltaDownload, in, out, x.options_.stop_);
-                co_return tx::FileDeltaReply{out.version(), out.file_size(),
-                                             std::move(*out.mutable_instructions())};
+                co_await unary(&Stub::async::PlanDeltaDownload, in, out, options.stop_);
+                co_return tx::FileDeltaReply{out.version(),
+                                             out.file_size(),
+                                             std::move(*out.mutable_instructions()),
+                                             out.fallback_reason(),
+                                             out.scanned_bytes(),
+                                             in.ByteSizeLong() + out.ByteSizeLong()};
             }
 
+            auto plan(tx::DownloadTransfer& x, const tx::FileDeltaQuery& query)
+                -> cobalt::task<tx::FileDeltaReply>
+            {
+                return calculate(x.options_, false, query);
+            }
             auto receive(tx::DownloadTransfer& x) -> cobalt::task<void>
             {
                 const auto& record = x.sink_.record();
@@ -153,6 +165,13 @@ namespace netdisk::service::grpc
                 checkDownload(status, !record.version_.empty());
             }
     };
+    auto inspectFilePlan(const client::ClientOptions& options, const std::string& token,
+                         const transfer::FileDeltaQuery& query)
+        -> boost::cobalt::task<transfer::FileDeltaReply>
+    {
+        DownloadSession peer(options, token);
+        co_return co_await peer.calculate(options, true, query);
+    }
     auto download(tx::DownloadTransfer& x, const std::string& token,
                   std::shared_ptr<DownloadSession>& session) -> cobalt::task<client::DownloadResult>
     {

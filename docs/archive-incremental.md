@@ -22,7 +22,7 @@ netdisk download --archive --extract --server https://localhost:8443 --username 
 
 大小不同的文件不做内容比对。两端对相同大小的非空候选各读取一次，仅交换分批摘要。不同文件仍需重新读取及打包。目录项随归档传输，空目录可以保留。全部复用时仍需完成协议、归档结束块、校验和回执流程。即使只改了一个字节也会发送该文件的完整内容。源树大、相同内容少或本地网络很快时，扫描与计算摘要可能比节约的网络时间更长。
 
-支持 `tar` 和由能力字段 `methods` 列出的 tar 压缩变体，支持 `--relative-to`。不能与 `--preserve-links`、外部完整归档摘要 `--sha256`、`--preflight` 或 `--compare-content` 同时使用。若想先评估，单独运行[内容预检](archive-preflight.md#内容预检)，再用相同选择和策略启动增量传输。正式传输会重新计算计划。
+支持 `tar` 和由能力字段 `methods` 列出的 tar 压缩变体，支持 `--relative-to`。不能与 `--preserve-links`、外部完整归档摘要 `--sha256` 或 `--compare-content` 同时使用。若想先评估，在原命令上加 [`--preflight`](delta-preflight.md)。正式传输会重新计算计划。
 
 ## 服务器间传输
 

@@ -159,6 +159,58 @@ namespace netdisk::service::http
         if (r.available_)
             o["availableBytes"] = std::to_string(*r.available_);
 
+        if (r.delta_)
+        {
+            auto& e = *r.delta_;
+            auto& s = e.storage_;
+            auto& d = o["delta"].emplace_object();
+            auto& a = o["storage"].emplace_object();
+            d["block"] = e.block_;
+            d["complete"] = true;
+            d["reason"] = e.reason_;
+            auto& reasons = d["reasons"].emplace_object();
+            for (auto& [k, n] : e.reasons_)
+                reasons[k] = std::to_string(n);
+            if (s.available_bytes_)
+                a["availableBytes"] = std::to_string(*s.available_bytes_);
+            o["estimatedWriteBytes"] = std::to_string(s.planned_write_bytes_);
+            d["logicalBytes"] = std::to_string(e.logical_bytes_);
+            d["reusedFiles"] = std::to_string(e.reused_files_);
+            d["reusedFileBytes"] = std::to_string(e.reused_file_bytes_);
+            d["patchedFiles"] = std::to_string(e.patched_files_);
+            d["reusedBlocks"] = std::to_string(e.reused_blocks_);
+            d["reusedBlockBytes"] = std::to_string(e.reused_block_bytes_);
+            d["literalBytes"] = std::to_string(e.literal_bytes_);
+            d["fullTransferFiles"] = std::to_string(e.full_transfer_files_);
+            d["fullTransferBytes"] = std::to_string(e.full_transfer_bytes_);
+            d["fallbackFiles"] = std::to_string(e.fallback_files_);
+            d["signatureBytes"] = std::to_string(e.signature_bytes_);
+            d["instructionBytes"] = std::to_string(e.instruction_bytes_);
+            d["encodedMetadataBytes"] = std::to_string(e.encoded_metadata_bytes_);
+            d["estimatedPayloadBytes"] = std::to_string(e.estimated_payload_bytes_);
+            d["estimatedSavingBytes"] = std::to_string(e.estimated_saving_bytes_);
+            d["preflightExchangeBytes"] = std::to_string(e.preflight_exchange_bytes_);
+            d["sourceReadBytes"] = std::to_string(e.source_read_bytes_);
+            d["destinationReadBytes"] = std::to_string(e.destination_read_bytes_);
+            d["downloadRanges"] = std::to_string(e.download_ranges_);
+            auto& volumes = a["volumes"].emplace_array();
+            for (auto& v : e.volumes_)
+            {
+                auto& volume = volumes.emplace_back(nullptr).emplace_object();
+                if (v.available_bytes_)
+                    volume["availableBytes"] = std::to_string(*v.available_bytes_);
+                volume["plannedWriteBytes"] = std::to_string(v.planned_write_bytes_);
+                volume["largestStagingBytes"] = std::to_string(v.largest_staging_bytes_);
+                volume["minimumFreeBytes"] = std::to_string(v.minimum_free_bytes_);
+                volume["conservativeFreeBytes"] = std::to_string(v.conservative_free_bytes_);
+                volume["replacedBytes"] = std::to_string(v.replaced_bytes_);
+            }
+            a["plannedWriteBytes"] = std::to_string(s.planned_write_bytes_);
+            a["largestStagingBytes"] = std::to_string(s.largest_staging_bytes_);
+            a["minimumFreeBytes"] = std::to_string(s.minimum_free_bytes_);
+            a["conservativeFreeBytes"] = std::to_string(s.conservative_free_bytes_);
+            a["replacedBytes"] = std::to_string(s.replaced_bytes_);
+        }
         if (r.content_)
         {
             auto& x = *r.content_;
@@ -348,7 +400,7 @@ namespace netdisk::service::http
                 r.estimated_write_ = number(*v);
         }
         else if (o.contains("estimatedSkippedFiles") || o.contains("estimatedSkippedBytes") ||
-                 (o.contains("estimatedWriteBytes") && !r.content_))
+                 (o.contains("estimatedWriteBytes") && !r.content_ && !o.contains("delta")))
             throw std::invalid_argument("Unexpected estimate");
         if (o.contains("conflictPolicy") && !r.estimated_skipped_)
         {
@@ -370,6 +422,59 @@ namespace netdisk::service::http
             r.minimum_write_ = number(o.at("minimumWriteBytes"));
         if (o.contains("maximumWriteBytes"))
             r.maximum_write_ = number(o.at("maximumWriteBytes"));
+        if (o.contains("delta"))
+        {
+            auto& d = o.at("delta").as_object();
+            auto& a = o.at("storage").as_object();
+            if (!d.at("complete").as_bool())
+                throw std::invalid_argument("Incomplete estimate");
+            auto& e = r.delta_.emplace();
+            auto& s = e.storage_;
+            e.block_ = d.at("block").as_bool();
+            e.reason_ = d.at("reason").as_string();
+            for (auto& item : d.at("reasons").as_object())
+                e.reasons_[std::string(item.key())] = number(item.value());
+            if (auto n = a.if_contains("availableBytes"))
+                s.available_bytes_ = number(*n);
+            r.estimated_write_ = number(o.at("estimatedWriteBytes"));
+            e.logical_bytes_ = number(d.at("logicalBytes"));
+            e.reused_files_ = number(d.at("reusedFiles"));
+            e.reused_file_bytes_ = number(d.at("reusedFileBytes"));
+            e.patched_files_ = number(d.at("patchedFiles"));
+            e.reused_blocks_ = number(d.at("reusedBlocks"));
+            e.reused_block_bytes_ = number(d.at("reusedBlockBytes"));
+            e.literal_bytes_ = number(d.at("literalBytes"));
+            e.full_transfer_files_ = number(d.at("fullTransferFiles"));
+            e.full_transfer_bytes_ = number(d.at("fullTransferBytes"));
+            e.fallback_files_ = number(d.at("fallbackFiles"));
+            e.signature_bytes_ = number(d.at("signatureBytes"));
+            e.instruction_bytes_ = number(d.at("instructionBytes"));
+            e.encoded_metadata_bytes_ = number(d.at("encodedMetadataBytes"));
+            e.estimated_payload_bytes_ = number(d.at("estimatedPayloadBytes"));
+            e.estimated_saving_bytes_ = number(d.at("estimatedSavingBytes"));
+            e.preflight_exchange_bytes_ = number(d.at("preflightExchangeBytes"));
+            e.source_read_bytes_ = number(d.at("sourceReadBytes"));
+            e.destination_read_bytes_ = number(d.at("destinationReadBytes"));
+            e.download_ranges_ = number(d.at("downloadRanges"));
+            if (a.at("volumes").as_array().size() > 64)
+                throw std::invalid_argument("Too many volumes");
+            for (auto& v : a.at("volumes").as_array())
+            {
+                auto& volume = e.volumes_.emplace_back();
+                if (auto n = v.as_object().if_contains("availableBytes"))
+                    volume.available_bytes_ = number(*n);
+                volume.planned_write_bytes_ = number(v.at("plannedWriteBytes"));
+                volume.largest_staging_bytes_ = number(v.at("largestStagingBytes"));
+                volume.minimum_free_bytes_ = number(v.at("minimumFreeBytes"));
+                volume.conservative_free_bytes_ = number(v.at("conservativeFreeBytes"));
+                volume.replaced_bytes_ = number(v.at("replacedBytes"));
+            }
+            s.planned_write_bytes_ = number(a.at("plannedWriteBytes"));
+            s.largest_staging_bytes_ = number(a.at("largestStagingBytes"));
+            s.minimum_free_bytes_ = number(a.at("minimumFreeBytes"));
+            s.conservative_free_bytes_ = number(a.at("conservativeFreeBytes"));
+            s.replaced_bytes_ = number(a.at("replacedBytes"));
+        }
         r.validateEstimate();
         r.validateIssues(legacy);
         if (std::string_view(o.at("status").as_string()) != r.status())
@@ -476,6 +581,8 @@ namespace netdisk::service::http
             o["indexes"] = json::value_from(f.indexes_);
         if (!f.digests_.empty())
             o["digests"] = encodeDigests(f.digests_);
+        if (f.estimate_)
+            o["estimate"] = encodeReport(*f.estimate_);
         return o;
     }
     auto decodeFrame(const json::object& o) -> tx::IncrementalFrame
@@ -540,6 +647,8 @@ namespace netdisk::service::http
             f.indexes_ = decodeIndexes(o.at("indexes").as_array());
         if (o.contains("digests"))
             f.digests_ = decodeDigests(o.at("digests").as_array());
+        if (auto s = o.if_contains("estimate"))
+            f.estimate_ = std::make_shared<tx::PreflightReport>(decodeReport(s->as_object()));
         return f;
     }
     auto encodeIncremental(const utils::compression::ArchiveIncrementalStats& s) -> json::object

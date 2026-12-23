@@ -163,6 +163,10 @@ try{
       await page.getByText(/源端读取 2 字节 · 目标端读取 2 字节/).waitFor()
       if(delta)await writeFile(join(target,'1'),(await readFile(join(first,'1'))).subarray(1))
       if(incremental)await page.getByLabel(delta?'块级增量传输':'文件级增量传输',{exact:false}).check()
+      if(incremental){
+        await page.getByRole('button',{name:'归档预检'}).tap()
+        await page.getByText(/预计传输正文/).waitFor()
+      }
       const started=[]
       page.on('request',r=>{if(r.url().endsWith('/service/transfer/'+op))started.push(r)})
       page.once('dialog',d=>d.dismiss())

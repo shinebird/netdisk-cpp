@@ -10,6 +10,7 @@ export interface Snapshot {
   errors:string; warnings:string; remoteUnconfirmed:boolean
 }
 export const phases:Record<string,string>={
+  scanning:'扫描文件',comparing:'比较文件',signing:'生成块签名',matching:'匹配旧块',estimating:'估算流量与空间',validating:'复核预检结果',
   selecting_candidates:'筛选同名文件',hashing_source:'读取源文件',hashing_destination:'读取目标文件',comparing_content:'比较内容',
   preparing:'准备预检',indexing_links:'建立链接索引',resolving_links:'解析链接',
   enumerating:'扫描源目录',checking_destination:'核对目标',finalizing:'汇总结果'

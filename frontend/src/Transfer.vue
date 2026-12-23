@@ -148,7 +148,7 @@ function sources(){
 const compareContent=ref(false),contentSupported=ref(false)
 const canCompare=computed(()=>contentSupported.value&&preflight.value&&background.value&&comparing.value&&
   checkedTransfer.value&&!preserveLinks.value&&(outboundSupported.value||!proxy.useProxy))
-const deltaSupported=ref(false),incremental=ref<'off'|'file'|'block'>('off'),incrementalMethods=ref<string[]>([])
+const estimateSupported=ref(false),deltaSupported=ref(false),incremental=ref<'off'|'file'|'block'>('off'),incrementalMethods=ref<string[]>([])
 const canIncrement=computed(()=>background.value&&checkedTransfer.value&&comparing.value&&!preserveLinks.value&&
   (!pull.value||!digest.value)&&(outboundSupported.value||!proxy.useProxy)&&incrementalMethods.value.includes(archive.value.method))
 const canDelta=computed(()=>canIncrement.value&&deltaSupported.value&&conflict.value==='overwrite-if-different')
@@ -162,7 +162,8 @@ async function submitBackground(inspect=false){
     const skip=conflict.value==='skip'
     const key=conflict.value==='skip-identical'?'skipIdenticalDestination':
       conflict.value==='overwrite-if-different'?'overwriteIfDifferentDestination':skip?'skipExistingDestination':'destination'
-    const reduce=!inspect&&incremental.value!=='off'&&canIncrement.value
+    const reduce=incremental.value!=='off'&&canIncrement.value
+    if(inspect&&reduce&&!estimateSupported.value)throw new Error('当前网盘不支持增量预检，请先升级服务端。')
     const delta=reduce&&incremental.value==='block'
     if(delta&&!canDelta.value)throw new Error('当前设置不支持块级增量传输。')
     const input:Record<string,unknown>=reduce
@@ -224,7 +225,7 @@ async function submitBackground(inspect=false){
     }else input.source=fields.source.trim()
     if(inspect){
       busy.value=false
-      if(canCompare.value&&compareContent.value)input.compareContent=true
+      if(!reduce&&canCompare.value&&compareContent.value)input.compareContent=true
       await check.inspect(props.upload?'upload':'extract',input)
       return
     }
@@ -339,6 +340,7 @@ onMounted(async()=>{
   if(info&&(canPull.value||props.upload&&(info.batchUploadArchive||grpcSupported.value||verifiedSupported.value)))local.value=info.download
   if(verifiedSupported.value)peerProtocol.value='verified'
   const blocks=info?.archiveDelta
+  estimateSupported.value=info?.deltaPreflight?.version===1&&info.deltaPreflight.archivePeer===true
   deltaSupported.value=blocks?.version===1&&blocks.incrementalVersion===2&&blocks.strongAlgorithm==='sha256'&&
     blocks.weakAlgorithm==='rollsum32'&&(props.upload?blocks.backgroundPush:blocks.backgroundPull)===true
   const plan=info?.archiveIncremental
@@ -416,7 +418,8 @@ onBeforeUnmount(()=>{page.abort();generation++;probeVersion++;busy.value=false;d
     <small v-if="incremental==='block'">读取两端文件，复用目标端的相同数据块。目标端需有空间重建完整文件。收益不足时发送整个文件，对端不支持时停止。</small>
     <small v-else-if="incremental==='file'">正式传输会重新比对同名文件的大小和 SHA-256。只发送新增或需要覆盖的完整文件，保留空目录和目标端额外文件。对端不支持时停止。</small>
     <small v-else-if="comparing">目标端逐字节比较同名普通文件。内容相同时保留原文件，仍需传输完整归档。</small>
-    <template v-if="canCompare">
+    <small v-if="canIncrement&&incremental!=='off'">增量预检会读取文件并交换摘要或签名，正式传输时重新计算。预检不会发送文件正文或写入目标。</small>
+    <template v-else-if="canCompare">
       <label><input type="checkbox" v-model="compareContent" :disabled="busy||check.running.value">预检时比较文件内容（SHA-256）</label>
       <small>两端会读取同大小的非空同名文件并交换摘要。大文件可能耗时较长，预检不会写入目标。</small>
     </template>

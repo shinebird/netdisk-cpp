@@ -1,6 +1,8 @@
 #pragma once
+#include "netdisk-cpp/service/generic/transfer/DeltaPreflight.hpp"
 
 #include "netdisk-cpp/service/generic/transfer/ArchiveDownload.hpp"
+#include "netdisk-cpp/service/generic/transfer/TransferEstimate.hpp"
 #include "netdisk-cpp/utils/compression/ArchiveConflict.hpp"
 #include "netdisk-cpp/utils/compression/ArchiveEnumeration.hpp"
 #include "netdisk-cpp/utils/filesystem/FileLinks.hpp"
@@ -98,6 +100,7 @@ namespace netdisk::service::transfer
             std::optional<std::uint64_t> estimated_write_;
             std::optional<ComparisonEstimate> comparison_;
             std::optional<ContentEstimate> content_;
+            std::optional<DeltaEstimate> delta_;
             std::string batch_token_;
             Indexes candidates_;
             void validateContent(std::uint64_t files, std::uint64_t bytes) const;
@@ -146,6 +149,11 @@ namespace netdisk::service::transfer
             std::function<boost::cobalt::task<void>(const Digests&)> receive_digests_;
             std::string batch_token_;
             Digests reply_;
+            std::uint64_t exchange_bytes_{}, encoded_pages_{};
+            virtual auto probe(const FileProbe&) -> boost::cobalt::task<FileProbeReply>
+            {
+                throw std::logic_error("File preflight not supported");
+            }
             virtual ~RemotePreflight() = default;
             virtual auto exchange(std::string_view action, const IncrementalFrame&)
                 -> boost::cobalt::task<IncrementalFrame> = 0;

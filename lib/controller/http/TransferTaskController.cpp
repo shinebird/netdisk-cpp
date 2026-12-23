@@ -135,7 +135,7 @@ namespace netdisk::controller::http::response
                     obj.if_contains(in.delta_ ? "deltaDestination" : "incrementalDestination"))
             {
                 auto& d = entry->as_object();
-                if (inspect || d.size() != 2)
+                if ((inspect && in.compare_content_) || d.size() != 2)
                     throw std::invalid_argument("Invalid incremental destination");
                 in.incremental_ = true;
                 in.conflict_ = utils::compression::comparisonPolicy(d.at("policy").as_string());

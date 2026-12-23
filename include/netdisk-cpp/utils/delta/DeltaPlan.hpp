@@ -26,5 +26,6 @@ namespace netdisk::utils::delta
     };
     auto decode(std::string_view data, std::uint64_t base, std::uint64_t size) -> DeltaPlan;
     auto match(std::FILE*, std::uint64_t size, std::uint64_t base, std::string_view signatures,
-               std::stop_token stop) -> DeltaPlan;
+               std::stop_token stop, std::string* reason = nullptr,
+               std::uint64_t* scanned = nullptr) -> DeltaPlan;
 } // namespace netdisk::utils::delta

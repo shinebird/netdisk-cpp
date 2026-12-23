@@ -86,6 +86,14 @@ namespace netdisk::controller::grpc
                         const transfer::v1::LogoutRequest* request,
                         transfer::v1::LogoutResponse* response)
                 -> ::grpc::ServerUnaryReactor* override;
+            auto OpenIncrementalPreflight(::grpc::CallbackServerContext*,
+                                          const transfer::v1::ArchiveIncrementalFrame*,
+                                          transfer::v1::ArchiveIncrementalFrame*)
+                -> ::grpc::ServerUnaryReactor* override;
+            auto FinishIncrementalPreflight(::grpc::CallbackServerContext*,
+                                            const transfer::v1::ArchiveIncrementalFrame*,
+                                            transfer::v1::ArchiveIncrementalFrame*)
+                -> ::grpc::ServerUnaryReactor* override;
             auto OpenArchiveIncremental(::grpc::CallbackServerContext* context,
                                         const transfer::v1::ArchiveIncrementalFrame* request,
                                         transfer::v1::ArchiveIncrementalFrame* response)
@@ -182,6 +190,14 @@ namespace netdisk::controller::grpc
                                      transfer::v1::RevokeBatchDownloadLinksResponse* response)
                 -> ::grpc::ServerUnaryReactor* override;
 
+            auto PreflightDeltaUpload(::grpc::CallbackServerContext*,
+                                      const transfer::v1::PreflightDeltaUploadRequest*,
+                                      transfer::v1::PreflightFileReply*)
+                -> ::grpc::ServerUnaryReactor* override;
+            auto GetPreflightUploadSignatures(::grpc::CallbackServerContext*,
+                                              const transfer::v1::PreflightUploadSignaturesRequest*,
+                                              transfer::v1::PreflightFileReply*)
+                -> ::grpc::ServerUnaryReactor* override;
             auto GetUploadSignatures(::grpc::CallbackServerContext*,
                                      const transfer::v1::FileSignatureRequest*,
                                      transfer::v1::FileSignatures*)

@@ -43,7 +43,8 @@ namespace netdisk::service::transfer
         namespace archive = utils::compression;
         auto version = archive::contentVersion(path, initial.size_);
         auto input = archive::openContent(path, version, initial.size_);
-        auto plan = delta::match(input.get(), initial.size_, q.basis_size_, q.signatures_, stop);
+        auto plan = delta::match(input.get(), initial.size_, q.basis_size_, q.signatures_, stop,
+                                 &out.reason_, &out.scanned_);
         if (snapshot(handle).version_ != initial.version_ ||
             archive::contentVersion(path, initial.size_) != version)
             throw UploadError(Issue::conflict, "Source changed");
@@ -52,7 +53,8 @@ namespace netdisk::service::transfer
         return out;
     }
 
-    auto downloadSlices(const FileDeltaReply& reply, std::uint64_t basis) -> delta::DeltaPlan
+    auto downloadSlices(const FileDeltaReply& reply, std::uint64_t basis, std::string* reason)
+        -> delta::DeltaPlan
     {
         if (reply.instructions_.empty())
             return {};
@@ -89,7 +91,11 @@ namespace netdisk::service::transfer
         }
         plan.ops_ = std::move(ops);
         if (ranges > 256 || !plan.beneficial())
+        {
+            if (reason)
+                *reason = ranges > 256 ? "RANGE_LIMIT" : "INSUFFICIENT_SAVINGS";
             return {};
+        }
         return plan;
     }
 } // namespace netdisk::service::transfer

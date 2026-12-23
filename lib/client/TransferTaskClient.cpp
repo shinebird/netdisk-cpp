@@ -751,6 +751,13 @@ namespace netdisk::client
         auto report = co_await controlledPreflight(
             x.options_, x.token_, in.kind_ == tx::TaskKind::batch_upload ? "upload" : "extract",
             [&](const std::string& id) { return x.channel_->preflight(in, id); });
+        if (in.incremental_)
+        {
+            if (!report.errors_ && !report.incomplete_ &&
+                (!report.delta_ || report.delta_->block_ != in.delta_))
+                throw std::runtime_error("Preflight not acknowledged");
+            co_return report;
+        }
         if (in.compare_content_ && !report.content_ && report.incomplete_)
             co_return report;
         if (report.content_.has_value() != in.compare_content_ || !report.batch_token_.empty())
@@ -790,10 +797,9 @@ namespace netdisk::client
         in.kind_ = pull ? tx::TaskKind::download_and_extract : tx::TaskKind::batch_upload;
         in.incremental_ = request.incremental_;
         in.delta_ = request.delta_;
-        if (in.incremental_ &&
-            (inspect || !comparesExisting(request.conflict_) || request.java_compatible_ ||
-             (!pull && !request.verified_https_ &&
-              request.peer_protocol_ != tx::PeerProtocol::grpc)))
+        if (in.incremental_ && (!comparesExisting(request.conflict_) || request.java_compatible_ ||
+                                (!pull && !request.verified_https_ &&
+                                 request.peer_protocol_ != tx::PeerProtocol::grpc)))
             throw std::invalid_argument("Invalid incremental mode");
         in.paths_ = std::move(request.sources_);
         in.base_path_ = std::move(request.base_path_);

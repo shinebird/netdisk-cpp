@@ -39,7 +39,6 @@ def native(f, mode, src, old, receipts):
         for bad in [
             STRICT,
             ("--on-conflict", "skip"),
-            (*UPDATE, "--preflight"),
             (*UPDATE, "--preserve-links"),
         ]:
             f.call(op, *args, "--method", "tar", *bad, protocol=mode, error=True)
@@ -54,6 +53,10 @@ def native(f, mode, src, old, receipts):
         ]:
             dest.write_bytes(old)
             src.write_bytes(new)
+            (report,) = f.call(op, *args, "--method", method, *UPDATE, "--preflight", protocol=mode)
+            assert int(report["delta"]["estimatedPayloadBytes"]) == n, report
+            assert int(report["storage"]["plannedWriteBytes"]) == len(new), report
+            assert dest.read_bytes() == old and not list(dest.parent.glob("*.part"))
             (row,) = f.call(op, *args, "--method", method, *UPDATE, protocol=mode)
             verify(row, dest, new, n)
             if op == "upload":
@@ -85,6 +88,13 @@ def coverage(f, protocols):
         with src.open("rb") as data, dest.open("wb") as basis:
             data.seek(1)
             shutil.copyfileobj(data, basis, 1024 * 1024)
+        (preview,) = f.call(
+            "upload", "--archive", "--method", "tar", "--source", src, "--delta", *UPDATE, "--preflight",
+            protocol=mode
+        )
+        estimate = preview["delta"]
+        assert int(estimate["signatureBytes"]) == 16384 * 36 and estimate["literalBytes"] == "1", preview
+        assert int(estimate["reusedBlockBytes"]) == 1024**3 and dest.stat().st_size == 1024**3
         (row,) = f.call(
             "upload", "--archive", "--method", "tar", "--source", src, "--delta", *UPDATE, protocol=mode
         )
@@ -119,6 +129,14 @@ def mixed(f, mode, old):
     if mode == "grpc":
         allowed.add((HOST, f.rpc))
     proxy = SocksServer({p: p for p in allowed})
+    (preview,) = f.call(
+        "upload", "--archive", "--method", "tar", "--source", src, "--delta", *UPDATE, "--preflight",
+        protocol=mode
+    )
+    estimate = preview["delta"]
+    assert int(estimate["estimatedPayloadBytes"]) == 7 and estimate["reusedFiles"] == "1", preview
+    assert int(estimate["fullTransferBytes"]) == 6 and estimate["patchedFiles"] == "2", preview
+    assert not (dest / "empty").exists() and not (dest / "new").exists()
     with serving(proxy) as port:
         (row,) = f.call(
             "upload",
@@ -191,6 +209,10 @@ def tasks(f, peer, roots, src, old, control, data, proxy, port):
             "--tls-hello-record-bytes",
             "128",
         )
+        (report,) = f.invoke(*(x for x in args if x != "--wait"), "--preflight",
+                             lines=(peer.secret,), protocol=control)
+        assert report["delta"]["estimatedPayloadBytes"] == "1", report
+        assert dest.read_bytes() == old
         (item,) = f.invoke(*args, lines=(peer.secret,), protocol=control)
         assert item["state"] == "SUCCEEDED", item
         assert proxy.records and all(max(r) <= 128 for r in proxy.records)
@@ -246,8 +268,8 @@ def wire(f, old):
             code, body = end(conn, hashlib.sha256(payload).digest())
             assert (code == 200) == ok, (code, body[:200])
 
-    def ticket(bad=None):
-        key = call("open", **spec)["planId"]
+    def ticket(bad=None, preview=False):
+        key = call("preflight/open" if preview else "open", **spec)["planId"]
         size = str(len(old) + 1)
         entry = dict(name="item", kind="REGULAR", size=size, target="")
         call("step", 1, phase="probe", planId=key, entries=[entry])
@@ -273,9 +295,9 @@ def wire(f, old):
             baseBytes="0",
             lastPage=True,
             page=base64.b64encode(data).decode(),
-            code=400 if bad else 200,
+            code=400 if bad in ("range", "short") else 200,
         )
-        if bad:
+        if bad and bad != "seal":
             return
         call("step", 5, phase="delta-probe", planId=key)
         fields = [
@@ -296,9 +318,20 @@ def wire(f, old):
         digest = sha(
             b"".join(str(len(x)).encode() + b":" + x for x in [*(v.encode() for v in fields), raw, data])
         )
+        if preview:
+            if bad == "seal":
+                call("seal", 6, code=400, phase="seal", planId=key, planSha256=digest)
+            else:
+                reply = call("preflight/finish", 6, phase="estimate", planId=key, planSha256=digest)
+                assert reply["phase"] == "estimated" and not reply.get("ticket")
+                call("status", planId=key, code=400)
+            assert target.read_bytes() == old
+            return
         ack = call("seal", 6, phase="seal", planId=key, planSha256=digest)
         return {k: ack[k] for k in ("planId", "ticket", "planSha256")}
 
+    ticket(preview=True)
+    ticket("seal", preview=True)
     for bad in ("range", "short", "cancel"):
         ticket(bad)
     for payload in [b"y", b"", b"xx"]:

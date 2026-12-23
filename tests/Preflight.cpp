@@ -51,6 +51,39 @@ namespace
 #endif
     }
 
+    void estimates()
+    {
+        tx::PreflightReport r;
+        auto& e = r.delta_.emplace();
+        auto& s = e.storage_;
+        s.stage(10, 8, true);
+        s.stage(6, 5, true);
+        s.stage(12, 0, false);
+        check(s.minimum_free_bytes_ == 15 && s.conservative_free_bytes_ == 28 &&
+              s.largest_staging_bytes_ == 12);
+        s.available_bytes_ = 14;
+        e.logical_bytes_ = 30;
+        e.reused_files_ = 1;
+        e.reused_file_bytes_ = 2;
+        e.patched_files_ = 1;
+        e.reused_block_bytes_ = 9;
+        e.literal_bytes_ = 1;
+        e.full_transfer_files_ = 2;
+        e.full_transfer_bytes_ = 18;
+        e.block_ = true;
+        tx::finishEstimate(r);
+        check(e.estimated_saving_bytes_ == 11 && e.estimated_payload_bytes_ == 19 &&
+              r.warnings_ == 2);
+        roundTrip(r);
+        ++e.logical_bytes_;
+        rejected([&] { e.validate(); });
+        tx::StorageEstimate held;
+        held.stage(1, 100, false);
+        held.stage(9, 0, false);
+        check(held.minimum_free_bytes_ == 10);
+        rejected([&] { held.stage(UINT64_MAX, 0, false); });
+    }
+
     void content()
     {
         tx::PreflightReport r;
@@ -190,6 +223,7 @@ namespace
 } // namespace
 int main()
 {
+    estimates();
     content();
     repeated();
     batches();

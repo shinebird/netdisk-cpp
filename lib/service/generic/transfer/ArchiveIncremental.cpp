@@ -1,5 +1,6 @@
 #include "netdisk-cpp/service/generic/transfer/ArchiveIncremental.hpp"
 #include "netdisk-cpp/service/generic/transfer/ContentPreflight.hpp"
+#include "netdisk-cpp/utils/delta/BlockSignature.hpp"
 
 #include "netdisk-cpp/core/work/Worker.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadSource.hpp"
@@ -262,6 +263,85 @@ namespace netdisk::service::transfer
         key_.digest_ = stats_.plan_digest_ = chain_.digest();
         require(stats_.valid());
     }
+    auto IncrementalPlan::estimate(std::stop_token stop) const -> PreflightReport
+    {
+        PreflightReport report;
+        DeltaEstimate e;
+        StoragePlanner volumes;
+        const auto root = localPath(target_.directory_);
+        if (!source())
+            volumes.stage(root, 0, 0, false);
+        for (const auto& item : entries_)
+        {
+            if (stop.stop_requested())
+                throw work::WorkException(work::WorkError::cancelled);
+            if (item.action_ == 'D')
+            {
+                ++report.directories_;
+                continue;
+            }
+            if (item.local_)
+            {
+                const auto& local = *item.local_;
+                if (archive::contentVersion(
+                        local.path_, source() ? item.size_ : item.existing_size_) != local.version_)
+                    throw archive::ComparisonFailure(source() ? "SOURCE_CHANGED"
+                                                              : "DESTINATION_CHANGED");
+            }
+            else if (!source() && fs::exists(fs::symlink_status(root / localPath(item.name_))))
+                throw archive::ComparisonFailure("DESTINATION_CHANGED");
+            if (source() || item.action_ == 'S')
+                continue;
+            auto old = item.existing_size_;
+            bool reclaim = false;
+            if (old && item.local_)
+            {
+                std::error_code ec;
+                reclaim = fs::hard_link_count(item.local_->path_, ec) == 1 && !ec;
+                if (!reclaim)
+                    report.issue(IssueOrigin::destination, "RECLAIM_UNCERTAIN", item.name_, true);
+            }
+            volumes.stage((root / localPath(item.name_)).parent_path(), item.size_, old, reclaim);
+            if (item.action_ != 'P')
+            {
+                ++e.full_transfer_files_;
+                accumulate(e.full_transfer_bytes_, item.size_);
+                if (stats_.delta_)
+                {
+                    const auto code = item.action_ == 'C'                   ? "MISSING_BASIS"
+                                      : item.size_ < utils::delta::min_size ? "SOURCE_TOO_SMALL"
+                                      : item.size_ > utils::delta::max_size ? "SOURCE_TOO_LARGE"
+                                      : old < utils::delta::min_size        ? "BASIS_TOO_SMALL"
+                                      : old > utils::delta::max_size        ? "BASIS_TOO_LARGE"
+                                                                            : "MATCH_FALLBACK";
+                    ++e.reasons_[code];
+                }
+            }
+        }
+        if (source())
+            return report;
+        volumes.finish(e);
+        e.logical_bytes_ = stats_.selected_.bytes_;
+        e.reused_file_bytes_ = stats_.reused_.bytes_;
+        e.reused_files_ = stats_.reused_.files_;
+        e.source_read_bytes_ = stats_.source_read_;
+        e.destination_read_bytes_ = stats_.destination_read_;
+        if (stats_.delta_)
+        {
+            const auto& d = *stats_.delta_;
+            e.block_ = true;
+            e.reused_blocks_ = d.reused_blocks_;
+            e.reused_block_bytes_ = d.reused_bytes_;
+            e.patched_files_ = d.patched_files_;
+            e.literal_bytes_ = d.literal_bytes_;
+            e.signature_bytes_ = d.signature_bytes_;
+            e.instruction_bytes_ = d.instruction_bytes_;
+            e.fallback_files_ = d.fallback_files_;
+        }
+        report.delta_ = std::move(e);
+        finishEstimate(report);
+        return report;
+    }
     auto IncrementalPlan::sending() const -> std::expected<ArchivePlan, ArchiveError>
     {
         require(source() && stats_.valid());
@@ -382,6 +462,7 @@ namespace netdisk::service::transfer
                                                            lease};
             std::uint64_t sequence_{};
             bool busy_{}, sealed_{};
+            PlanPurpose purpose_ = PlanPurpose::transfer;
             State(PreflightBudget& budget, std::int64_t owner, const IncrementalFrame& f)
                 : owner_(owner), version_(f.version_),
                   permit_(budget, f.phase_ == "pull" ? std::optional(owner) : std::nullopt),
@@ -409,18 +490,21 @@ namespace netdisk::service::transfer
     {
         IncrementalFrame reply;
         reply.version_ = f.version_;
+        require(!f.estimate_);
         require(action == "step" || !f.hasPage());
         std::shared_ptr<State> s;
         {
             std::lock_guard lock(mutex_);
             purge();
             require(!draining_ && !parent.stop_requested());
-            if (action == "open")
+            if (action == "open" || action == "preflight/open")
             {
                 require(f.id_.empty() && !f.sequence_ && f.entries_.empty() && f.indexes_.empty() &&
                         f.digests_.empty() && f.decisions_.empty() && f.digest_.empty() &&
                         f.ticket_.empty());
                 s = std::make_shared<State>(budget_, owner, f);
+                if (action == "preflight/open")
+                    s->purpose_ = PlanPurpose::preflight;
                 reply.id_ = nonce();
                 reply.phase_ = f.phase_;
                 require(plans_.emplace(reply.id_, s).second);
@@ -454,17 +538,32 @@ namespace netdisk::service::transfer
         std::stop_callback cancel(parent, [&] { s->stop_.request_stop(); });
         try
         {
-            if (action == "seal")
+            if (action == "seal" || action == "preflight/finish")
             {
-                require(f.phase_ == "seal" && f.digest_.size() == 32 && f.entries_.empty() &&
-                        f.indexes_.empty() && f.digests_.empty() && f.decisions_.empty());
-                auto job = [&] { s->plan_->seal(); };
+                const bool inspect = s->purpose_ == PlanPurpose::preflight;
+                require(inspect == (action == "preflight/finish"));
+                require(f.phase_ == (inspect ? "estimate" : "seal") && f.digest_.size() == 32 &&
+                        f.entries_.empty() && f.indexes_.empty() && f.digests_.empty() &&
+                        f.decisions_.empty());
+                auto job = [&]
+                {
+                    s->plan_->seal();
+                    if (inspect)
+                    {
+                        auto report = s->plan_->estimate(s->stop_.get_token());
+                        if (!s->plan_->source())
+                            reply.estimate_ = std::make_shared<PreflightReport>(std::move(report));
+                    }
+                };
                 co_await work::run(workers, work::WorkKind::file, job, s->stop_.get_token());
                 require(f.digest_ == s->plan_->stats_.plan_digest_);
-                reply.phase_ = "sealed";
+                reply.phase_ = inspect ? "estimated" : "sealed";
                 reply.digest_ = f.digest_;
-                reply.ticket_ = nonce();
-                s->plan_->key_ = {f.id_, reply.ticket_, f.digest_};
+                if (!inspect)
+                {
+                    reply.ticket_ = nonce();
+                    s->plan_->key_ = {f.id_, reply.ticket_, f.digest_};
+                }
             }
             else
             {
@@ -476,6 +575,8 @@ namespace netdisk::service::transfer
             s->expires_ = std::chrono::steady_clock::now() + lease;
             s->busy_ = false;
             s->sealed_ = action == "seal";
+            if (action == "preflight/finish")
+                plans_.erase(f.id_);
             reply.version_ = f.version_;
             reply.id_ = f.id_;
             reply.sequence_ = ++s->sequence_;
@@ -503,7 +604,8 @@ namespace netdisk::service::transfer
         std::lock_guard lock(mutex_);
         purge();
         auto it = plans_.find(key.id_);
-        require(it != plans_.end() && it->second->owner_ == owner && it->second->sealed_);
+        require(it != plans_.end() && it->second->owner_ == owner &&
+                it->second->purpose_ == PlanPurpose::transfer && it->second->sealed_);
         auto plan = it->second->plan_;
         require(plan->source() == source && key.ticket_ == plan->key_.ticket_ &&
                 key.digest_ == plan->key_.digest_);

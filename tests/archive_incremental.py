@@ -67,7 +67,18 @@ def native(f, src, mode, receipts):
                     ("--method", "tar", *STRICT, "--preflight"), ("--method", "tar", *STRICT)):
             f.call(op, *args, *bad, protocol=mode, error=True)
         assert not (root / "new").exists() and (root / "changed").read_bytes() == b"old"
+        alias = root / "extra-link"
+        os.link(root / "longer", alias)
+        held, = f.call(op, *args, "--method", "tar", *UPDATE, "--preflight", protocol=mode)
+        assert "RECLAIM_UNCERTAIN" in json.dumps(held), held
+        assert alias.samefile(root / "longer") and alias.read_bytes() == b"1"
+        alias.unlink()
         for method, policy in (("tar", UPDATE), ("zstd", STRICT)):
+            report, = f.call(op, *args, "--method", method, *policy, "--preflight", protocol=mode)
+            estimate = report["delta"]
+            assert not estimate["block"] and int(estimate["reusedFiles"]) == (5 if policy == STRICT else 2), report
+            assert int(estimate["estimatedPayloadBytes"]) == (0 if policy == STRICT else 13), report
+            assert (root / "new").exists() == (policy == STRICT)
             row, = f.call(op, *args, "--method", method, *policy, protocol=mode)
             verify(row, src, root, policy == STRICT)
             if op == "upload":

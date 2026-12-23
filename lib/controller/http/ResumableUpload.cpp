@@ -151,6 +151,40 @@ namespace netdisk::controller::http
                 require(value && value->is_string());
                 return std::string(value->as_string());
             };
+            if (op == "preflight" || op == "inspectPage")
+            {
+                tx::FileProbe q;
+                if (op == "preflight")
+                {
+                    require(data.size() == 4 && data.at("confirmed").is_bool());
+                    q.directory_ = field("directory");
+                    q.name_ = field("fileName");
+                    q.confirmed_ = data.at("confirmed").as_bool();
+                    q.size_ = number(field("fileSize"));
+                    q.action_ = "open";
+                }
+                else
+                {
+                    require(data.size() == 3);
+                    q.id_ = tx::binary(field("preflightId"), 16);
+                    q.action_ = field("action");
+                    require(q.action_ != "open");
+                    auto n = number(field("firstBlock"));
+                    require(n <= 65536);
+                    q.first_ = static_cast<unsigned>(n);
+                }
+                auto r = service.inspect(owner, q, config.workers().stopToken());
+                json::object result{
+                    {"preflightId",           tx::hex(r.id_)},
+                    {     "exists",                r.exists_},
+                    {      "issue",                 r.issue_},
+                    {  "basisSize", std::to_string(r.basis_)},
+                    { "signatures",   tx::hex(r.signatures_)}
+                };
+                if (r.available_)
+                    result["availableBytes"] = std::to_string(*r.available_);
+                return result;
+            }
             if (op == "begin")
             {
                 const auto mode = field("digestMode", true);
@@ -220,7 +254,8 @@ namespace netdisk::controller::http
         {
             http::request_parser<http::string_body> body{std::move(parser)};
             co_await http::async_read(stream, buffer, body, boost::cobalt::use_op);
-            extra_data = std::move(body.get().body());
+            extra_data = std::make_pair(body.get()["Netdisk-Delta-Preflight"] == "1",
+                                        std::move(body.get().body()));
             co_return pro::make_proxy<core::http::proxy::Request>(std::move(body.get()));
         }
         NETDISK_CONTROLLER_REQUEST(writeUpload)
@@ -393,10 +428,19 @@ namespace netdisk::controller::http
                 boost::asio::random_access_file file(co_await boost::cobalt::this_coro::executor);
                 auto invoke = [&]
                 {
-                    auto query =
-                        service::http::delta::query(std::any_cast<const std::string&>(extra_data));
-                    return service::http::delta::encode(
-                        tx::planDownload(file, query, config.workers().stopToken()));
+                    namespace delta = service::http::delta;
+                    const auto& [preview, input] =
+                        std::any_cast<const std::pair<bool, std::string>&>(extra_data);
+                    auto result =
+                        tx::planDownload(file, delta::query(input), config.workers().stopToken());
+                    std::string out;
+                    if (preview)
+                    {
+                        delta::append(out, result.scanned_);
+                        delta::append(out, result.reason_.size());
+                        out += result.reason_;
+                    }
+                    return out + delta::encode(result);
                 };
                 reply.body_ = co_await work::run(config.workers(), work::WorkKind::file, invoke);
                 reply.status_ = Status::ok;
@@ -428,7 +472,10 @@ namespace netdisk::controller::http
                     auto url =
                         boost::urls::parse_relative_ref(connection.getRequestProxy()->target())
                             .value();
-                    const auto action = url.segments().back();
+                    const auto action =
+                        url.path() == "/service/file/uploads/delta/preflight/signatures"
+                            ? std::string("inspectPage")
+                            : std::string(url.segments().back());
                     auto invoke = [&]
                     { return json::serialize(control(config, connection.user_id_, action, body)); };
                     reply.body_ =

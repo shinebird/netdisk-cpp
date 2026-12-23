@@ -184,6 +184,19 @@ namespace netdisk::service::transfer
     {
         const bool estimates = minimum_write_ || maximum_write_ || matched_write_ || created_files_;
 
+        if (delta_)
+        {
+            delta_->validate();
+            const auto& d = *delta_;
+            if (!source_ || !destination_ || incomplete_ || errors_ || content_ || estimates ||
+                estimated_skipped_ || comparison_ || logical_ != d.logical_bytes_ ||
+                payload_ != logical_ || available_ != d.storage_.available_bytes_ ||
+                estimated_write_ != d.storage_.planned_write_bytes_ || files_ < d.reused_files_ ||
+                files_ - d.reused_files_ < d.patched_files_ ||
+                files_ - d.reused_files_ - d.patched_files_ != d.full_transfer_files_)
+                throw std::invalid_argument("Unexpected delta estimate");
+            return;
+        }
         if (content_)
         {
             if (!comparison_ || estimated_skipped_ || estimates ||

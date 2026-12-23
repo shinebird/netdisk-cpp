@@ -12,6 +12,8 @@ const counters=['files','directories','symbolicLinks','hardLinks','skipped','log
 const flags=['potentialKnown','sourceChecked','destinationChecked','capabilitiesChecked','spaceChecked','incomplete','truncated'] as const
 export type Report=Record<typeof counters[number],string>&Record<typeof flags[number],boolean>&{
   status:'READY'|'WARNING'|'BLOCKED'|'INCOMPLETE'
+  delta?:ReturnType<typeof deltaEstimate>
+  storage?:(ReturnType<typeof storageEstimate>&{volumes:ReturnType<typeof storageEstimate>[]})
   contentComparison?:ReturnType<typeof readComparison>
   conflictPolicy?:'skip'|'skip-identical'|'overwrite-if-different'
   comparisonCandidates?:string; comparisonCandidateBytes?:string; estimatedCreatedFiles?:string; estimatedReplacedFiles?:string
@@ -86,6 +88,54 @@ function readComparison(value:unknown,r:Report){
   return {version:1,algorithm:'sha256',complete,created,identical,different,unresolved,sourceRead,destinationRead}
 }
 // Only these fields can be shown or exported. Do not retain the request or response extensions.
+function storageEstimate(raw:unknown){
+  object(raw)
+  const s={
+    plannedWriteBytes:count(raw.plannedWriteBytes),
+    largestStagingBytes:count(raw.largestStagingBytes),
+    minimumFreeBytes:count(raw.minimumFreeBytes),
+    conservativeFreeBytes:count(raw.conservativeFreeBytes),
+    replacedBytes:count(raw.replacedBytes),
+    availableBytes:raw.availableBytes===undefined?undefined:count(raw.availableBytes)
+  }
+  expect(BigInt(s.largestStagingBytes)<=BigInt(s.plannedWriteBytes)&&BigInt(s.minimumFreeBytes)<=BigInt(s.conservativeFreeBytes)&&s.plannedWriteBytes===s.conservativeFreeBytes)
+  return s
+}
+function deltaEstimate(raw:unknown){
+  object(raw)
+  expect(raw.complete===true&&typeof raw.reason==='string')
+  object(raw.reasons)
+  const reasons=Object.fromEntries(Object.entries(raw.reasons).map(([code,n])=>{
+    expect(/^[A-Z_]{1,64}$/.test(code))
+    return [code,count(n)]
+  }))
+  const d={
+    complete:true,block:flag(raw.block),reason:raw.reason,reasons,
+    logicalBytes:count(raw.logicalBytes),
+    reusedFiles:count(raw.reusedFiles),
+    reusedFileBytes:count(raw.reusedFileBytes),
+    patchedFiles:count(raw.patchedFiles),
+    reusedBlocks:count(raw.reusedBlocks),
+    reusedBlockBytes:count(raw.reusedBlockBytes),
+    literalBytes:count(raw.literalBytes),
+    fullTransferFiles:count(raw.fullTransferFiles),
+    fullTransferBytes:count(raw.fullTransferBytes),
+    fallbackFiles:count(raw.fallbackFiles),
+    signatureBytes:count(raw.signatureBytes),
+    instructionBytes:count(raw.instructionBytes),
+    encodedMetadataBytes:count(raw.encodedMetadataBytes),
+    estimatedPayloadBytes:count(raw.estimatedPayloadBytes),
+    estimatedSavingBytes:count(raw.estimatedSavingBytes),
+    preflightExchangeBytes:count(raw.preflightExchangeBytes),
+    sourceReadBytes:count(raw.sourceReadBytes),
+    destinationReadBytes:count(raw.destinationReadBytes),
+    downloadRanges:count(raw.downloadRanges),
+  }
+  expect(BigInt(d.reusedFileBytes)+BigInt(d.reusedBlockBytes)===BigInt(d.estimatedSavingBytes)&&
+    BigInt(d.literalBytes)+BigInt(d.fullTransferBytes)===BigInt(d.estimatedPayloadBytes)&&
+    BigInt(d.estimatedSavingBytes)+BigInt(d.estimatedPayloadBytes)===BigInt(d.logicalBytes))
+  return d
+}
 export function parseReport(raw:unknown):Report{
   object(raw)
   const r={} as Report
@@ -103,7 +153,7 @@ export function parseReport(raw:unknown):Report{
       expect(r.sourceChecked&&r.destinationChecked&&!r.incomplete&&
         BigInt(r.estimatedWriteBytes)+BigInt(r.estimatedSkippedBytes)===BigInt(r.payloadBytes))
     }
-  }else expect(raw.estimatedSkippedFiles===undefined&&raw.estimatedSkippedBytes===undefined&&(raw.contentComparison!==undefined||raw.estimatedWriteBytes===undefined))
+  }else expect(raw.estimatedSkippedFiles===undefined&&raw.estimatedSkippedBytes===undefined&&(raw.delta!==undefined||raw.contentComparison!==undefined||raw.estimatedWriteBytes===undefined))
   const estimates=['estimatedCreatedFiles','minimumWriteBytes','maximumWriteBytes','writeBytesIfMatched'] as const
   if(raw.conflictPolicy==='skip-identical'||raw.conflictPolicy==='overwrite-if-different'){
     r.conflictPolicy=raw.conflictPolicy
@@ -137,6 +187,17 @@ export function parseReport(raw:unknown):Report{
     raw.comparisonCandidates===undefined&&raw.comparisonCandidateBytes===undefined&&raw.estimatedReplacedFiles===undefined&&
     estimates.every(k=>raw[k]===undefined))
   if(raw.availableBytes!==undefined)r.availableBytes=count(raw.availableBytes)
+  if(raw.delta!==undefined){
+    expect(!r.incomplete&&r.errors==='0'&&r.sourceChecked&&r.destinationChecked&&raw.conflictPolicy===undefined)
+    const d=r.delta=deltaEstimate(raw.delta)
+    object(raw.storage)
+    expect(Array.isArray(raw.storage.volumes)&&raw.storage.volumes.length<=64)
+    const s=r.storage={...storageEstimate(raw.storage),volumes:raw.storage.volumes.map(storageEstimate)}
+    r.estimatedWriteBytes=count(raw.estimatedWriteBytes)
+    expect(d.logicalBytes===r.logicalBytes&&s.availableBytes===r.availableBytes&&
+      BigInt(d.reusedFiles)+BigInt(d.patchedFiles)+BigInt(d.fullTransferFiles)===BigInt(r.files)&&
+      s.plannedWriteBytes===r.estimatedWriteBytes&&BigInt(s.plannedWriteBytes)+BigInt(d.reusedFileBytes)===BigInt(r.logicalBytes))
+  }else expect(raw.storage===undefined)
   r.status=+r.errors?'BLOCKED':r.incomplete?'INCOMPLETE':+r.warnings?'WARNING':'READY'
   expect(raw.status===r.status&&Array.isArray(raw.issues)&&raw.issues.length<=100)
   const old=raw.issueGroupsComplete===undefined

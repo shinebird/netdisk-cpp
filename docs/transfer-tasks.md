@@ -33,6 +33,8 @@ HTTPS 校验上传、gRPC 上传和远端网盘拉取的网页默认遇到重名
 
 对网盘间校验上传及拉取解包，选定 `skip-identical` 或 `overwrite-if-different` 后，可在预检请求顶层传 `compareContent: true`，gRPC 对应 `compare_content`。命令行使用 [`--preflight --compare-content`](archive-preflight.md#内容预检)。两端都要支持该功能。网页只发起检查并显示结果。正式提交任务时须去掉预检参数。
 
+已选择文件级或块级增量传输时，用 [`--preflight`](delta-preflight.md) 直接估算整文件和块复用量、预计正文及暂存空间。HTTPS 预检请求使用与正式任务相同的 `incrementalDestination` 或 `deltaDestination`，不要另加 `compareContent`。预检不创建任务，也不返回可用于正式传输的票据。
+
 比较模式还需对应的 `skipIdentical` 或 `overwriteIfDifferent` 能力。以 `skipIdenticalDestination` 或 `overwriteIfDifferentDestination` 替代普通目标，gRPC 使用 `skip_identical_destination` 或 `overwrite_if_different_destination`。每次仅填写一个目标，条件覆盖不设置 `confirmed=true`。
 
 按路径跳过和按内容比较的任务均带 `skipExisting: true`。拉取进度可包含 `skipping`，推送端在收到回执后得知实际跳过量。WSS 和状态查询沿用同一任务。成功时在原回执中查看 `skipped.files` 与 `skipped.bytes`，与源端过滤数量分开。启用 SQLite 时，`uploads.db` 用 `transfer_task_skips` 和 `archive_receipt_skips` 扩展对应记录，随主记录清理。比较任务另有 `conflictPolicy`，拉取过程中可见 `comparedBytes`。成功回执增加 `created` 与 `replaced`，失败原因与[原生归档上传](native-archive-upload.md#按内容比较)一致。状态查询、WSS 和重启后历史共用同一套含义。SQLite 通过 `transfer_task_comparisons` 和 `archive_receipt_comparisons` 保存比较策略与统计，未记录新字段的旧任务及回执仍按原语义读取。

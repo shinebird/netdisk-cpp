@@ -1,4 +1,5 @@
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
+#include "netdisk-cpp/service/generic/transfer/TransferEstimate.hpp"
 #include "netdisk-cpp/utils/Sha256.hpp"
 #include "netdisk-cpp/utils/compression/ContentDigest.hpp"
 #include "netdisk-cpp/utils/delta/BlockSignature.hpp"
@@ -156,6 +157,14 @@ namespace netdisk::service::transfer
     struct Sessions
     {
             std::mutex mutex_;
+            struct Inspection
+            {
+                    UploadRecord file_;
+                    std::chrono::steady_clock::time_point expires_;
+                    unsigned next_{};
+                    bool busy_{};
+            };
+            std::unordered_map<std::string, Inspection> probes_;
             repository::UploadStore store_;
             std::unordered_set<std::string> active_;
             std::unordered_map<std::string, Hash> hashes_;
@@ -275,6 +284,106 @@ namespace netdisk::service::transfer
             r.expires_ = time + receipt_seconds * 1000LL;
             s.store_->save(r);
         }
+    }
+    auto UploadService::inspect(std::int64_t owner, const FileProbe& in, std::stop_token stop)
+        -> FileProbeReply
+    {
+        using Clock = std::chrono::steady_clock;
+        constexpr auto lease = std::chrono::seconds(120);
+        auto& s = *sessions_;
+        FileProbeReply out;
+        if (in.action_ == "open")
+        {
+            require(in.directory_.size() <= 32768 && in.name_.size() <= 1024 &&
+                    path(in.directory_).is_absolute() &&
+                    files::validUploadFileName(path(in.name_)));
+            out.available_ = inspectSpace(path(in.directory_));
+            UploadRecord file;
+            file.directory_ = in.directory_;
+            file.name_ = in.name_;
+            file.owner_ = owner;
+            file.size_ = in.size_;
+            file.original_ = original(target(file));
+            out.exists_ = !file.original_.empty();
+            if (out.exists_ && !in.confirmed_)
+            {
+                out.issue_ = "DESTINATION_EXISTS";
+                return out;
+            }
+            if (!s.store_->fits(owner, in.size_, repository::UploadLimits{}))
+            {
+                out.issue_ = "UPLOAD_QUOTA_EXCEEDED";
+                return out;
+            }
+            if (out.exists_)
+                out.basis_ = snapshot(target(file)).size_;
+            const auto id = boost::uuids::random_generator()();
+            out.id_.assign(reinterpret_cast<const char*>(id.data()), id.size());
+            std::lock_guard lock(s.mutex_);
+            std::erase_if(s.probes_, [](const auto& item)
+                          { return !item.second.busy_ && item.second.expires_ <= Clock::now(); });
+            require(s.probes_.size() < 8 &&
+                        std::none_of(s.probes_.begin(), s.probes_.end(),
+                                     [&](const auto& x) { return x.second.file_.owner_ == owner; }),
+                    Issue::busy, "Preflight busy");
+            require(
+                s.probes_
+                    .emplace(out.id_, Sessions::Inspection{std::move(file), Clock::now() + lease})
+                    .second);
+            return out;
+        }
+        require(in.id_.size() == 16);
+        UploadRecord file;
+        {
+            std::lock_guard lock(s.mutex_);
+            auto it = s.probes_.find(in.id_);
+            require(it != s.probes_.end() && it->second.file_.owner_ == owner, Issue::missing,
+                    "No preflight");
+            auto& probe = it->second;
+            out.id_ = in.id_;
+            if (in.action_ == "cancel")
+            {
+                s.probes_.erase(it);
+                return out;
+            }
+            require(!probe.busy_ && probe.expires_ > Clock::now(), Issue::expired,
+                    "Preflight expired");
+            if (in.action_ == "status")
+            {
+                probe.expires_ = Clock::now() + lease;
+                return out;
+            }
+            require(in.action_ == "finish" || (in.action_ == "page" && in.first_ == probe.next_ &&
+                                               eligible(probe.file_.size_)));
+            file = probe.file_;
+            probe.busy_ = true;
+        }
+        bool keep = false;
+        boost::scope::scope_exit release(
+            [&]
+            {
+                std::lock_guard lock(s.mutex_);
+                auto it = s.probes_.find(in.id_);
+                if (it == s.probes_.end())
+                    return;
+                if (!keep)
+                {
+                    s.probes_.erase(it);
+                    return;
+                }
+                it->second.busy_ = false;
+                it->second.next_ += utils::delta::page_blocks;
+                it->second.expires_ = Clock::now() + lease;
+            });
+        if (in.action_ == "page")
+        {
+            auto input = basisFile(file, out.basis_);
+            require(in.first_ <= (out.basis_ - 1) / utils::delta::blockSize(out.basis_));
+            out.signatures_ = utils::delta::signatures(input.get(), out.basis_, in.first_, stop);
+        }
+        require(original(target(file)) == file.original_, Issue::conflict, "Upload basis changed");
+        keep = in.action_ == "page";
+        return out;
     }
     auto UploadService::begin(std::int64_t owner, const Begin& b) -> UploadRecord
     {

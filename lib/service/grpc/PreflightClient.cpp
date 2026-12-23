@@ -36,6 +36,44 @@ namespace netdisk::service::grpc
                 {
                     stub_ = pb::Transfer::NewStub(createChannel(options, true));
                 }
+                auto probe(const tx::FileProbe& q) -> cobalt::task<tx::FileProbeReply> override
+                {
+                    pb::PreflightDeltaUploadRequest open;
+                    pb::PreflightUploadSignaturesRequest page;
+                    pb::PreflightFileReply out;
+                    auto ex = boost::asio::make_strand(co_await cobalt::this_coro::executor);
+                    auto op = agrpc::make_reactor<agrpc::ClientUnaryReactor>(ex);
+                    op->context().AddMetadata("authorization", "Bearer " + token_);
+                    if (q.action_ == "open")
+                    {
+                        open.set_directory(q.directory_);
+                        open.set_file_name(q.name_);
+                        open.set_file_size(q.size_);
+                        open.set_confirmed(q.confirmed_);
+                        op->start(&Stub::async::PreflightDeltaUpload, stub_->async(), open, out);
+                    }
+                    else
+                    {
+                        page.set_preflight_id(q.id_);
+                        page.set_first_block(q.first_);
+                        page.set_action(q.action_);
+                        op->start(&Stub::async::GetPreflightUploadSignatures, stub_->async(), page,
+                                  out);
+                    }
+                    std::stop_callback cancel(options_.stop_, [&] { op->context().TryCancel(); });
+                    auto status = co_await op->wait_for_finish(cobalt::use_op);
+                    if (!status.ok())
+                        throw std::runtime_error(status.error_code() == ::grpc::UNIMPLEMENTED
+                                                     ? "PEER_UNSUPPORTED"
+                                                     : "Upload preflight failed");
+                    tx::accumulate(exchange_bytes_,
+                                   open.ByteSizeLong() + page.ByteSizeLong() + out.ByteSizeLong());
+                    tx::FileProbeReply r{out.preflight_id(), out.signatures(), out.issue(),
+                                         out.basis_size(), out.exists()};
+                    if (out.has_available_bytes())
+                        r.available_ = out.available_bytes();
+                    co_return r;
+                }
                 auto exchange(std::string_view action, const tx::IncrementalFrame& frame)
                     -> cobalt::task<tx::IncrementalFrame> override
                 {
@@ -45,7 +83,13 @@ namespace netdisk::service::grpc
                     auto ex = boost::asio::make_strand(co_await cobalt::this_coro::executor);
                     auto op = agrpc::make_reactor<agrpc::ClientUnaryReactor>(ex);
                     op->context().AddMetadata("authorization", "Bearer " + token_);
-                    if (action == "open")
+                    if (action == "preflight/open")
+                        op->start(&Stub::async::OpenIncrementalPreflight, stub_->async(), request,
+                                  response);
+                    else if (action == "preflight/finish")
+                        op->start(&Stub::async::FinishIncrementalPreflight, stub_->async(), request,
+                                  response);
+                    else if (action == "open")
                         op->start(&Stub::async::OpenArchiveIncremental, stub_->async(), request,
                                   response);
                     else if (action == "step")
@@ -68,6 +112,12 @@ namespace netdisk::service::grpc
                         throw std::runtime_error(status.error_code() == ::grpc::UNIMPLEMENTED
                                                      ? "PEER_UNSUPPORTED"
                                                      : "Incremental request failed");
+                    tx::accumulate(exchange_bytes_,
+                                   request.ByteSizeLong() + response.ByteSizeLong());
+                    if (frame.phase_ == "signature" || frame.phase_ == "delta-plan")
+                        tx::accumulate(encoded_pages_, frame.page_.size());
+                    if (response.phase() == "signature" || response.phase() == "delta-plan")
+                        tx::accumulate(encoded_pages_, response.page().size());
                     co_return decodeFrame(response);
                 }
                 auto scan(const tx::ArchiveRequest& selection, const tx::ManifestSink& sink)

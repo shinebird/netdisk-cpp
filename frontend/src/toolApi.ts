@@ -33,6 +33,7 @@ export interface Capabilities {
   backgroundArchiveLinks?:Capabilities['archiveLinks']
   archiveTree?:{version:number;maxSelections:number;maxRequestBytes:number}
   backgroundArchiveTree?:Capabilities['archiveTree']
+  deltaPreflight?:{version:number;archivePeer:boolean;archiveUpload:boolean;archiveDownload:boolean;fileUpload:boolean;fileDownload:boolean}
   archiveDelta?:{version:number;incrementalVersion:number;weakAlgorithm:string;strongAlgorithm:string;upload:boolean;download:boolean;backgroundPush:boolean;backgroundPull:boolean}
   archiveIncremental?:{version:number;algorithm:string;methods:string[];upload:boolean;download:boolean;backgroundPush:boolean;backgroundPull:boolean}
   archiveConflicts?:{version:number;skipExisting:boolean;skipIdentical?:boolean;overwriteIfDifferent?:boolean;skipWithLinks:boolean;backgroundPush:boolean;backgroundPull:boolean}

@@ -48,7 +48,9 @@ namespace netdisk::controller::http
 
         server.getConfig().searches_ = std::make_shared<service::files::SearchBudget>();
         for (const auto route :
-             {"/service/file/archive/incremental/open", "/service/file/archive/incremental/step",
+             {"/service/file/archive/incremental/preflight/open",
+              "/service/file/archive/incremental/preflight/finish",
+              "/service/file/archive/incremental/open", "/service/file/archive/incremental/step",
               "/service/file/archive/incremental/seal", "/service/file/archive/incremental/status",
               "/service/file/archive/incremental/cancel", "/service/file/archive/preflight/open",
               "/service/file/archive/preflight/status", "/service/file/archive/preflight/select",
@@ -130,7 +132,9 @@ namespace netdisk::controller::http
         for (const auto route :
              {"/service/file/uploads/begin", "/service/file/uploads/status",
               "/service/file/uploads/list", "/service/file/uploads/commit",
-              "/service/file/uploads/abort", "/service/file/uploads/delta/signatures"})
+              "/service/file/uploads/abort", "/service/file/uploads/delta/preflight",
+              "/service/file/uploads/delta/preflight/signatures",
+              "/service/file/uploads/delta/signatures"})
         {
             server.addRequestHandler(post, route, request::transferJson, 64U * 1024U);
             server.addResponseHandler(post, route, response::resumableUpload);

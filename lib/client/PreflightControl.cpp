@@ -31,6 +31,8 @@ namespace netdisk::client
                     phase == "resolving_links" || phase == "enumerating" ||
                     phase == "checking_destination" || phase == "selecting_candidates" ||
                     phase == "hashing_source" || phase == "hashing_destination" ||
+                    phase == "signing" || phase == "matching" || phase == "estimating" ||
+                    phase == "validating" || phase == "comparing" || phase == "scanning" ||
                     phase == "comparing_content" || phase == "finalizing");
         }
         auto control(const ClientOptions& options, const std::string& token,

@@ -38,6 +38,10 @@ namespace netdisk::client
 #endif
             return service::http::preflightClient(options, token);
         }
+        auto preview(const ClientOptions&, work::WorkManager&, const std::string&,
+                     const tx::ArchiveRequest&, utils::compression::ArchiveConflictPolicy,
+                     const std::string&, bool, bool, tx::PreflightSession&)
+            -> cobalt::task<tx::PreflightReport>;
         struct Check
         {
                 work::WorkManager& workers_;
@@ -276,6 +280,9 @@ namespace netdisk::client
             check.source_.base_path_ = absoluteText(*in.base_path_);
         check.target_ = {in.directory_, in.method_, in.codec_, in.level_, in.links_, in.conflict_};
         auto token = co_await service::http::login(options, secret);
+        if (in.incremental_)
+            co_return co_await preview(options, workers, token, check.source_, in.conflict_,
+                                       in.directory_, true, in.delta_, local);
         auto peer = remote(options, token);
         check.configure(options, token, *peer);
         co_return co_await check.upload(peer.get());
@@ -301,6 +308,14 @@ namespace netdisk::client
                          in.conflict(),
                          !extract};
         auto token = co_await service::http::login(options, secret);
+        if (in.incremental_)
+        {
+            tx::PreflightSession tracker(options.preflight_progress_);
+            if (!extract)
+                throw std::invalid_argument("Incremental downloads require extraction");
+            co_return co_await preview(options, workers, token, src, in.conflict(),
+                                       check.target_.directory_, false, in.delta_, tracker);
+        }
         auto peer = remote(options, token);
         check.configure(options, token, *peer);
         tx::PreflightSession local(options.preflight_progress_);
@@ -323,7 +338,7 @@ namespace netdisk::client
         if (!in.validArchiveTree() || !tx::localPath(in.destination_).is_absolute())
             throw std::invalid_argument("Invalid peer request");
         const bool pull = in.kind_ != tx::TaskKind::batch_upload;
-        if (in.compare_content_ &&
+        if ((in.compare_content_ || in.incremental_) &&
             (!comparesExisting(in.conflict_) || in.links_ != Mode::off || in.java_compatible_ ||
              (pull ? !in.pull_port_
                    : (in.peer_protocol_ != tx::PeerProtocol::grpc &&
@@ -371,6 +386,9 @@ namespace netdisk::client
             options.grpc_port_ = static_cast<std::uint16_t>(port);
         }
         options.compare_content_ = in.compare_content_;
+        if (in.incremental_)
+            co_return co_await preview(options, workers, in.token_, check.source_, in.conflict_,
+                                       in.destination_, !pull, in.delta_, progress);
         auto peer = remote(options, in.token_);
         check.configure(options, in.token_, *peer);
         if (pull)
@@ -413,11 +431,15 @@ namespace netdisk::client
             }
         }
         auto negotiate(const ClientOptions& options, work::WorkManager& workers,
-                       const std::string& token, Frame& source, Frame& target, bool upload)
+                       const std::string& token, Frame& source, Frame& target, bool upload,
+                       tx::PreflightReport* estimate = nullptr,
+                       tx::PreflightSession* progress = nullptr)
             -> cobalt::task<std::shared_ptr<Plan>>
         {
             auto notify = [&](const char* phase)
             {
+                if (progress)
+                    progress->content(phase);
                 if (source.version_ == 2 && options.progress_)
                     options.progress_(Progress{phase, {}, {}, 0, 0, 0, true, upload});
             };
@@ -425,7 +447,7 @@ namespace netdisk::client
             auto plan = std::make_shared<Plan>(upload ? source : target);
             auto peer = remote(options, token);
             auto& open = upload ? target : source;
-            auto start = co_await peer->exchange("open", open);
+            auto start = co_await peer->exchange(estimate ? "preflight/open" : "open", open);
             if (start.version_ != open.version_ || start.id_.size() != 16 ||
                 start.phase_ != open.phase_ || start.sequence_ || !start.error_.empty())
                 throw std::runtime_error("PEER_UNSUPPORTED");
@@ -531,17 +553,50 @@ namespace netdisk::client
                         }
                     }
                 }
-                notify("sealing");
-                auto seal = [&] { plan->seal(); };
+                notify(estimate ? "estimating" : "sealing");
+                auto seal = [&]
+                {
+                    plan->seal();
+                    if (estimate)
+                        *estimate = plan->estimate(options.stop_);
+                };
                 co_await work::run(workers, work::WorkKind::file, seal, options.stop_);
                 Frame end;
-                end.phase_ = "seal";
+                end.phase_ = estimate ? "estimate" : "seal";
                 end.digest_ = plan->stats_.plan_digest_;
-                auto ack = co_await send("seal", end);
-                if (ack.phase_ != "sealed" || ack.digest_ != end.digest_ ||
-                    ack.ticket_.size() != 16)
-                    throw std::runtime_error("Incremental plan mismatch");
-                plan->key_ = {start.id_, ack.ticket_, end.digest_};
+                if (estimate)
+                {
+                    notify("validating");
+                    auto ack = co_await send("preflight/finish", end);
+                    if (ack.phase_ != "estimated" || !ack.ticket_.empty() ||
+                        ack.digest_ != end.digest_ || bool(ack.estimate_) != upload)
+                        throw std::runtime_error("Invalid preflight confirmation");
+                    if (upload)
+                        *estimate = std::move(*ack.estimate_);
+                    auto& e = estimate->delta_.value();
+                    auto& stats = plan->stats_;
+                    if (e.block_ != bool(stats.delta_) ||
+                        e.logical_bytes_ != stats.selected_.bytes_ ||
+                        e.reused_file_bytes_ != stats.reused_.bytes_ ||
+                        e.reused_files_ != stats.reused_.files_ ||
+                        estimate->files_ != stats.selected_.files_ ||
+                        (stats.delta_ &&
+                         (e.reused_block_bytes_ != stats.delta_->reused_bytes_ ||
+                          e.literal_bytes_ != stats.delta_->literal_bytes_ ||
+                          e.signature_bytes_ != stats.delta_->signature_bytes_ ||
+                          e.instruction_bytes_ != stats.delta_->instruction_bytes_)))
+                        throw std::runtime_error("Delta estimate mismatch");
+                    e.preflight_exchange_bytes_ = peer->exchange_bytes_;
+                    e.encoded_metadata_bytes_ = peer->encoded_pages_;
+                }
+                else
+                {
+                    auto ack = co_await send("seal", end);
+                    if (ack.phase_ != "sealed" || ack.digest_ != end.digest_ ||
+                        ack.ticket_.size() != 16)
+                        throw std::runtime_error("Incremental plan mismatch");
+                    plan->key_ = {start.id_, ack.ticket_, end.digest_};
+                }
             }
             catch (...)
             {
@@ -593,6 +648,35 @@ namespace netdisk::client
             target.directory_ = directory;
             source.paths_ = selection.paths_;
             source.base_ = selection.base_path_;
+        }
+        auto preview(const ClientOptions& options, work::WorkManager& workers,
+                     const std::string& token, const tx::ArchiveRequest& selection,
+                     utils::compression::ArchiveConflictPolicy policy, const std::string& directory,
+                     bool upload, bool block, tx::PreflightSession& progress)
+            -> cobalt::task<tx::PreflightReport>
+        {
+            Frame source, target;
+            configure(selection, policy, directory, source, target);
+            if (block)
+                source.version_ = target.version_ = 2;
+            tx::PreflightReport report;
+            try
+            {
+                co_await negotiate(options, workers, token, source, target, upload, &report,
+                                   &progress);
+            }
+            catch (const std::runtime_error& ex)
+            {
+                std::string_view code = ex.what();
+                if (code == "PEER_UNSUPPORTED")
+                    co_return tx::unavailablePreflight("PEER_UNSUPPORTED");
+                if (!utils::compression::comparisonError(code) &&
+                    code != "DESTINATION_TYPE_CONFLICT")
+                    throw;
+                report = {};
+                report.issue(tx::IssueOrigin::transfer, std::string(code));
+            }
+            co_return report;
         }
     } // namespace
     auto planUpload(const ClientOptions& options, work::WorkManager& workers,

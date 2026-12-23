@@ -104,7 +104,10 @@ export function usePreflight(){
       const expected=body&&typeof body==='object'?requestedComparison(body):undefined
       const requested=!!body&&typeof body==='object'&&'compareContent' in body&&body.compareContent===true
       if(requested!==!!result.contentComparison)throw new Error()
-      if((result.conflictPolicy==='skip'?undefined:result.conflictPolicy)!==expected)throw new Error()
+      const incremental=body&&typeof body==='object'&&('deltaDestination' in body||'incrementalDestination' in body)
+      if(incremental){
+        if(result.delta?result.delta.block!==('deltaDestination' in body):!result.incomplete&&!+result.errors)throw new Error()
+      }else if(result.delta||(result.conflictPolicy==='skip'?undefined:result.conflictPolicy)!==expected)throw new Error()
       if((result.conflictPolicy==='skip')!==Boolean(body&&typeof body==='object'&&'skipExistingDestination' in body))throw new Error()
       if(active===a&&!controller.signal.aborted)report.value=result
     }catch{

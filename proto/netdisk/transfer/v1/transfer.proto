@@ -48,6 +48,10 @@ service Transfer {
 
   rpc GetUploadSignatures(FileSignatureRequest) returns (FileSignatures);
   rpc WriteUploadDelta(stream WriteUploadDeltaRequest) returns (UploadStatus);
+  rpc PreflightDeltaUpload(PreflightDeltaUploadRequest) returns (PreflightFileReply);
+  rpc GetPreflightUploadSignatures(PreflightUploadSignaturesRequest) returns (PreflightFileReply);
+  rpc OpenIncrementalPreflight(ArchiveIncrementalFrame) returns (ArchiveIncrementalFrame);
+  rpc FinishIncrementalPreflight(ArchiveIncrementalFrame) returns (ArchiveIncrementalFrame);
   rpc PlanDeltaDownload(FilePlanRequest) returns (FilePlanReply);
   rpc BeginUpload(BeginUploadRequest) returns (UploadStatus);
   rpc GetUploadStatus(UploadReference) returns (UploadStatus);
@@ -96,6 +100,7 @@ message GetCapabilitiesResponse {
   uint32 outbound_version = 33;
   ArchiveDeltaCapabilities archive_delta = 34;
   FileDeltaCapabilities file_delta = 35;
+  DeltaPreflightCapabilities delta_preflight = 36;
 }
 
 message ArchiveDeltaCapabilities {
@@ -182,6 +187,7 @@ message ArchiveIncrementalFrame {
   uint64 base_bytes = 20;
   bytes page = 21;
   bool last_page = 22;
+  ArchivePreflightReport estimate = 23;
 }
 message ArchiveIncrementalTicket {
   bytes plan_id = 1;
@@ -851,6 +857,8 @@ message FilePlanReply {
   uint64 file_size = 2;
   // Empty for sequential fallback.
   bytes instructions = 3;
+  string fallback_reason = 4;
+  uint64 scanned_bytes = 5;
 }
 
 message ResumableUploadCapabilities {
@@ -1119,6 +1127,7 @@ message ArchivePreflightReport {
   ArchiveContentEstimate content_comparison = 39;
   bytes batch_token = 40;
   repeated uint32 candidates = 41;
+  DeltaEstimate delta = 42;
 }
 
 message ArchivePreflightEvent {
@@ -1147,4 +1156,71 @@ message PreflightArchiveDestinationRequest {
   string content_mode = 11;
   bytes batch_token = 12;
   repeated ArchiveContentDigest digests = 13;
+}
+
+message DeltaPreflightCapabilities {
+  uint32 version = 1;
+  bool file_upload = 2;
+  bool file_download = 3;
+  bool archive_upload = 4;
+  bool archive_download = 5;
+  bool archive_peer = 6;
+  bool storage_estimate = 7;
+  bool traffic_estimate = 8;
+}
+
+message StorageEstimate {
+  uint64 planned_write_bytes = 1;
+  uint64 largest_staging_bytes = 2;
+  uint64 minimum_free_bytes = 3;
+  uint64 conservative_free_bytes = 4;
+  uint64 replaced_bytes = 5;
+  optional uint64 available_bytes = 6;
+}
+
+message DeltaEstimate {
+  uint64 logical_bytes = 1;
+  uint64 reused_files = 2;
+  uint64 reused_file_bytes = 3;
+  uint64 patched_files = 4;
+  uint64 reused_blocks = 5;
+  uint64 reused_block_bytes = 6;
+  uint64 literal_bytes = 7;
+  uint64 full_transfer_files = 8;
+  uint64 full_transfer_bytes = 9;
+  uint64 fallback_files = 10;
+  uint64 signature_bytes = 11;
+  uint64 instruction_bytes = 12;
+  uint64 encoded_metadata_bytes = 13;
+  uint64 estimated_payload_bytes = 14;
+  uint64 estimated_saving_bytes = 15;
+  uint64 preflight_exchange_bytes = 16;
+  uint64 source_read_bytes = 17;
+  uint64 destination_read_bytes = 18;
+  uint64 download_ranges = 19;
+  bool block = 20;
+  string reason = 21;
+  map<string, uint64> reasons = 22;
+  StorageEstimate storage = 23;
+  repeated StorageEstimate volumes = 24;
+}
+
+message PreflightDeltaUploadRequest {
+  string directory = 1;
+  string file_name = 2;
+  uint64 file_size = 3;
+  bool confirmed = 4;
+}
+message PreflightUploadSignaturesRequest {
+  bytes preflight_id = 1;
+  uint32 first_block = 2;
+  string action = 3;
+}
+message PreflightFileReply {
+  bytes preflight_id = 1;
+  uint64 basis_size = 2;
+  bool exists = 3;
+  optional uint64 available_bytes = 4;
+  bytes signatures = 5;
+  string issue = 6;
 }

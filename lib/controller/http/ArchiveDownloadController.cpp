@@ -192,7 +192,8 @@ namespace netdisk::controller::http::response
             if (target.starts_with("/service/file/archive/incremental/"))
             {
                 auto frame = service::http::decodeFrame(obj);
-                const auto action = target.substr(target.rfind('/') + 1);
+                const auto action =
+                    target.substr(std::string_view("/service/file/archive/incremental/").size());
                 auto result = co_await tasks->incremental_.exchange(
                     config.workers(), connection.user_id_, action, frame, stop);
                 auto body = json::serialize(service::http::encodeFrame(result));

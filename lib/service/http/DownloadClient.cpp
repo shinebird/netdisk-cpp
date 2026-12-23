@@ -66,15 +66,15 @@ namespace netdisk::service::http
         {
                 const std::string& token_;
                 utils::ssl::ClientTLS tls_;
-                auto plan(tx::DownloadTransfer& x, const tx::FileDeltaQuery& query)
-                    -> cobalt::task<tx::FileDeltaReply>
+                auto calculate(const client::ClientOptions& options, bool preview,
+                               const tx::FileDeltaQuery& query) -> cobalt::task<tx::FileDeltaReply>
                 {
                     const auto ex = co_await cobalt::this_coro::executor;
-                    const auto origin = boost::urls::parse_uri(x.options_.server_).value();
+                    const auto origin = boost::urls::parse_uri(options.server_).value();
                     try
                     {
-                        TransferConnection link(ex, tls_, origin.authority(), x.options_.stop_);
-                        co_await link.connect(true, x.options_.outbound_);
+                        TransferConnection link(ex, tls_, origin.authority(), options.stop_);
+                        co_await link.connect(true, options.outbound_);
                         boost::beast::flat_buffer input;
                         auto fetch = [&](bool caps) -> cobalt::task<std::string>
                         {
@@ -84,11 +84,13 @@ namespace netdisk::service::http
                                      : "/service/file/download/delta/plan",
                                 11);
                             req.set(wire::field::host, origin.encoded_authority());
-                            req.set("username", x.options_.username_);
+                            req.set("username", options.username_);
                             req.set("Token", token_);
                             if (!caps)
                             {
                                 req.set(wire::field::content_type, "application/octet-stream");
+                                if (preview)
+                                    req.set("Netdisk-Delta-Preflight", "1");
                                 req.body() = delta::encode(query);
                                 req.prepare_payload();
                             }
@@ -103,18 +105,39 @@ namespace netdisk::service::http
                             co_return std::move(p.get().body());
                         };
                         auto info = boost::json::parse(co_await fetch(true));
+                        if (preview)
+                        {
+                            auto cap = info.try_at("deltaPreflight");
+                            if (!cap || cap->at("version") != 1 || cap->at("fileDownload") != true)
+                                throw std::runtime_error("PEER_UNSUPPORTED");
+                        }
                         auto d = info.try_at("fileDelta");
                         if (!d || d->at("version") != 1 || d->at("download") != true ||
                             d->at("strongAlgorithm") != "sha256" ||
                             d->at("weakAlgorithm") != "rollsum32")
                             throw std::runtime_error("File delta unavailable");
                         auto raw = co_await fetch(false);
-                        co_return delta::reply(raw);
+                        if (!preview)
+                            co_return delta::reply(raw);
+                        std::string_view data(raw);
+                        auto scanned = delta::integer(data);
+                        auto reason = delta::take(data, delta::integer(data));
+                        auto reply = delta::reply(data);
+                        reply.reason_ = reason;
+                        reply.scanned_ = scanned;
+                        reply.exchange_ = raw.size() + 24 + query.signatures_.size() +
+                                          query.path_.size() + query.version_.size();
+                        co_return reply;
                     }
                     catch (const boost::system::system_error&)
                     {
                         throw tx::DownloadRetryable("Interrupted delta plan");
                     }
+                }
+                auto plan(tx::DownloadTransfer& x, const tx::FileDeltaQuery& query)
+                    -> cobalt::task<tx::FileDeltaReply>
+                {
+                    return calculate(x.options_, false, query);
                 }
                 auto receive(tx::DownloadTransfer& x) -> cobalt::task<void>
                 {
@@ -188,6 +211,13 @@ namespace netdisk::service::http
                 }
         };
     } // namespace
+    auto inspectFilePlan(const client::ClientOptions& options, const std::string& token,
+                         const transfer::FileDeltaQuery& query)
+        -> boost::cobalt::task<transfer::FileDeltaReply>
+    {
+        DownloadPeer peer{token, utils::ssl::ClientTLS(true, options.trust_)};
+        co_return co_await peer.calculate(options, true, query);
+    }
     auto download(tx::DownloadTransfer& x, const std::string& token)
         -> cobalt::task<client::DownloadResult>
     {

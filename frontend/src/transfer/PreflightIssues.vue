@@ -25,7 +25,7 @@ const issues:Record<string,string>={
   DUPLICATE_ARCHIVE_NAME:'归档内名称冲突',OVERLAPPING_SELECTION:'父子项目重复选择',DUPLICATE_SELECTION:'重复选择',
   INVALID_SOURCE:'源路径无效',INVALID_ENTRY:'归档条目无效',UNSUPPORTED_ENTRY:'不支持的条目类型',
   INVALID_ARCHIVE_NAME:'压缩包名称无效',ARCHIVE_SIZE_UNKNOWN:'压缩包大小尚未确定',MANIFEST_INCOMPLETE:'清单不完整',
-  DESTINATION_UNAVAILABLE:'目标不可访问',SPACE_UNKNOWN:'无法读取可用空间',TEMPORARY_SPACE_UNKNOWN:'临时空间需求未知'
+  DESTINATION_UNAVAILABLE:'目标不可访问',RECLAIM_UNCERTAIN:'无法确认覆盖后是否释放旧文件空间',SPACE_UNKNOWN:'无法读取可用空间',TEMPORARY_SPACE_UNKNOWN:'临时空间需求未知'
 }
 const advice:Record<string,string>={
   DESTINATION_SIZE_MISMATCH:'内容不同。停止模式下请先处理冲突，条件覆盖模式下将替换原文件。',

@@ -1,4 +1,5 @@
 #pragma once
+#include "netdisk-cpp/service/generic/transfer/DeltaPreflight.hpp"
 
 #include "netdisk-cpp/repository/generic/UploadRepository.hpp"
 
@@ -81,6 +82,7 @@ namespace netdisk::service::transfer
             ~UploadService();
             const bool cross_;
             std::counting_semaphore<32> writers_{32};
+            auto inspect(std::int64_t owner, const FileProbe&, std::stop_token) -> FileProbeReply;
             auto begin(std::int64_t owner, const Begin& request) -> UploadRecord;
             auto get(std::int64_t owner, const std::string& id) -> UploadRecord;
             auto list(std::int64_t owner, const std::string& state, const std::string& after,

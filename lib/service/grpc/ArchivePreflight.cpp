@@ -88,6 +88,54 @@ namespace netdisk::service::grpc
     {
         o.Clear();
 
+        if (r.delta_)
+        {
+            auto& e = *r.delta_;
+            auto& s = e.storage_;
+            auto& d = *o.mutable_delta();
+            auto& a = *d.mutable_storage();
+            d.set_block(e.block_);
+            d.set_reason(e.reason_);
+            for (auto& [k, n] : e.reasons_)
+                (*d.mutable_reasons())[k] = n;
+            if (s.available_bytes_)
+                a.set_available_bytes(*s.available_bytes_);
+            d.set_logical_bytes(e.logical_bytes_);
+            d.set_reused_files(e.reused_files_);
+            d.set_reused_file_bytes(e.reused_file_bytes_);
+            d.set_patched_files(e.patched_files_);
+            d.set_reused_blocks(e.reused_blocks_);
+            d.set_reused_block_bytes(e.reused_block_bytes_);
+            d.set_literal_bytes(e.literal_bytes_);
+            d.set_full_transfer_files(e.full_transfer_files_);
+            d.set_full_transfer_bytes(e.full_transfer_bytes_);
+            d.set_fallback_files(e.fallback_files_);
+            d.set_signature_bytes(e.signature_bytes_);
+            d.set_instruction_bytes(e.instruction_bytes_);
+            d.set_encoded_metadata_bytes(e.encoded_metadata_bytes_);
+            d.set_estimated_payload_bytes(e.estimated_payload_bytes_);
+            d.set_estimated_saving_bytes(e.estimated_saving_bytes_);
+            d.set_preflight_exchange_bytes(e.preflight_exchange_bytes_);
+            d.set_source_read_bytes(e.source_read_bytes_);
+            d.set_destination_read_bytes(e.destination_read_bytes_);
+            d.set_download_ranges(e.download_ranges_);
+            for (auto& v : e.volumes_)
+            {
+                auto* volume = d.add_volumes();
+                if (v.available_bytes_)
+                    volume->set_available_bytes(*v.available_bytes_);
+                volume->set_planned_write_bytes(v.planned_write_bytes_);
+                volume->set_largest_staging_bytes(v.largest_staging_bytes_);
+                volume->set_minimum_free_bytes(v.minimum_free_bytes_);
+                volume->set_conservative_free_bytes(v.conservative_free_bytes_);
+                volume->set_replaced_bytes(v.replaced_bytes_);
+            }
+            a.set_planned_write_bytes(s.planned_write_bytes_);
+            a.set_largest_staging_bytes(s.largest_staging_bytes_);
+            a.set_minimum_free_bytes(s.minimum_free_bytes_);
+            a.set_conservative_free_bytes(s.conservative_free_bytes_);
+            a.set_replaced_bytes(s.replaced_bytes_);
+        }
         if (r.content_)
         {
             auto& x = *r.content_;
@@ -310,6 +358,56 @@ namespace netdisk::service::grpc
             r.minimum_write_ = o.minimum_write_bytes();
         if (o.has_maximum_write_bytes())
             r.maximum_write_ = o.maximum_write_bytes();
+        if (o.has_delta())
+        {
+            auto& d = o.delta();
+            auto& a = d.storage();
+            auto& e = r.delta_.emplace();
+            auto& s = e.storage_;
+            e.block_ = d.block();
+            e.reason_ = d.reason();
+            for (auto& [k, n] : d.reasons())
+                e.reasons_[k] = n;
+            if (a.has_available_bytes())
+                s.available_bytes_ = a.available_bytes();
+            e.logical_bytes_ = d.logical_bytes();
+            e.reused_files_ = d.reused_files();
+            e.reused_file_bytes_ = d.reused_file_bytes();
+            e.patched_files_ = d.patched_files();
+            e.reused_blocks_ = d.reused_blocks();
+            e.reused_block_bytes_ = d.reused_block_bytes();
+            e.literal_bytes_ = d.literal_bytes();
+            e.full_transfer_files_ = d.full_transfer_files();
+            e.full_transfer_bytes_ = d.full_transfer_bytes();
+            e.fallback_files_ = d.fallback_files();
+            e.signature_bytes_ = d.signature_bytes();
+            e.instruction_bytes_ = d.instruction_bytes();
+            e.encoded_metadata_bytes_ = d.encoded_metadata_bytes();
+            e.estimated_payload_bytes_ = d.estimated_payload_bytes();
+            e.estimated_saving_bytes_ = d.estimated_saving_bytes();
+            e.preflight_exchange_bytes_ = d.preflight_exchange_bytes();
+            e.source_read_bytes_ = d.source_read_bytes();
+            e.destination_read_bytes_ = d.destination_read_bytes();
+            e.download_ranges_ = d.download_ranges();
+            if (d.volumes_size() > 64)
+                throw std::invalid_argument("Too many volumes");
+            for (auto& v : d.volumes())
+            {
+                auto& volume = e.volumes_.emplace_back();
+                if (v.has_available_bytes())
+                    volume.available_bytes_ = v.available_bytes();
+                volume.planned_write_bytes_ = v.planned_write_bytes();
+                volume.largest_staging_bytes_ = v.largest_staging_bytes();
+                volume.minimum_free_bytes_ = v.minimum_free_bytes();
+                volume.conservative_free_bytes_ = v.conservative_free_bytes();
+                volume.replaced_bytes_ = v.replaced_bytes();
+            }
+            s.planned_write_bytes_ = a.planned_write_bytes();
+            s.largest_staging_bytes_ = a.largest_staging_bytes();
+            s.minimum_free_bytes_ = a.minimum_free_bytes();
+            s.conservative_free_bytes_ = a.conservative_free_bytes();
+            s.replaced_bytes_ = a.replaced_bytes();
+        }
         r.validateEstimate();
         r.validateIssues(legacy);
         if (o.status() != r.status())
@@ -367,6 +465,8 @@ namespace netdisk::service::grpc
         o.set_directory(f.directory_);
         o.set_decisions(f.decisions_);
         o.set_error(f.error_);
+        if (f.estimate_)
+            encodeReport(*f.estimate_, *o.mutable_estimate());
         o.set_plan_id(f.id_);
         o.set_plan_sha256(f.digest_);
         o.set_ticket(f.ticket_);
@@ -414,6 +514,8 @@ namespace netdisk::service::grpc
         f.entries_ = decodeEntries(o.entries());
         f.indexes_.assign(o.indexes().begin(), o.indexes().end());
         f.digests_ = decodeDigests(o.digests());
+        if (o.has_estimate())
+            f.estimate_ = std::make_shared<tx::PreflightReport>(decodeReport(o.estimate()));
         return f;
     }
     void encodeIncremental(const utils::compression::ArchiveIncrementalStats& s,

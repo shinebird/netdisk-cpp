@@ -9,6 +9,11 @@
 
 namespace netdisk::service::transfer
 {
+    enum class PlanPurpose
+    {
+        transfer,
+        preflight
+    };
     struct IncrementalTicket
     {
             std::string id_, ticket_, digest_;
@@ -31,6 +36,7 @@ namespace netdisk::service::transfer
             std::uint64_t base_size_{};
             std::string page_;
             bool last_{};
+            std::shared_ptr<PreflightReport> estimate_;
             auto hasPage() const -> bool { return index_ || base_size_ || !page_.empty() || last_; }
     };
     class IncrementalPlan
@@ -68,6 +74,8 @@ namespace netdisk::service::transfer
             auto advance(core::work::WorkManager&, const IncrementalFrame&, std::stop_token)
                 -> boost::cobalt::task<IncrementalFrame>;
             void seal();
+            auto estimate(std::stop_token stop) const -> PreflightReport;
+
             auto sending() const -> std::expected<ArchivePlan, ArchiveError>;
             void bind(utils::compression::ExtractionProgress&);
             void verify(std::stop_token);

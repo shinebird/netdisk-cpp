@@ -1159,6 +1159,15 @@ namespace netdisk::controller::grpc
                     response->set_background_grpc_pull(grpc_pull);
                     response->set_session_logout(sessions);
                     response->set_logout_all_sessions(sessions);
+                    auto* estimate = response->mutable_delta_preflight();
+                    estimate->set_version(1);
+                    estimate->set_file_upload(uploads != nullptr);
+                    estimate->set_file_download(true);
+                    estimate->set_archive_upload(bool(tasks));
+                    estimate->set_archive_download(bool(tasks));
+                    estimate->set_archive_peer(bool(tasks));
+                    estimate->set_storage_estimate(true);
+                    estimate->set_traffic_estimate(true);
                     auto* delta = response->mutable_file_delta();
                     delta->set_version(1);
                     delta->set_upload(uploads != nullptr);
@@ -1267,7 +1276,7 @@ namespace netdisk::controller::grpc
             return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Mixed delta destination");
         if (request->has_incremental() || in.delta_)
         {
-            if (!start || !request->destination().empty() ||
+            if ((!start && in.compare_content_) || !request->destination().empty() ||
                 request->has_skip_existing_destination() ||
                 request->has_skip_identical_destination() ||
                 request->has_overwrite_if_different_destination())
@@ -1357,7 +1366,7 @@ namespace netdisk::controller::grpc
             return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Mixed delta destination");
         if (request->has_incremental() || in.delta_)
         {
-            if (!start || !request->destination().empty() ||
+            if ((!start && in.compare_content_) || !request->destination().empty() ||
                 request->has_skip_existing_destination() ||
                 request->has_skip_identical_destination() ||
                 request->has_overwrite_if_different_destination())
@@ -1664,6 +1673,20 @@ namespace netdisk::controller::grpc
             });
     }
 
+    auto TransferController::OpenIncrementalPreflight(
+        ::grpc::CallbackServerContext* context,
+        const transfer::v1::ArchiveIncrementalFrame* request,
+        transfer::v1::ArchiveIncrementalFrame* response) -> ::grpc::ServerUnaryReactor*
+    {
+        return incrementalCall(context, request, response, "preflight/open");
+    }
+    auto TransferController::FinishIncrementalPreflight(
+        ::grpc::CallbackServerContext* context,
+        const transfer::v1::ArchiveIncrementalFrame* request,
+        transfer::v1::ArchiveIncrementalFrame* response) -> ::grpc::ServerUnaryReactor*
+    {
+        return incrementalCall(context, request, response, "preflight/finish");
+    }
     auto TransferController::incrementalCall(::grpc::CallbackServerContext* context,
                                              const transfer::v1::ArchiveIncrementalFrame* request,
                                              transfer::v1::ArchiveIncrementalFrame* response,
@@ -2177,10 +2200,81 @@ namespace netdisk::controller::grpc
                                               stop);
                     response->set_version(r.version_);
                     response->set_file_size(r.size_);
+                    response->set_scanned_bytes(r.scanned_);
+                    response->set_fallback_reason(r.reason_);
                     response->set_instructions(std::move(r.instructions_));
                 };
                 co_await work::run(call.workers_, work::WorkKind::file, plan, stop);
                 co_return ::grpc::Status::OK;
+            });
+    }
+    auto TransferController::PreflightDeltaUpload(::grpc::CallbackServerContext* context,
+                                                  const v1::PreflightDeltaUploadRequest* request,
+                                                  v1::PreflightFileReply* response)
+        -> ::grpc::ServerUnaryReactor*
+    {
+        return startCall<agrpc::ServerUnaryReactor>(
+            executor_,
+            {*context, authentication_, workers_, ready_.load(), bearer(*context),
+             Permission::upload_file},
+            [uploads = resumable_, response, request](agrpc::ServerUnaryReactor&, Request& call,
+                                                      std::stop_token stop)
+            {
+                return control(call, stop, uploads,
+                               [request, response, stop](tx::UploadService& service,
+                                                         std::int64_t owner,
+                                                         const std::function<void()>& check)
+                               {
+                                   tx::FileProbe q;
+                                   q.action_ = "open";
+                                   q.directory_ = request->directory();
+                                   q.name_ = request->file_name();
+                                   q.confirmed_ = request->confirmed();
+                                   q.size_ = request->file_size();
+                                   auto r = service.inspect(owner, q, stop);
+                                   check();
+                                   response->set_preflight_id(r.id_);
+                                   response->set_signatures(std::move(r.signatures_));
+                                   response->set_basis_size(r.basis_);
+                                   response->set_exists(r.exists_);
+                                   response->set_issue(r.issue_);
+                                   if (r.available_)
+                                       response->set_available_bytes(*r.available_);
+                               });
+            });
+    }
+    auto TransferController::GetPreflightUploadSignatures(
+        ::grpc::CallbackServerContext* context, const v1::PreflightUploadSignaturesRequest* request,
+        v1::PreflightFileReply* response) -> ::grpc::ServerUnaryReactor*
+    {
+        return startCall<agrpc::ServerUnaryReactor>(
+            executor_,
+            {*context, authentication_, workers_, ready_.load(), bearer(*context),
+             Permission::upload_file},
+            [uploads = resumable_, response, request](agrpc::ServerUnaryReactor&, Request& call,
+                                                      std::stop_token stop)
+            {
+                return control(call, stop, uploads,
+                               [request, response, stop](tx::UploadService& service,
+                                                         std::int64_t owner,
+                                                         const std::function<void()>& check)
+                               {
+                                   tx::FileProbe q;
+                                   q.id_ = request->preflight_id();
+                                   q.action_ = request->action();
+                                   q.first_ = request->first_block();
+                                   if (q.action_ == "open")
+                                       throw std::invalid_argument("Invalid action");
+                                   auto r = service.inspect(owner, q, stop);
+                                   check();
+                                   response->set_preflight_id(r.id_);
+                                   response->set_signatures(std::move(r.signatures_));
+                                   response->set_basis_size(r.basis_);
+                                   response->set_exists(r.exists_);
+                                   response->set_issue(r.issue_);
+                                   if (r.available_)
+                                       response->set_available_bytes(*r.available_);
+                               });
             });
     }
     auto TransferController::GetUploadSignatures(::grpc::CallbackServerContext* context,

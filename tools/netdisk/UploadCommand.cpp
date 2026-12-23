@@ -3,6 +3,7 @@
 #include "Preflight.hpp"
 #include "TransferCommand.hpp"
 #include "netdisk-cpp/client/ArchivePreflight.hpp"
+#include "netdisk-cpp/client/DeltaPreflight.hpp"
 #include "netdisk-cpp/client/UploadClient.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadJournal.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
@@ -165,7 +166,7 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
         "delta", "Reuse blocks in resumable files or overwrite-if-different archives")(
         "incremental", "Omit identical files during verified tar transfers")(
         "compare-content", "Preflight only: hash same-size regular files on both sides")(
-        "preflight", "Inspect an archive without transferring file data")(
+        "preflight", "Inspect an archive or delta transfer without sending file data")(
         "archive", "Send files and directories as one archive for remote extraction")(
         "preserve-links", "Preserve file links in tar archives (default zstd)")(
         "link-fallback", po::value<std::string>(),
@@ -210,8 +211,8 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
     if (fileDelta && (command != "upload" || resume == "off"))
         throw std::invalid_argument("--delta requires a new resumable file transfer");
     const bool batch = vm.count("archive") != 0;
-    if (vm.count("preflight") && (!batch || command != "upload"))
-        throw std::invalid_argument("--preflight requires upload --archive");
+    if (vm.count("preflight") && ((!batch && !fileDelta) || command != "upload"))
+        throw std::invalid_argument("--preflight requires upload --archive or --delta");
     archive.links_ = archiveLinks(vm, archive.method_, batch && command == "upload");
     archive.conflict_ = archiveConflictPolicy(vm, batch && command == "upload", archive.links_);
     archive.delta_ = batch && vm.count("delta") != 0;
@@ -221,8 +222,7 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
         throw std::invalid_argument("--delta requires --on-conflict overwrite-if-different");
     archive.incremental_ = vm.count("incremental") != 0 || (batch && vm.count("delta") != 0);
     if (archive.incremental_ &&
-        (vm.count("preflight") || vm.count("compare-content") || !batch ||
-         !comparesExisting(archive.conflict_) ||
+        (vm.count("compare-content") || !batch || !comparesExisting(archive.conflict_) ||
          !netdisk::utils::compression::supportsIncremental(archive.method_)))
         throw std::invalid_argument("--incremental requires direct verified tar transfer with "
                                     "skip-identical or overwrite-if-different");
@@ -250,10 +250,10 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
     client::ClientOptions options;
     options.state_dir_ =
         state.empty() ? stateDirectory("uploads") : fs::absolute(tx::localPath(state));
-    tx::UploadJournal journal(options.state_dir_);
+
     if (command == "list")
     {
-        for (const auto& t : journal.list())
+        for (const auto& t : tx::UploadJournal(options.state_dir_).list())
         {
             std::cout << json::serialize(json::object{
                              {     "task",                 t.task_},
@@ -303,7 +303,7 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
             throw std::invalid_argument("Remote resume requires one original file");
         if (!task.empty())
         {
-            auto local = journal.load(task);
+            auto local = tx::UploadJournal(options.state_dir_).load(task);
             if (server.empty())
                 server = local.server_;
             if (username.empty())
@@ -361,6 +361,14 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
         {
             auto secret = password(vm.count("password-stdin") != 0);
             netdisk::tools::readProxyPassword(options, vm.count("password-stdin") != 0);
+            if (fileDelta)
+            {
+                auto report = co_await client::inspectFiles(options, runtime.workers_,
+                                                            std::move(secret), queue, {});
+                code = netdisk::tools::outputPreflight(report);
+                co_return;
+            }
+
             auto report = co_await client::inspectUpload(options, runtime.workers_,
                                                          std::move(secret), archive);
             code = netdisk::tools::outputPreflight(report);

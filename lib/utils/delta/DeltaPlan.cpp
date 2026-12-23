@@ -135,7 +135,7 @@ namespace netdisk::utils::delta
         return plan;
     }
     auto match(std::FILE* file, std::uint64_t size, std::uint64_t base, std::string_view sig,
-               std::stop_token stop) -> DeltaPlan
+               std::stop_token stop, std::string* reason, std::uint64_t* scanned) -> DeltaPlan
     {
         auto block = blockSize(base);
         require(size && size <= max_size &&
@@ -191,6 +191,8 @@ namespace netdisk::utils::delta
                 hash.add({data.data() + end, n});
                 end += n;
                 loaded += n;
+                if (scanned)
+                    *scanned = loaded;
             }
             auto n = std::min<std::uint64_t>(block, size - at);
             std::string_view window(data.data() + pos, n);
@@ -220,7 +222,11 @@ namespace netdisk::utils::delta
                     {
                         hashed += n;
                         if (hashed > size * 4)
+                        {
+                            if (reason)
+                                *reason = "MATCHING_BUDGET";
                             return {};
+                        }
                         auto strong = digest(window);
                         auto preferred = plan.ops_.empty()
                                              ? 0
@@ -241,7 +247,11 @@ namespace netdisk::utils::delta
                 emit(false, pending, at - pending);
                 emit(true, from, n);
                 if (plan.ops_.size() > max_instructions)
+                {
+                    if (reason)
+                        *reason = "INSTRUCTION_LIMIT";
                     return {};
+                }
                 ++plan.blocks_;
                 at += n;
                 pos += n;
@@ -259,7 +269,12 @@ namespace netdisk::utils::delta
         }
         emit(false, pending, size - pending);
         if (plan.ops_.size() > max_instructions || !plan.beneficial())
+        {
+            if (reason)
+                *reason = plan.ops_.size() > max_instructions ? "INSTRUCTION_LIMIT"
+                                                              : "INSUFFICIENT_SAVINGS";
             return {};
+        }
         plan.digest_ = hash.digest();
         return plan;
     }
