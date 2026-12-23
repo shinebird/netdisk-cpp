@@ -1,4 +1,6 @@
 #pragma once
+
+#include "netdisk-cpp/repository/generic/ArchiveResumeRepository.hpp"
 #include "netdisk-cpp/service/generic/network/tcp/OutboundOptions.hpp"
 
 #include "netdisk-cpp/repository/generic/TransferTaskRecord.hpp"
@@ -67,6 +69,11 @@ namespace netdisk::service::transfer
             utils::compression::ArchiveConflictPolicy conflict_{};
             bool compare_content_{};
             bool incremental_{}, delta_{};
+            bool resume_{};
+            std::string resume_id_, previous_task_, resume_fingerprint_;
+            repository::ArchiveResumeStore archive_store_;
+            std::int64_t resume_owner_{};
+
             std::string proxy_type_, proxy_host_, proxy_username_, proxy_password_;
             std::uint32_t proxy_port_{};
             std::optional<unsigned> hello_bytes_;
@@ -85,6 +92,7 @@ namespace netdisk::service::transfer
     struct TaskSession
     {
             std::atomic_bool running_{};
+            std::atomic_uint64_t held_files_{}, held_bytes_{};
             std::atomic<const char*> delta_phase_{nullptr};
             void deltaProgress(std::string_view phase)
             {

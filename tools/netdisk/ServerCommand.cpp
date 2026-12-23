@@ -46,6 +46,8 @@ auto netdisk::tools::runServer(const std::string& program, const std::vector<std
         "resumable-upload", boost::program_options::value<std::string>()->default_value("off"),
         "Persistent ordinary file uploads (off, http, grpc, both)")(
         "allow-archive-links", "Allow restoring verified archive file links")(
+        "archive-resume", boost::program_options::value<std::string>()->default_value("off"),
+        "Resumable archive sessions (off or sqlite)")(
         "archive-receipts", boost::program_options::value<std::string>()->default_value("memory"),
         "Archive upload receipt storage (memory, sqlite)")(
         "task-history", boost::program_options::value<std::string>()->default_value("memory"),
@@ -143,6 +145,7 @@ auto netdisk::tools::runServer(const std::string& program, const std::vector<std
         options.resumable_upload_ = vm["resumable-upload"].as<std::string>();
         options.task_history_ = vm["task-history"].as<std::string>();
         options.allow_archive_links_ = vm.count("allow-archive-links") != 0;
+        options.archive_resume_ = vm["archive-resume"].as<std::string>();
         options.archive_receipts_ = vm["archive-receipts"].as<std::string>();
         options.upload_verification_ = vm["upload-verification"].as<std::string>();
         if (vm.contains("grpc-port"))

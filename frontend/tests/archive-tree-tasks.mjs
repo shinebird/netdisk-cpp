@@ -108,7 +108,8 @@ try{
     const input=page.getByLabel(push?'源文件及目录':'远端文件及目录')
     const links=mode==='links'||checking
     const delta=mode==='delta'
-    const incremental=mode==='incremental'||delta
+    const resumeArchive=mode==='resume'
+    const incremental=mode==='incremental'||delta||resumeArchive
     const comparing=mode==='compare'||incremental
     const skipping=mode==='skip'||comparing
     const paths=links||skipping?[first]:[first,second,empty]
@@ -163,6 +164,12 @@ try{
       await page.getByText(/源端读取 2 字节 · 目标端读取 2 字节/).waitFor()
       if(delta)await writeFile(join(target,'1'),(await readFile(join(first,'1'))).subarray(1))
       if(incremental)await page.getByLabel(delta?'块级增量传输':'文件级增量传输',{exact:false}).check()
+      if(resumeArchive){
+        const option=page.getByLabel('保留完整文件检查点')
+        assert(!await option.isChecked())
+        await option.check()
+        assert.equal(await page.getByLabel('上次任务 ID').inputValue(),'')
+      }
       if(incremental){
         await page.getByRole('button',{name:'归档预检'}).tap()
         await page.getByText(/预计传输正文/).waitFor()
@@ -263,7 +270,8 @@ try{
     if(skipping){
       assert(!('destination' in request))
       if(incremental){
-        assert.deepEqual(delta?request.deltaDestination:request.incrementalDestination,{directory:join(root,'web-'+op),policy:'overwrite-if-different'})
+        if(resumeArchive)assert.deepEqual(request.resumeDestination,{directory:join(root,'web-'+op),policy:'overwrite-if-different',delta:false,previousTask:''})
+        else assert.deepEqual(delta?request.deltaDestination:request.incrementalDestination,{directory:join(root,'web-'+op),policy:'overwrite-if-different'})
         assert(!('overwriteIfDifferentDestination' in request))
       }else assert.equal(comparing?request.overwriteIfDifferentDestination:request.skipExistingDestination,join(root,'web-'+op))
     }
@@ -277,6 +285,7 @@ try{
     if(comparing){
       await row.getByText('任务详情',{exact:true}).tap()
       if(incremental){
+        if(resumeArchive)await row.getByText('归档恢复会话',{exact:true}).waitFor()
         await row.getByText('复用原文件',{exact:true}).waitFor()
         await row.getByText(/2 个文件，省去 2 字节/).waitFor()
         await row.getByText(delta?'块级重建':'实际打包',{exact:true}).waitFor()

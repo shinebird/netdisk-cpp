@@ -125,27 +125,42 @@ namespace netdisk::controller::http::response
             }
 
             in.delta_ = obj.contains("deltaDestination");
-            if (in.delta_ &&
-                (obj.contains("incrementalDestination") || obj.contains("destination") ||
-                 obj.contains("skipExistingDestination") ||
-                 obj.contains("skipIdenticalDestination") ||
-                 obj.contains("overwriteIfDifferentDestination")))
-                throw std::invalid_argument("Mixed delta destination");
-            if (auto* entry =
-                    obj.if_contains(in.delta_ ? "deltaDestination" : "incrementalDestination"))
+            if (auto* value = obj.if_contains("resumeDestination"))
             {
-                auto& d = entry->as_object();
-                if ((inspect && in.compare_content_) || d.size() != 2)
-                    throw std::invalid_argument("Invalid incremental destination");
-                in.incremental_ = true;
+                auto& d = value->as_object();
+                if (d.size() != 4 || in.delta_ || obj.contains("incrementalDestination") ||
+                    in.compare_content_)
+                    throw std::invalid_argument("Mixed archive destination");
+                in.resume_ = in.incremental_ = true;
+                in.delta_ = d.at("delta").as_bool();
+                in.previous_task_ = d.at("previousTask").as_string();
                 in.conflict_ = utils::compression::comparisonPolicy(d.at("policy").as_string());
                 in.destination_ = d.at("directory").as_string();
             }
             else
             {
-                in.conflict_ = service::http::skipwire::policyOf(obj, true);
-                in.destination_ =
-                    obj.at(service::http::skipwire::destination(in.conflict_)).as_string();
+                if (in.delta_ &&
+                    (obj.contains("incrementalDestination") || obj.contains("destination") ||
+                     obj.contains("skipExistingDestination") ||
+                     obj.contains("skipIdenticalDestination") ||
+                     obj.contains("overwriteIfDifferentDestination")))
+                    throw std::invalid_argument("Mixed delta destination");
+                if (auto* entry =
+                        obj.if_contains(in.delta_ ? "deltaDestination" : "incrementalDestination"))
+                {
+                    auto& d = entry->as_object();
+                    if ((inspect && in.compare_content_) || d.size() != 2)
+                        throw std::invalid_argument("Invalid incremental destination");
+                    in.incremental_ = true;
+                    in.conflict_ = utils::compression::comparisonPolicy(d.at("policy").as_string());
+                    in.destination_ = d.at("directory").as_string();
+                }
+                else
+                {
+                    in.conflict_ = service::http::skipwire::policyOf(obj, true);
+                    in.destination_ =
+                        obj.at(service::http::skipwire::destination(in.conflict_)).as_string();
+                }
             }
             auto confirm = [&](bool value)
             {
@@ -281,6 +296,7 @@ namespace netdisk::controller::http::response
                 try
                 {
                     auto input = parseTask(*obj, target.ends_with("/upload"), true);
+                    co_await tasks->prepareResume(owner, input);
                     if (tasks->inspect_peer_)
                     {
                         auto& header = connection.getRequestProxy();

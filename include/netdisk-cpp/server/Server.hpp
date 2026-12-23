@@ -38,6 +38,7 @@ namespace netdisk::server
             std::filesystem::path tls_cert_chain_;
             std::filesystem::path tls_private_key_;
             std::string resumable_upload_{"off"};
+            std::string archive_resume_{"off"};
             std::string archive_receipts_{"memory"};
             bool allow_archive_links_{};
             std::string task_history_{"memory"};

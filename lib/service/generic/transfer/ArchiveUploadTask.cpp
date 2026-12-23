@@ -354,7 +354,8 @@ namespace netdisk::service::transfer
                               std::shared_ptr<TaskSession> task)
         -> cobalt::task<client::ArchiveUploadResult>
     {
-        if (options.mode_ == client::ResumeMode::required)
+        if ((options.mode_ == client::ResumeMode::required &&
+             (options.resume_id_.empty() || !request.plan_)))
             throw std::invalid_argument("Generated archives cannot be resumed");
         if (!localPath(request.directory_).is_absolute())
             throw std::invalid_argument("Expected absolute destination");

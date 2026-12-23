@@ -36,6 +36,16 @@ namespace netdisk::utils::compression
 
     // Blocking, owned exclusively by the archive worker. A failed or abandoned
     // transaction discards only unpublished files belonging to this instance.
+    struct ArchiveStage
+    {
+            std::filesystem::path relative_, stage_;
+            std::string identity_, parent_, digest_;
+            std::uint64_t size_{};
+    };
+    auto verifyStage(const std::filesystem::path& root, const ArchiveStage& stage,
+                     std::stop_token stop) -> bool;
+    void removeStage(const std::filesystem::path& root, const ArchiveStage& stage);
+
     class StagedExtraction
     {
             struct State;
@@ -46,6 +56,10 @@ namespace netdisk::utils::compression
                              const std::filesystem::path& protected_directory = {},
                              ArchiveLinks links = ArchiveLinks::off);
             ~StagedExtraction();
+            void enableCheckpoints(std::function<void(const ArchiveStage&)> opened);
+            auto completedFile() const -> std::optional<ArchiveStage>;
+            void retain(std::size_t count) noexcept;
+            void restore(const ArchiveStage& stage, std::stop_token stop);
             void directory(const std::filesystem::path& relative);
             void link(const std::filesystem::path& name, const std::filesystem::path& target,
                       bool symbolic);

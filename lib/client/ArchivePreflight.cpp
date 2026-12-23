@@ -2,6 +2,7 @@
 #include "ClientValidation.hpp"
 #include "PreflightControl.hpp"
 #include "netdisk-cpp/core/work/Worker.hpp"
+#include "netdisk-cpp/service/generic/transfer/ArchiveResume.hpp"
 #include "netdisk-cpp/service/generic/transfer/ContentPreflight.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadSource.hpp"
 #include "netdisk-cpp/service/http/ArchivePreflight.hpp"
@@ -265,6 +266,19 @@ namespace netdisk::client
             return tx::pathText(fs::absolute(path));
         }
     } // namespace
+
+    auto archiveControl(const ClientOptions& options, std::string secret, std::string_view action)
+        -> cobalt::task<tx::IncrementalFrame>
+    {
+        auto token = co_await service::http::login(options, secret);
+        auto peer = remote(options, token);
+        tx::IncrementalFrame f;
+        f.resume_id_ = options.resume_id_;
+        auto r = co_await peer->exchange(action, f);
+        if (r.resume_id_ != f.resume_id_ || r.resume_state_.empty())
+            throw std::runtime_error("Invalid archive resume response");
+        co_return r;
+    }
     auto inspectUpload(const ClientOptions& options, work::WorkManager& workers, std::string secret,
                        const ArchiveUploadRequest& in) -> cobalt::task<tx::PreflightReport>
     {
@@ -386,6 +400,15 @@ namespace netdisk::client
             options.grpc_port_ = static_cast<std::uint16_t>(port);
         }
         options.compare_content_ = in.compare_content_;
+        if (in.resume_)
+        {
+            options.resume_id_ = in.resume_id_;
+            options.resume_policy_ = "compare";
+            options.recovering_ = !in.previous_task_.empty();
+            options.archive_store_ = in.archive_store_;
+            options.resume_owner_ = in.resume_owner_;
+        }
+
         if (in.incremental_)
             co_return co_await preview(options, workers, in.token_, check.source_, in.conflict_,
                                        in.destination_, !pull, in.delta_, progress);
@@ -444,10 +467,28 @@ namespace netdisk::client
                     options.progress_(Progress{phase, {}, {}, 0, 0, 0, true, upload});
             };
             notify("scanning");
+
+            bool resume = !options.resume_id_.empty();
+            if (resume)
+            {
+                source.resume_id_ = target.resume_id_ = options.resume_id_;
+                source.resume_policy_ = target.resume_policy_ = options.resume_policy_;
+                if (options.recovering_)
+                    source.resume_state_ = target.resume_state_ = "PAUSED";
+            }
             auto plan = std::make_shared<Plan>(upload ? source : target);
+            if (resume && !upload)
+                plan->recovery_ = std::make_shared<tx::ResumeSession>(
+                    options.archive_store_, options.resume_owner_, target, options.recovering_);
             auto peer = remote(options, token);
             auto& open = upload ? target : source;
-            auto start = co_await peer->exchange(estimate ? "preflight/open" : "open", open);
+            auto start = co_await peer->exchange(resume ? (estimate ? "resume/preflight"
+                                                           : options.recovering_ ? "resume/prepare"
+                                                                                 : "resume/open")
+                                                        : (estimate ? "preflight/open" : "open"),
+                                                 open);
+            if (start.resume_id_ != open.resume_id_)
+                throw std::runtime_error("PEER_UNSUPPORTED");
             if (start.version_ != open.version_ || start.id_.size() != 16 ||
                 start.phase_ != open.phase_ || start.sequence_ || !start.error_.empty())
                 throw std::runtime_error("PEER_UNSUPPORTED");
@@ -466,7 +507,7 @@ namespace netdisk::client
                 frame.sequence_ = ++seq;
                 auto r = co_await peer->exchange(action, frame);
                 if (r.id_ == start.id_ && r.sequence_ == seq &&
-                    utils::compression::comparisonError(r.error_))
+                    (utils::compression::comparisonError(r.error_) || r.error_ == "SOURCE_CHANGED"))
                     throw std::runtime_error(r.error_);
                 if (r.version_ != open.version_ || r.id_ != start.id_ || r.sequence_ != seq ||
                     !r.error_.empty())
@@ -495,6 +536,7 @@ namespace netdisk::client
                     Frame probe;
                     probe.phase_ = "probe";
                     probe.entries_ = std::move(manifest.entries_);
+                    probe.resume_tag_ = std::move(manifest.resume_tag_);
                     auto candidates = co_await step(false, probe);
                     notify("comparing");
                     Frame hash;
@@ -576,6 +618,8 @@ namespace netdisk::client
                     auto& e = estimate->delta_.value();
                     auto& stats = plan->stats_;
                     if (e.block_ != bool(stats.delta_) ||
+                        estimate->retained_files_ != plan->held_files_ ||
+                        estimate->retained_bytes_ != plan->held_bytes_ ||
                         e.logical_bytes_ != stats.selected_.bytes_ ||
                         e.reused_file_bytes_ != stats.reused_.bytes_ ||
                         e.reused_files_ != stats.reused_.files_ ||

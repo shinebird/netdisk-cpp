@@ -1,4 +1,5 @@
 #include "ArchiveLinkOptions.hpp"
+#include "ArchiveResume.hpp"
 #include "Commands.hpp"
 #include "Preflight.hpp"
 #include "TransferCommand.hpp"
@@ -171,8 +172,9 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
         "incremental", "Omit identical files during verified tar transfers")(
         "compare-content", "Preflight only: hash same-size regular files on both sides")(
         "preflight", "Inspect an archive or delta transfer without sending file data")(
-        "archive", "Stream files and directories into one archive (no resume)")(
-        "preserve-links", "Preserve file links in tar archives (default zstd)")(
+        "archive", "Stream files and directories into one archive (resume with --extract and "
+                   "--resume-mode required)")("preserve-links",
+                                              "Preserve file links in tar archives (default zstd)")(
         "link-fallback", po::value<std::string>(),
         "If link creation is unsupported: error (default) or copy")(
         "relative-to", po::value<std::string>(),
@@ -204,6 +206,12 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
         std::cout << desc << '\n';
         return 0;
     }
+    client::ClientOptions options;
+    options.state_dir_ =
+        state.empty() ? stateDirectory("downloads") : fs::absolute(tx::localPath(state));
+    ArchiveResume recovery;
+    if (recovery.load(options, false, command, task, desc, vm))
+        return 0;
     const bool fileDelta = vm.count("delta") && !vm.count("archive");
     if (fileDelta && (command != "download" || resume == "off"))
         throw std::invalid_argument("--delta requires a new resumable file transfer");
@@ -216,13 +224,14 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
     const bool direct = std::ranges::any_of(sources, isLink);
     archive.request_.links_ = archiveLinks(vm, archive.request_.method_, batch && !direct, extract);
     using Policy = netdisk::utils::compression::ArchiveConflictPolicy;
-    const auto conflict = archiveConflictPolicy(vm, batch && extract && command == "download",
-                                                archive.request_.links_);
+    auto conflict = archiveConflictPolicy(vm, batch && extract && command == "download",
+                                          archive.request_.links_);
     const bool delta = batch && vm.count("delta") != 0;
     if (delta &&
         conflict != netdisk::utils::compression::ArchiveConflictPolicy::overwrite_if_different)
         throw std::invalid_argument("--delta requires --on-conflict overwrite-if-different");
-    const bool incremental = vm.count("incremental") != 0 || (batch && vm.count("delta") != 0);
+    bool incremental = vm.count("incremental") != 0 || (batch && vm.count("delta") != 0);
+    recovery.configure(options, conflict, archive.request_.method_, incremental);
     if (incremental &&
         (vm.count("compare-content") || vm.count("sha256") || !batch || !extract || direct ||
          !comparesExisting(conflict) ||
@@ -248,12 +257,10 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
     if (!batch &&
         (vm.count("method") || vm.count("codec") || vm.count("level") || vm.count("name")))
         throw std::invalid_argument("Archive options require --archive");
-    if (batch && (command != "download" || resume == "required"))
+    if (batch && command != "download")
         throw std::invalid_argument(
             "Generated archives cannot be resumed or managed as local tasks");
-    client::ClientOptions options;
-    options.state_dir_ =
-        state.empty() ? stateDirectory("downloads") : fs::absolute(tx::localPath(state));
+
     if (vm.count("grpc-port") && (!port || port > 65535))
         throw std::invalid_argument("Invalid --grpc-port");
     std::vector<client::DownloadRequest> queue;
@@ -374,6 +381,8 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
     if (vm.count("preflight"))
         options.preflight_progress_ = std::ref(preflight_display);
     TransferRuntime runtime(options, mode);
+    if (auto rc = recovery.start(options, runtime, vm))
+        return *rc;
     if (vm.count("preflight"))
     {
         int code = 0;
@@ -415,5 +424,5 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
         client::DownloadClient api(options, runtime.workers_);
         co_await process(api, std::move(secret), extract, options.protocol_, queue, display);
     };
-    return runtime.run(run());
+    return recovery.finish(options, runtime.run(run()));
 }

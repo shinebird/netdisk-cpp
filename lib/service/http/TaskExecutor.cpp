@@ -70,6 +70,15 @@ namespace netdisk::service::http
         }
         if (item.restored_)
             out["restored"] = true;
+
+        if (!item.resume_id_.empty())
+            out["archiveResume"] = boost::json::object{
+                {           "id",      item.resume_id_},
+                { "previousTask",  item.previous_task_},
+                {    "canResume",     item.can_resume_},
+                {"retainedFiles", item.retained_files_},
+                {"retainedBytes", item.retained_bytes_}
+            };
         if (!item.delta_phase_.empty())
             out["deltaPhase"] = item.delta_phase_;
         if (item.hello_bytes_)

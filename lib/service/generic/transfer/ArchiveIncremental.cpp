@@ -1,4 +1,5 @@
 #include "netdisk-cpp/service/generic/transfer/ArchiveIncremental.hpp"
+#include "netdisk-cpp/service/generic/transfer/ArchiveResume.hpp"
 #include "netdisk-cpp/service/generic/transfer/ContentPreflight.hpp"
 #include "netdisk-cpp/utils/delta/BlockSignature.hpp"
 
@@ -7,6 +8,7 @@
 #include "netdisk-cpp/utils/compression/ContentDigest.hpp"
 #include "netdisk-cpp/utils/compression/StagedExtraction.hpp"
 
+#include <algorithm>
 #include <atomic>
 
 #include <openssl/rand.h>
@@ -100,6 +102,17 @@ namespace netdisk::service::transfer
         feed(f.codec_);
         feed(f.level_ ? std::to_string(*f.level_) : "");
         feed(f.policy_);
+        if (!f.resume_id_.empty())
+        {
+            validateResumeId(f.resume_id_);
+            resume_id_ = f.resume_id_;
+            resume_policy_ = f.resume_policy_;
+            require(resume_policy_ == "error" || resume_policy_ == "compare" ||
+                    resume_policy_ == "overwrite");
+            feed("archive-resume-v1");
+            feed(resume_id_);
+            feed(resume_policy_);
+        }
     }
     IncrementalPlan::~IncrementalPlan() { retained -= budget_; }
     void IncrementalPlan::charge(std::size_t cost)
@@ -134,14 +147,20 @@ namespace netdisk::service::transfer
             else
             {
                 require((a == 'C' && e.digest_.empty()) ||
-                        (a == 'S' && (!e.size_ || !e.digest_.empty())) ||
+                        ((a == 'S' || (a == 'H' && !resume_id_.empty())) &&
+                         (!e.size_ || !e.digest_.empty())) ||
                         (a == 'R' && target_.conflict_ ==
                                          archive::ArchiveConflictPolicy::overwrite_if_different));
                 auto& s = stats_;
                 require(e.size_ <= (1ULL << 40) - s.selected_.bytes_);
                 ++s.selected_.files_;
                 s.selected_.bytes_ += e.size_;
-                auto& group = a == 'S' ? s.reused_ : s.transferred_;
+                if (a == 'H')
+                {
+                    ++held_files_;
+                    held_bytes_ += e.size_;
+                }
+                auto& group = (a == 'H' || a == 'S') ? s.reused_ : s.transferred_;
                 ++group.files_;
                 group.bytes_ += e.size_;
                 if (!e.digest_.empty())
@@ -197,6 +216,25 @@ namespace netdisk::service::transfer
                     continue;
                 validateBatch(b.entries_);
                 batch_.entries_ = std::move(b.entries_);
+                if (!resume_id_.empty())
+                {
+                    utils::Sha256 hash;
+                    auto add = [&](std::string_view value)
+                    {
+                        hash.add(std::to_string(value.size()));
+                        hash.add(":");
+                        hash.add(value);
+                    };
+                    for (auto& e : batch_.entries_)
+                    {
+                        add(e.name_);
+                        add(pathText(e.local_.value().path_));
+                        add(e.kind_ == "DIRECTORY" ? "" : e.local_->version_);
+                    }
+                    reply.resume_tag_ = hash.digest();
+                    feed(reply.resume_tag_);
+                }
+
                 for (auto& e : batch_.entries_)
                     reply.entries_.push_back({e.name_, e.kind_, {}, e.size_});
                 next_ = "hash";
@@ -208,11 +246,24 @@ namespace netdisk::service::transfer
             validateBatch(f.entries_);
             auto step = [&]
             {
-                return inspectDestination(target_, f.entries_, false, stop, &batch_.entries_, true);
+                auto report =
+                    inspectDestination(target_, f.entries_, false, stop, &batch_.entries_, true);
+                if (recovery_ && !report.errors_)
+                {
+                    if (resume_policy_ == "error")
+                        for (auto& e : batch_.entries_)
+                            if (e.kind_ == "REGULAR" && e.local_)
+                                throw archive::ComparisonFailure("DESTINATION_CHANGED");
+                    recovery_->probe(batch_.entries_, f.resume_tag_, stop);
+                    feed(f.resume_tag_);
+                }
+                return report;
             };
             batch_.report_ = co_await work::run(workers, work::WorkKind::file, step, stop);
             checked(batch_.report_);
             reply.indexes_ = batch_.report_.candidates_;
+            if (recovery_)
+                recovery_->candidates(batch_.entries_, reply.indexes_);
             next_ = "compare";
         }
         else if (next_ == "hash")
@@ -229,7 +280,25 @@ namespace netdisk::service::transfer
         }
         else if (next_ == "compare")
         {
-            co_await compareContent(workers, batch_, f.digests_, session_, stop);
+
+            if (recovery_)
+            {
+                Digests regular;
+                auto all = batch_.report_.candidates_;
+                recovery_->candidates(batch_.entries_, all);
+                require(all.size() == f.digests_.size());
+                for (std::size_t i = 0; i < all.size(); ++i)
+                {
+                    auto& d = f.digests_[i];
+                    require(d.index_ == all[i]);
+                    if (std::ranges::binary_search(batch_.report_.candidates_, d.index_))
+                        regular.push_back(d);
+                }
+                co_await compareContent(workers, batch_, regular, session_, stop);
+                recovery_->decide(batch_.entries_, f.digests_);
+            }
+            else
+                co_await compareContent(workers, batch_, f.digests_, session_, stop);
             checked(batch_.report_);
             require(batch_.report_.content_->complete_);
             for (auto& e : batch_.entries_)
@@ -262,10 +331,14 @@ namespace netdisk::service::transfer
         next_.clear();
         key_.digest_ = stats_.plan_digest_ = chain_.digest();
         require(stats_.valid());
+        if (recovery_)
+            recovery_->seal(stats_.transferred_.bytes_);
     }
     auto IncrementalPlan::estimate(std::stop_token stop) const -> PreflightReport
     {
         PreflightReport report;
+        report.retained_files_ = held_files_;
+        report.retained_bytes_ = held_bytes_;
         DeltaEstimate e;
         StoragePlanner volumes;
         const auto root = localPath(target_.directory_);
@@ -290,7 +363,7 @@ namespace netdisk::service::transfer
             }
             else if (!source() && fs::exists(fs::symlink_status(root / localPath(item.name_))))
                 throw archive::ComparisonFailure("DESTINATION_CHANGED");
-            if (source() || item.action_ == 'S')
+            if (source() || item.action_ == 'S' || item.action_ == 'H')
                 continue;
             auto old = item.existing_size_;
             bool reclaim = false;
@@ -362,7 +435,7 @@ namespace netdisk::service::transfer
                                      {},
                                      e.size_,
                                      true,
-                                     e.action_ == 'S'});
+                                     e.action_ == 'S' || e.action_ == 'H'});
             if (e.action_ == 'P')
                 plan->inputs_.back().delta_ = patches_.at(plan->inputs_.size() - 1);
         }
@@ -370,7 +443,8 @@ namespace netdisk::service::transfer
     }
     void IncrementalPlan::skipReused()
     {
-        while (cursor_ < entries_.size() && entries_[cursor_].action_ == 'S')
+        while (cursor_ < entries_.size() &&
+               (entries_[cursor_].action_ == 'S' || entries_[cursor_].action_ == 'H'))
             ++cursor_;
     }
     void IncrementalPlan::verifyFile()
@@ -491,6 +565,49 @@ namespace netdisk::service::transfer
         IncrementalFrame reply;
         reply.version_ = f.version_;
         require(!f.estimate_);
+        const bool resume = action.starts_with("resume/");
+        const bool prepare = action == "resume/prepare" ||
+                             (action == "resume/preflight" && f.resume_state_ == "PAUSED");
+        if (resume)
+        {
+            require(resume_enabled_);
+            validateResumeId(f.resume_id_);
+            if (action == "resume/open" || action == "resume/prepare" ||
+                action == "resume/preflight")
+            {
+                require(f.phase_ == "pull" || allow_receive_);
+                action = action == "resume/preflight" ? "preflight/open" : "open";
+                reply.resume_id_ = f.resume_id_;
+            }
+            else
+            {
+                require(allow_receive_);
+
+                if (action == "resume/pause")
+                {
+                    std::shared_ptr<ResumeSession> session;
+                    {
+                        std::lock_guard lock(mutex_);
+                        auto it = receivers_.find({owner, f.resume_id_, "receiver"});
+                        if (it != receivers_.end())
+                            session = it->second.lock();
+                    }
+                    if (session)
+                    {
+                        session->pause_.request_stop();
+                        reply.resume_id_ = f.resume_id_;
+                        reply.resume_state_ = "PAUSING";
+                        reply.phase_ = "resume";
+                        co_return reply;
+                    }
+                }
+                auto job = [&] { return resumeControl(store_, owner, action, f); };
+                co_return co_await work::run(workers, work::WorkKind::file, job, parent);
+            }
+        }
+        else
+            require(f.resume_id_.empty());
+
         require(action == "step" || !f.hasPage());
         std::shared_ptr<State> s;
         {
@@ -503,6 +620,9 @@ namespace netdisk::service::transfer
                         f.digests_.empty() && f.decisions_.empty() && f.digest_.empty() &&
                         f.ticket_.empty());
                 s = std::make_shared<State>(budget_, owner, f);
+                if (resume && !s->plan_->source())
+                    s->plan_->recovery_ =
+                        std::make_shared<ResumeSession>(store_, owner, f, prepare);
                 if (action == "preflight/open")
                     s->purpose_ = PlanPurpose::preflight;
                 reply.id_ = nonce();
@@ -609,6 +729,14 @@ namespace netdisk::service::transfer
         auto plan = it->second->plan_;
         require(plan->source() == source && key.ticket_ == plan->key_.ticket_ &&
                 key.digest_ == plan->key_.digest_);
+
+        if (plan->recovery_)
+        {
+            std::erase_if(receivers_, [](const auto& p) { return p.second.expired(); });
+            auto& weak = receivers_[plan->recovery_->key()];
+            require(weak.expired());
+            weak = plan->recovery_;
+        }
         plans_.erase(it);
         return plan;
     }

@@ -1,4 +1,5 @@
 #pragma once
+
 #include "netdisk-cpp/service/generic/transfer/ArchivePreflight.hpp"
 #include "netdisk-cpp/utils/compression/ArchiveConflict.hpp"
 
@@ -57,6 +58,8 @@ namespace netdisk::client
             std::optional<std::string> base_path_;
             utils::compression::ArchiveLinks links_{};
             bool incremental_{}, delta_{};
+            bool resume_{};
+            std::string previous_task_;
     };
     using BatchUploadOptions = PeerArchiveOptions;
     struct UnconfirmedTask : std::runtime_error

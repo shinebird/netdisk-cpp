@@ -83,7 +83,28 @@ namespace netdisk::service::grpc
                     auto ex = boost::asio::make_strand(co_await cobalt::this_coro::executor);
                     auto op = agrpc::make_reactor<agrpc::ClientUnaryReactor>(ex);
                     op->context().AddMetadata("authorization", "Bearer " + token_);
-                    if (action == "preflight/open")
+                    if (action == "resume/open")
+                        op->start(&Stub::async::OpenArchiveResume, stub_->async(), request,
+                                  response);
+                    else if (action == "resume/prepare")
+                        op->start(&Stub::async::PrepareArchiveResume, stub_->async(), request,
+                                  response);
+                    else if (action == "resume/status")
+                        op->start(&Stub::async::GetArchiveResume, stub_->async(), request,
+                                  response);
+                    else if (action == "resume/checkpoints")
+                        op->start(&Stub::async::ListArchiveCheckpoints, stub_->async(), request,
+                                  response);
+                    else if (action == "resume/pause")
+                        op->start(&Stub::async::PauseArchiveResume, stub_->async(), request,
+                                  response);
+                    else if (action == "resume/abort")
+                        op->start(&Stub::async::AbortArchiveResume, stub_->async(), request,
+                                  response);
+                    else if (action == "resume/preflight")
+                        op->start(&Stub::async::PreflightArchiveResume, stub_->async(), request,
+                                  response);
+                    else if (action == "preflight/open")
                         op->start(&Stub::async::OpenIncrementalPreflight, stub_->async(), request,
                                   response);
                     else if (action == "preflight/finish")

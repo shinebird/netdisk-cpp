@@ -64,6 +64,17 @@ namespace netdisk::repository::sqlite
         }
         void update(SQLite::Database& db, const TransferTaskRecord& row)
         {
+            if (!row.info_.resume_id_.empty())
+            {
+                SQLite::Statement rec(
+                    db,
+                    "UPDATE transfer_task_recovery SET held_files=?,held_bytes=? WHERE sequence=?");
+                rec.bind(1, static_cast<std::int64_t>(row.info_.retained_files_));
+                rec.bind(2, static_cast<std::int64_t>(row.info_.retained_bytes_));
+                rec.bind(3, row.sequence_);
+                rec.exec();
+            }
+
             const auto& info = row.info_;
             SQLite::Statement q(db,
                                 R"sql(UPDATE transfer_tasks SET state=?,phase=?,revision=revision+1,
@@ -230,7 +241,8 @@ namespace netdisk::repository::sqlite
                 digest_verified,receipt_id,receipt_recovered,t.archive_size,t.extracted_size,t.file_count,
                 t.directory_count,t.sha256,incomplete,c.peer_port,c.peer_fingerprint,c.archive_size,
                 c.extracted_size,c.file_count,c.directory_count,c.sha256,h.sequence,n.display_name,n.name_version,
-l.symbolic,l.hard,l.copied_symbolic,l.copied_hard,l.copied_bytes,l.allow_copy,s.sequence,s.skipped_files,s.skipped_bytes,b.policy,b.created_files,b.created_bytes,b.replaced_files,b.replaced_bytes,i.selected_files,i.selected_bytes,i.hashed_bytes,i.plan_digest,r.proxy_type,r.hello_bytes,d.destination_read,d.patched_files,d.reused_blocks,d.reused_bytes,d.literal_bytes,d.signature_bytes,d.instruction_bytes,d.fallback_files FROM transfer_tasks t
+l.symbolic,l.hard,l.copied_symbolic,l.copied_hard,l.copied_bytes,l.allow_copy,s.sequence,s.skipped_files,s.skipped_bytes,b.policy,b.created_files,b.created_bytes,b.replaced_files,b.replaced_bytes,i.selected_files,i.selected_bytes,i.hashed_bytes,i.plan_digest,r.proxy_type,r.hello_bytes,d.destination_read,d.patched_files,d.reused_blocks,d.reused_bytes,d.literal_bytes,d.signature_bytes,d.instruction_bytes,d.fallback_files,z.resume_id,z.previous_task,z.fingerprint,z.held_files,z.held_bytes FROM transfer_tasks t
+LEFT JOIN transfer_task_recovery z ON z.sequence=t.sequence
 LEFT JOIN transfer_task_delta d ON d.sequence=t.sequence
 LEFT JOIN transfer_task_network r ON r.sequence=t.sequence
 LEFT JOIN transfer_task_incremental i ON i.sequence=t.sequence
@@ -366,6 +378,18 @@ LEFT JOIN transfer_task_links l ON l.sequence=t.sequence
                         throw std::runtime_error("Invalid task name");
                     info.name_version_ = static_cast<std::uint32_t>(version);
                 }
+
+                if (!q.isColumnNull(69))
+                {
+                    info.resume_id_ = text(69);
+                    info.previous_task_ = text(70);
+                    info.resume_fingerprint_ = text(71);
+                    info.retained_files_ = number(72);
+                    info.retained_bytes_ = number(73);
+                    info.can_resume_ =
+                        (info.state_ == TaskState::failed || info.state_ == TaskState::stopped) &&
+                        !info.published_.value_or(0);
+                }
                 if (info.hidden_ &&
                     (row.phase_ != TaskPhase::finished || info.state_ == TaskState::uncertain))
                     throw std::runtime_error("Invalid hidden transfer task");
@@ -420,6 +444,9 @@ LEFT JOIN transfer_task_links l ON l.sequence=t.sequence
         if (!db.execAndGet("SELECT count(*)=1 AND min(version)=1 FROM task_meta").getInt())
             throw std::runtime_error("Incompatible transfer task schema");
         db.exec(R"sql(
+CREATE TABLE IF NOT EXISTS transfer_task_recovery(
+sequence INTEGER PRIMARY KEY REFERENCES transfer_tasks(sequence) ON DELETE CASCADE,
+resume_id TEXT NOT NULL,previous_task TEXT NOT NULL,fingerprint BLOB NOT NULL,held_files INTEGER NOT NULL DEFAULT 0,held_bytes INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS transfer_task_network(
 sequence INTEGER PRIMARY KEY REFERENCES transfer_tasks(sequence) ON DELETE CASCADE,
 proxy_type TEXT NOT NULL CHECK(proxy_type IN ('','http','socks5')),
@@ -499,6 +526,19 @@ PRIMARY KEY(sequence),FOREIGN KEY(sequence) REFERENCES transfer_task_incremental
                 policy.bind(2, std::string(comparisonName(info.conflict_)));
                 policy.exec();
             }
+        }
+
+        if (!info.resume_id_.empty())
+        {
+            SQLite::Statement rec(
+                db,
+                "INSERT INTO transfer_task_recovery(sequence,resume_id,previous_task,fingerprint) "
+                "VALUES(?,?,?,?)");
+            rec.bind(1, row.sequence_);
+            rec.bind(2, info.resume_id_);
+            rec.bind(3, info.previous_task_);
+            rec.bind(4, info.resume_fingerprint_);
+            rec.exec();
         }
         if (info.hello_bytes_)
         {

@@ -6,6 +6,8 @@
 
 namespace netdisk::client
 {
+    auto archiveControl(const ClientOptions&, std::string secret, std::string_view action)
+        -> boost::cobalt::task<service::transfer::IncrementalFrame>;
     auto inspectUpload(const ClientOptions& options, core::work::WorkManager& workers,
                        std::string secret, const ArchiveUploadRequest& request)
         -> boost::cobalt::task<service::transfer::PreflightReport>;

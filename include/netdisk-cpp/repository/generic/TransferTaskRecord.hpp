@@ -55,6 +55,10 @@ namespace netdisk::repository
             std::string display_name_;
             std::uint32_t name_version_{};
             std::string proxy_type_, delta_phase_;
+            std::string resume_id_, previous_task_, resume_fingerprint_;
+            std::uint64_t retained_files_{}, retained_bytes_{};
+            bool can_resume_{};
+
             std::optional<unsigned> hello_bytes_;
             auto operator==(const TaskSnapshot&) const -> bool = default;
     };

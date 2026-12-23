@@ -61,6 +61,16 @@ namespace netdisk::service::http
                 out.hidden_ = hidden->as_bool();
             if (auto* proxy = doc.if_contains("proxyType"))
                 out.proxy_type_ = proxy->as_string();
+
+            if (auto* rec = doc.if_contains("archiveResume"))
+            {
+                auto& o = rec->as_object();
+                out.resume_id_ = o.at("id").as_string();
+                out.previous_task_ = o.at("previousTask").as_string();
+                out.can_resume_ = o.at("canResume").as_bool();
+                out.retained_files_ = o.at("retainedFiles").to_number<std::uint64_t>();
+                out.retained_bytes_ = o.at("retainedBytes").to_number<std::uint64_t>();
+            }
             if (auto* phase = doc.if_contains("deltaPhase"))
                 out.delta_phase_ = phase->as_string();
             if (auto* n = doc.if_contains("tlsHelloRecordBytes"))
@@ -253,7 +263,17 @@ namespace netdisk::service::http
                 {   "taskId",          in.id_},
                 {destination, in.destination_}
             };
-            if (in.incremental_)
+            if (in.resume_)
+            {
+                doc.erase(destination);
+                doc["resumeDestination"] = json::object{
+                    {   "directory",              in.destination_},
+                    {      "policy", comparisonName(in.conflict_)},
+                    {       "delta",                    in.delta_},
+                    {"previousTask",            in.previous_task_}
+                };
+            }
+            else if (in.incremental_)
             {
                 doc.erase(destination);
                 doc[in.delta_ ? "deltaDestination" : "incrementalDestination"] = json::object{

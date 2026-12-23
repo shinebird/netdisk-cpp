@@ -1,5 +1,7 @@
 #pragma once
 
+#include "netdisk-cpp/repository/generic/ArchiveResumeRepository.hpp"
+
 #include "netdisk-cpp/core/work/WorkManager.hpp"
 #include "netdisk-cpp/service/generic/transfer/PreflightSession.hpp"
 #include "netdisk-cpp/utils/Sha256.hpp"
@@ -37,8 +39,12 @@ namespace netdisk::service::transfer
             std::string page_;
             bool last_{};
             std::shared_ptr<PreflightReport> estimate_;
+            std::string resume_id_, resume_tag_, resume_state_, resume_policy_, receipt_id_;
+            std::uint64_t retained_files_{}, retained_bytes_{}, generation_{};
+            std::int64_t expires_at_ms_{};
             auto hasPage() const -> bool { return index_ || base_size_ || !page_.empty() || last_; }
     };
+    class ResumeSession;
     class IncrementalPlan
     {
             PreflightSession session_;
@@ -50,6 +56,7 @@ namespace netdisk::service::transfer
             std::size_t budget_{}, cursor_{};
             std::string next_;
             utils::Sha256 chain_;
+            std::string resume_id_, resume_policy_;
             std::optional<utils::Sha256> file_;
             std::string expected_;
             void feed(std::string_view);
@@ -65,6 +72,8 @@ namespace netdisk::service::transfer
 
         public:
             IncrementalTicket key_;
+            std::uint64_t held_files_{}, held_bytes_{};
+            std::shared_ptr<ResumeSession> recovery_;
             ArchiveRequest source_;
             DestinationCheck target_;
             utils::compression::ArchiveIncrementalStats stats_;
@@ -87,6 +96,8 @@ namespace netdisk::service::transfer
             PreflightBudget budget_;
             std::unordered_map<std::string, std::shared_ptr<State>> plans_;
             bool draining_{};
+            std::map<repository::ResumeKey, std::weak_ptr<ResumeSession>> receivers_;
+
             void purge();
 
         public:
@@ -96,5 +107,10 @@ namespace netdisk::service::transfer
             auto consume(std::int64_t owner, const IncrementalTicket&, bool source)
                 -> std::shared_ptr<IncrementalPlan>;
             void drain();
+            bool resume_enabled_{};
+            bool allow_receive_{};
+            repository::ArchiveResumeStore store_;
+            void recover();
+            void cleanup();
     };
 } // namespace netdisk::service::transfer

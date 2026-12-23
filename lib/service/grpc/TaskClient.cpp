@@ -78,6 +78,11 @@ namespace netdisk::service::grpc
             out.name_version_ = item.name_version();
             out.proxy_type_ = item.proxy_type();
             out.delta_phase_ = item.delta_phase();
+            out.resume_id_ = item.resume_id();
+            out.previous_task_ = item.previous_task();
+            out.can_resume_ = item.can_resume();
+            out.retained_files_ = item.retained_files();
+            out.retained_bytes_ = item.retained_bytes();
             if (item.has_tls_hello_record_bytes())
                 out.hello_bytes_ = item.tls_hello_record_bytes();
             if (item.kind() == pb::BATCH_UPLOAD)
@@ -353,7 +358,15 @@ namespace netdisk::service::grpc
                     req.set_username(in.username_);
                     req.set_token(in.token_);
                     linkwire::writeSelection(in, req);
-                    if (in.incremental_)
+                    if (in.resume_)
+                    {
+                        auto* d = req.mutable_recovery();
+                        d->set_directory(in.destination_);
+                        d->set_delta(in.delta_);
+                        d->set_policy(std::string(comparisonName(in.conflict_)));
+                        d->set_previous_task(in.previous_task_);
+                    }
+                    else if (in.incremental_)
                     {
                         auto* d = in.delta_ ? req.mutable_delta() : req.mutable_incremental();
                         d->set_directory(in.destination_);
@@ -411,7 +424,15 @@ namespace netdisk::service::grpc
                     }
                     else
                         req.set_source(in.source_);
-                    if (in.incremental_)
+                    if (in.resume_)
+                    {
+                        auto* d = req.mutable_recovery();
+                        d->set_directory(in.destination_);
+                        d->set_delta(in.delta_);
+                        d->set_policy(std::string(comparisonName(in.conflict_)));
+                        d->set_previous_task(in.previous_task_);
+                    }
+                    else if (in.incremental_)
                     {
                         auto* d = in.delta_ ? req.mutable_delta() : req.mutable_incremental();
                         d->set_directory(in.destination_);

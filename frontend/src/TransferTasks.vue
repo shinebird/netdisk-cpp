@@ -125,6 +125,12 @@ defineExpose({follow})
             <dt>实际新建</dt><dd>{{ t.result.created.files }} 个文件，{{ t.result.created.bytes }} 字节</dd>
             <dt>实际覆盖</dt><dd>{{ t.result.replaced.files }} 个文件，{{ t.result.replaced.bytes }} 字节</dd>
           </template>
+          <template v-if="t.archiveResume">
+            <dt>归档恢复会话</dt><dd>{{ t.archiveResume.id }}</dd>
+            <template v-if="t.archiveResume.previousTask"><dt>上次任务</dt><dd>{{ t.archiveResume.previousTask }}</dd></template>
+            <template v-if="t.archiveResume.retainedFiles"><dt>本次复用检查点</dt><dd>{{ t.archiveResume.retainedFiles }} 个文件，{{ t.archiveResume.retainedBytes }} 字节</dd></template>
+            <template v-if="t.archiveResume.canResume"><dt>继续传输</dt><dd>在原传输页面选择保留检查点，使用相同参数和上次任务 ID {{ t.taskId }} 重新预检。</dd></template>
+          </template>
           <template v-if="t.result?.incremental">
             <dt>选择总量</dt><dd>{{ t.result.incremental.selected.files }} 个文件，{{ t.result.incremental.selected.bytes }} 字节</dd>
             <dt>复用原文件</dt><dd>{{ t.result.incremental.reused.files }} 个文件，省去 {{ t.result.incremental.reused.bytes }} 字节原始内容</dd>
@@ -181,7 +187,7 @@ defineExpose({follow})
     <div class="line actions" v-if="active(t)">
       <small v-if="!expired&&(multi||t.taskId===focused?.taskId)">{{ live?'实时更新':'定时刷新' }}</small>
       <button v-else-if="!expired" @click="selected=t.taskId">查看实时进度</button>
-      <button @click="requestStop(t)" :disabled="managing||expired||t.state==='STOPPING'">停止传输</button>
+      <button @click="requestStop(t)" :disabled="managing||expired||t.state==='STOPPING'">{{ t.archiveResume?'暂停传输':'停止传输' }}</button>
     </div>
     <div class="line actions" v-else-if="controls&&t.instanceId&&t.state!=='UNCERTAIN'">
       <button :disabled="managing" @click="apply(t.hidden?'show':'hide',[t])">{{ t.hidden?'恢复显示':'隐藏记录' }}</button>

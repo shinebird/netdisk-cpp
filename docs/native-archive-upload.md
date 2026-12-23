@@ -29,7 +29,7 @@ netdisk upload --server https://localhost:8443 --username user --protocol grpc -
 | `--codec`、`--level` | 选择方法允许的编码器与整数压缩等级，省略时使用配置默认值。 |
 | `--on-conflict` | `error`（默认）、`overwrite`、`skip`、`skip-identical` 或 `overwrite-if-different`。见[同名文件处理](#同名文件处理)。 |
 | `--confirmed` | 明确允许替换同名普通文件。默认拒绝覆盖，文件与目录类型冲突时始终拒绝。 |
-| `--resume-mode` | `auto` 和 `off` 均发起一次实时归档。`required`、任务 ID 和续传操作不能与归档上传组合。 |
+| `--resume-mode` | `auto` 和 `off` 均发起一次实时归档。`required` 启用[完整文件检查点](archive-resume.md)，对端需显式开启。 |
 
 发送端先检查顶层源。缺失和保留路径会导致请求失败。目录内跳过保留的临时文件和非普通文件条目。默认布局的顶层路径会先解析到真实位置，目录遍历不会跟随内部符号链接。请避免在传输中修改源树，尤其不要把同一台机器上的接收目录设在源目录内。读取普通文件时会复查大小和修改时间，目录树没有一致性快照保证。
 

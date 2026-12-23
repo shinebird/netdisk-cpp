@@ -1,4 +1,5 @@
 #include "netdisk-cpp/service/generic/transfer/ArchivePull.hpp"
+#include "netdisk-cpp/service/generic/transfer/ArchiveIncremental.hpp" // IWYU pragma: keep
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadSource.hpp"
 
@@ -38,6 +39,11 @@ namespace netdisk::service::transfer
                         { ptr->deltaProgress(p.phase_); };
                     if (request_.incremental_)
                         co_await plan_(options_, workers_, token_, request_);
+                    if (request_.plan_)
+                    {
+                        session->held_files_ = request_.plan_->held_files_;
+                        session->held_bytes_ = request_.plan_->held_bytes_;
+                    }
                     if (request_.delta_)
                     {
                         options_.progress_ = {};
@@ -127,6 +133,15 @@ namespace netdisk::service::transfer
             options.trust_ = trust;
             options.outbound_ = in.outbound();
             options.mode_ = client::ResumeMode::off;
+            if (in.resume_)
+            {
+                options.resume_id_ = in.resume_id_;
+                options.resume_policy_ = "compare";
+                options.recovering_ = !in.previous_task_.empty();
+                options.archive_store_ = in.archive_store_;
+                options.resume_owner_ = in.resume_owner_;
+            }
+
             job.token_ = std::move(in.token_);
             return job;
         };

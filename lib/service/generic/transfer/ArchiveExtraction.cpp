@@ -3,6 +3,7 @@
 #include "netdisk-cpp/core/work/Worker.hpp"
 #include "netdisk-cpp/service/generic/transfer/ArchiveBuffer.hpp"
 #include "netdisk-cpp/service/generic/transfer/ArchiveIncremental.hpp" // IWYU pragma: keep
+#include "netdisk-cpp/service/generic/transfer/ArchiveResume.hpp"      // IWYU pragma: keep
 #include "netdisk-cpp/service/generic/transfer/TransferTask.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadSource.hpp"
@@ -84,7 +85,9 @@ namespace netdisk::service::transfer
                 std::optional<std::string> expected_;
                 void check() const
                 {
-                    if (stop_.stop_requested())
+                    if (stop_.stop_requested() ||
+                        (target_.plan_ && target_.plan_->recovery_ &&
+                         target_.plan_->recovery_->pause_.stop_requested()))
                         throw work::WorkException(work::WorkError::cancelled);
                 }
                 auto unpack() -> ArchiveReceipt
@@ -94,6 +97,19 @@ namespace netdisk::service::transfer
                         target_.root_, target_.conflict_,
                         target_.client_ ? target_.client_->state_dir_ : std::filesystem::path{},
                         target_.links_);
+                    auto recovery = target_.plan_ ? target_.plan_->recovery_ : nullptr;
+                    boost::scope::scope_exit paused(
+                        [&]
+                        {
+                            if (recovery)
+                            {
+                                recovery->pause(stage);
+                                recovery->inDoubt();
+                            }
+                        });
+                    if (recovery)
+                        recovery->begin(stage);
+
                     utils::Sha256 hash;
                     std::uint64_t bytes{};
                     auto read = [&](std::span<char> output)
@@ -166,6 +182,16 @@ namespace netdisk::service::transfer
                     }
                     if (target_.plan_)
                         target_.plan_->bind(progress);
+                    if (recovery)
+                    {
+                        progress.completed_ = [&, original = std::move(progress.completed_)]
+                        {
+                            recovery->completed(stage);
+                            if (original)
+                                original();
+                        };
+                    }
+
                     if (target_.task_ && target_.plan_ && target_.plan_->stats_.delta_)
                         target_.task_->deltaProgress("rebuilding");
                     compression::extractArchive(read, target_.root_, target_.method_, {}, progress);
@@ -200,6 +226,7 @@ namespace netdisk::service::transfer
 
                     if (stage.acceptsLinks())
                         result.links_ = stage.prepareLinks([&] { check(); });
+                    const bool held = recovery && recovery->publishing(stage, stop_);
                     if (target_.claim_)
                         target_.claim_->publishing(result);
                     try
@@ -210,7 +237,7 @@ namespace netdisk::service::transfer
                         // A sealed all-reuse plan can legitimately carry just the tar terminator.
                         // Keep rejecting unplanned empty archives in StagedExtraction.
                         check();
-                        if (!target_.plan_ || stage.files() || stage.directories())
+                        if (!target_.plan_ || held || stage.files() || stage.directories())
                             stage.publish([&] { check(); });
                     }
                     catch (const compression::ComparisonFailure& e)
@@ -231,6 +258,8 @@ namespace netdisk::service::transfer
                     }
                     if (target_.claim_)
                         target_.claim_->commit();
+                    if (recovery)
+                        recovery->commit();
                     return result;
                 }
         };
@@ -325,6 +354,16 @@ namespace netdisk::service::transfer
                                       job.network_.request_stop();
                                       job.input_.cancel();
                                   });
+
+        auto pause = target.plan_ && target.plan_->recovery_
+                         ? target.plan_->recovery_->pause_.get_token()
+                         : std::stop_token{};
+        std::stop_callback paused(pause,
+                                  [&]
+                                  {
+                                      job.network_.request_stop();
+                                      job.input_.cancel();
+                                  });
         co_await work::run(permit, validate);
         std::exception_ptr startup_failure;
         std::optional<cobalt::promise<ArchiveReceipt>> extraction;
@@ -380,7 +419,9 @@ namespace netdisk::service::transfer
                          pro::proxy_view<ArchiveDownloadSource> source)
         -> cobalt::task<client::ExtractionResult>
     {
-        if (options.mode_ == client::ResumeMode::required || !request.destination_.is_absolute() ||
+        if ((options.mode_ == client::ResumeMode::required &&
+             (options.resume_id_.empty() || !request.plan_)) ||
+            !request.destination_.is_absolute() ||
             (!request.expected_.empty() && request.expected_.size() != 32))
             throw std::invalid_argument("Invalid archive extraction options");
         struct Body

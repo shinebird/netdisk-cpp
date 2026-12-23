@@ -62,7 +62,7 @@ netdisk download --server https://localhost:8443 --username user --archive --rel
 - 标准错误流的进度 JSON 包含 `received` 和 `bytesPerSecond`，`size` 为 `null`，不显示预计完成时间。标准输出成功后给出一行 JSON，含 `state`、`protocol`、`sources`、`path`、`method`、`codec`、`level`、`fileSize` 和 `sha256`。`fileSize` 为归档总字节数的十进制字符串。
 - 只有收到完整响应、可选摘要匹配并成功同步文件后，客户端才在目标目录发布归档。正常取消、传输失败和写入失败会清理本次暂存文件。强制结束进程或断电可能遗留 `.netdisk-download-*.part`，请先确认文件归属再清理。
 - 登录令牌有效期为两小时。服务端在收到每次 HTTPS 请求或 gRPC 调用时鉴权。已通过鉴权的归档下载可以跨过令牌到期时间，原生客户端不设归档传输总时限。过期后重新发起请求需要重新登录。
-- 按 Ctrl+C 取消。断连、服务停机或读写失败仍可能中断传输。归档流没有稳定的续传偏移，`--resume-mode auto` 和 `off` 均为一次性下载。`required` 会报错。归档不写入 `downloads.db`，不支持 `list`、`status`、`resume` 或 `abort`。重试请重新执行完整命令。
+- 按 Ctrl+C 取消。断连、服务停机或读写失败仍可能中断传输。归档流没有稳定的续传偏移，`--resume-mode auto` 和 `off` 均为一次性下载。只保存归档时 `required` 会报错。这类下载不写入 `downloads.db`，不支持 `list`、`status`、`resume` 或 `abort`。重试请重新执行完整命令。
 
 ## 下载并解包
 
@@ -84,7 +84,7 @@ netdisk download --archive --extract --source "https://example.org/data.tar.zst"
 netdisk download --archive --extract --server https://localhost:8443 --username user --protocol grpc --grpc-port 8444 --method zstd --source "D:\资料\项目" --source "D:\资料\说明.txt" --destination "E:\收件"
 ```
 
-去掉 `--protocol grpc --grpc-port 8444` 即使用 HTTPS。一次请求选中的全部网盘路径生成同一份归档，客户端在本地解包，保留顶层目录和空目录。两种协议沿用现有登录、能力、归档配置和结束条件。解包时不能指定 `--name`。直接解包和只保存归档都不支持续传。
+去掉 `--protocol grpc --grpc-port 8444` 即使用 HTTPS。一次请求选中的全部网盘路径生成同一份归档，客户端在本地解包，保留顶层目录和空目录。两种协议沿用现有登录、能力、归档配置和结束条件。解包时不能指定 `--name`。网盘直接解包可显式选择[按完整文件续传](archive-resume.md)。
 
 ### 从 HTTP(S) 直链下载
 

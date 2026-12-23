@@ -147,8 +147,10 @@ namespace netdisk::service::http
                 {
 
                     wire::response_parser<wire::buffer_body> parser;
-                    auto path =
-                        std::string("/service/file/archive/incremental/") + std::string(action);
+                    auto path = std::string(action.starts_with("resume/")
+                                                ? "/service/file/archive/"
+                                                : "/service/file/archive/incremental/") +
+                                std::string(action);
                     auto body = encodeFrame(frame);
                     if (!co_await send(false, body, parser, false, path))
                         throw std::runtime_error("PEER_UNSUPPORTED");

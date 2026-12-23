@@ -67,6 +67,7 @@ namespace netdisk::service::transfer
             auto supportsGrpcUpload() const -> bool { return static_cast<bool>(grpc_upload_); }
             auto supportsPull() const -> bool { return static_cast<bool>(pull_); }
             auto supportsGrpcPull() const -> bool { return static_cast<bool>(grpc_pull_); }
+            auto prepareResume(std::int64_t, TaskRequest&) -> boost::cobalt::task<void>;
             auto start(std::int64_t owner, TaskRequest request) -> boost::cobalt::task<TaskResult>;
             auto list(std::int64_t owner) -> boost::cobalt::task<std::vector<TaskSnapshot>>;
             auto rename(std::int64_t owner, RenameTaskRequest request)

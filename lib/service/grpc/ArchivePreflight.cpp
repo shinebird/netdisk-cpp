@@ -88,6 +88,8 @@ namespace netdisk::service::grpc
     {
         o.Clear();
 
+        o.set_retained_files(r.retained_files_);
+        o.set_retained_bytes(r.retained_bytes_);
         if (r.delta_)
         {
             auto& e = *r.delta_;
@@ -358,6 +360,8 @@ namespace netdisk::service::grpc
             r.minimum_write_ = o.minimum_write_bytes();
         if (o.has_maximum_write_bytes())
             r.maximum_write_ = o.maximum_write_bytes();
+        r.retained_files_ = o.retained_files();
+        r.retained_bytes_ = o.retained_bytes();
         if (o.has_delta())
         {
             auto& d = o.delta();
@@ -464,6 +468,15 @@ namespace netdisk::service::grpc
         o.set_codec(f.codec_);
         o.set_directory(f.directory_);
         o.set_decisions(f.decisions_);
+        o.set_resume_id(f.resume_id_);
+        o.set_resume_tag(f.resume_tag_);
+        o.set_resume_state(f.resume_state_);
+        o.set_retained_files(f.retained_files_);
+        o.set_retained_bytes(f.retained_bytes_);
+        o.set_generation(f.generation_);
+        o.set_resume_policy(f.resume_policy_);
+        o.set_receipt_id(f.receipt_id_);
+        o.set_expires_at_ms(f.expires_at_ms_);
         o.set_error(f.error_);
         if (f.estimate_)
             encodeReport(*f.estimate_, *o.mutable_estimate());
@@ -501,6 +514,15 @@ namespace netdisk::service::grpc
         f.codec_ = o.codec();
         f.directory_ = o.directory();
         f.decisions_ = o.decisions();
+        f.resume_id_ = o.resume_id();
+        f.resume_tag_ = o.resume_tag();
+        f.resume_state_ = o.resume_state();
+        f.retained_files_ = o.retained_files();
+        f.retained_bytes_ = o.retained_bytes();
+        f.generation_ = o.generation();
+        f.resume_policy_ = o.resume_policy();
+        f.receipt_id_ = o.receipt_id();
+        f.expires_at_ms_ = o.expires_at_ms();
         f.error_ = o.error();
         f.id_ = o.plan_id();
         f.digest_ = o.plan_sha256();

@@ -62,6 +62,7 @@ namespace netdisk::service::transfer
 
     void TransferTaskService::cleanup()
     {
+        incremental_.cleanup();
         store_->purge(timestamp());
         observer_.changed();
     }
@@ -126,6 +127,8 @@ namespace netdisk::service::transfer
             return;
         auto& in = *record.session_;
         auto& out = record.info_;
+        out.retained_files_ = in.held_files_;
+        out.retained_bytes_ = in.held_bytes_;
         if (auto phase = in.delta_phase_.load())
             out.delta_phase_ = phase;
         std::shared_ptr<TransferFile> file;
@@ -157,6 +160,58 @@ namespace netdisk::service::transfer
             out.received_ = received;
     }
 
+    auto TransferTaskService::prepareResume(std::int64_t owner, TaskRequest& r)
+        -> cobalt::task<void>
+    {
+        if (!r.resume_)
+            co_return;
+        if (!persistent() || !incremental_.resume_enabled_ || !incremental_.store_ ||
+            !r.incremental_ || r.java_compatible_ || !r.resume_id_.empty())
+            throw std::invalid_argument("ARCHIVE_RESUME_DISABLED");
+        utils::Sha256 sha;
+        auto add = [&](std::string_view s)
+        {
+            sha.add(std::to_string(s.size()));
+            sha.add(":");
+            sha.add(s);
+        };
+        add(r.pull_port_ ? "pull" : "push");
+        add(r.host_);
+        add(r.username_);
+        add(r.destination_);
+        add(r.base_path_.value_or(""));
+        add(r.method_);
+        add(r.codec_);
+        add(std::to_string(r.level_));
+        add(comparisonName(r.conflict_));
+        add(r.delta_ ? "delta" : "whole");
+        add(r.proxy_type_);
+        for (auto& p : r.paths_)
+            add(p);
+        r.resume_fingerprint_ = sha.digest();
+        if (r.previous_task_.empty())
+            r.resume_id_ = repository::newTaskInstance();
+        else
+        {
+            if (!validTaskId(r.previous_task_))
+                throw std::invalid_argument("Invalid previous task");
+            auto check = [&]
+            {
+                auto row = store_->find(owner, r.previous_task_, timestamp());
+                if (!row || row->info_.resume_id_.empty() ||
+                    row->info_.resume_fingerprint_ != r.resume_fingerprint_ ||
+                    row->phase_ != repository::TaskPhase::finished ||
+                    (row->info_.state_ != TaskState::stopped &&
+                     row->info_.state_ != TaskState::failed) ||
+                    row->info_.published_.value_or(0))
+                    throw std::invalid_argument("Invalid archive resume task");
+                return row->info_.resume_id_;
+            };
+            r.resume_id_ = co_await work::run(workers_, work::WorkKind::file, check);
+        }
+        r.resume_owner_ = owner;
+        r.archive_store_ = incremental_.store_;
+    }
     auto TransferTaskService::start(std::int64_t owner, TaskRequest request)
         -> cobalt::task<TaskResult>
     {
@@ -203,6 +258,17 @@ namespace netdisk::service::transfer
                        (conflict != utils::compression::ArchiveConflictPolicy::error ||
                         request.peer_grpc_port_))))
             co_return std::unexpected(TaskError::invalid);
+
+        try
+        {
+            co_await prepareResume(owner, request);
+        }
+        catch (const std::exception&)
+        {
+            co_return std::unexpected(TaskError::invalid);
+        }
+        const auto resumeId = request.resume_id_, previousTask = request.previous_task_,
+                   fingerprint = request.resume_fingerprint_;
         Operation op;
         try
         {
@@ -253,6 +319,9 @@ namespace netdisk::service::transfer
             auto& record = entries_[key];
             record.session_ = session;
             record.info_.id_ = key.second;
+            record.info_.resume_id_ = resumeId;
+            record.info_.previous_task_ = previousTask;
+            record.info_.resume_fingerprint_ = fingerprint;
             record.info_.instance_id_ = instance_id;
             record.info_.display_name_ = std::move(*name);
             record.info_.name_version_ = record.info_.display_name_.empty() ? 0 : 1;
@@ -431,6 +500,10 @@ namespace netdisk::service::transfer
             info.skipping_.reset();
             info.compared_.reset();
             info.state_ = result;
+            info.can_resume_ = !info.resume_id_.empty() &&
+                               (result == TaskState::failed || result == TaskState::stopped) &&
+                               !info.published_.value_or(0);
+
             info.error_ = std::move(error);
             return info;
         };

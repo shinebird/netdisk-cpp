@@ -221,6 +221,10 @@ netdisk download resume --task TASK --protocol grpc --grpc-port 8444
 
 执行 `upload --archive`、`download --archive`、`task upload` 或 `task extract` 前，可加 `--preflight` 查看源文件、链接节省量、目标冲突与可用空间。网页在文件列表或批量传输页点击「归档预检」，查看扫描阶段和计数，或点击「取消预检」。网页可按来源、严重程度和问题类型筛选，查看冲突发生在哪一级目录，复制相对路径，或导出 JSON 报告。报告包含分类计数和最多 100 条样例。原生命令把进度写入标准错误，标准输出保留最终 JSON，可按 Ctrl+C 中断。默认预检只查元数据。显式选择内容比较时，两端读取同名且同大小的非空普通文件并交换 SHA-256 摘要。两种预检都不发送文件正文，也不创建后台任务。直链和 Java 兼容模式只能检查部分内容。详见[预检结果和检查范围](docs/archive-preflight.md)。
 
+### 归档续传
+
+在网盘服务器启用 `--archive-resume sqlite`，接收上传还需 `--archive-receipts sqlite`。客户端给 `upload --archive` 或 `download --archive --extract` 增加 `--resume-mode required`。暂停后保留已完成的文件，恢复时重新核验并生成剩余内容。服务器间后台任务需持久化历史。详见[操作示例、适用范围和恢复规则](docs/archive-resume.md)。
+
 ### 批量压缩上传
 
 `netdisk upload --archive` 可通过 HTTPS 或 gRPC 把多个本地文件和目录打包发送，由服务端解包到目标目录。默认使用 ZIP，保留目录层级和空目录。要保留所选项相对于本机某个目录的路径，加上 [`--relative-to`](docs/native-archive-upload.md#保留目录结构)。
@@ -229,7 +233,7 @@ netdisk download resume --task TASK --protocol grpc --grpc-port 8444
 netdisk upload --server https://localhost:8443 --username user --archive --method zstd --source "D:\资料\项目" --source "D:\资料\说明.txt" --destination "E:\收件"
 ```
 
-已有目录会合并，默认拒绝覆盖同名文件。`--confirmed` 允许替换同名普通文件。客户端收到并核对完整回执后才报告成功。双方支持[归档回执查询](docs/native-archive-upload.md#查询归档回执)时，最终响应丢失会触发有限次查询，不自动重传。多个文件逐个发布，中途失败可能已发布部分文件。请先检查目标再决定是否重试。实时归档不支持续传。接收端启动时添加 `--archive-receipts sqlite` 可保留回执。若查询返回 `IN_DOUBT`，请按原文件清单逐项核对目标，避免直接重传覆盖。详见[批量压缩上传及双协议接口](docs/native-archive-upload.md)。
+已有目录会合并，默认拒绝覆盖同名文件。`--confirmed` 允许替换同名普通文件。客户端收到并核对完整回执后才报告成功。双方支持[归档回执查询](docs/native-archive-upload.md#查询归档回执)时，最终响应丢失会触发有限次查询，不自动重传。多个文件逐个发布，中途失败可能已发布部分文件。请先检查目标再决定是否重试。默认归档为一次性传输。需要保留完整文件时可启用[归档续传](docs/archive-resume.md)。接收端启动时添加 `--archive-receipts sqlite` 可保留回执。若查询返回 `IN_DOUBT`，请按原文件清单逐项核对目标，避免直接重传覆盖。详见[批量压缩上传及双协议接口](docs/native-archive-upload.md)。
 
 ### 保留归档内文件链接
 
@@ -249,7 +253,7 @@ netdisk upload --server https://localhost:8443 --username user --archive --prese
 netdisk download --server https://localhost:8443 --username user --archive --method zstd --name backup --source "D:\资料\项目" --source "D:\资料\说明.txt" --destination "E:\下载"
 ```
 
-此命令生成 `backup.tar.zst`。选中的顶层路径缺失时整个请求失败。原生归档下载没有固定的传输总时限，已通过鉴权的下载不受后续令牌过期影响。实时归档不支持断点续传，取消后需重新下载。详见[批量压缩下载及双协议接口](docs/native-archive-download.md)。
+此命令生成 `backup.tar.zst`。选中的顶层路径缺失时整个请求失败。原生归档下载没有固定的传输总时限，已通过鉴权的下载不受后续令牌过期影响。保存压缩包时中断后需重新下载。直接解包时可选择[按完整文件续传](docs/archive-resume.md)。详见[批量压缩下载及双协议接口](docs/native-archive-download.md)。
 
 加上 `--extract` 可直接解包到本地目录。网盘路径通过 HTTPS 或 gRPC 下载，也可以直接提供一个或多个 HTTP(S) 归档链接。直链模式不需要网盘账号，和网页的“下载并解压”共用 libarchive 的内容识别逻辑。
 
@@ -306,6 +310,7 @@ build/grpc-functional/netdisk-preflight-test
 python -B tests/archive_preflight.py build/grpc-functional/tools/netdisk/netdisk --grpc --browser
 python -B tests/native_archive_upload.py build/grpc-functional/tools/netdisk/netdisk --grpc --signals --lifecycle build/grpc-functional/netdisk-server-test
 python -B tests/archive_content.py build/grpc-functional/tools/netdisk/netdisk --grpc
+python -B tests/archive_resume.py build/grpc-functional/tools/netdisk/netdisk --grpc --browser
 python -B tests/archive_incremental.py build/grpc-functional/tools/netdisk/netdisk --grpc --browser
 python -B tests/archive_delta.py build/grpc-functional/tools/netdisk/netdisk --grpc --browser
 python -B tests/archive_conflicts.py build/grpc-functional/tools/netdisk/netdisk --grpc --browser

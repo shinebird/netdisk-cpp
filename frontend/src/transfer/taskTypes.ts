@@ -10,8 +10,8 @@ interface SkipStats {files:string;bytes:string}
 export type Comparison='skip-identical'|'overwrite-if-different'
 export function requestedComparison(input:object):Comparison|undefined{
   if('deltaDestination' in input)return 'overwrite-if-different'
-  if('incrementalDestination' in input){
-    const policy=(input.incrementalDestination as {policy?:unknown})?.policy
+  if('incrementalDestination' in input||'resumeDestination' in input){
+    const policy=(('resumeDestination' in input?input.resumeDestination:input.incrementalDestination) as {policy?:unknown})?.policy
     return policy==='skip-identical'||policy==='overwrite-if-different'?policy:undefined
   }
   return 'skipIdenticalDestination' in input?'skip-identical':
@@ -28,6 +28,7 @@ export interface Task {
   displayName?:string
   nameVersion?:number
   deltaPhase?:string
+  archiveResume?:{id:string;previousTask:string;canResume:boolean;retainedFiles:number;retainedBytes:number}
   proxyType?:"http"|"socks5"
   tlsHelloRecordBytes?:number
   hidden?:boolean
@@ -87,6 +88,11 @@ export function checkTask(value:any,id?:string):Task{
      (!value.instanceId||typeof value.displayName!=='string'||taskName(value.displayName)!==value.displayName||
       !Number.isSafeInteger(value.nameVersion)||value.nameVersion<0||value.nameVersion>0xffffffff||
       value.displayName&&!value.nameVersion))throw new Error('任务名称信息无效，请刷新。')
+  const resume=value.archiveResume
+  if(resume!==undefined&&(!resume||typeof resume.id!=='string'||!/^[0-9a-f]{32}$/.test(resume.id)||
+      typeof resume.previousTask!=='string'||(resume.previousTask!==''&&!/^[0-9a-f]{32}$/.test(resume.previousTask))||
+      typeof resume.canResume!=='boolean'||![resume.retainedFiles,resume.retainedBytes].every(n=>Number.isSafeInteger(n)&&n>=0)))
+    throw new Error('归档续传状态无效')
   if([value.restored,value.progressIncomplete,value.canVerify].some(v=>v!==undefined&&typeof v!=='boolean')||
       value.canVerify&&(!value.receiptId||value.state!=='UNCERTAIN')||
       value.restored&&active(value))throw new Error('任务恢复信息无效，请刷新。')

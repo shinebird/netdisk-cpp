@@ -189,11 +189,15 @@ namespace netdisk::controller::http::response
             const auto id = service::http::preflightId(header->operator[]("Netdisk-Preflight-Id"),
                                                        header->count("Netdisk-Preflight-Id"));
 
-            if (target.starts_with("/service/file/archive/incremental/"))
+            if (target.starts_with("/service/file/archive/incremental/") ||
+                target.starts_with("/service/file/archive/resume/"))
             {
                 auto frame = service::http::decodeFrame(obj);
-                const auto action =
-                    target.substr(std::string_view("/service/file/archive/incremental/").size());
+                const auto action = target.substr(
+                    std::string_view(target.starts_with("/service/file/archive/resume/")
+                                         ? "/service/file/archive/"
+                                         : "/service/file/archive/incremental/")
+                        .size());
                 auto result = co_await tasks->incremental_.exchange(
                     config.workers(), connection.user_id_, action, frame, stop);
                 auto body = json::serialize(service::http::encodeFrame(result));

@@ -1,3 +1,5 @@
+#include "netdisk-cpp/repository/generic/Repository.hpp"
+#include "netdisk-cpp/service/generic/transfer/ArchiveResume.hpp"
 #include "netdisk-cpp/service/generic/transfer/PreflightSession.hpp"
 #include "netdisk-cpp/service/http/ArchivePreflight.hpp"
 
@@ -33,6 +35,58 @@ namespace
             return;
         }
         throw std::runtime_error("Accepted invalid report");
+    }
+
+    void checkArchiveStore(const netdisk::repository::ArchiveResumeStore& store)
+    {
+        namespace repo = netdisk::repository;
+        repo::ArchiveResumeRecord row;
+        row.key_ = {9, "1234567890abcdef1234567890abcdef", "receiver"};
+        row.state_ = "RECEIVING";
+        row.reserved_ = 1024;
+        row.manifest_ = std::string(32, '\0');
+        repo::ArchiveCheckpoint f{"docs/data", "tmp", "id", std::string(32, '\0'), "dir", 377};
+        (*store)->save(row, std::span(&f, 1), true);
+        check((*store)->find(row.key_)->manifest_ == row.manifest_);
+        check(!(*store)->find({8, row.key_.id_, row.key_.role_}));
+        check((*store)->members(row.key_).front().digest_ == f.digest_);
+        auto stale = row;
+        tx::recoverLocal(store, row.key_);
+        rejected([&] { (*store)->save(stale, {}, false); });
+        row = (*store)->find(row.key_).value();
+        check(row.state_ == "PAUSED");
+        row.state_ = "PUBLISHING";
+        (*store)->save(row, {}, false);
+        tx::recoverLocal(store, row.key_);
+        row = (*store)->find(row.key_).value();
+        check(row.state_ == "IN_DOUBT");
+        (*store)->erase(row);
+        check((*store)->members(row.key_).empty());
+        for (int i = 0; i < 8; ++i)
+        {
+            row.key_.id_ = std::to_string(i);
+            row.revision_ = 0;
+            row.state_ = "PAUSED";
+            (*store)->save(row, {}, true);
+        }
+        row.key_.id_ = "over";
+        row.revision_ = 0;
+        rejected([&] { (*store)->save(row, {}, false); });
+        row.key_.owner_ = 10;
+        row.reserved_ = (64LL << 30) + 1;
+        rejected([&] { (*store)->save(row, {}, false); });
+        check((*store)->list().size() == 8);
+    }
+    void stores()
+    {
+        namespace repo = netdisk::repository;
+        checkArchiveStore(repo::memoryArchiveStore());
+        auto dir = std::filesystem::temp_directory_path() / repo::newTaskInstance();
+        check(std::filesystem::create_directory(dir));
+        checkArchiveStore(repo::openArchiveStore(dir));
+        check((*repo::openArchiveStore(dir))->list().size() == 8);
+        std::filesystem::remove(dir / "downloads.db");
+        std::filesystem::remove(dir);
     }
     void roundTrip(const tx::PreflightReport& report)
     {
@@ -223,6 +277,7 @@ namespace
 } // namespace
 int main()
 {
+    stores();
     estimates();
     content();
     repeated();

@@ -159,6 +159,11 @@ namespace netdisk::service::http
         if (r.available_)
             o["availableBytes"] = std::to_string(*r.available_);
 
+        if (r.retained_files_)
+        {
+            o["retainedFiles"] = std::to_string(r.retained_files_);
+            o["retainedBytes"] = std::to_string(r.retained_bytes_);
+        }
         if (r.delta_)
         {
             auto& e = *r.delta_;
@@ -420,6 +425,11 @@ namespace netdisk::service::http
             r.matched_write_ = number(o.at("writeBytesIfMatched"));
         if (o.contains("minimumWriteBytes"))
             r.minimum_write_ = number(o.at("minimumWriteBytes"));
+        if (o.contains("retainedFiles"))
+        {
+            r.retained_files_ = number(o.at("retainedFiles"));
+            r.retained_bytes_ = number(o.at("retainedBytes"));
+        }
         if (o.contains("maximumWriteBytes"))
             r.maximum_write_ = number(o.at("maximumWriteBytes"));
         if (o.contains("delta"))
@@ -558,6 +568,22 @@ namespace netdisk::service::http
             o["codec"] = f.codec_;
         if (!f.directory_.empty())
             o["directory"] = f.directory_;
+        if (!f.resume_id_.empty())
+            o["resumeId"] = f.resume_id_;
+        if (!f.resume_tag_.empty())
+            o["resumeTag"] = tx::hex(f.resume_tag_);
+        if (!f.receipt_id_.empty())
+            o["receiptId"] = f.receipt_id_;
+        if (!f.resume_policy_.empty())
+            o["resumePolicy"] = f.resume_policy_;
+        if (!f.resume_state_.empty())
+        {
+            o["resumeState"] = f.resume_state_;
+            o["retainedFiles"] = std::to_string(f.retained_files_);
+            o["retainedBytes"] = std::to_string(f.retained_bytes_);
+            o["generation"] = std::to_string(f.generation_);
+            o["expiresAtMs"] = f.expires_at_ms_;
+        }
         if (!f.decisions_.empty())
             o["decisions"] = f.decisions_;
         if (!f.error_.empty())
@@ -588,6 +614,22 @@ namespace netdisk::service::http
     auto decodeFrame(const json::object& o) -> tx::IncrementalFrame
     {
         tx::IncrementalFrame f;
+        if (auto v = o.if_contains("resumeId"))
+            f.resume_id_ = v->as_string();
+        if (auto v = o.if_contains("resumeTag"))
+            f.resume_tag_ = tx::binary(v->as_string(), 32);
+        if (auto v = o.if_contains("receiptId"))
+            f.receipt_id_ = v->as_string();
+        if (auto v = o.if_contains("resumePolicy"))
+            f.resume_policy_ = v->as_string();
+        if (auto v = o.if_contains("resumeState"))
+        {
+            f.resume_state_ = v->as_string();
+            f.retained_files_ = number(o.at("retainedFiles"));
+            f.retained_bytes_ = number(o.at("retainedBytes"));
+            f.generation_ = number(o.at("generation"));
+            f.expires_at_ms_ = o.at("expiresAtMs").to_number<std::int64_t>();
+        }
         f.version_ = o.at("version").to_number<unsigned>();
         if (f.version_ != 1 && f.version_ != 2)
             throw std::invalid_argument("Unsupported incremental version");
@@ -598,7 +640,8 @@ namespace netdisk::service::http
             f.base_size_ = number(o.at("baseBytes"));
             f.last_ = o.at("lastPage").as_bool();
             std::string_view encoded = o.at("page").as_string();
-            if (f.version_ != 2 || encoded.size() > 196608 || encoded.size() % 4)
+            if ((f.version_ != 2 && f.resume_id_.empty()) || encoded.size() > 196608 ||
+                encoded.size() % 4)
                 throw std::invalid_argument("Invalid delta page");
             if (!encoded.empty())
             {

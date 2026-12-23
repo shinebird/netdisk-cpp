@@ -16,7 +16,8 @@ namespace netdisk::service::transfer
         : options_(options), workers_(workers), input_(request),
           request_(request.archive_.value().request_), sink_(options, request)
     {
-        if (options.mode_ == client::ResumeMode::required)
+        if (options.mode_ == client::ResumeMode::required &&
+            (options.resume_id_.empty() || !request.plan_))
             throw std::invalid_argument("Generated archives cannot be resumed");
         auto plan = selectArchive(request_);
         if (!plan)

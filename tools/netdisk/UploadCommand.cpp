@@ -1,4 +1,5 @@
 #include "ArchiveLinkOptions.hpp"
+#include "ArchiveResume.hpp"
 #include "Commands.hpp"
 #include "Preflight.hpp"
 #include "TransferCommand.hpp"
@@ -142,8 +143,8 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
     unsigned port = 0;
     std::vector<std::string> sources;
     po::options_description desc(
-        legacy ? "netdisk-upload upload|resume|status|abort|list|receipt [options]"
-               : "netdisk upload [resume|status|abort|list|receipt] [options]");
+        legacy ? "netdisk-upload upload|resume|status|abort|list|receipt|pause [options]"
+               : "netdisk upload [resume|status|abort|list|receipt|pause] [options]");
     desc.add_options()("help,h", "Show usage")("command", po::value(&command), "Operation")(
         "server", po::value(&server), "HTTPS origin for login, e.g. https://localhost:8443")(
         "username", po::value(&username), "Account")("password-stdin",
@@ -195,6 +196,12 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
         std::cout << desc << '\n';
         return command.empty() && !vm.count("help") ? 1 : 0;
     }
+    client::ClientOptions options;
+    options.state_dir_ =
+        state.empty() ? stateDirectory("uploads") : fs::absolute(tx::localPath(state));
+    ArchiveResume recovery;
+    if (recovery.load(options, true, command, task, desc, vm))
+        return 0;
     const bool query = command == "receipt";
     if (query)
     {
@@ -221,6 +228,7 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
             netdisk::utils::compression::ArchiveConflictPolicy::overwrite_if_different)
         throw std::invalid_argument("--delta requires --on-conflict overwrite-if-different");
     archive.incremental_ = vm.count("incremental") != 0 || (batch && vm.count("delta") != 0);
+    recovery.configure(options, archive.conflict_, archive.method_, archive.incremental_);
     if (archive.incremental_ &&
         (vm.count("compare-content") || !batch || !comparesExisting(archive.conflict_) ||
          !netdisk::utils::compression::supportsIncremental(archive.method_)))
@@ -237,7 +245,7 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
     }
     if (batch)
     {
-        if (command != "upload" || resume == "required" || !task.empty() || !id.empty())
+        if (command != "upload" || !task.empty() || !id.empty())
             throw std::invalid_argument(
                 "Archive uploads cannot be resumed or combined with task operations");
         if (vm.count("level"))
@@ -247,9 +255,6 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
     }
     else if (vm.count("method") || vm.count("level") || vm.count("codec"))
         throw std::invalid_argument("Compression options require --archive");
-    client::ClientOptions options;
-    options.state_dir_ =
-        state.empty() ? stateDirectory("uploads") : fs::absolute(tx::localPath(state));
 
     if (command == "list")
     {
@@ -354,6 +359,8 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
     if (vm.count("preflight"))
         options.preflight_progress_ = std::ref(preflight_display);
     TransferRuntime runtime(options, mode);
+    if (auto rc = recovery.start(options, runtime, vm))
+        return *rc;
     if (vm.count("preflight"))
     {
         int code = 0;
@@ -390,5 +397,5 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
         else
             co_await process(api, std::move(secret), queue, display);
     };
-    return runtime.run(run());
+    return recovery.finish(options, runtime.run(run()));
 }

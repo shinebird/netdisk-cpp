@@ -52,6 +52,14 @@ service Transfer {
   rpc GetPreflightUploadSignatures(PreflightUploadSignaturesRequest) returns (PreflightFileReply);
   rpc OpenIncrementalPreflight(ArchiveIncrementalFrame) returns (ArchiveIncrementalFrame);
   rpc FinishIncrementalPreflight(ArchiveIncrementalFrame) returns (ArchiveIncrementalFrame);
+  rpc OpenArchiveResume(ArchiveIncrementalFrame) returns (ArchiveIncrementalFrame);
+  rpc PrepareArchiveResume(ArchiveIncrementalFrame) returns (ArchiveIncrementalFrame);
+  rpc GetArchiveResume(ArchiveIncrementalFrame) returns (ArchiveIncrementalFrame);
+  rpc ListArchiveCheckpoints(ArchiveIncrementalFrame) returns (ArchiveIncrementalFrame);
+  rpc PauseArchiveResume(ArchiveIncrementalFrame) returns (ArchiveIncrementalFrame);
+  rpc AbortArchiveResume(ArchiveIncrementalFrame) returns (ArchiveIncrementalFrame);
+  rpc PreflightArchiveResume(ArchiveIncrementalFrame) returns (ArchiveIncrementalFrame);
+
   rpc PlanDeltaDownload(FilePlanRequest) returns (FilePlanReply);
   rpc BeginUpload(BeginUploadRequest) returns (UploadStatus);
   rpc GetUploadStatus(UploadReference) returns (UploadStatus);
@@ -101,6 +109,7 @@ message GetCapabilitiesResponse {
   ArchiveDeltaCapabilities archive_delta = 34;
   FileDeltaCapabilities file_delta = 35;
   DeltaPreflightCapabilities delta_preflight = 36;
+  ArchiveResumeCapabilities archive_resume = 37;
 }
 
 message ArchiveDeltaCapabilities {
@@ -164,6 +173,25 @@ message ArchiveIncrementalCapabilities {
   uint32 max_batch_entries = 8;
   uint32 max_batch_bytes = 9;
 }
+message ArchiveResumeCapabilities {
+  uint32 version = 1;
+  bool upload = 2;
+  bool download = 3;
+  bool peer = 4;
+  bool persistent = 5;
+  bool incremental = 6;
+  bool delta = 7;
+  uint64 retention_seconds = 8;
+  repeated string methods = 9;
+}
+message ResumeDestination {
+  string directory = 1;
+  string policy = 2;
+  bool delta = 3;
+  string resume_id = 4;
+  string previous_task = 5;
+}
+
 message ArchiveIncrementalFrame {
   uint32 version = 1;
   bytes plan_id = 2;
@@ -188,6 +216,15 @@ message ArchiveIncrementalFrame {
   bytes page = 21;
   bool last_page = 22;
   ArchivePreflightReport estimate = 23;
+  string resume_id = 24;
+  bytes resume_tag = 25;
+  string resume_state = 26;
+  uint64 retained_files = 27;
+  uint64 retained_bytes = 28;
+  uint64 generation = 29;
+  string resume_policy = 30;
+  int64 expires_at_ms = 31;
+  string receipt_id = 32;
 }
 message ArchiveIncrementalTicket {
   bytes plan_id = 1;
@@ -318,6 +355,7 @@ message StartDownloadAndExtractRequest {
   IncrementalDestination incremental = 11;
   OutboundOptions outbound = 12;
   IncrementalDestination delta = 13;
+  ResumeDestination recovery = 14;
 }
 
 message GrpcBatchUploadTarget {
@@ -361,6 +399,7 @@ message StartBatchUploadRequest {
   IncrementalDestination incremental = 21;
   OutboundOptions outbound = 22;
   IncrementalDestination delta = 23;
+  ResumeDestination recovery = 24;
 }
 
 message TaskNamingCapabilities {
@@ -513,6 +552,11 @@ message TransferTask {
   string proxy_type = 28;
   optional uint32 tls_hello_record_bytes = 29;
   string delta_phase = 30;
+  string resume_id = 31;
+  string previous_task = 32;
+  uint64 retained_files = 33;
+  uint64 retained_bytes = 34;
+  bool can_resume = 35;
 }
 
 enum LogoutScope {
@@ -1128,6 +1172,8 @@ message ArchivePreflightReport {
   bytes batch_token = 40;
   repeated uint32 candidates = 41;
   DeltaEstimate delta = 42;
+  uint64 retained_files = 43;
+  uint64 retained_bytes = 44;
 }
 
 message ArchivePreflightEvent {

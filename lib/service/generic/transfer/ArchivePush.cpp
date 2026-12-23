@@ -1,4 +1,5 @@
 #include "netdisk-cpp/service/generic/transfer/ArchivePush.hpp"
+#include "netdisk-cpp/service/generic/transfer/ArchiveIncremental.hpp" // IWYU pragma: keep
 #include "netdisk-cpp/utils/compression/CompressUtil.hpp"
 
 #include <algorithm>
@@ -68,6 +69,15 @@ namespace netdisk::service::transfer
             else
                 options.server_ += ":" + std::to_string(port);
             options.mode_ = client::ResumeMode::off;
+            if (request.resume_)
+            {
+                options.resume_id_ = request.resume_id_;
+                options.resume_policy_ = "compare";
+                options.recovering_ = !request.previous_task_.empty();
+                options.archive_store_ = request.archive_store_;
+                options.resume_owner_ = request.resume_owner_;
+            }
+
             options.trust_ = trust;
             options.outbound_ = request.outbound();
             return [&workers, plan, send, options = std::move(options), input = std::move(input),
@@ -81,6 +91,11 @@ namespace netdisk::service::transfer
                     { ptr->deltaProgress(p.phase_); };
                 if (input.incremental_)
                     co_await plan(options, workers, token, input);
+                if (input.plan_)
+                {
+                    session->held_files_ = input.plan_->held_files_;
+                    session->held_bytes_ = input.plan_->held_bytes_;
+                }
                 if (input.delta_)
                 {
                     options.progress_ = {};

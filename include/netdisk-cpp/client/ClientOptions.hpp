@@ -1,4 +1,6 @@
 #pragma once
+
+#include "netdisk-cpp/repository/generic/ArchiveResumeRepository.hpp"
 #include "netdisk-cpp/repository/generic/FileDeltaRecord.hpp"
 
 #include "netdisk-cpp/service/generic/network/tcp/OutboundOptions.hpp"
@@ -69,6 +71,10 @@ namespace netdisk::client
             service::generic::network::tcp::OutboundOptions outbound_;
             std::function<void(const service::transfer::PreflightProgress&)> preflight_progress_;
             bool compare_content_{};
+            std::string resume_id_, resume_policy_;
+            bool recovering_{};
+            repository::ArchiveResumeStore archive_store_;
+            std::int64_t resume_owner_{};
     };
     struct ArchiveUploadRequest
     {

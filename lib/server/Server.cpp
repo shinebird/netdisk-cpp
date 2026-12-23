@@ -129,6 +129,8 @@ namespace netdisk::server
             throw std::invalid_argument("Resumable gRPC uploads require --grpc-port");
         if (task_history_ != "memory" && task_history_ != "sqlite")
             throw std::invalid_argument("Invalid --task-history");
+        if (archive_resume_ != "off" && archive_resume_ != "sqlite")
+            throw std::invalid_argument("Invalid --archive-resume");
         if (archive_receipts_ != "memory" && archive_receipts_ != "sqlite")
             throw std::invalid_argument("Invalid --archive-receipts");
         if (upload_verification_ != "stream" && upload_verification_ != "readback")
@@ -239,7 +241,8 @@ namespace netdisk::server
         auto stores = repository::openTransferStores(
             dependencies_.users_, {.resumable_ = options_.resumable_upload_ != "off",
                                    .persistent_receipts_ = persistent,
-                                   .persistent_tasks_ = options_.task_history_ == "sqlite"});
+                                   .persistent_tasks_ = options_.task_history_ == "sqlite",
+                                   .resume_archives_ = options_.archive_resume_ == "sqlite"});
         std::unique_ptr<service::transfer::UploadService> uploads;
         const bool both = options_.resumable_upload_ == "both";
         if (stores.uploads_)
@@ -282,6 +285,7 @@ namespace netdisk::server
             io.get_executor(), workers, options_.work_, service::http::taskExecutor(config),
             std::move(grpc_upload), std::move(pull), std::move(grpc_pull),
             std::move(verified_upload));
+        tasks.incremental_.resume_enabled_ = options_.archive_resume_ == "sqlite";
         service::transfer::TaskReceiptLookups lookups;
         lookups.trust_ = options_.trust_;
         if (options_.tls_verify_peer_)
@@ -303,6 +307,9 @@ namespace netdisk::server
         };
         tasks.initialize(std::move(stores.tasks_), std::move(lookups));
         tasks.receipts_.initialize(std::move(stores.receipts_));
+        tasks.incremental_.store_ = std::move(stores.archive_resume_);
+        tasks.incremental_.allow_receive_ = persistent;
+        tasks.incremental_.recover();
         tasks.receipts_.cross_ = options_.grpc_port_.has_value();
         config.tasks_ = &tasks;
         service::session::SessionService sessions(

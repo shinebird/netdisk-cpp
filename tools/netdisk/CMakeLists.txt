@@ -7,7 +7,7 @@ string(REGEX REPLACE "/include.*$" "" Boost_ROOT ${Boost_INCLUDE_DIRS})
 set(Boost_LIBRARY_DIR "${Boost_ROOT}/lib" CACHE PATH "${Boost_ROOT}/lib")
 
 set(netdisk-main_sources Main.cpp CommandLine.cpp ServerCommand.cpp TransferCommand.cpp
-    FileCommand.cpp UploadCommand.cpp DownloadCommand.cpp TaskCommand.cpp)
+    FileCommand.cpp ArchiveResume.cpp UploadCommand.cpp DownloadCommand.cpp TaskCommand.cpp)
 
 if(MSVC)
     set(netdisk-main_sources ${netdisk-main_sources} ${CMAKE_SOURCE_DIR}/misc/CommonWindows.manifest)

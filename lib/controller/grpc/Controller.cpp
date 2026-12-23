@@ -738,6 +738,11 @@ namespace netdisk::controller::grpc
             out.set_name_version(in.name_version_);
             out.set_proxy_type(in.proxy_type_);
             out.set_delta_phase(in.delta_phase_);
+            out.set_resume_id(in.resume_id_);
+            out.set_previous_task(in.previous_task_);
+            out.set_can_resume(in.can_resume_);
+            out.set_retained_files(in.retained_files_);
+            out.set_retained_bytes(in.retained_bytes_);
             if (in.hello_bytes_)
                 out.set_tls_hello_record_bytes(*in.hello_bytes_);
             if (in.peer_protocol_)
@@ -1106,7 +1111,8 @@ namespace netdisk::controller::grpc
                      security::Authentication& authentication, std::string token, bool ready,
                      tx::UploadService* uploads, bool batches, bool sessions, bool tasks,
                      bool persistent, bool persistent_tasks, bool grpc_upload, bool pull,
-                     bool grpc_pull, bool verified_upload, bool restore_links) -> cobalt::task<void>
+                     bool grpc_pull, bool verified_upload, bool restore_links, bool resume)
+            -> cobalt::task<void>
         {
             ::grpc::Status status;
             try
@@ -1159,6 +1165,21 @@ namespace netdisk::controller::grpc
                     response->set_background_grpc_pull(grpc_pull);
                     response->set_session_logout(sessions);
                     response->set_logout_all_sessions(sessions);
+                    if (resume)
+                    {
+                        auto* caps = response->mutable_archive_resume();
+                        caps->set_version(1);
+                        caps->set_upload(persistent);
+                        caps->set_download(true);
+                        caps->set_peer(persistent_tasks);
+                        caps->set_persistent(true);
+                        caps->set_incremental(true);
+                        caps->set_delta(true);
+                        caps->set_retention_seconds(86400);
+                        for (const auto& profile : utils::compression::archiveProfiles())
+                            if (utils::compression::supportsIncremental(profile.method_))
+                                caps->add_methods(std::string(profile.method_));
+                    }
                     auto* estimate = response->mutable_delta_preflight();
                     estimate->set_version(1);
                     estimate->set_file_upload(uploads != nullptr);
@@ -1231,6 +1252,7 @@ namespace netdisk::controller::grpc
              grpc_upload = tasks_ && tasks_->supportsGrpcUpload(),
              pull = tasks_ && tasks_->supportsPull(),
              grpc_pull = tasks_ && tasks_->supportsGrpcPull(),
+             resume = tasks_ && tasks_->incremental_.resume_enabled_,
              restore_links = tasks_ && tasks_->allow_archive_links_,
              verified_upload = tasks_ && tasks_->supportsVerifiedHttpsUpload()]() mutable -> void
             {
@@ -1238,7 +1260,7 @@ namespace netdisk::controller::grpc
                               respond(std::move(operation), response, *auth, std::move(token),
                                       ready, uploads, batches, sessions, tasks, persistent,
                                       persistent_tasks, grpc_upload, pull, grpc_pull,
-                                      verified_upload, restore_links),
+                                      verified_upload, restore_links, resume),
                               asio::detached);
             });
         return result;
@@ -1274,7 +1296,22 @@ namespace netdisk::controller::grpc
         in.delta_ = request->has_delta();
         if (in.delta_ && request->has_incremental())
             return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Mixed delta destination");
-        if (request->has_incremental() || in.delta_)
+        if (request->has_recovery())
+        {
+            auto& d = request->recovery();
+            if (request->has_incremental() || in.delta_ || !request->destination().empty() ||
+                request->has_skip_existing_destination() ||
+                request->has_skip_identical_destination() ||
+                request->has_overwrite_if_different_destination() || in.compare_content_ ||
+                !d.resume_id().empty())
+                return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Mixed recovery destination");
+            in.resume_ = in.incremental_ = true;
+            in.previous_task_ = d.previous_task();
+            in.delta_ = d.delta();
+            in.destination_ = d.directory();
+            in.conflict_ = utils::compression::comparisonPolicy(d.policy());
+        }
+        else if (request->has_incremental() || in.delta_)
         {
             if ((!start && in.compare_content_) || !request->destination().empty() ||
                 request->has_skip_existing_destination() ||
@@ -1364,7 +1401,22 @@ namespace netdisk::controller::grpc
         in.delta_ = request->has_delta();
         if (in.delta_ && request->has_incremental())
             return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Mixed delta destination");
-        if (request->has_incremental() || in.delta_)
+        if (request->has_recovery())
+        {
+            auto& d = request->recovery();
+            if (request->has_incremental() || in.delta_ || !request->destination().empty() ||
+                request->has_skip_existing_destination() ||
+                request->has_skip_identical_destination() ||
+                request->has_overwrite_if_different_destination() || in.compare_content_ ||
+                !d.resume_id().empty())
+                return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Mixed recovery destination");
+            in.resume_ = in.incremental_ = true;
+            in.previous_task_ = d.previous_task();
+            in.delta_ = d.delta();
+            in.destination_ = d.directory();
+            in.conflict_ = utils::compression::comparisonPolicy(d.policy());
+        }
+        else if (request->has_incremental() || in.delta_)
         {
             if ((!start && in.compare_content_) || !request->destination().empty() ||
                 request->has_skip_existing_destination() ||
@@ -1719,6 +1771,60 @@ namespace netdisk::controller::grpc
     {
         return incrementalCall(context, request, response, "open");
     }
+    auto TransferController::OpenArchiveResume(::grpc::CallbackServerContext* context,
+                                               const transfer::v1::ArchiveIncrementalFrame* request,
+                                               transfer::v1::ArchiveIncrementalFrame* response)
+        -> ::grpc::ServerUnaryReactor*
+    {
+        return incrementalCall(context, request, response, "resume/open");
+    }
+    auto
+    TransferController::PrepareArchiveResume(::grpc::CallbackServerContext* context,
+                                             const transfer::v1::ArchiveIncrementalFrame* request,
+                                             transfer::v1::ArchiveIncrementalFrame* response)
+        -> ::grpc::ServerUnaryReactor*
+    {
+        return incrementalCall(context, request, response, "resume/prepare");
+    }
+    auto TransferController::GetArchiveResume(::grpc::CallbackServerContext* context,
+                                              const transfer::v1::ArchiveIncrementalFrame* request,
+                                              transfer::v1::ArchiveIncrementalFrame* response)
+        -> ::grpc::ServerUnaryReactor*
+    {
+        return incrementalCall(context, request, response, "resume/status");
+    }
+    auto
+    TransferController::ListArchiveCheckpoints(::grpc::CallbackServerContext* context,
+                                               const transfer::v1::ArchiveIncrementalFrame* request,
+                                               transfer::v1::ArchiveIncrementalFrame* response)
+        -> ::grpc::ServerUnaryReactor*
+    {
+        return incrementalCall(context, request, response, "resume/checkpoints");
+    }
+    auto
+    TransferController::PauseArchiveResume(::grpc::CallbackServerContext* context,
+                                           const transfer::v1::ArchiveIncrementalFrame* request,
+                                           transfer::v1::ArchiveIncrementalFrame* response)
+        -> ::grpc::ServerUnaryReactor*
+    {
+        return incrementalCall(context, request, response, "resume/pause");
+    }
+    auto
+    TransferController::AbortArchiveResume(::grpc::CallbackServerContext* context,
+                                           const transfer::v1::ArchiveIncrementalFrame* request,
+                                           transfer::v1::ArchiveIncrementalFrame* response)
+        -> ::grpc::ServerUnaryReactor*
+    {
+        return incrementalCall(context, request, response, "resume/abort");
+    }
+    auto
+    TransferController::PreflightArchiveResume(::grpc::CallbackServerContext* context,
+                                               const transfer::v1::ArchiveIncrementalFrame* request,
+                                               transfer::v1::ArchiveIncrementalFrame* response)
+        -> ::grpc::ServerUnaryReactor*
+    {
+        return incrementalCall(context, request, response, "resume/preflight");
+    }
     auto TransferController::AdvanceArchiveIncremental(
         ::grpc::CallbackServerContext* context,
         const transfer::v1::ArchiveIncrementalFrame* request,
@@ -1872,6 +1978,7 @@ namespace netdisk::controller::grpc
                 tx::PreflightRun session(tasks->sessions_, tasks->preflight_, call.owner_,
                                          "extract", preflightId(call.context_), stop);
                 stop = session.token();
+                co_await tasks->prepareResume(call.owner_, in);
                 auto report =
                     co_await tasks->inspect_peer_(std::move(in), stop, session.progress());
                 session.complete(report);
@@ -1903,6 +2010,7 @@ namespace netdisk::controller::grpc
                 tx::PreflightRun session(tasks->sessions_, tasks->preflight_, call.owner_, "upload",
                                          preflightId(call.context_), stop);
                 stop = session.token();
+                co_await tasks->prepareResume(call.owner_, in);
                 auto report =
                     co_await tasks->inspect_peer_(std::move(in), stop, session.progress());
                 session.complete(report);

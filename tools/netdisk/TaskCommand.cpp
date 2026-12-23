@@ -394,8 +394,11 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
             "peer-username", po::value(&peer.username_), "Original peer account");
     if (create)
     {
-        desc.add_options()("delta",
-                           "Reuse unchanged blocks in overwrite-if-different incremental archives")(
+        desc.add_options()("resume-mode", po::value<std::string>(),
+                           "required for whole-member archive checkpoints")(
+            "previous-task", po::value(&peer.previous_task_),
+            "Continue a paused archive task with fresh credentials")(
+            "delta", "Reuse unchanged blocks in overwrite-if-different incremental archives")(
             "incremental", "Omit identical files during verified tar transfers")(
             "compare-content", "Preflight only: hash same-size regular files on both sides")(
             "preflight", "Inspect an archive without starting a task")(
@@ -619,6 +622,16 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
                 netdisk::utils::compression::ArchiveConflictPolicy::overwrite_if_different)
             throw std::invalid_argument("--delta requires --on-conflict overwrite-if-different");
         peer.incremental_ = vm.count("incremental") != 0 || vm.count("delta") != 0;
+        if (vm.count("resume-mode") || vm.count("previous-task"))
+        {
+            if ((vm.count("resume-mode") && vm.at("resume-mode").as<std::string>() != "required") ||
+                (vm.count("previous-task") && !tx::validTaskId(peer.previous_task_)))
+                throw std::invalid_argument("Invalid archive resume options");
+            peer.resume_ = peer.incremental_ = true;
+            if (peer.method_.empty())
+                peer.method_ = "zstd";
+        }
+
         if (peer.incremental_ &&
             (vm.count("compare-content") || vm.count("sha256") ||
 

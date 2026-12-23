@@ -1,5 +1,6 @@
 #include "netdisk-cpp/service/generic/transfer/ArchiveUpload.hpp"
 #include "netdisk-cpp/service/generic/transfer/ArchiveIncremental.hpp"
+#include "netdisk-cpp/service/generic/transfer/ArchiveResume.hpp" // IWYU pragma: keep
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadSource.hpp"
 #include "netdisk-cpp/utils/Sha256.hpp"
@@ -31,6 +32,12 @@ namespace netdisk::service::transfer
         if (target.plan_)
         {
             const auto& goal = target.plan_->target_;
+            if (auto recovery = target.plan_->recovery_)
+            {
+                if (!header.receipt_id_ || goal.directory_ != header.directory_)
+                    throw UploadError(Issue::invalid, "Missing receipt or different destination");
+                recovery->receipt_ = hex(*header.receipt_id_);
+            }
             if (header.method_ != goal.method_ || header.codec_ != goal.codec_ ||
                 header.level_.value_or(profile->default_level_) !=
                     goal.level_.value_or(profile->default_level_) ||

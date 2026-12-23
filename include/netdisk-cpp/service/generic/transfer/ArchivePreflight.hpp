@@ -1,4 +1,5 @@
 #pragma once
+
 #include "netdisk-cpp/service/generic/transfer/DeltaPreflight.hpp"
 
 #include "netdisk-cpp/service/generic/transfer/ArchiveDownload.hpp"
@@ -101,6 +102,7 @@ namespace netdisk::service::transfer
             std::optional<ComparisonEstimate> comparison_;
             std::optional<ContentEstimate> content_;
             std::optional<DeltaEstimate> delta_;
+            std::uint64_t retained_files_{}, retained_bytes_{};
             std::string batch_token_;
             Indexes candidates_;
             void validateContent(std::uint64_t files, std::uint64_t bytes) const;

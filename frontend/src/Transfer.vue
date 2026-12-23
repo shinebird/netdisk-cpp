@@ -148,6 +148,7 @@ function sources(){
 const compareContent=ref(false),contentSupported=ref(false)
 const canCompare=computed(()=>contentSupported.value&&preflight.value&&background.value&&comparing.value&&
   checkedTransfer.value&&!preserveLinks.value&&(outboundSupported.value||!proxy.useProxy))
+const resumeEnabled=ref(false),resumeArchive=ref(false),previousTask=ref('')
 const estimateSupported=ref(false),deltaSupported=ref(false),incremental=ref<'off'|'file'|'block'>('off'),incrementalMethods=ref<string[]>([])
 const canIncrement=computed(()=>background.value&&checkedTransfer.value&&comparing.value&&!preserveLinks.value&&
   (!pull.value||!digest.value)&&(outboundSupported.value||!proxy.useProxy)&&incrementalMethods.value.includes(archive.value.method))
@@ -156,7 +157,7 @@ watch([canIncrement,canDelta],([enabled,blocks])=>{
   if(!enabled||(!blocks&&incremental.value==='block'))incremental.value='off'
 })
 watch(canCompare,enabled=>{if(!enabled)compareContent.value=false})
-watch([fields,archive,keepTree,paths,basePath,peerProtocol,grpcPort,pull,conflict,preserveLinks,copyLinks,digest,proxy,proxyType,hello,customHello,proxyUsername,proxyPassword,compareContent,incremental],check.reset,{deep:true})
+watch([fields,archive,keepTree,paths,basePath,peerProtocol,grpcPort,pull,conflict,preserveLinks,copyLinks,digest,proxy,proxyType,hello,customHello,proxyUsername,proxyPassword,compareContent,incremental,resumeArchive,previousTask],check.reset,{deep:true})
 async function submitBackground(inspect=false){
   try{
     const skip=conflict.value==='skip'
@@ -166,7 +167,11 @@ async function submitBackground(inspect=false){
     if(inspect&&reduce&&!estimateSupported.value)throw new Error('当前网盘不支持增量预检，请先升级服务端。')
     const delta=reduce&&incremental.value==='block'
     if(delta&&!canDelta.value)throw new Error('当前设置不支持块级增量传输。')
-    const input:Record<string,unknown>=reduce
+    const resume=reduce&&resumeEnabled.value&&resumeArchive.value
+    const previous=previousTask.value.trim()
+    if(resume&&previous&&!/^[0-9a-f]{32}$/.test(previous))throw new Error('请填写原任务的 32 位任务 ID。')
+    const input:Record<string,unknown>=resume
+      ?{resumeDestination:{directory:fields.dest,policy:conflict.value,delta,previousTask:previous}}:reduce
       ?{[delta?'deltaDestination':'incrementalDestination']:{directory:fields.dest,policy:conflict.value}}:{[key]:fields.dest}
     if(naming.value){
       const label=taskName(name.value)
@@ -197,6 +202,7 @@ async function submitBackground(inspect=false){
         const policy=remote?.archiveConflicts
         const plan=remote?.archiveIncremental
         const blocks=remote?.archiveDelta
+        if(resume&&!remote?.archiveResume?.upload)throw new Error('目标网盘未开启归档续传。')
         if(delta&&(blocks?.version!==1||blocks.incrementalVersion!==2||!blocks.upload))
           throw new Error('目标网盘不支持块级增量传输。')
         if(reduce&&(plan?.version!==1||!plan.upload||plan.algorithm!=='sha256'||!plan.methods?.includes(method)))
@@ -340,6 +346,7 @@ onMounted(async()=>{
   if(info&&(canPull.value||props.upload&&(info.batchUploadArchive||grpcSupported.value||verifiedSupported.value)))local.value=info.download
   if(verifiedSupported.value)peerProtocol.value='verified'
   const blocks=info?.archiveDelta
+  resumeEnabled.value=info?.archiveResume?.version===1&&info.archiveResume.peer===true
   estimateSupported.value=info?.deltaPreflight?.version===1&&info.deltaPreflight.archivePeer===true
   deltaSupported.value=blocks?.version===1&&blocks.incrementalVersion===2&&blocks.strongAlgorithm==='sha256'&&
     blocks.weakAlgorithm==='rollsum32'&&(props.upload?blocks.backgroundPush:blocks.backgroundPull)===true
@@ -414,6 +421,14 @@ onBeforeUnmount(()=>{page.abort();generation++;probeVersion++;busy.value=false;d
       <label><input v-model="incremental" type="radio" value="off">关闭增量传输</label>
       <label><input v-model="incremental" type="radio" value="file">文件级增量传输（跳过内容相同的文件）</label>
       <label v-if="canDelta"><input v-model="incremental" type="radio" value="block">块级增量传输（适合大型文件局部修改）</label>
+    </fieldset>
+    <fieldset v-if="resumeEnabled&&canIncrement&&incremental!=='off'" :disabled="busy||check.running.value">
+      <legend>归档续传</legend>
+      <label><input v-model="resumeArchive" type="checkbox">保留完整文件检查点</label>
+      <template v-if="resumeArchive">
+        <label>上次任务 ID <input v-model.trim="previousTask" maxlength="32" placeholder="新任务留空"></label>
+        <small>停止后暂存完整文件 24 小时。继续时使用原路径、格式及冲突策略，填写上次任务 ID 并重新登录对端。未传完的单个文件从头传。</small>
+      </template>
     </fieldset>
     <small v-if="incremental==='block'">读取两端文件，复用目标端的相同数据块。目标端需有空间重建完整文件。收益不足时发送整个文件，对端不支持时停止。</small>
     <small v-else-if="incremental==='file'">正式传输会重新比对同名文件的大小和 SHA-256。只发送新增或需要覆盖的完整文件，保留空目录和目标端额外文件。对端不支持时停止。</small>

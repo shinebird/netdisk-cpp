@@ -480,6 +480,24 @@ namespace netdisk::controller::http
                     {                "uploadArchive",                                                 true},
                     {           "batchUploadArchive",                                                 true},
                 };
+                if (config.tasks_ && config.tasks_->incremental_.resume_enabled_)
+                {
+                    boost::json::array methods;
+                    for (const auto& profile : utils::compression::archiveProfiles())
+                        if (utils::compression::supportsIncremental(profile.method_))
+                            methods.emplace_back(profile.method_);
+                    result["archiveResume"] = boost::json::object{
+                        {         "version",                                     1},
+                        {          "upload", config.tasks_->receipts_.persistent()},
+                        {        "download",                                  true},
+                        {            "peer",           config.tasks_->persistent()},
+                        {      "persistent",                                  true},
+                        {     "incremental",                                  true},
+                        {           "delta",                                  true},
+                        {"retentionSeconds",                                 86400},
+                        {         "methods",                    std::move(methods)}
+                    };
+                }
                 result["deltaPreflight"] = boost::json::object{
                     {        "version",                          1},
                     {     "fileUpload", config.uploads_ != nullptr},

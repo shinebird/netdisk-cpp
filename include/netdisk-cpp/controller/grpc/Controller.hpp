@@ -94,6 +94,34 @@ namespace netdisk::controller::grpc
                                             const transfer::v1::ArchiveIncrementalFrame*,
                                             transfer::v1::ArchiveIncrementalFrame*)
                 -> ::grpc::ServerUnaryReactor* override;
+            auto OpenArchiveResume(::grpc::CallbackServerContext*,
+                                   const transfer::v1::ArchiveIncrementalFrame*,
+                                   transfer::v1::ArchiveIncrementalFrame*)
+                -> ::grpc::ServerUnaryReactor* override;
+            auto PrepareArchiveResume(::grpc::CallbackServerContext*,
+                                      const transfer::v1::ArchiveIncrementalFrame*,
+                                      transfer::v1::ArchiveIncrementalFrame*)
+                -> ::grpc::ServerUnaryReactor* override;
+            auto GetArchiveResume(::grpc::CallbackServerContext*,
+                                  const transfer::v1::ArchiveIncrementalFrame*,
+                                  transfer::v1::ArchiveIncrementalFrame*)
+                -> ::grpc::ServerUnaryReactor* override;
+            auto ListArchiveCheckpoints(::grpc::CallbackServerContext*,
+                                        const transfer::v1::ArchiveIncrementalFrame*,
+                                        transfer::v1::ArchiveIncrementalFrame*)
+                -> ::grpc::ServerUnaryReactor* override;
+            auto PauseArchiveResume(::grpc::CallbackServerContext*,
+                                    const transfer::v1::ArchiveIncrementalFrame*,
+                                    transfer::v1::ArchiveIncrementalFrame*)
+                -> ::grpc::ServerUnaryReactor* override;
+            auto AbortArchiveResume(::grpc::CallbackServerContext*,
+                                    const transfer::v1::ArchiveIncrementalFrame*,
+                                    transfer::v1::ArchiveIncrementalFrame*)
+                -> ::grpc::ServerUnaryReactor* override;
+            auto PreflightArchiveResume(::grpc::CallbackServerContext*,
+                                        const transfer::v1::ArchiveIncrementalFrame*,
+                                        transfer::v1::ArchiveIncrementalFrame*)
+                -> ::grpc::ServerUnaryReactor* override;
             auto OpenArchiveIncremental(::grpc::CallbackServerContext* context,
                                         const transfer::v1::ArchiveIncrementalFrame* request,
                                         transfer::v1::ArchiveIncrementalFrame* response)

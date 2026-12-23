@@ -707,3 +707,7 @@ python -B tests/transfer_tasks.py build/grpc-functional/tools/netdisk/netdisk --
 ```
 
 关闭 gRPC 时去掉 `--grpc`。浏览器测试需要前端测试依赖和 Edge。`--global-history` 可额外验证 11 个账号合计最多 1,000 条历史记录。`--short-history` 仅用于将历史保留期改成 3 秒的隔离测试程序。新接口测试见 [transfer_tasks.py](../tests/transfer_tasks.py)，网页恢复测试见 [transfer-tasks.mjs](../frontend/tests/transfer-tasks.mjs)。
+
+## 服务器间归档续传
+
+开启[归档续传](archive-resume.md)后，校验上传和远端拉取可以在停止时保留完整文件。按原选择和冲突策略重新提交，提供 `--previous-task` 及新的对端凭据。原任务及其回执保留，新任务独立计数，网页使用原有 WSS 任务通知。

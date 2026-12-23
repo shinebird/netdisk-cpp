@@ -222,6 +222,8 @@ namespace netdisk::utils::compression
                 bool symbolic_{};
                 std::optional<std::size_t> target_;
                 bool skipped_{};
+                bool retained_{}, closed_{};
+                std::optional<Version> held_version_;
                 std::uint64_t size_{};
                 std::optional<Version> version_;
         };
@@ -231,6 +233,12 @@ namespace netdisk::utils::compression
             if (!file.skipped_ &&
                 (!file.created_ || identify(dir, file.stage_, file.symbolic_) != file.created_))
                 conflict();
+            if (file.held_version_)
+            {
+                auto input = readRegular(dir, file.stage_, *file.created_, false);
+                if (version(input.get()) != *file.held_version_)
+                    conflict();
+            }
             if (filesystem::reservedUploadPath(dir.path() / name))
                 throw std::system_error(std::make_error_code(std::errc::permission_denied));
             if (file.version_)
@@ -271,6 +279,9 @@ namespace netdisk::utils::compression
             ArchiveSkipStats skipped_;
             std::uint64_t compared_{}, matched_{};
             std::optional<Sha256> hash_;
+            std::function<void(const ArchiveStage&)> opened_;
+            std::optional<Sha256> checkpoint_hash_;
+            std::string patch_digest_;
             std::unique_ptr<std::array<char, 64 * 1024>> buffer_;
 
             void remember(const Path& path)
@@ -309,7 +320,7 @@ namespace netdisk::utils::compression
     {
         for (const auto& f : state_->pending_)
         {
-            if (!f.created_ || f.stage_.empty())
+            if (f.retained_ || !f.created_ || f.stage_.empty())
                 continue;
             try
             {
@@ -337,10 +348,59 @@ namespace netdisk::utils::compression
     }
     namespace
     {
-        auto createStage(const Directory& parent, Pending& entry)
+        auto directoryKey(const Directory& d) -> std::string;
+        auto identityText(Identity id) -> std::string;
+        auto createStage(const Directory& parent, Pending& entry,
+                         const std::function<void(const ArchiveStage&)>& opened)
         {
             entry.stage_ = ".netdisk-upload-" +
                            boost::uuids::to_string(boost::uuids::random_generator()()) + ".part";
+
+#ifdef _WIN32
+            if (opened)
+            {
+                // Keep a new, empty stage delete-pending while its ownership is not yet durable.
+                // A killed receiver cannot run the normal destructor in this window.
+                const auto path = parent.path() / entry.stage_;
+                auto handle = CreateFileW(
+                    path.c_str(), GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE, FILE_SHARE_READ,
+                    nullptr, CREATE_NEW, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+                if (handle == INVALID_HANDLE_VALUE)
+                    throw std::system_error(static_cast<int>(GetLastError()),
+                                            std::system_category(), "Create archive stage");
+                std::unique_ptr<void, decltype(&CloseHandle)> guard(handle, &CloseHandle);
+                entry.created_ = identity(handle);
+                auto pending = [&](BOOLEAN remove)
+                {
+                    FILE_DISPOSITION_INFO info{remove};
+                    if (!SetFileInformationByHandle(handle, FileDispositionInfo, &info,
+                                                    sizeof(info)))
+                        throw std::system_error(static_cast<int>(GetLastError()),
+                                                std::system_category(), "Protect archive stage");
+                };
+                pending(TRUE);
+                opened({entry.relative_,
+                        entry.stage_,
+                        identityText(*entry.created_),
+                        directoryKey(parent),
+                        {},
+                        0});
+                pending(FALSE);
+                const auto fd =
+                    _open_osfhandle(reinterpret_cast<intptr_t>(handle), _O_WRONLY | _O_BINARY);
+                if (fd < 0)
+                    throw std::system_error(errno, std::generic_category());
+                guard.release();
+                auto* stream = _fdopen(fd, "wb");
+                if (!stream)
+                {
+                    const auto err = errno;
+                    _close(fd);
+                    throw std::system_error(err, std::generic_category());
+                }
+                return std::unique_ptr<std::FILE, decltype(&std::fclose)>{stream, &std::fclose};
+            }
+#endif
             auto file = parent.replaceFile(entry.stage_, false);
 #ifdef _WIN32
             entry.created_ =
@@ -351,6 +411,13 @@ namespace netdisk::utils::compression
                 throw std::system_error(errno, std::generic_category());
             entry.created_ = Identity{static_cast<std::uint64_t>(s.st_dev), s.st_ino};
 #endif
+            if (opened)
+                opened({entry.relative_,
+                        entry.stage_,
+                        identityText(*entry.created_),
+                        directoryKey(parent),
+                        {},
+                        0});
             return file;
         }
     } // namespace
@@ -359,6 +426,11 @@ namespace netdisk::utils::compression
     {
         state_->remember(relative);
         Directory parent(state_->root_, relative.parent_path());
+        if (state_->opened_)
+        {
+            state_->checkpoint_hash_.emplace();
+            state_->patch_digest_.clear();
+        }
         auto target = identify(parent, relative.filename());
         if (target && state_->conflict_ == ArchiveConflictPolicy::error)
             throw ExistingFile("File already exists");
@@ -386,13 +458,18 @@ namespace netdisk::utils::compression
             if (state_->conflict_ == ArchiveConflictPolicy::skip_identical)
                 throw ComparisonFailure("DESTINATION_CONTENT_MISMATCH");
         }
-        return {createStage(parent, entry)};
+        return {createStage(parent, entry, state_->opened_)};
     }
 
     auto StagedExtraction::reconstruct(const Path& relative, const delta::DeltaPlan& plan,
                                        const ArchiveSource& read,
                                        const ExtractionProgress& progress) -> ExtractionFile
     {
+        if (state_->opened_)
+        {
+            state_->checkpoint_hash_.reset();
+            state_->patch_digest_ = plan.digest_;
+        }
         if (state_->conflict_ != ArchiveConflictPolicy::overwrite_if_different ||
             state_->mode_ != ArchiveLinks::off)
             throw InvalidArchive("Invalid delta policy");
@@ -408,7 +485,7 @@ namespace netdisk::utils::compression
         if (entry.version_->size_ != plan.base_size_)
             throw ComparisonFailure("DESTINATION_CHANGED");
         ++state_->files_;
-        ExtractionFile result{createStage(parent, entry)};
+        ExtractionFile result{createStage(parent, entry, state_->opened_)};
         Sha256 hash;
         std::uint64_t written{}, literal{};
         auto report = [&]
@@ -460,6 +537,8 @@ namespace netdisk::utils::compression
     void StagedExtraction::consume(ExtractionFile& entry, std::span<const char> block,
                                    std::stop_token stop)
     {
+        if (state_->checkpoint_hash_)
+            state_->checkpoint_hash_->add({block.data(), block.size()});
         account(block.size());
         if (entry.action_ == EntryAction::skip)
             return;
@@ -527,7 +606,7 @@ namespace netdisk::utils::compression
         if (state_->conflict_ != ArchiveConflictPolicy::overwrite_if_different)
             throw ComparisonFailure("DESTINATION_CONTENT_MISMATCH");
         Directory parent(state_->root_, pending.relative_.parent_path(), false);
-        auto output = createStage(parent, pending);
+        auto output = createStage(parent, pending, state_->opened_);
         // Only the matched prefix precedes the current block. Verify it again while copying.
         if (state_->matched_)
         {
@@ -574,6 +653,15 @@ namespace netdisk::utils::compression
     {
         if (std::fflush(file) != 0)
             throw std::system_error(errno, std::generic_category());
+        if (state_->opened_)
+        {
+#ifdef _WIN32
+            if (_commit(_fileno(file)))
+#else
+            if (::fsync(fileno(file)))
+#endif
+                throw std::system_error(errno, std::generic_category(), "Sync archive checkpoint");
+        }
         if (!modified)
             return;
 #ifdef _WIN32
@@ -587,6 +675,151 @@ namespace netdisk::utils::compression
         (void)futimens(fileno(file), times);
 #endif
     }
+    namespace
+    {
+        auto identityText(Identity id) -> std::string
+        {
+            return std::to_string(id.volume_) + "-" + std::to_string(id.file_);
+        }
+        auto directoryKey(const Directory& d) -> std::string
+        {
+#ifdef _WIN32
+            auto h = CreateFileW(
+                d.path().c_str(), FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+            if (h == INVALID_HANDLE_VALUE)
+                conflict();
+            std::unique_ptr<void, decltype(&CloseHandle)> guard(h, &CloseHandle);
+            BY_HANDLE_FILE_INFORMATION info{};
+            if (!GetFileInformationByHandle(h, &info) ||
+                (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+                conflict();
+            return identityText({info.dwVolumeSerialNumber,
+                                 (std::uint64_t(info.nFileIndexHigh) << 32) | info.nFileIndexLow});
+#else
+            struct stat s{};
+            if (fstat(d.descriptor(), &s))
+                conflict();
+            return identityText({static_cast<std::uint64_t>(s.st_dev), s.st_ino});
+#endif
+        }
+        void validateStage(const ArchiveStage& f)
+        {
+            if (f.relative_.empty() || f.relative_.has_root_path() || f.stage_.has_parent_path() ||
+                f.stage_.has_root_path())
+                conflict();
+            for (const auto& part : f.relative_)
+                if (!filesystem::validUploadFileName(part))
+                    conflict();
+            auto s = f.stage_.string();
+            if (s.size() != 57 || !s.starts_with(".netdisk-upload-") || !s.ends_with(".part") ||
+                s.substr(16, 36).find_first_not_of("0123456789abcdef-") != std::string::npos)
+                conflict();
+        }
+        auto checkIdentity(const Directory& dir, const ArchiveStage& f) -> std::optional<Identity>
+        {
+            auto actual = identify(dir, f.stage_);
+            if (directoryKey(dir) != f.parent_ ||
+                (actual && (identityText(*actual) != f.identity_ ||
+                            fs::hard_link_count(dir.path() / f.stage_) != 1)))
+                conflict();
+            return actual;
+        }
+    } // namespace
+    void StagedExtraction::enableCheckpoints(std::function<void(const ArchiveStage&)> opened)
+    {
+        state_->opened_ = std::move(opened);
+    }
+    auto StagedExtraction::completedFile() const -> std::optional<ArchiveStage>
+    {
+        auto& p = state_->pending_.back();
+        if (!p.created_ || p.stage_.empty() || p.skipped_)
+            return {};
+        Directory dir(state_->root_, p.relative_.parent_path(), false);
+        verify(dir, p);
+        auto digest =
+            state_->checkpoint_hash_ ? state_->checkpoint_hash_->digest() : state_->patch_digest_;
+        state_->checkpoint_hash_.reset();
+        if (digest.size() != 32)
+            conflict();
+        auto file = readRegular(dir, p.stage_, *p.created_, false);
+        p.held_version_ = version(file.get());
+        if (p.held_version_->size_ != p.size_)
+            conflict();
+        p.closed_ = true;
+        return ArchiveStage{p.relative_,       p.stage_,          identityText(*p.created_),
+                            directoryKey(dir), std::move(digest), p.size_};
+    }
+    void StagedExtraction::retain(std::size_t count) noexcept
+    {
+        for (auto it = state_->pending_.rbegin(); it != state_->pending_.rend() && count; ++it)
+        {
+            if (!it->closed_ || it->skipped_ || it->stage_.empty())
+                continue;
+            it->retained_ = true;
+            --count;
+        }
+    }
+    auto verifyStage(const Path& root, const ArchiveStage& f, std::stop_token stop) -> bool
+    {
+        validateStage(f);
+        Directory dir(root / f.relative_.parent_path(), false);
+        auto id = checkIdentity(dir, f);
+        if (!id)
+            return false;
+        auto input = readRegular(dir, f.stage_, *id, false);
+        auto initial = version(input.get());
+        if (initial.size_ != f.size_)
+            return false;
+        std::array<char, 65536> buf;
+        Sha256 hash;
+        while (auto n = std::fread(buf.data(), 1, buf.size(), input.get()))
+        {
+            checkStop(stop);
+            hash.add({buf.data(), n});
+        }
+        if (std::ferror(input.get()) || version(input.get()) != initial)
+            conflict();
+        return f.digest_ == hash.digest();
+    }
+    void removeStage(const Path& root, const ArchiveStage& f)
+    {
+        validateStage(f);
+        Directory dir(root / f.relative_.parent_path(), false);
+        if (!checkIdentity(dir, f))
+            return;
+#ifdef _WIN32
+        if (!DeleteFileW((dir.path() / f.stage_).c_str()))
+            conflict();
+#else
+        if (unlinkat(dir.descriptor(), f.stage_.c_str(), 0))
+            conflict();
+#endif
+    }
+    void StagedExtraction::restore(const ArchiveStage& f, std::stop_token stop)
+    {
+        state_->remember(f.relative_);
+        Directory dir(state_->root_, f.relative_.parent_path(), false);
+        auto id = checkIdentity(dir, f);
+        if (!id)
+            conflict();
+        auto file = readRegular(dir, f.stage_, *id, false);
+        auto initial = version(file.get());
+        if (!verifyStage(state_->root_.path(), f, stop) || version(file.get()) != initial)
+            conflict();
+        auto old = identify(dir, f.relative_.filename());
+        auto& p = state_->pending_.emplace_back(f.relative_, f.stage_, old, id);
+        p.retained_ = true;
+        p.held_version_ = initial;
+        p.size_ = f.size_;
+        if (old)
+        {
+            auto in = readRegular(dir, f.relative_.filename(), *old, true);
+            p.version_ = version(in.get());
+        }
+    }
+
     auto StagedExtraction::acceptsLinks() const -> bool
     {
         return state_->mode_ != ArchiveLinks::off;
