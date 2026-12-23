@@ -92,13 +92,38 @@ namespace netdisk::service::http
         o["status"] = r.status();
         if (r.available_)
             o["availableBytes"] = std::to_string(*r.available_);
-        auto& issues = o["issues"].emplace_array();
-        for (auto& i : r.issues_)
-            issues.emplace_back(json::object{
-                {"severity", i.severity_},
-                {    "code",     i.code_},
-                {   "entry",    i.entry_}
+        o["issueGroupsComplete"] = r.groups_complete_;
+        o["omittedIssues"] = std::to_string(r.omittedIssues());
+        o["omittedPaths"] = std::to_string(r.omitted_paths_);
+        auto& groups = o["issueGroups"].emplace_array();
+        for (const auto& group : r.groups_)
+        {
+            groups.emplace_back(json::object{
+                {  "origin", tx::issueOriginName(group.origin_)},
+                {"severity",                    group.severity_},
+                {    "code",                        group.code_},
+                {   "count",       std::to_string(group.count_)},
+                {"retained",    std::to_string(group.retained_)}
             });
+        }
+        auto& issues = o["issues"].emplace_array();
+        for (const auto& i : r.issues_)
+        {
+            json::object item{
+                {    "severity",                    i.severity_},
+                {        "code",                        i.code_},
+                {       "entry",                       i.entry_},
+                {      "origin", tx::issueOriginName(i.origin_)},
+                {"entryOmitted",               i.entry_omitted_}
+            };
+            if (i.expected_)
+                item["expected"] = utils::filesystem::entryKindName(*i.expected_);
+            if (i.actual_)
+                item["actual"] = utils::filesystem::entryKindName(*i.actual_);
+            if (i.conflict_segment_)
+                item["conflictSegment"] = *i.conflict_segment_;
+            issues.emplace_back(std::move(item));
+        }
         return o;
     }
     auto decodeReport(const boost::json::object& o) -> transfer::PreflightReport
@@ -126,15 +151,46 @@ namespace netdisk::service::http
         r.potential_known_ = o.at("potentialKnown").as_bool();
         if (auto* n = o.if_contains("availableBytes"))
             r.available_ = number(*n);
-        for (auto& item : o.at("issues").as_array())
+        const bool legacy = !o.contains("issueGroupsComplete");
+        if (o.at("issues").as_array().size() > tx::issue_limit ||
+            (legacy && (o.contains("issueGroups") || o.contains("omittedIssues") ||
+                        o.contains("omittedPaths"))))
+            throw std::runtime_error("Invalid preflight response");
+        for (const auto& item : o.at("issues").as_array())
         {
-            auto& i = item.as_object();
-            r.issues_.push_back({std::string(i.at("severity").as_string()),
-                                 std::string(i.at("code").as_string()),
-                                 std::string(i.at("entry").as_string())});
+            const auto& i = item.as_object();
+            auto& issue = r.issues_.emplace_back(std::string(i.at("severity").as_string()),
+                                                 std::string(i.at("code").as_string()),
+                                                 std::string(i.at("entry").as_string()));
+            if (legacy)
+                continue;
+            issue.origin_ = tx::parseIssueOrigin(i.at("origin").as_string());
+            issue.entry_omitted_ = i.at("entryOmitted").as_bool();
+            if (const auto* v = i.if_contains("expected"))
+                issue.expected_ = utils::filesystem::parseEntryKind(v->as_string());
+            if (const auto* v = i.if_contains("actual"))
+                issue.actual_ = utils::filesystem::parseEntryKind(v->as_string());
+            if (const auto* v = i.if_contains("conflictSegment"))
+                issue.conflict_segment_ = v->to_number<std::uint32_t>();
         }
-        if (std::string_view(o.at("status").as_string()) != r.status() ||
-            r.issues_.size() > tx::issue_limit)
+        if (!legacy)
+        {
+            const auto& groups = o.at("issueGroups").as_array();
+            if (groups.size() > tx::issue_group_limit ||
+                number(o.at("omittedIssues")) != r.omittedIssues())
+                throw std::runtime_error("Invalid preflight summary");
+            r.groups_complete_ = o.at("issueGroupsComplete").as_bool();
+            r.omitted_paths_ = number(o.at("omittedPaths"));
+            for (const auto& group : groups)
+            {
+                r.groups_.emplace_back(tx::parseIssueOrigin(group.at("origin").as_string()),
+                                       std::string(group.at("severity").as_string()),
+                                       std::string(group.at("code").as_string()),
+                                       number(group.at("count")), number(group.at("retained")));
+            }
+        }
+        r.validateIssues(legacy);
+        if (std::string_view(o.at("status").as_string()) != r.status())
             throw std::runtime_error("Invalid preflight response");
         return r;
     }

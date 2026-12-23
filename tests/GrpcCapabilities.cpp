@@ -91,6 +91,10 @@ namespace
         if (tree.version() != 1 || tree.max_selections() != 10000 ||
             tree.max_request_bytes() != 1048576)
             throw std::runtime_error("Unexpected archive tree capabilities");
+        const auto& preflight = response.archive_preflight();
+        if (preflight.issue_summary_version() != 1 || !preflight.issue_context() ||
+            preflight.max_issue_groups() != 64 || preflight.max_issues() != 100)
+            throw std::runtime_error("Unexpected archive preflight issue capabilities");
         const auto& search = response.file_search();
         if (search.version() != 1 || search.max_results() != 10000 || search.max_depth() != 64 ||
             search.max_scanned() != 1000000)

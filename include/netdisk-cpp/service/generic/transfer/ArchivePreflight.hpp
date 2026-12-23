@@ -2,26 +2,51 @@
 
 #include "netdisk-cpp/service/generic/transfer/ArchiveDownload.hpp"
 #include "netdisk-cpp/utils/compression/ArchiveEnumeration.hpp"
+#include "netdisk-cpp/utils/filesystem/FileLinks.hpp"
 
 #include <functional>
 #include <mutex>
 #include <set>
+#include <tuple>
 #include <unordered_set>
 
 #include <boost/cobalt/task.hpp>
 
 namespace netdisk::service::transfer
 {
-    constexpr std::size_t manifest_batch = 256, manifest_bytes = 256 * 1024, issue_limit = 100;
+    constexpr std::size_t manifest_batch = 256, manifest_bytes = 256 * 1024, issue_limit = 100,
+                          issue_group_limit = 64, issue_path_limit = 256;
     struct ManifestEntry
     {
             std::string name_, kind_, target_;
             std::uint64_t size_{};
     };
     using Manifest = std::vector<ManifestEntry>;
+    enum class IssueOrigin : std::uint8_t
+    {
+        source,
+        destination,
+        transfer,
+        unknown
+    };
+    auto issueOriginName(IssueOrigin origin) -> std::string_view;
+    auto parseIssueOrigin(std::string_view name) -> IssueOrigin;
+
     struct PreflightIssue
     {
             std::string severity_, code_, entry_;
+            IssueOrigin origin_{IssueOrigin::unknown};
+            std::optional<utils::filesystem::EntryKind> expected_, actual_;
+            std::optional<std::uint32_t> conflict_segment_;
+            bool entry_omitted_{};
+            auto key() const { return std::tie(origin_, severity_, code_); }
+    };
+    struct PreflightIssueGroup
+    {
+            IssueOrigin origin_{IssueOrigin::unknown};
+            std::string severity_, code_;
+            std::uint64_t count_{}, retained_{};
+            auto key() const { return std::tie(origin_, severity_, code_); }
     };
     struct PreflightReport
     {
@@ -32,10 +57,22 @@ namespace netdisk::service::transfer
             bool source_{}, destination_{}, capabilities_{}, space_{}, incomplete_{}, truncated_{},
                 potential_known_{true};
             std::vector<PreflightIssue> issues_;
-            void issue(std::string code, std::string entry = {}, bool warning = false);
+            std::vector<PreflightIssueGroup> groups_;
+            bool groups_complete_{true};
+            std::uint64_t omitted_paths_{};
+            auto omittedIssues() const -> std::uint64_t;
+            void issue(IssueOrigin origin, std::string code, std::string entry = {},
+                       bool warning = false);
+            void issue(PreflightIssue item);
+            void validateIssues(bool legacy);
             void merge(const PreflightReport& destination);
             void finish(bool copy);
             auto status() const -> std::string_view;
+
+        private:
+            auto groupFor(IssueOrigin origin, const std::string& severity, const std::string& code)
+                -> PreflightIssueGroup*;
+            void retain(const PreflightIssue& item, PreflightIssueGroup& group);
     };
     struct DestinationCheck
     {

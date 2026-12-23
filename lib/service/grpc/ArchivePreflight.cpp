@@ -53,6 +53,19 @@ namespace netdisk::service::grpc
     void encodeReport(const transfer::PreflightReport& r,
                       netdisk::transfer::v1::ArchivePreflightReport& o)
     {
+        o.Clear();
+        o.set_issue_groups_complete(r.groups_complete_);
+        o.set_omitted_issues(r.omittedIssues());
+        o.set_omitted_paths(r.omitted_paths_);
+        for (const auto& group : r.groups_)
+        {
+            auto* item = o.add_issue_groups();
+            item->set_origin(std::string(tx::issueOriginName(group.origin_)));
+            item->set_severity(group.severity_);
+            item->set_code(group.code_);
+            item->set_count(group.count_);
+            item->set_retained(group.retained_);
+        }
         o.set_directories(r.directories_);
         o.set_files(r.files_);
         o.set_symbolic(r.symbolic_);
@@ -82,6 +95,14 @@ namespace netdisk::service::grpc
             item->set_severity(i.severity_);
             item->set_code(i.code_);
             item->set_entry(i.entry_);
+            item->set_origin(std::string(tx::issueOriginName(i.origin_)));
+            item->set_entry_omitted(i.entry_omitted_);
+            if (i.expected_)
+                item->set_expected(std::string(utils::filesystem::entryKindName(*i.expected_)));
+            if (i.actual_)
+                item->set_actual(std::string(utils::filesystem::entryKindName(*i.actual_)));
+            if (i.conflict_segment_)
+                item->set_conflict_segment(*i.conflict_segment_);
         }
     }
     auto decodeReport(const netdisk::transfer::v1::ArchivePreflightReport& o)
@@ -110,9 +131,40 @@ namespace netdisk::service::grpc
         r.potential_known_ = o.potential_known();
         if (o.has_available_bytes())
             r.available_ = o.available_bytes();
-        for (auto& i : o.issues())
-            r.issues_.push_back({i.severity(), i.code(), i.entry()});
-        if (o.status() != r.status() || r.issues_.size() > tx::issue_limit)
+        const bool legacy = !o.has_issue_groups_complete();
+        if (o.ByteSizeLong() > tx::manifest_bytes ||
+            o.issues_size() > static_cast<int>(tx::issue_limit) ||
+            o.issue_groups_size() > static_cast<int>(tx::issue_group_limit) ||
+            (legacy && (o.issue_groups_size() || o.omitted_issues() || o.omitted_paths())))
+            throw std::runtime_error("Invalid preflight response");
+        for (const auto& item : o.issues())
+        {
+            auto& issue = r.issues_.emplace_back(item.severity(), item.code(), item.entry());
+            if (legacy)
+                continue;
+            issue.origin_ = tx::parseIssueOrigin(item.origin());
+            issue.entry_omitted_ = item.entry_omitted();
+            if (!item.expected().empty())
+                issue.expected_ = utils::filesystem::parseEntryKind(item.expected());
+            if (!item.actual().empty())
+                issue.actual_ = utils::filesystem::parseEntryKind(item.actual());
+            if (item.has_conflict_segment())
+                issue.conflict_segment_ = item.conflict_segment();
+        }
+        if (!legacy)
+        {
+            if (o.omitted_issues() != r.omittedIssues())
+                throw std::runtime_error("Invalid preflight summary");
+            r.groups_complete_ = o.issue_groups_complete();
+            r.omitted_paths_ = o.omitted_paths();
+            for (const auto& group : o.issue_groups())
+            {
+                r.groups_.emplace_back(tx::parseIssueOrigin(group.origin()), group.severity(),
+                                       group.code(), group.count(), group.retained());
+            }
+        }
+        r.validateIssues(legacy);
+        if (o.status() != r.status())
             throw std::runtime_error("Invalid preflight response");
         return r;
     }

@@ -340,7 +340,7 @@ function upload(event:Event){
     </button>
     <button v-if="preparing" @click="cancelPreparation">取消准备</button>
   </div>
-  <PreflightResult :check="check"/>
+  <PreflightResult :check="check" :disabled="!!preparing||!!conflict||!preflight||!archives" @retry="inspectSelection"/>
   <p v-if="comparison" role="status">{{ comparison }}</p>
   <p v-if="conflict" role="alert">{{ conflict }}</p>
   <p v-if="first?.isDirectory&&!linksEnabled" class="upload-tip">旧版批量下载链接含登录信息，请勿分享。</p>

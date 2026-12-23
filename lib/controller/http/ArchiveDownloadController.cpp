@@ -284,7 +284,7 @@ namespace netdisk::controller::http::response
                                                   tasks->allow_archive_links_, stop);
                 };
                 auto report = co_await work::run(config.workers(), work::WorkKind::file, run, stop);
-                session.progress().checking(obj.at("entries").as_array().size());
+                session.progress().checking(obj.at("entries").as_array().size(), report);
                 session.complete(report);
                 auto body = json::serialize(service::http::encodeReport(report));
                 streaming = true;

@@ -31,6 +31,49 @@ def report(f, protocol, op, *args, code=0):
     return json.loads(p.stdout)
 
 
+def conflicts(f, auth, grpc_enabled):
+    root = f.root / "父目录"
+    root.mkdir()
+    (root / "障碍").touch()
+    (root / "dir").mkdir()
+    (root / "alias").symlink_to("障碍")
+    names = ["障碍/子项", "dir", "alias", "障碍", "障碍/" + "甲" * 90]
+    entries = [dict(name=name, kind="REGULAR", target="", size="1") for name in names]
+    options = dict(directory=str(root), method="tar", codec="", links="off", confirmed=True)
+    result, = request(f, auth, "destination", dict(**options, entries=entries))
+    assert result["issueGroupsComplete"] and result["status"] == "BLOCKED", result
+    assert (result["errors"], result["warnings"], result["omittedIssues"], result["omittedPaths"]) == ("4", "1", "0", "1")
+    assert [(g["code"], g["count"]) for g in result["issueGroups"]] == [
+        ("DESTINATION_TYPE_CONFLICT", "4"), ("DESTINATION_EXISTS", "1")]
+    issues = result["issues"]
+    assert all(i["origin"] == "DESTINATION" for i in issues)
+    assert issues[0]["conflictSegment"] == 0 and issues[0]["expected"] == "DIRECTORY"
+    assert [i["actual"] for i in issues] == ["REGULAR", "DIRECTORY", "SYMBOLIC_LINK", "REGULAR", "REGULAR"]
+    assert issues[4]["entryOmitted"] and not issues[4]["entry"] and "conflictSegment" not in issues[4]
+    assert root.name not in json.dumps(result, ensure_ascii=False)
+    if grpc_enabled:
+        import grpc
+        from google.protobuf import message_factory
+        method = file_service(f).methods_by_name["PreflightArchiveDestination"]
+        message = message_factory.GetMessageClass(method.input_type)
+        response = message_factory.GetMessageClass(method.output_type)
+        credentials = grpc.ssl_channel_credentials(Path(f.env["SSL_CERT_FILE"]).read_bytes())
+        metadata = (("authorization", "Bearer " + auth["Token"]),)
+        with grpc.secure_channel(f"127.0.0.1:{f.rpc}", credentials) as channel:
+            call = channel.unary_unary("/" + method.containing_service.full_name + "/" + method.name,
+                                       request_serializer=message.SerializeToString,
+                                       response_deserializer=response.FromString)
+            row = call(message(**options, entries=[dict(e, size=1) for e in entries]), metadata=metadata, timeout=15)
+            assert row.issue_groups_complete and row.omitted_paths == 1 and row.omitted_issues == 0
+            assert [(g.code, str(g.count), str(g.retained)) for g in row.issue_groups] == [
+                (g["code"], g["count"], g["retained"]) for g in result["issueGroups"]]
+            for i, j in zip(row.issues, issues, strict=True):
+                assert i.entry == j["entry"] and i.origin == j["origin"] and i.entry_omitted == j["entryOmitted"]
+                assert i.expected == j["expected"] and i.actual == j["actual"]
+                assert (i.conflict_segment if i.HasField("conflict_segment") else None) == j.get("conflictSegment")
+    print("PASS conflict context, parent segment zero, symlink, type conflict, long path and confirmed file")
+
+
 def rpc(f, auth, many, https):
     import grpc
     from google.protobuf import message_factory
@@ -106,12 +149,14 @@ def check(f, args):
         request(f, auth, "destination", dict(**dest, entries=[entry]), 400)
         request(f, auth, "destination", dict(**dest, entries=[dict(entry, name="x")] * 257), 400)
         print("PASS bounded manifests and path rejection")
+        conflicts(f, auth, args.grpc)
         bad = f.root / "loop"
         bad.symlink_to("loop")
         for sources, code in (((bad,), "LINK_CYCLE"), ((source / "chain",), "LINK_TARGET_NOT_SELECTED"),
                               ((source, body), "OVERLAPPING_SELECTION")):
             item = request(f, auth, "source", dict(selection=dict(
                 paths=list(map(str, sources)), method="tar", preserveLinks=True)))[-1]["summary"]
+            assert item["issues"][0]["origin"] == "SOURCE" and item["issueGroupsComplete"]
             assert item["status"] == "BLOCKED" and item["issues"][0]["code"] == code, item
         duplicate = request(f, auth, "source", dict(selection=dict(paths=[str(body), str(body)])))[-1]["summary"]
         assert duplicate["files"] == "1" and duplicate["status"] == "WARNING", duplicate
@@ -136,7 +181,17 @@ def check(f, args):
                 (target / str(i)).write_bytes(b"keep")
             conflict = report(f, transport, "download", "--source", many, "--extract", code=1)
             assert conflict["errors"] == "110" and conflict["truncated"] and len(conflict["issues"]) == 100, conflict
+            assert conflict["omittedIssues"] == "11" and conflict["issueGroupsComplete"]
+            assert {g["code"]: (g["count"], g["retained"]) for g in conflict["issueGroups"]} == {
+                "WRITE_ACCESS_UNVERIFIED": ("1", "1"), "DESTINATION_EXISTS": ("110", "99")}
             confirmed = report(f, transport, "upload", "--source", many, "--confirmed")
+            assert confirmed["issueGroupsComplete"] and confirmed["warnings"] == "111"
+            (target / "520").mkdir()
+            blocked = report(f, transport, "upload", "--source", many, "--confirmed", code=1)
+            assert blocked["errors"] == "1" and blocked["omittedIssues"] == "12"
+            assert any(i["severity"] == "ERROR" and i["entry"] == "many/520" and
+                       i["conflictSegment"] == 1 for i in blocked["issues"])
+            (target / "520").rmdir()
             assert confirmed["status"] == "WARNING" and int(confirmed["warnings"]) >= 110, confirmed
             assert all(item.read_bytes() == b"keep" for item in target.iterdir())
             f.output("next-" + transport)
@@ -200,6 +255,35 @@ def check(f, args):
             result = report(f, transport, "upload", *common, code=1)
             assert any(i["code"] == "UNSUPPORTED_LINK_RESTORE" for i in result["issues"]), result
     print("PASS receiver policy rechecked")
+    if args.p36:
+        old_root = f.root / "old36"
+        old_root.mkdir()
+        old = Client(old_root, args.p36.resolve(), f.cli, args.grpc)
+        with process(old.base, old_root):
+            old.login()
+            target = old.destination / many.name
+            target.mkdir()
+            for i in range(521):
+                (target / str(i)).touch()
+            for transport in transports:
+                row = report(old, transport, "upload", "--source", many, code=1)
+                assert not row["issueGroupsComplete"] and row["errors"] == "521"
+                assert row["omittedIssues"] == "422" and len(row["issues"]) == 100
+                assert all(g["origin"] == "UNKNOWN" for g in row["issueGroups"])
+                assert sum(int(g["count"]) for g in row["issueGroups"]) < 522
+        reverse = f.root / "new37"
+        reverse.mkdir()
+        current = Client(reverse, f.cli, args.p36.resolve(), args.grpc)
+        with process(current.base, reverse):
+            current.login()
+            target = current.destination / many.name
+            target.mkdir()
+            (target / "0").touch()
+            for transport in transports:
+                row = report(current, transport, "upload", "--source", many, code=1)
+                assert row["status"] == "BLOCKED" and row["errors"] == "1"
+                assert any(i["code"] == "DESTINATION_EXISTS" for i in row["issues"])
+        print("PASS P36 truncated categories remain partial, totals preserved and old client reads new report")
     if args.previous:
         old_root = f.root / "old"
         old_root.mkdir()
@@ -219,6 +303,7 @@ if __name__ == "__main__":
     parser.add_argument("exe", type=Path)
     parser.add_argument("--grpc", action="store_true")
     parser.add_argument("--browser", action="store_true")
+    parser.add_argument("--p36", type=Path)
     parser.add_argument("--previous", type=Path)
     parser.add_argument("--llvm-bin", type=Path)
     args = parser.parse_args()

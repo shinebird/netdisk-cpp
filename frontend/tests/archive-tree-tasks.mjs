@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import {mkdir,readFile,writeFile} from 'node:fs/promises'
 import {basename,join} from 'node:path'
 import {openBrowser} from './edge.mjs'
 
@@ -139,8 +140,67 @@ try{
       await page.getByText(/预检有提醒/).waitFor()
       await page.getByText(/硬链接 1 · 软链接 2/).waitFor()
       assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth))
+      const target=join(root,'web-'+op)
+      await mkdir(target)
+      await writeFile(join(target,basename(first)),'keep',{flag:'wx'})
+      const retry=page.getByRole('button',{name:'重新预检'})
+      const download=async()=>{
+        const [file]=await Promise.all([page.waitForEvent('download'),page.getByRole('button',{name:'导出 JSON 报告'}).tap()])
+        assert.match(file.suggestedFilename(),/^netdisk-preflight-.*\.json$/)
+        const text=await readFile(await file.path(),'utf8')
+        for(const privateData of [root,host,'preflightId','extra-secret','password','token',
+          process.env.NETDISK_TEST_PASSWORD,process.env.NETDISK_PEER_PASSWORD])assert(!text.includes(privateData))
+        return JSON.parse(text)
+      }
+      if(!push)await page.setViewportSize({width:1280,height:900})
+      await retry.focus()
+      await page.keyboard.press('Enter')
+      await page.getByText(/发现阻塞项/).waitFor()
+      const panel=page.locator('.inspection')
+      await panel.getByLabel('严重程度').selectOption('ERROR')
+      await panel.getByLabel('问题来源').selectOption('DESTINATION')
+      await panel.getByLabel('问题类型').selectOption('DESTINATION_TYPE_CONFLICT')
+      await panel.getByRole('button',{name:/查看样例/}).tap()
+      const search=panel.getByLabel('搜索样例')
+      await search.fill('no-match')
+      await panel.getByText(/匹配 0 条样例/).waitFor()
+      await search.fill(basename(first))
+      await panel.getByText(/需要目录，实际为普通文件/).first().waitFor()
+      assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth))
+      // Exercise the copy action without touching the machine's clipboard.
+      await page.evaluate(()=>Object.defineProperty(navigator,'clipboard',{
+        configurable:true,value:{writeText:async text=>{window.copiedEntry=text}}
+      }))
+      await panel.getByRole('button',{name:'复制相对路径'}).first().tap()
+      await panel.getByText(/已复制相对路径/).waitFor()
+      const relative=await page.evaluate(()=>window.copiedEntry)
+      const data=await download()
+      assert(relative.startsWith(basename(first))&&data.issues.some(i=>i.entry===relative))
+      assert(data.issueGroupsComplete&&+data.errors>0&&+data.warnings>0)
+      assert(data.issues.some(i=>i.conflictSegment===0&&i.actual==='REGULAR'))
+      assert(data.issues.some(i=>i.severity==='WARNING'))
+      assert.equal(await readFile(join(target,basename(first)),'utf8'),'keep')
+      await panel.getByRole('button',{name:'清除筛选'}).click()
+      assert.equal(await panel.getByLabel('问题类型').inputValue(),'')
+      if(!push){
+        const url='**/service/transfer/preflight/'+op
+        await page.route(url,async route=>{
+          const json=await (await route.fetch()).json()
+          for(const key of ['issueGroupsComplete','omittedIssues','omittedPaths','issueGroups'])delete json[key]
+          json.issues=json.issues.slice(0,1)
+          json.truncated=true
+          json.issues[0].token=json.password='extra-secret'
+          await route.fulfill({json})
+        })
+        await retry.click()
+        await panel.getByText(/分类统计不完整/).waitFor()
+        const partial=await download()
+        assert(!partial.issueGroupsComplete&&partial.issueGroups[0].origin==='UNKNOWN'&&+partial.omittedIssues>0)
+        await page.unroute(url)
+      }
+      console.log('PASS',op,'retry, type/parent, filters, download and privacy')
       await page.getByLabel('保存路径').fill(join(root,'changed'))
-      await page.getByText(/预检有提醒/).waitFor({state:'hidden'})
+      await panel.waitFor({state:'hidden'})
       continue
     }
     const sent=page.waitForRequest('**/service/transfer/'+op)

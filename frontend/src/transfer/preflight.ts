@@ -1,14 +1,36 @@
 import {onBeforeUnmount,ref} from 'vue'
 import {openPreflight,stopPreflight,observePreflight,type Snapshot,type Kind} from './preflightProgress'
 import {auth} from '../toolApi'
+import {parseReport,type Report} from './preflightIssues'
+export type {Report} from './preflightIssues'
 
-export interface Report {
-  status:'READY'|'WARNING'|'BLOCKED'|'INCOMPLETE'
-  files:string; directories:string; symbolicLinks:string; hardLinks:string; skipped:string
-  logicalBytes:string; payloadBytes:string; savedBytes:string; potentialSavedBytes:string
-  fallbackBytes:string; availableBytes?:string; potentialKnown:boolean
-  sourceChecked:boolean; destinationChecked:boolean; truncated:boolean
-  errors:string; warnings:string; issues:{severity:string;code:string;entry:string}[]
+// The source streams NDJSON. Peer inspection returns a single JSON object.
+// Bound the encoded size of each frame, including a split UTF-8 character.
+async function readReport(body:ReadableStream<Uint8Array>,source:boolean,progress:(n:string)=>void){
+  const reader=body.getReader(),decoder=new TextDecoder('utf-8',{fatal:true})
+  const frame=new Uint8Array(256*1024)
+  let used=0,result:unknown
+  for(;;){
+    const {value,done}=await reader.read()
+    if(done)break
+    let start=0
+    while(start<value.length){
+      const end=source?value.indexOf(10,start):-1
+      const part=value.subarray(start,end<0?value.length:end)
+      if(result!==undefined||used+part.length>frame.length)throw new Error()
+      frame.set(part,used)
+      used+=part.length
+      if(end<0)break
+      const batch=JSON.parse(decoder.decode(frame.subarray(0,used)))
+      if(typeof batch.scanned!=='string'||!/^\d{1,20}$/.test(batch.scanned))throw new Error()
+      progress(batch.scanned)
+      result=batch.summary
+      used=0
+      start=end+1
+    }
+  }
+  if(source&&used)throw new Error()
+  return parseReport(source?result:JSON.parse(decoder.decode(frame.subarray(0,used))))
 }
 
 export function usePreflight(){
@@ -75,28 +97,9 @@ export function usePreflight(){
         headers,body:payload
       })
       if(!response.ok||!response.body)throw new Error()
-      let result:Report|undefined
-      if(source){
-        const reader=response.body.pipeThrough(new TextDecoderStream()).getReader()
-        let text=''
-        for(;;){
-          const {value,done}=await reader.read()
-          if(done)break
-          text+=value
-          const lines=text.split('\n')
-          text=lines.pop()!
-          if(text.length>262144)throw new Error()
-          for(const line of lines){
-            if(result)throw new Error()
-            const batch=JSON.parse(line)
-            if(active===a&&!controller.signal.aborted)scanned.value=batch.scanned
-            result=batch.summary
-          }
-        }
-        if(text)throw new Error()
-      }else result=await response.json()
-      if(!result||!['READY','WARNING','BLOCKED','INCOMPLETE'].includes(result.status)||
-        !Array.isArray(result.issues)||result.issues.length>100)throw new Error()
+      const result=await readReport(response.body,source,n=>{
+        if(active===a&&!controller.signal.aborted)scanned.value=n
+      })
       if(active===a&&!controller.signal.aborted)report.value=result
     }catch{
       if(active===a&&!controller.signal.aborted)failure.value='未能完成预检，请检查登录状态、两端版本及路径，稍后重试。'

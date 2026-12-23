@@ -378,7 +378,7 @@ onBeforeUnmount(()=>{page.abort();generation++;probeVersion++;busy.value=false;d
 <template v-else><label><input v-model="proxy.useProxy" type="checkbox" :disabled="peerProtocol==='grpc'||(peerProtocol==='verified'&&!proxy.useProxy)"> 使用代理</label><template v-if="proxy.useProxy"><label>代理协议<select v-model="proxyType"><option value="http">HTTP</option><option value="socks5" :disabled="!socksSupported">SOCKS5</option></select></label><div class="pair"><label>代理主机<input v-model.trim="proxy.proxy.hostname" required></label><label>端口<input type="number" v-model.number="proxy.proxy.port" min="1" max="65535" required></label></div><div v-if="proxyType==='socks5'" class="pair"><label>代理用户名（可选）<input v-model="proxyUsername" autocomplete="off" :required="!!proxyPassword"></label><label>代理密码<input type="password" v-model="proxyPassword" autocomplete="off" :required="!!proxyUsername"></label></div></template></template></div></details>
 <p v-if="notice" role="status">{{ notice }}</p><button v-if="preflight&&background" type="button" :disabled="probing||checking||check.running.value" @click="start(true)">归档预检</button>
 <button class="primary start" :disabled="check.running.value||probing||checking||(treeMode&&!checkedTransfer)||(preserveLinks&&!canPreserve)">{{ upload?'开始上传':'开始下载' }}</button></fieldset></form>
-<PreflightResult :check="check"/>
+<PreflightResult :check="check" :disabled="busy||probing||checking||!preflight||!background" @retry="start(true)"/>
 <p v-if="background&&error" role="alert">{{ error }}</p>
 </div>
 <TransferTasks v-if="background" ref="tasks" :kind="kind"/>

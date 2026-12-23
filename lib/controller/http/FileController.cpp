@@ -3,7 +3,7 @@
 #include "netdisk-cpp/core/work/Worker.hpp"
 #include "netdisk-cpp/mime_types/MimeTypes.hpp"
 #include "netdisk-cpp/service/generic/files/FileSearch.hpp"
-#include "netdisk-cpp/service/generic/transfer/ArchiveDownload.hpp"
+#include "netdisk-cpp/service/generic/transfer/ArchivePreflight.hpp"
 #include "netdisk-cpp/service/generic/transfer/TransferTaskService.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/http/ArchiveLinks.hpp"
@@ -487,16 +487,19 @@ namespace netdisk::controller::http
                     {"maxRequestBytes",   service::transfer::archive_request_bytes}
                 };
                 result["archivePreflight"] = boost::json::object{
-                    {          "version",                        1},
-                    {           "source",                     true},
-                    {      "destination",                     true},
-                    {             "peer", config.tasks_ != nullptr},
-                    {        "maxIssues",                      100},
-                    {   "sessionVersion",                        1},
-                    {"progressWebSocket",                     true},
-                    {     "cancellation",                     true},
-                    {  "maxBatchEntries",                      256},
-                    {    "maxBatchBytes",                   262144}
+                    {            "version",                                    1},
+                    {             "source",                                 true},
+                    {        "destination",                                 true},
+                    {               "peer",             config.tasks_ != nullptr},
+                    {          "maxIssues",       service::transfer::issue_limit},
+                    {"issueSummaryVersion",                                    1},
+                    {       "issueContext",                                 true},
+                    {     "maxIssueGroups", service::transfer::issue_group_limit},
+                    {     "sessionVersion",                                    1},
+                    {  "progressWebSocket",                                 true},
+                    {       "cancellation",                                 true},
+                    {    "maxBatchEntries",                                  256},
+                    {      "maxBatchBytes",                               262144}
                 };
                 result["fileLinks"] = boost::json::object{
                     {"version",    1},

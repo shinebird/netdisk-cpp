@@ -3,6 +3,8 @@
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 
 #include <algorithm>
+#include <limits>
+#include <stdexcept>
 
 #include <openssl/rand.h>
 
@@ -36,6 +38,17 @@ namespace netdisk::service::transfer
         d.errors_ = r->errors_;
         d.warnings_ = r->warnings_;
     }
+    void PreflightSession::combineIssues()
+    {
+        auto sum = [](std::uint64_t a, std::uint64_t b)
+        {
+            if (a > std::numeric_limits<std::uint64_t>::max() - b)
+                throw std::overflow_error("Preflight count overflow");
+            return a + b;
+        };
+        data_.errors_ = sum(source_errors_, destination_errors_);
+        data_.warnings_ = sum(source_warnings_, destination_warnings_);
+    }
     void PreflightSession::planning(bool resolving, std::size_t count)
     {
         {
@@ -52,19 +65,27 @@ namespace netdisk::service::transfer
     {
         {
             std::lock_guard guard(mutex_);
-            if (!data_.terminal())
-                update("enumerating", &report);
+            if (data_.terminal())
+                return;
+            update("enumerating", &report);
+            source_errors_ = report.errors_;
+            source_warnings_ = report.warnings_;
+            combineIssues();
         }
         if (sink_)
             sink_(snapshot());
     }
-    void PreflightSession::checking(std::size_t count)
+    void PreflightSession::checking(std::size_t count, const PreflightReport& destination)
     {
         {
             std::lock_guard guard(mutex_);
             if (data_.terminal())
                 return;
             data_.checked_ += count;
+            // The destination has already merged and deduplicated every completed batch.
+            destination_errors_ = destination.errors_;
+            destination_warnings_ = destination.warnings_;
+            combineIssues();
             update("checking_destination");
         }
         if (sink_)
@@ -72,21 +93,32 @@ namespace netdisk::service::transfer
     }
     void PreflightSession::remote(const PreflightProgress& p)
     {
-        std::lock_guard guard(mutex_);
-        if (data_.terminal())
-            return;
-        auto& d = data_;
-        d.enumerated_ = p.enumerated_;
-        d.scanned_ = p.scanned_;
-        d.files_ = p.files_;
-        d.directories_ = p.directories_;
-        d.hard_ = p.hard_;
-        d.symbolic_ = p.symbolic_;
-        d.logical_ = p.logical_;
-        d.payload_ = p.payload_;
-        d.errors_ = p.errors_;
-        d.warnings_ = p.warnings_;
-        update(p.phase_);
+        {
+            std::lock_guard guard(mutex_);
+            if (data_.terminal())
+                return;
+            auto& d = data_;
+            if (sink_)
+            {
+                // A native receiver follows the source session. A server keeps its own ID.
+                d.id_ = p.id_;
+                d.kind_ = p.kind_;
+            }
+            d.enumerated_ = p.enumerated_;
+            d.scanned_ = p.scanned_;
+            d.files_ = p.files_;
+            d.directories_ = p.directories_;
+            d.hard_ = p.hard_;
+            d.symbolic_ = p.symbolic_;
+            d.logical_ = p.logical_;
+            d.payload_ = p.payload_;
+            source_errors_ = p.errors_;
+            source_warnings_ = p.warnings_;
+            combineIssues();
+            update(p.phase_);
+        }
+        if (sink_)
+            sink_(snapshot());
     }
     void PreflightSession::unconfirmed()
     {

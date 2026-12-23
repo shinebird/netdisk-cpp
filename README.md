@@ -205,7 +205,7 @@ netdisk download resume --task TASK --protocol grpc --grpc-port 8444
 
 ### 归档传输预检
 
-执行 `upload --archive`、`download --archive`、`task upload` 或 `task extract` 前，可加 `--preflight` 查看源文件、链接节省量、目标冲突与可用空间。网页在文件列表或批量传输页点击「归档预检」，查看扫描阶段和计数，或点击「取消预检」。原生命令把进度写入标准错误，标准输出保留最终 JSON，可按 Ctrl+C 中断。预检只查元数据，不发送文件正文，也不创建后台任务。直链和 Java 兼容模式只能检查部分内容。详见[预检结果和检查范围](docs/archive-preflight.md)。
+执行 `upload --archive`、`download --archive`、`task upload` 或 `task extract` 前，可加 `--preflight` 查看源文件、链接节省量、目标冲突与可用空间。网页在文件列表或批量传输页点击「归档预检」，查看扫描阶段和计数，或点击「取消预检」。网页可按来源、严重程度和问题类型筛选，查看冲突发生在哪一级目录，复制相对路径，或导出 JSON 报告。报告包含分类计数和最多 100 条样例。原生命令把进度写入标准错误，标准输出保留最终 JSON，可按 Ctrl+C 中断。预检只查元数据，不发送文件正文，也不创建后台任务。直链和 Java 兼容模式只能检查部分内容。详见[预检结果和检查范围](docs/archive-preflight.md)。
 
 ### 批量压缩上传
 
@@ -287,6 +287,8 @@ python -B tests/native_archive_extract.py build/grpc-functional/tools/netdisk/ne
 [批量压缩上传测试](tests/native_archive_upload.py) 使用本机 TLS 验证两端回执、逐文件摘要、空目录、中断、并发竞争和停机。gRPC 测试需要 `protoc`、`grpcio` 和 `protobuf`。关闭 gRPC 时去掉 `--grpc` 和 `--lifecycle` 及其路径。无控制台时去掉 `--signals`。
 
 ```sh
+cmake --build build/grpc-functional --target netdisk-preflight-test
+build/grpc-functional/netdisk-preflight-test
 python -B tests/archive_preflight.py build/grpc-functional/tools/netdisk/netdisk --grpc --browser
 python -B tests/native_archive_upload.py build/grpc-functional/tools/netdisk/netdisk --grpc --signals --lifecycle build/grpc-functional/netdisk-server-test
 python -B tests/archive_receipts.py build/grpc-functional/tools/netdisk/netdisk --grpc --history

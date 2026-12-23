@@ -6,7 +6,7 @@
 #include "netdisk-cpp/utils/filesystem/FileLinks.hpp"
 #include "netdisk-cpp/utils/filesystem/TemporaryUpload.hpp"
 
-#include <algorithm>
+#include <iterator>
 #include <limits>
 #include <stdexcept>
 
@@ -67,7 +67,7 @@ namespace netdisk::service::transfer
     {
         PreflightReport report;
         report.incomplete_ = true;
-        report.issue(std::move(code), {}, true);
+        report.issue(IssueOrigin::transfer, std::move(code), {}, true);
         return report;
     }
     auto linkMode(utils::compression::ArchiveLinks mode) -> std::string
@@ -94,46 +94,14 @@ namespace netdisk::service::transfer
             return "INCOMPLETE";
         return warnings_ ? "WARNING" : "READY";
     }
-    void PreflightReport::issue(std::string code, std::string entry, bool warning)
-    {
-        ++(warning ? warnings_ : errors_);
-        if (issues_.size() >= issue_limit)
-        {
-            truncated_ = true;
-            return;
-        }
-        if (entry.size() > 256)
-        {
-            entry.clear();
-            truncated_ = true;
-        }
-        issues_.push_back({warning ? "WARNING" : "ERROR", std::move(code), std::move(entry)});
-    }
-    void PreflightReport::merge(const PreflightReport& r)
-    {
-        add(errors_, r.errors_);
-        add(warnings_, r.warnings_);
-        incomplete_ |= r.incomplete_;
-        truncated_ |= r.truncated_;
-        destination_ |= r.destination_;
-        capabilities_ |= r.capabilities_;
-        if (r.available_)
-            available_ = std::min(available_.value_or(*r.available_), *r.available_);
-        space_ = available_.has_value();
-        for (auto& i : r.issues_)
-            if (issues_.size() < issue_limit)
-                issues_.push_back(i);
-            else
-                truncated_ = true;
-    }
     void PreflightReport::finish(bool copy)
     {
         if (!available_)
             return;
         if (payload_ > *available_)
-            issue("INSUFFICIENT_SPACE", {}, true);
+            issue(IssueOrigin::destination, "INSUFFICIENT_SPACE", {}, true);
         else if (copy && fallback_ > *available_ - payload_)
-            issue("FALLBACK_SPACE", {}, true);
+            issue(IssueOrigin::destination, "FALLBACK_SPACE", {}, true);
     }
 
     void PreflightScan::prepare(std::stop_token stop)
@@ -142,7 +110,7 @@ namespace netdisk::service::transfer
             throw archive::ArchiveLimit("Too many paths");
         if (!selectArchive(selection_))
         {
-            report_.issue("UNSUPPORTED_PROFILE");
+            report_.issue(IssueOrigin::source, "UNSUPPORTED_PROFILE");
             return;
         }
         report_.capabilities_ = true;
@@ -153,11 +121,12 @@ namespace netdisk::service::transfer
             const auto path = localPath(value).lexically_normal();
             if (!path.is_absolute())
             {
-                report_.issue("INVALID_SOURCE");
+                report_.issue(IssueOrigin::source, "INVALID_SOURCE");
                 continue;
             }
             if (!paths.insert(path).second)
-                report_.issue("DUPLICATE_SELECTION", nameOf(path.filename()), true);
+                report_.issue(IssueOrigin::source, "DUPLICATE_SELECTION", nameOf(path.filename()),
+                              true);
         }
         for (const auto& path : paths)
         {
@@ -166,7 +135,8 @@ namespace netdisk::service::transfer
             {
                 if (paths.contains(parent))
                 {
-                    report_.issue("OVERLAPPING_SELECTION", nameOf(path.filename()));
+                    report_.issue(IssueOrigin::source, "OVERLAPPING_SELECTION",
+                                  nameOf(path.filename()));
                     break;
                 }
                 if (parent == parent.root_path())
@@ -188,20 +158,21 @@ namespace netdisk::service::transfer
             switch (plan.error())
             {
             case ArchiveError::conflict:
-                report_.issue("DUPLICATE_ARCHIVE_NAME");
+                report_.issue(IssueOrigin::source, "DUPLICATE_ARCHIVE_NAME");
                 break;
             case ArchiveError::missing:
-                report_.issue("SOURCE_MISSING");
+                report_.issue(IssueOrigin::source, "SOURCE_MISSING");
                 break;
             case ArchiveError::denied:
-                report_.issue("SOURCE_DENIED");
+                report_.issue(IssueOrigin::source, "SOURCE_DENIED");
                 break;
             case ArchiveError::too_large:
                 throw archive::ArchiveLimit("Plan too large");
             default:
-                report_.issue(selection_.links_ != archive::ArchiveLinks::off ? "UNSUPPORTED_LINK"
-                              : selection_.base_path_                         ? "INVALID_BASE_PATH"
-                                                                              : "INVALID_SOURCE");
+                report_.issue(IssueOrigin::source, selection_.links_ != archive::ArchiveLinks::off
+                                                       ? "UNSUPPORTED_LINK"
+                                                   : selection_.base_path_ ? "INVALID_BASE_PATH"
+                                                                           : "INVALID_SOURCE");
             }
             return;
         }
@@ -220,7 +191,7 @@ namespace netdisk::service::transfer
         ManifestEntry e{nameOf(input.entry_name_), {}, nameOf(input.target_)};
         if (!clean(input.entry_name_))
         {
-            r.issue("INVALID_ENTRY", e.name_);
+            r.issue(IssueOrigin::source, "INVALID_ENTRY", e.name_);
             return {};
         }
         auto kind = input.member_;
@@ -234,7 +205,7 @@ namespace netdisk::service::transfer
             else
             {
                 if (input.layout_ == archive::ArchiveLayout::relative)
-                    r.issue("UNSUPPORTED_ENTRY", e.name_);
+                    r.issue(IssueOrigin::source, "UNSUPPORTED_ENTRY", e.name_);
                 else
                     ++r.skipped_;
                 return {};
@@ -318,7 +289,8 @@ namespace netdisk::service::transfer
                     }
                     catch (const std::system_error&)
                     {
-                        r.issue("SOURCE_UNREADABLE", nameOf(entry->entry_name_));
+                        r.issue(IssueOrigin::source, "SOURCE_UNREADABLE",
+                                nameOf(entry->entry_name_));
                     }
                     if (!pending_)
                         continue;
@@ -338,12 +310,12 @@ namespace netdisk::service::transfer
         catch (const archive::ArchiveLimit&)
         {
             r.incomplete_ = true;
-            r.issue("INSPECTION_LIMIT", {}, true);
+            r.issue(IssueOrigin::source, "INSPECTION_LIMIT", {}, true);
             done_ = true;
         }
         catch (const archive::LinkError& e)
         {
-            r.issue(e.what(), nameOf(e.entry_));
+            r.issue(IssueOrigin::source, e.what(), nameOf(e.entry_));
             done_ = true;
         }
         catch (const core::work::WorkException&)
@@ -353,7 +325,7 @@ namespace netdisk::service::transfer
         catch (const std::exception&)
         {
             check(stop);
-            r.issue("SOURCE_UNREADABLE");
+            r.issue(IssueOrigin::source, "SOURCE_UNREADABLE");
             done_ = true;
         }
         check(stop);
@@ -363,7 +335,7 @@ namespace netdisk::service::transfer
         if (done_ && batch.entries_.empty())
         {
             if (r.skipped_)
-                r.issue("SKIPPED_ENTRIES", {}, true);
+                r.issue(IssueOrigin::source, "SKIPPED_ENTRIES", {}, true);
             if (!r.source_)
                 r.incomplete_ = true;
             batch.summary_ = std::move(r);
@@ -384,9 +356,9 @@ namespace netdisk::service::transfer
         if (!request.save_ &&
             !selectArchive(ArchiveRequest{
                 {"entry"}, request.method_, request.codec_, request.level_, {}, request.links_}))
-            report.issue("UNSUPPORTED_PROFILE");
+            report.issue(IssueOrigin::destination, "UNSUPPORTED_PROFILE");
         if (!request.save_ && request.links_ != archive::ArchiveLinks::off && !restore)
-            report.issue("UNSUPPORTED_LINK_RESTORE");
+            report.issue(IssueOrigin::destination, "UNSUPPORTED_LINK_RESTORE");
         report.capabilities_ = true;
         auto probe = [](const fs::path& p) -> std::optional<Kind>
         {
@@ -407,7 +379,7 @@ namespace netdisk::service::transfer
             auto parent = directory.root_path();
             if (probe(parent) != Kind::directory)
             {
-                report.issue("DESTINATION_UNAVAILABLE");
+                report.issue(IssueOrigin::destination, "DESTINATION_UNAVAILABLE");
                 return report;
             }
             for (const auto& part : directory.relative_path())
@@ -427,7 +399,12 @@ namespace netdisk::service::transfer
                 }
                 if (type != Kind::directory)
                 {
-                    report.issue("DESTINATION_TYPE_CONFLICT");
+                    report.issue({"ERROR",
+                                  "DESTINATION_TYPE_CONFLICT",
+                                  {},
+                                  IssueOrigin::destination,
+                                  Kind::directory,
+                                  *type});
                     return report;
                 }
                 parent /= part;
@@ -440,20 +417,20 @@ namespace netdisk::service::transfer
                 report.space_ = true;
             }
             else
-                report.issue("SPACE_UNKNOWN", {}, true);
+                report.issue(IssueOrigin::destination, "SPACE_UNKNOWN", {}, true);
         }
         catch (const std::system_error&)
         {
-            report.issue("DESTINATION_UNAVAILABLE");
+            report.issue(IssueOrigin::destination, "DESTINATION_UNAVAILABLE");
             return report;
         }
         if (entries.empty())
         {
-            report.issue("WRITE_ACCESS_UNVERIFIED", {}, true);
+            report.issue(IssueOrigin::destination, "WRITE_ACCESS_UNVERIFIED", {}, true);
             if (!request.save_ && request.links_ != archive::ArchiveLinks::off)
-                report.issue("LINK_CREATION_UNVERIFIED", {}, true);
+                report.issue(IssueOrigin::destination, "LINK_CREATION_UNVERIFIED", {}, true);
             if (request.method_ == "7z")
-                report.issue("TEMPORARY_SPACE_UNKNOWN", {}, true);
+                report.issue(IssueOrigin::destination, "TEMPORARY_SPACE_UNKNOWN", {}, true);
         }
         for (const auto& e : entries)
         {
@@ -480,7 +457,8 @@ namespace netdisk::service::transfer
             auto current = directory;
             try
             {
-                for (auto it = name.begin(); it != name.end(); ++it)
+                std::uint32_t segment{};
+                for (auto it = name.begin(); it != name.end(); ++it, ++segment)
                 {
                     check(stop);
                     current /= *it;
@@ -491,18 +469,20 @@ namespace netdisk::service::transfer
                     {
                         if (*kind == Kind::directory)
                             continue;
-                        report.issue("DESTINATION_TYPE_CONFLICT", e.name_);
+                        report.issue({"ERROR", "DESTINATION_TYPE_CONFLICT", e.name_,
+                                      IssueOrigin::destination, Kind::directory, *kind, segment});
                         break;
                     }
-                    if (*kind != Kind::regular)
-                        report.issue("DESTINATION_TYPE_CONFLICT", e.name_);
-                    else
-                        report.issue("DESTINATION_EXISTS", e.name_, request.confirmed_);
+                    const auto expected = symbolic ? Kind::symbolic_link : Kind::regular;
+                    const bool replaceable = *kind == Kind::regular;
+                    report.issue({replaceable && request.confirmed_ ? "WARNING" : "ERROR",
+                                  replaceable ? "DESTINATION_EXISTS" : "DESTINATION_TYPE_CONFLICT",
+                                  e.name_, IssueOrigin::destination, expected, *kind, segment});
                 }
             }
             catch (const std::system_error&)
             {
-                report.issue("DESTINATION_UNAVAILABLE", e.name_);
+                report.issue(IssueOrigin::destination, "DESTINATION_UNAVAILABLE", e.name_);
             }
         }
         report.destination_ = true;

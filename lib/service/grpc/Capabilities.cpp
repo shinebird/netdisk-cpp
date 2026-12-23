@@ -1,6 +1,6 @@
 #include "netdisk-cpp/service/grpc/Capabilities.hpp"
 #include "netdisk-cpp/service/generic/files/FileSearch.hpp"
-#include "netdisk-cpp/service/generic/transfer/ArchiveDownload.hpp"
+#include "netdisk-cpp/service/generic/transfer/ArchivePreflight.hpp"
 #include "netdisk-cpp/utils/compression/CompressUtil.hpp"
 
 namespace netdisk::service::grpc
@@ -21,7 +21,10 @@ namespace netdisk::service::grpc
         check.set_progress_web_socket(true);
         check.set_cancellation(true);
         check.set_destination(true);
-        check.set_max_issues(100);
+        check.set_max_issues(transfer::issue_limit);
+        check.set_issue_summary_version(1);
+        check.set_issue_context(true);
+        check.set_max_issue_groups(transfer::issue_group_limit);
         check.set_max_batch_entries(256);
         check.set_max_batch_bytes(262144);
         auto& search = *response.mutable_file_search();

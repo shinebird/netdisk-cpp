@@ -66,6 +66,8 @@ namespace netdisk::client
                         dest = co_await inspect(*peer, empty);
                     else
                         dest = tx::unavailablePreflight("DESTINATION_UNCHECKED");
+                    if (progress_)
+                        progress_->checking(0, dest);
                     for (;;)
                     {
                         auto step = [&] { return scan.next(stop_); };
@@ -84,7 +86,7 @@ namespace netdisk::client
                             auto r = co_await inspect(*peer, batch.entries_);
                             dest.merge(r);
                             if (progress_)
-                                progress_->checking(batch.entries_.size());
+                                progress_->checking(batch.entries_.size(), dest);
                         }
                     }
                 }
@@ -101,7 +103,7 @@ namespace netdisk::client
                         dest.merge(r);
                         checked_ += entries.size();
                         if (progress_)
-                            progress_->checking(entries.size());
+                            progress_->checking(entries.size(), dest);
                         if (checked_ > 1000000)
                             throw std::runtime_error("Manifest entry limit exceeded");
                     };
@@ -113,12 +115,13 @@ namespace netdisk::client
                         auto plan = tx::selectArchive(source_);
                         if (!plan || name.empty() ||
                             !utils::filesystem::validUploadFileName(tx::localPath(name)))
-                            dest.issue("INVALID_ARCHIVE_NAME");
+                            dest.issue(tx::IssueOrigin::destination, "INVALID_ARCHIVE_NAME");
                         else
                         {
                             entries.push_back({name + plan->profile_->extension_, "REGULAR"});
                             co_await local(entries);
-                            dest.issue("ARCHIVE_SIZE_UNKNOWN", {}, true);
+                            dest.issue(tx::IssueOrigin::destination, "ARCHIVE_SIZE_UNKNOWN", {},
+                                       true);
                         }
                     }
                     else if (peer)
@@ -132,7 +135,7 @@ namespace netdisk::client
                              report.files_ + report.directories_ + report.hard_ + report.symbolic_))
                     {
                         report.incomplete_ = true;
-                        report.issue("MANIFEST_INCOMPLETE", {}, true);
+                        report.issue(tx::IssueOrigin::transfer, "MANIFEST_INCOMPLETE", {}, true);
                         dest.destination_ = false;
                     }
                     report.merge(dest);
@@ -153,7 +156,7 @@ namespace netdisk::client
         Check check{workers, options.stop_};
         tx::PreflightSession local(options.preflight_progress_);
         check.progress_ = &local;
-        local.checking(0);
+        local.checking(0, {});
         check.source_ = {{}, in.method_, in.codec_, in.level_, {}, in.links_};
         for (auto& path : in.sources_)
             check.source_.paths_.push_back(absoluteText(path));
@@ -184,21 +187,18 @@ namespace netdisk::client
                          !extract};
         auto token = co_await service::http::login(options, secret);
         auto peer = remote(options, token);
-        // Only the local consumer can count completed destination checks.
+        tx::PreflightSession local(options.preflight_progress_);
+        check.progress_ = &local;
         auto observed = options;
-        if (options.preflight_progress_)
-            observed.preflight_progress_ = [&](tx::PreflightProgress p)
+        observed.preflight_progress_ = {};
+        co_return co_await controlledPreflight(
+            observed, token, "source",
+            [&](const std::string& id)
             {
-                p.checked_ = check.checked_;
-                options.preflight_progress_(p);
-            };
-        co_return co_await controlledPreflight(observed, token, "source",
-                                               [&](const std::string& id)
-                                               {
-                                                   peer->session_id_ = id;
-                                                   return check.download(peer.get(), true,
-                                                                         in.archive_->name_);
-                                               });
+                peer->session_id_ = id;
+                return check.download(peer.get(), true, in.archive_->name_);
+            },
+            &local);
     }
     auto inspectPeer(work::WorkManager& workers, const utils::ssl::TrustStore& trust, bool verify,
                      bool allow, tx::TaskRequest in, std::stop_token stop,

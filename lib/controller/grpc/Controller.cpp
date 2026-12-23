@@ -1641,7 +1641,7 @@ namespace netdisk::controller::grpc
                                                   tasks->allow_archive_links_, stop);
                 };
                 auto result = co_await work::run(call.workers_, work::WorkKind::file, run, stop);
-                session.progress().checking(request->entries_size());
+                session.progress().checking(request->entries_size(), result);
                 session.complete(result);
                 service::grpc::encodeReport(result, *response);
                 co_return ::grpc::Status::OK;

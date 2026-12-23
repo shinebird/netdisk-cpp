@@ -34,6 +34,7 @@ def controls(f, auth, source, grpc):
     caps = json.loads(data)["archivePreflight"]
     assert status == 200 and caps["version"] == caps["sessionVersion"] == 1
     assert caps["cancellation"] and caps["progressWebSocket"]
+    assert caps["issueSummaryVersion"] == 1 and caps["issueContext"] and caps["maxIssueGroups"] == 64
     status, data = login(f.connect, username="other", password=f.secret)
     assert status == 200
     other = dict(username="other", Token=json.loads(data)["Token"])
@@ -190,6 +191,41 @@ def grpc_stream(f, auth, folder, issue, query, run):
     print("PASS HTTP cancellation of live gRPC stream, terminal status and retry")
 
 
+def conflict_progress(f, auth, folder, data):
+    # One existing file blocks the selected directory and every descendant.
+    destination = f.root / "blocked"
+    destination.mkdir(exist_ok=True)
+    obstacle = destination / folder.name
+    obstacle.write_bytes(b"keep")
+    payload = dict(data, destination=str(destination))
+    ref = dict(preflightId=request(f, auth, "open", {"kind": "extract"})[0]["preflightId"])
+    with websocket(f.connect, auth, PATH, absolute=True) as ws, closing(f.connect()) as conn:
+        ws.command(dict(action="subscribePreflight", version=1, **ref), False)
+        last = frame(ws)
+        conn.request("POST", "/service/transfer/preflight/extract", json.dumps(payload),
+                     {**auth, "Content-Type": "application/json", "Netdisk-Preflight-Id": ref["preflightId"]})
+        while True:
+            snap = frame(ws)
+            assert snap["preflightId"] == ref["preflightId"] and snap["type"] == "preflight"
+            assert not {"issues", "issueGroups", "entry", "destination", "token"}.intersection(snap)
+            assert folder.name not in json.dumps(snap, ensure_ascii=False)
+            assert int(snap["sequence"]) > int(last["sequence"])
+            assert int(snap["errors"]) == int(snap["checked"]) >= int(last["checked"]), (snap, last)
+            last = snap
+            if snap["state"] != "RUNNING":
+                assert snap["state"] == "COMPLETED", snap
+                break
+        response = conn.getresponse()
+        result = json.loads(response.read())
+        assert response.status == 200 and result["status"] == "BLOCKED"
+        assert result["errors"] == last["errors"] == str(1 + len(list(folder.iterdir())))
+        assert result["warnings"] == last["warnings"] == "2" and result["issueGroupsComplete"]
+        assert len(result["issues"]) == 100 and int(result["omittedIssues"]) == int(last["errors"]) - 98
+        assert not ({"issues", "issueGroups"} & request(f, auth, "status", ref)[0].keys())
+        assert obstacle.read_bytes() == b"keep"
+    print("PASS live cross-batch conflicts, final totals and WSS privacy", data["peerArchive"]["protocol"])
+
+
 def delegated(f, folder, source, grpc):
     home = f.root / "peer"
     home.mkdir()
@@ -223,6 +259,7 @@ def delegated(f, folder, source, grpc):
                 assert request(peer, remote, "source", source)[-1]["summary"]["status"] == "READY"
             assert not list(f.destination.iterdir())
             print("PASS peer pull progress, cancellation and immediate remote reuse", transport)
+            conflict_progress(f, auth, folder, data)
 
 
 def cli(f, folder, transport, count, signals):

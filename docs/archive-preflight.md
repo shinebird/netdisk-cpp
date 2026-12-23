@@ -44,9 +44,46 @@ HTTP JSON 及原生命令行使用十进制字符串表示计数和字节数。`
 - `payloadBytes` 是归档写入前的文件正文字节，不含归档头、填充、压缩或 TLS。`savedBytes` 是保留硬链接减少的正文量。
 - `potentialSavedBytes` 是按同一文件身份估算的硬链接总节省量，包含已节省部分。`potentialKnown` 为假时该值不完整。不同身份的相同内容不会去重。
 - `fallbackBytes` 是所有链接都需要复制时的额外正文上界。`availableBytes` 来自当前可访问的目标目录或最近已存在的父目录。空间比较只提供提醒，不包含文件系统开销，也不预留磁盘空间。
-- `errors` 和 `warnings` 统计检查期间发现的问题。`issues` 最多 100 项，按严重性、稳定代码和归档内相对名称给出。过长名称会省略，明细省略会设置 `truncated`。`LINK_TARGET_NOT_SELECTED` 表示目标没有作为本次归档内的文件出现，`LINK_CYCLE` 表示循环，`DESTINATION_EXISTS` 表示目标已存在。
+- `errors` 和 `warnings` 是已检查范围内的错误与提醒总数。`issues` 只保存样例。即使样例已满，后续问题仍计入总数。`incomplete` 描述检查范围，`truncated` 描述明细省略，两者独立。
 
 例如普通文件 A 为 10 MiB，B 是 A 的硬链接，C 是指向 A 的相对软链接。启用链接保留后，逻辑大小为 20 MiB，打包前数据为 10 MiB，硬链接节省 10 MiB。若两种链接均须复制，最多再写入 20 MiB。实际节省请核对[归档回执](archive-links.md)。
+
+## 定位冲突与导出报告
+
+在文件列表或服务器间传输页完成预检后，可按严重程度、来源和类型筛选。点「查看样例」定位到一组，再用归档内相对路径或代码搜索该组的样例。点「清除筛选」恢复全部分类。搜索只查已保留的样例，找不到某个文件名并不能证明它没有问题。
+
+例如目标端已有普通文件 `bin`，本次要解出 `bin/clang.exe`。以下样例说明第一段 `bin` 必须是目录。应检查该位置或另选目录，允许覆盖也不能消除这项冲突。
+
+```json
+{
+  "origin": "DESTINATION", "severity": "ERROR", "code": "DESTINATION_TYPE_CONFLICT",
+  "entry": "bin/clang.exe", "entryOmitted": false,
+  "conflictSegment": 0, "expected": "DIRECTORY", "actual": "REGULAR"
+}
+```
+
+- `conflictSegment` 从 0 开始，按 `/` 分段。目录类型冲突可能同时影响许多条目，统计按受影响条目计数。根目录本身冲突时没有条目路径。`expected` 和 `actual` 使用 `REGULAR`、`DIRECTORY`、`SYMBOLIC_LINK`、`REPARSE_POINT`、`OTHER`。硬链接落盘为普通文件。检查不沿软链接进入目录。
+- `DESTINATION_EXISTS` 表示已有同名普通文件，明确允许覆盖时为提醒。`LINK_TARGET_NOT_SELECTED` 提示需把链接目标一起选入归档，`LINK_CYCLE` 表示链接成环。预检不改名、不删除、不覆盖，也不会代替用户发起正式传输。
+- 「复制相对路径」只复制该条目的归档内名称。「重新预检」按当前表单重新发送预检请求。变更选择或传输参数会清除旧报告。取消后没有可导出的最终报告。
+- 「导出 JSON 报告」在浏览器本地下载所有已返回的分类与样例，忽略界面筛选。报告可能含敏感文件名，分享前请检查。报告不附带源目录、目标绝对路径、URL、凭据、会话 ID 或请求原文。服务端不增加报告存储。命令行可直接重定向标准输出，保留标准错误上的进度。例如
+
+```powershell
+netdisk upload --server https://localhost:8443 --username user --archive --preflight --source "D:\LLVM\bin" --destination "E:\incoming" > preflight.json
+```
+
+### 如何核对统计
+
+`archivePreflight` 新增 `issueSummaryVersion = 1`、`issueContext = true`、`maxIssueGroups = 64`。gRPC 对应字段为 `issue_summary_version`、`issue_context`、`max_issue_groups`。原接口版本、状态和命令退出码不变。以下字段在 HTTPS 和命令行 JSON 中使用驼峰名称，gRPC 使用下划线名称。计数在 JSON 中是十进制字符串，在 gRPC 中是无符号整数。
+
+| 字段 | 含义 |
+| --- | --- |
+| `issueGroups` | 按 `origin`、`severity`、`code` 分组。`count` 为该组已知数量，`retained` 为保留样例数。来源可为 `SOURCE`、`DESTINATION`、`TRANSFER` 或 `UNKNOWN` |
+| `issueGroupsComplete` | 为真时，各组 `count` 之和等于错误和提醒总数。为假时，分类只覆盖已知部分，仍以顶层总数为准 |
+| `issues` | 最多 100 条。优先为各组保留一条，额外位置优先给错误，同类保留较早的样例。超过 64 组时可用新错误替换提醒组，并标记分类不完整 |
+| `omittedIssues` | `errors + warnings - issues.length`，不依赖分类是否完整 |
+| `omittedPaths` | 已知被省略的名称数。相对名超过 256 个 UTF-8 字节或无法安全显示时留空，样例标记 `entryOmitted`，不返回冲突段号。这一计数可与省略的问题重叠，不可相加 |
+
+目标端每批返回独立统计。合并时累加分类计数，重复的全局能力或根目录问题只计一次。正常传输过程中不会保存额外清单。旧端的样例归入 `UNKNOWN`，若旧报告有截断，分类标记为不完整，无法推断旧端省略了哪些路径。分类不完整不改变 `BLOCKED` 等原始业务结论。每个源流事件或独立报告上限为 256 KiB。
 
 ## 接口与边界
 
@@ -73,7 +110,7 @@ HTTP JSON 及原生命令行使用十进制字符串表示计数和字节数。`
 
 ## 查看进度和取消
 
-网页选择「归档预检」后显示当前阶段、已枚举、已扫描和目标已核对的条目数。枚举包含建立链接索引时发现的项目。扫描按源端逐项检查计数。核对数来自消费清单的目标端。三个数字可能不同，无需相加。检查结果以原请求最后的完整报告为准。扫描前无法得知整棵目录树的项目总数，界面只显示经过时间和平均处理速度，不估算剩余时间。
+网页选择「归档预检」后显示当前阶段、已枚举、已扫描和目标已核对的条目数。枚举包含建立链接索引时发现的项目。扫描按源端逐项检查计数。核对数来自消费清单的目标端。三个数字可能不同，无需相加。进度中的错误和提醒来自最新源端快照与本地已完成的目标检查，重复快照不累加。部分空间提醒在最后汇总时才能确定。检查结果以原请求最后的完整报告为准。扫描前无法得知整棵目录树的项目总数，界面只显示经过时间和平均处理速度，不估算剩余时间。
 
 选择「取消预检」后，网页会停止读取原响应，另发取消请求并核对终态。即使还在等待预约响应，网页拿到 ID 后也只会取消这一次预约。更改选择或传输设置会清空旧结果，尽力取消上一次检查。网络断开、令牌过期、远端无法确认或对端只支持旧接口时，请留意页面提示。重新预检前可能需要等待原操作退出。断开 WSS 不会取消预检。
 

@@ -51,6 +51,13 @@ target_link_libraries(netdisk-task-repository-test PRIVATE Netdisk::Repository::
 
 add_executable(netdisk-archive-test EXCLUDE_FROM_ALL tests/Archive.cpp)
 target_link_libraries(netdisk-archive-test PRIVATE Netdisk::Utils)
+add_executable(netdisk-preflight-test EXCLUDE_FROM_ALL tests/Preflight.cpp)
+target_link_libraries(netdisk-preflight-test PRIVATE Netdisk::Service::Generic Netdisk::Service::HTTP)
+if(NETDISK_ENABLE_GRPC)
+    target_compile_definitions(netdisk-preflight-test PRIVATE NETDISK_ENABLE_GRPC)
+    target_link_libraries(netdisk-preflight-test PRIVATE Netdisk::Service::GRPC)
+endif()
+
 add_executable(netdisk-download-test EXCLUDE_FROM_ALL tests/Download.cpp)
 target_link_libraries(netdisk-download-test PRIVATE Netdisk::Core::HTTP Netdisk::Utils)
 add_executable(netdisk-http-error-test EXCLUDE_FROM_ALL tests/HttpErrors.cpp)

@@ -1,0 +1,120 @@
+export const origins={SOURCE:'源端',DESTINATION:'目标端',TRANSFER:'传输',UNKNOWN:'来源未知'}
+export const kinds={REGULAR:'普通文件',DIRECTORY:'目录',SYMBOLIC_LINK:'软链接',REPARSE_POINT:'重解析点',OTHER:'其他类型'}
+export const severities={ERROR:'错误',WARNING:'提醒'}
+type Kind=keyof typeof kinds
+interface Key {origin:keyof typeof origins; severity:keyof typeof severities; code:string}
+export interface Issue extends Key {
+  entry:string; entryOmitted:boolean; expected?:Kind; actual?:Kind; conflictSegment?:number
+}
+export interface Group extends Key {count:string;retained:string}
+const counters=['files','directories','symbolicLinks','hardLinks','skipped','logicalBytes','payloadBytes',
+  'savedBytes','potentialSavedBytes','fallbackBytes','scanned','errors','warnings'] as const
+const flags=['potentialKnown','sourceChecked','destinationChecked','capabilitiesChecked','spaceChecked','incomplete','truncated'] as const
+export type Report=Record<typeof counters[number],string>&Record<typeof flags[number],boolean>&{
+  status:'READY'|'WARNING'|'BLOCKED'|'INCOMPLETE'
+  availableBytes?:string; issues:Issue[]; issueGroups:Group[]
+  issueGroupsComplete:boolean; omittedIssues:string; omittedPaths:string
+}
+
+function expect(ok:unknown):asserts ok{if(!ok)throw new Error('Invalid preflight report')}
+function object(value:unknown):asserts value is Record<string,unknown>{
+  expect(value&&typeof value==='object'&&!Array.isArray(value))
+}
+function count(value:unknown){
+  expect(typeof value==='string'&&/^(0|[1-9]\d{0,19})$/.test(value)&&BigInt(value)<=0xffffffffffffffffn)
+  return value
+}
+function flag(value:unknown){expect(typeof value==='boolean');return value}
+function member<T extends object>(table:T,value:unknown):keyof T{
+  expect(typeof value==='string'&&Object.hasOwn(table,value))
+  return value as keyof T
+}
+function key(row:Record<string,unknown>,old=false):Key{
+  const code=row.code
+  expect(typeof code==='string'&&/^[A-Z0-9_]{1,64}$/.test(code))
+  return {origin:old?'UNKNOWN':member(origins,row.origin),severity:member(severities,row.severity),code}
+}
+function issue(row:unknown,old:boolean):Issue{
+  object(row)
+  const name=row.entry
+  expect(typeof name==='string')
+  const valid=!name||(!/[\\:\0]/.test(name)&&name.split('/').every(s=>s&&s!=='.'&&s!=='..')&&new TextEncoder().encode(name).length<=256)
+  const omitted=old?!valid:flag(row.entryOmitted)
+  expect(old||(valid&&(!omitted||!name)))
+  const item:Issue={...key(row,old),entry:omitted?'':name,entryOmitted:omitted}
+  if(!old){
+    if(row.expected!==undefined)item.expected=member(kinds,row.expected)
+    if(row.actual!==undefined)item.actual=member(kinds,row.actual)
+    const n=row.conflictSegment
+    if(n!==undefined){
+      expect(name&&typeof n==='number'&&Number.isInteger(n)&&n>=0&&n<name.split('/').length)
+      item.conflictSegment=n
+    }
+  }
+  return item
+}
+const same=(a:Key,b:Key)=>a.origin===b.origin&&a.severity===b.severity&&a.code===b.code
+// Only these fields can be shown or exported. Do not retain the request or response extensions.
+export function parseReport(raw:unknown):Report{
+  object(raw)
+  const r={} as Report
+  for(const k of counters)r[k]=count(raw[k])
+  for(const k of flags)r[k]=flag(raw[k])
+  if(raw.availableBytes!==undefined)r.availableBytes=count(raw.availableBytes)
+  r.status=+r.errors?'BLOCKED':r.incomplete?'INCOMPLETE':+r.warnings?'WARNING':'READY'
+  expect(raw.status===r.status&&Array.isArray(raw.issues)&&raw.issues.length<=100)
+  const old=raw.issueGroupsComplete===undefined
+  const items=raw.issues.map(row=>issue(row,old))
+  const groups:Group[]=r.issueGroups=[]
+  if(old){
+    expect(raw.issueGroups===undefined&&raw.omittedIssues===undefined&&raw.omittedPaths===undefined)
+    r.issueGroupsComplete=!r.truncated
+    r.omittedPaths=String(items.filter(i=>i.entryOmitted).length)
+    if(+r.omittedPaths){r.truncated=true;r.issueGroupsComplete=false}
+    // Keep a late error visible even when legacy examples span more than 64 groups.
+    items.sort((a,b)=>a.severity.localeCompare(b.severity))
+    r.issues=items.filter(i=>{
+      let g=groups.find(g=>same(i,g))
+      if(!g){
+        if(groups.length>=64){r.issueGroupsComplete=false;r.truncated=true;return false}
+        g={origin:i.origin,severity:i.severity,code:i.code,count:'0',retained:'0'}
+        groups.push(g)
+      }
+      g.retained=g.count=String(+g.count+1)
+      return true
+    })
+  }else{
+    r.issues=items
+    r.issueGroupsComplete=flag(raw.issueGroupsComplete)
+    r.omittedPaths=count(raw.omittedPaths)
+    expect(Array.isArray(raw.issueGroups)&&raw.issueGroups.length<=64)
+    for(const row of raw.issueGroups){
+      object(row)
+      const g={...key(row),count:count(row.count),retained:count(row.retained)}
+      expect(+g.count&&BigInt(g.count)>=BigInt(g.retained)&&!groups.some(prev=>same(prev,g)))
+      expect(+g.retained===items.filter(i=>same(i,g)).length)
+      groups.push(g)
+    }
+  }
+  const remaining={ERROR:BigInt(r.errors),WARNING:BigInt(r.warnings)}
+  let shown=0
+  for(const g of groups){
+    remaining[g.severity]-=BigInt(g.count)
+    shown+=+g.retained
+  }
+  expect(shown===r.issues.length&&Object.values(remaining).every(n=>n>=0n&&(!r.issueGroupsComplete||!n)))
+  const omitted=BigInt(r.errors)+BigInt(r.warnings)-BigInt(shown)
+  r.omittedIssues=count(String(omitted))
+  const missing=BigInt(r.omittedPaths)-BigInt(r.issues.filter(i=>i.entryOmitted).length)
+  expect(missing>=0n&&missing<=omitted&&(r.truncated||(!omitted&&!+r.omittedPaths)))
+  expect(old||r.omittedIssues===raw.omittedIssues)
+  return r
+}
+
+export function saveReport(report:Report){
+  const link=document.createElement('a')
+  const stamp=new Date().toISOString().slice(0,19).replace(/[-:]/g,'')
+  link.download='netdisk-preflight-'+stamp+'Z.json'
+  link.href=URL.createObjectURL(new Blob([JSON.stringify(report,null,2)],{type:'application/json'}))
+  try{link.click()}finally{setTimeout(()=>URL.revokeObjectURL(link.href),1000)}
+}

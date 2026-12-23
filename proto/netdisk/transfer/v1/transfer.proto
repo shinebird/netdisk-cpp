@@ -765,6 +765,9 @@ message ArchivePreflightCapabilities {
   uint32 session_version = 8;
   bool progress_web_socket = 9;
   bool cancellation = 10;
+  uint32 issue_summary_version = 11;
+  bool issue_context = 12;
+  uint32 max_issue_groups = 13;
 }
 
 message OpenArchivePreflightRequest { string kind = 1; }
@@ -806,6 +809,20 @@ message ArchivePreflightIssue {
   string severity = 1;
   string code = 2;
   string entry = 3;
+  string origin = 4;
+  string expected = 5;
+  string actual = 6;
+  // Zero-based component of the relative archive entry.
+  optional uint32 conflict_segment = 7;
+  bool entry_omitted = 8;
+}
+
+message ArchivePreflightIssueGroup {
+  string origin = 1;
+  string severity = 2;
+  string code = 3;
+  uint64 count = 4;
+  uint64 retained = 5;
 }
 
 message ArchivePreflightReport {
@@ -832,6 +849,10 @@ message ArchivePreflightReport {
   bool potential_known = 21;
   optional uint64 available_bytes = 22;
   repeated ArchivePreflightIssue issues = 23;
+  repeated ArchivePreflightIssueGroup issue_groups = 24;
+  optional bool issue_groups_complete = 25;
+  uint64 omitted_issues = 26;
+  uint64 omitted_paths = 27;
 }
 
 message ArchivePreflightEvent {

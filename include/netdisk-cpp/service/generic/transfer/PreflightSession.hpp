@@ -36,6 +36,9 @@ namespace netdisk::service::transfer
             mutable std::mutex mutex_;
             PreflightProgress data_;
             ProgressSink sink_;
+            std::uint64_t source_errors_{}, source_warnings_{}, destination_errors_{},
+                destination_warnings_{};
+            void combineIssues();
             Clock::time_point expires_{Clock::now() + std::chrono::seconds(30)};
             std::stop_source stop_;
             std::optional<PreflightPermit> permit_;
@@ -53,7 +56,7 @@ namespace netdisk::service::transfer
             void cancel();
             void planning(bool resolving, std::size_t count);
             void scan(const PreflightReport& report);
-            void checking(std::size_t count);
+            void checking(std::size_t count, const PreflightReport& destination);
             void remote(const PreflightProgress& progress);
             void unconfirmed();
     };

@@ -339,7 +339,9 @@ namespace netdisk::service::http
                             co_await connection_->connect(true, {});
                         co_await wire::async_write(stream, req, cobalt::use_op);
                         wire::response_parser<wire::string_body> res;
-                        res.body_limit(4U * 1024U * 1024U);
+                        res.body_limit(path.starts_with("/service/transfer/preflight/")
+                                           ? tx::manifest_bytes
+                                           : 4U * 1024U * 1024U);
                         co_await wire::async_read(stream, buffer_, res, cobalt::use_op);
                         if (!res.keep_alive())
                             connection_.reset();

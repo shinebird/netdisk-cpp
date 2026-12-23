@@ -1,0 +1,151 @@
+#include "netdisk-cpp/service/generic/transfer/PreflightSession.hpp"
+#include "netdisk-cpp/service/http/ArchivePreflight.hpp"
+
+#ifdef NETDISK_ENABLE_GRPC
+    #include "netdisk-cpp/service/grpc/ArchivePreflight.hpp"
+#endif
+
+#include <algorithm>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+
+#include <boost/json.hpp>
+
+namespace tx = netdisk::service::transfer;
+namespace http = netdisk::service::http;
+namespace
+{
+    using enum tx::IssueOrigin;
+    void check(bool ok)
+    {
+        if (!ok)
+            throw std::runtime_error("Unexpected preflight result");
+    }
+    void rejected(auto fn)
+    {
+        try
+        {
+            fn();
+        }
+        catch (const std::exception&)
+        {
+            return;
+        }
+        throw std::runtime_error("Accepted invalid report");
+    }
+    void roundTrip(const tx::PreflightReport& report)
+    {
+        const auto obj = http::encodeReport(report);
+        const auto serialized = boost::json::serialize(obj);
+        check(serialized.size() <= tx::manifest_bytes);
+        check(http::encodeReport(http::decodeReport(boost::json::parse(serialized).as_object())) ==
+              obj);
+#ifdef NETDISK_ENABLE_GRPC
+        netdisk::transfer::v1::ArchivePreflightReport message;
+        netdisk::service::grpc::encodeReport(report, message);
+        check(message.ByteSizeLong() <= tx::manifest_bytes);
+        check(http::encodeReport(netdisk::service::grpc::decodeReport(message)) == obj);
+        message.set_omitted_issues(report.omittedIssues() + 1);
+        rejected([&] { netdisk::service::grpc::decodeReport(message); });
+#endif
+    }
+    void repeated()
+    {
+        tx::PreflightReport report;
+        for (unsigned i = 0; i < 1000000; ++i)
+        {
+            report.issue(destination, "DESTINATION_EXISTS", "folder/item", true);
+            if (i == 9 || i == 109 || i == 9999 || i == 99999 || i == 999999)
+            {
+                check(report.issues_.size() == std::min<std::size_t>(tx::issue_limit, i + 1));
+                check(report.groups_.size() == 1 && report.groups_.front().count_ == i + 1);
+                roundTrip(report);
+            }
+        }
+        using netdisk::utils::filesystem::EntryKind;
+        report.issue({"ERROR", "DESTINATION_TYPE_CONFLICT", "parent/child", destination,
+                      EntryKind::directory, EntryKind::regular, 0});
+        report.issue(source, "SOURCE_DENIED", std::string(257, 'x'));
+        report.issue(source, "SOURCE_DENIED", "C:/private/path");
+        check(report.status() == "BLOCKED" && report.groups_.size() == 3 &&
+              report.groups_[0].retained_ == 97);
+        check(report.omittedIssues() == 999903 && report.omitted_paths_ == 2 &&
+              report.groups_complete_);
+        check(report.issues_[97].conflict_segment_ == 0 && report.issues_.back().entry_.empty());
+        roundTrip(report);
+        auto obj = http::encodeReport(report);
+        obj.at("issueGroups").as_array()[0].as_object()["count"] = "12";
+        rejected([&] { http::decodeReport(obj); });
+        obj = http::encodeReport(report);
+        auto& item = obj.at("issues").as_array()[97].as_object();
+        item["conflictSegment"] = 2;
+        rejected([&] { http::decodeReport(obj); });
+        item["conflictSegment"] = 0;
+        item["entry"] = "../outside";
+        rejected([&] { http::decodeReport(obj); });
+    }
+    void batches()
+    {
+        tx::PreflightReport dest, src;
+        src.issue(source, "SKIPPED_ENTRIES", {}, true);
+        tx::PreflightSession session;
+        session.scan(src);
+        for (int n = 0; n < 400; ++n)
+        {
+            tx::PreflightReport batch;
+            batch.issue(destination, "UNSUPPORTED_LINK_RESTORE");
+            for (int i = 0; i < 250; ++i)
+                batch.issue(destination, "DESTINATION_EXISTS", std::to_string(n * 250 + i));
+            dest.merge(batch);
+            session.checking(250, dest);
+            session.scan(src);
+        }
+        tx::PreflightProgress snapshot;
+        snapshot.warnings_ = 2;
+        session.remote(snapshot);
+        session.remote(snapshot);
+        auto p = session.snapshot();
+        check(p.checked_ == 100000 && p.errors_ == 100001 && p.warnings_ == 2);
+        src.merge(dest);
+        check(src.errors_ == 100001 && src.warnings_ == 1 && src.omittedIssues() == 99902);
+        check(src.groups_[1].count_ == 1 && src.groups_[2].count_ == 100000);
+        check(src.issues_[2].entry_ == "0");
+        roundTrip(src);
+    }
+    void legacy()
+    {
+        tx::PreflightReport r;
+        for (int n = 0; n < 110; ++n)
+            r.issue(destination, "DESTINATION_EXISTS", "old");
+        auto obj = http::encodeReport(r);
+        for (auto name : {"issueGroups", "issueGroupsComplete", "omittedIssues", "omittedPaths"})
+            obj.erase(name);
+        auto old = http::decodeReport(obj);
+        check(!old.groups_complete_ && old.groups_.front().origin_ == unknown &&
+              old.groups_.front().count_ == 100 && old.errors_ == 110);
+        roundTrip(old);
+        tx::PreflightReport overflow;
+        for (int i = 0; i < 70; ++i)
+            overflow.issue(source, "TYPE_" + std::to_string(i), "entry");
+        check(!overflow.groups_complete_ && overflow.groups_.size() == tx::issue_group_limit &&
+              overflow.omittedIssues() == 6);
+        roundTrip(overflow);
+        tx::PreflightReport crowded;
+        for (int i = 0; i < 64; ++i)
+            crowded.issue(source, "WARN_" + std::to_string(i), "entry", true);
+        tx::PreflightReport blocking;
+        blocking.issue(destination, "DESTINATION_TYPE_CONFLICT", "late");
+        crowded.merge(blocking);
+        check(!crowded.groups_complete_ && crowded.groups_.size() == 64 && crowded.errors_ == 1 &&
+              crowded.omittedIssues() == 1 && crowded.issues_.back().entry_ == "late");
+        roundTrip(crowded);
+    }
+} // namespace
+int main()
+{
+    repeated();
+    batches();
+    legacy();
+    std::cout << "PASS bounded report, priority, merge, progress, codecs and legacy\n";
+}
