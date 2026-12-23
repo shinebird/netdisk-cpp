@@ -20,7 +20,7 @@ netdisk task extract --server https://a:8443 --username user --peer https://b:84
 | 原生下载保存 | 网盘扫描 | 本机检查归档文件名，压缩后大小未知 |
 | 原生下载解包 | 网盘扫描 | 本机按清单检查 |
 | 网页或原生服务器间推送、拉取 | 持有源文件的服务器扫描 | 解包方按清单检查 |
-| 显式 Java 兼容或经代理推送 | 执行端扫描 | 不向目标发送预检请求 |
+| 显式 Java 兼容或经代理的旧式兼容推送 | 执行端扫描 | 不向目标发送预检请求 |
 | 任意直链、服务器本地归档解包 | 不获取 URL，不读取归档 | 仅检查目标目录 |
 
 旧网盘没有此能力时，网页保留原有传输操作。显式预检不会自动改为创建任务、申请下载票据或发送归档。对端未实现接口可返回 `INCOMPLETE`。认证失败、网络失败、无效响应等可能直接返回命令错误。
@@ -77,7 +77,7 @@ netdisk upload --server https://localhost:8443 --username user --archive --metho
 netdisk download --server https://localhost:8443 --username user --protocol grpc --grpc-port 8444 --archive --extract --source "E:\incoming\bin" --destination "D:\restore" --on-conflict skip-identical --preflight --compare-content
 ```
 
-原生上传、下载并解包、`task upload` 的校验 HTTPS 或 gRPC、`task extract --peer` 均支持。网页在网盘间传输页选择内容冲突策略后，可勾选「预检时比较文件内容（SHA-256）」再单击「归档预检」。旧端不支持时需明确改用普通预检。保存归档、任意 URL、代理、Java 或旧上传、保留链接以及其他冲突策略不接受此开关。
+原生上传、下载并解包、`task upload` 的校验 HTTPS 或 gRPC、`task extract --peer` 均支持。网页在网盘间传输页选择内容冲突策略后，可勾选「预检时比较文件内容（SHA-256）」再单击「归档预检」。旧端不支持时需明确改用普通预检。保存归档、任意 URL、Java 或旧上传、保留链接以及其他冲突策略不接受此开关。
 
 | 源端普通文件对应的目标 | 判定 | 额外读取正文 |
 |---|---|---|

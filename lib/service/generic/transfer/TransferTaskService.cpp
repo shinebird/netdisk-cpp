@@ -173,6 +173,9 @@ namespace netdisk::service::transfer
         const auto conflict = request.conflict_;
         const bool grpc = protocol == PeerProtocol::grpc;
         const bool pull = request.pull_port_.has_value();
+        const auto proxy_type = request.proxy_type_;
+        const auto hello = request.hello_bytes_.value_or(hello_bytes_);
+        const bool routed = !proxy_type.empty() || request.hello_bytes_ || hello;
         const bool verified = request.verified_https_port_.has_value();
         if (request.incremental_ && (!comparesExisting(conflict) ||
                                      request.links_ != utils::compression::ArchiveLinks::off ||
@@ -187,10 +190,8 @@ namespace netdisk::service::transfer
         if (pull && (kind != TaskKind::download_and_extract || !request.source_.empty() ||
                      request.peer_grpc_port_))
             co_return std::unexpected(TaskError::invalid);
-        if ((grpc || pull || verified) &&
-            (!request.proxy_type_.empty() || !request.proxy_host_.empty() || request.proxy_port_ ||
-             !request.proxy_username_.empty() || !request.proxy_password_.empty()))
-            co_return std::unexpected(TaskError::invalid);
+        if (!request.hello_bytes_)
+            request.hello_bytes_ = hello_bytes_;
         if (!pull && ((grpc && kind != TaskKind::batch_upload) ||
                       (!grpc && !verified &&
                        (conflict != utils::compression::ArchiveConflictPolicy::error ||
@@ -250,6 +251,11 @@ namespace netdisk::service::transfer
             record.info_.display_name_ = std::move(*name);
             record.info_.name_version_ = record.info_.display_name_.empty() ? 0 : 1;
             record.info_.kind_ = kind;
+            if (routed)
+            {
+                record.info_.proxy_type_ = proxy_type;
+                record.info_.hello_bytes_ = hello;
+            }
             if (kind == TaskKind::batch_upload)
                 record.info_.peer_protocol_ = protocol;
             if (pull)
@@ -556,6 +562,20 @@ namespace netdisk::service::transfer
             check.peer_.server_ = "https://" + std::string(host->encoded_host());
             check.peer_.username_ = request.username_;
             check.peer_.trust_ = lookups_.trust_;
+            if (!info.proxy_type_.empty() && request.proxy_type_.empty())
+                return TaskError::invalid;
+            if (!request.hello_bytes_)
+                request.hello_bytes_ = info.hello_bytes_;
+            try
+            {
+                if (!request.hello_bytes_)
+                    request.hello_bytes_ = hello_bytes_;
+                check.peer_.outbound_ = request.outbound();
+            }
+            catch (const std::invalid_argument&)
+            {
+                return TaskError::invalid;
+            }
             check.peer_.mode_ = client::ResumeMode::off;
             if (protocol == PeerProtocol::grpc)
             {

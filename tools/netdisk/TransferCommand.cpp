@@ -1,5 +1,6 @@
 #include "TransferCommand.hpp"
 #include "netdisk-cpp/service/http/ArchiveConflict.hpp"
+#include "netdisk-cpp/utils/ssl/HelloRecord.hpp"
 
 #include <chrono>
 #include <csignal>
@@ -31,6 +32,60 @@ namespace netdisk::tools
     namespace cobalt = boost::cobalt;
     namespace fs = std::filesystem;
     namespace work = core::work;
+    namespace po = boost::program_options;
+    void addNetworkOptions(po::options_description& desc, bool control)
+    {
+        const std::string prefix = control ? "control-" : "";
+        desc.add_options()((prefix + "proxy-type").c_str(), po::value<std::string>(),
+                           "Connection proxy: http or socks5")(
+            (prefix + "proxy-host").c_str(), po::value<std::string>(), "Connection proxy host")(
+            (prefix + "proxy-port").c_str(), po::value<unsigned>(),
+            "Connection proxy port")((prefix + "proxy-username").c_str(), po::value<std::string>(),
+                                     "SOCKS5 username (password follows account credentials)")(
+            (prefix + "tls-hello-record-bytes").c_str(), po::value<unsigned>(),
+            "Initial ClientHello record payload limit (0 or 64-16384)");
+    }
+    void readNetworkOptions(client::ClientOptions& options, const po::variables_map& vm,
+                            bool control)
+    {
+        const std::string prefix = control ? "control-" : "";
+        auto& out = options.outbound_;
+        auto str = [&](const std::string& k)
+        { return vm.count(prefix + k) ? vm.at(prefix + k).as<std::string>() : std::string{}; };
+        if (vm.count(prefix + "tls-hello-record-bytes"))
+        {
+            out.tls_hello_record_bytes_ = vm.at(prefix + "tls-hello-record-bytes").as<unsigned>();
+            utils::ssl::validateHelloLimit(out.tls_hello_record_bytes_);
+        }
+        if (!vm.count(prefix + "proxy-type") && !vm.count(prefix + "proxy-host") &&
+            !vm.count(prefix + "proxy-port") && !vm.count(prefix + "proxy-username"))
+            return;
+        const auto type = str("proxy-type");
+        out.host_ = str("proxy-host");
+        out.username_ = str("proxy-username");
+        const auto port =
+            vm.count(prefix + "proxy-port") ? vm.at(prefix + "proxy-port").as<unsigned>() : 0;
+        if ((type != "http" && type != "socks5") || out.host_.empty() ||
+            out.host_.find_first_of(" /@?#\\\r\n\t") != std::string::npos || !port ||
+            port > 65535 ||
+            (vm.count(prefix + "proxy-username") &&
+             (type != "socks5" || out.username_.empty() || out.username_.size() > 255)))
+            throw std::invalid_argument("Invalid proxy configuration");
+        using service::generic::network::tcp::ProxyType;
+        out.type_ = type == "http" ? ProxyType::http : ProxyType::socks5;
+        out.port_ = std::to_string(port);
+    }
+    void readProxyPassword(client::ClientOptions& options, bool pipe)
+    {
+        auto& out = options.outbound_;
+        if (out.username_.empty())
+            return;
+        if (!pipe)
+            std::cerr << "Connection SOCKS5 ";
+        out.password_ = password(pipe);
+        if (out.password_.empty() || out.password_.size() > 255)
+            throw std::invalid_argument("Invalid SOCKS5 password length");
+    }
     auto stateDirectory(const char* name) -> fs::path
     {
 #ifdef _WIN32

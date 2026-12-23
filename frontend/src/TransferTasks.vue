@@ -107,6 +107,10 @@ defineExpose({follow})
     <details><summary>任务详情</summary>
       <dl>
         <dt>任务编号</dt><dd>{{ t.taskId }}</dd>
+        <template v-if="t.tlsHelloRecordBytes!==undefined">
+          <dt>执行端连接</dt><dd>{{ t.proxyType==='http'?'HTTP 代理':t.proxyType==='socks5'?'SOCKS5 代理':'直连' }}</dd>
+          <dt>TLS 握手分段</dt><dd>{{ t.tlsHelloRecordBytes?t.tlsHelloRecordBytes+' 字节':'关闭' }}</dd>
+        </template>
         <template v-if="t.startedAtMs"><dt>开始时间</dt><dd>{{ date(t.startedAtMs) }}</dd></template>
         <template v-if="t.finishedAtMs"><dt>结束时间</dt><dd>{{ date(t.finishedAtMs) }}</dd></template>
         <dt v-if="!t.progressIncomplete">{{ t.kind==='BATCH_UPLOAD'?'已读取':'已解包' }}</dt><dd v-if="!t.progressIncomplete">{{ bytes(Number(t.progress.processedBytes)) }}</dd>

@@ -94,7 +94,7 @@ namespace netdisk::utils::ssl
         {
             throw std::invalid_argument("Missing or invalid TLS peer name");
         }
-        Stream stream(std::move(socket), context_, 0, output_buffer_size);
+        Stream stream(ClientSocket(std::move(socket)), context_, 0, output_buffer_size);
         boost::system::error_code address_error;
         static_cast<void>(asio::ip::make_address(host, address_error));
         if (address_error && SSL_set_tlsext_host_name(stream.native_handle(), host.c_str()) != 1)

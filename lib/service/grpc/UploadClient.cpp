@@ -5,6 +5,7 @@
 #include "netdisk-cpp/service/grpc/ArchiveConflict.hpp"
 #include "netdisk-cpp/service/grpc/ArchiveLinks.hpp"
 #include "netdisk-cpp/service/grpc/ArchivePreflight.hpp"
+#include "netdisk-cpp/service/grpc/ChannelFactory.hpp"
 #include "netdisk/transfer/v1/transfer.grpc.pb.h"
 
 #include <charconv>
@@ -257,14 +258,7 @@ namespace netdisk::service::grpc
                 {
                     if (!options.grpc_port_)
                         throw std::invalid_argument("Missing --grpc-port");
-                    const auto url = boost::urls::parse_uri(options.server_).value();
-                    auto target =
-                        std::string(url.encoded_host()) + ":" + std::to_string(options.grpc_port_);
-                    ::grpc::ChannelArguments args;
-                    if (direct)
-                        args.SetInt(GRPC_ARG_ENABLE_HTTP_PROXY, 0);
-                    stub_ = pb::Transfer::NewStub(::grpc::CreateCustomChannel(
-                        target, ::grpc::SslCredentials({options.trust_.pem(), {}, {}}), args));
+                    stub_ = pb::Transfer::NewStub(createChannel(options, direct));
                 }
                 auto lookup(const std::string& id) -> cobalt::task<tx::ArchiveStatus>
                 {

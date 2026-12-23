@@ -35,6 +35,9 @@ auto netdisk::tools::runServer(const std::string& program, const std::vector<std
                                                 "Port to listen (HTTP)")(
         "listen-address", boost::program_options::value<std::string>()->default_value("::"),
         "IPv4 or IPv6 address to listen on (HTTP)")(
+        "outbound-tls-hello-record-bytes",
+        boost::program_options::value<unsigned>()->default_value(0),
+        "Outgoing ClientHello record payload (0 or 64-16384)")(
         "tls-ca-file", boost::program_options::value<std::string>(),
         "Trusted PEM certificates for outgoing HTTPS and gRPC")(
         "tls-verify-peer", boost::program_options::value<bool>()->default_value(true, "true"),
@@ -157,6 +160,7 @@ auto netdisk::tools::runServer(const std::string& program, const std::vector<std
         if (vm.contains("tls-ca-file"))
             options.trust_ =
                 netdisk::utils::ssl::TrustStore(vm.at("tls-ca-file").as<std::string>());
+        options.hello_bytes_ = vm.at("outbound-tls-hello-record-bytes").as<unsigned>();
         options.tls_verify_peer_ = vm.at("tls-verify-peer").as<bool>();
         options.shutdown_timeout_ = std::chrono::seconds(vm.at("shutdown-timeout").as<int>());
         auto threads = vm.at("threads").as<int>();

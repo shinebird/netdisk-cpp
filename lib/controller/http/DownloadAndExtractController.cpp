@@ -5,6 +5,8 @@
 #include "netdisk-cpp/utils/compression/CompressUtil.hpp"
 #include "netdisk-cpp/utils/url/HTTPParamEncodings.hpp"
 
+#include "netdisk-cpp/service/generic/transfer/TransferTaskService.hpp"
+#include "netdisk-cpp/utils/ssl/HelloRecord.hpp"
 #include <charconv>
 
 #include <boost/json.hpp>
@@ -38,9 +40,15 @@ namespace netdisk::controller::http
                 throw std::invalid_argument("Invalid encoded field");
             return *decoded;
         }
-        auto readProxy(const json::value& body) -> svc::TransferProxy
+        auto readProxy(const json::value& body, const core::http::Config& config)
+            -> svc::TransferProxy
         {
             svc::TransferProxy result;
+            if (config.tasks_)
+                result.tls_hello_record_bytes_ = config.tasks_->hello_bytes_;
+            if (auto value = body.try_at("tlsHelloRecordBytes"))
+                result.tls_hello_record_bytes_ = value->to_number<unsigned>();
+            utils::ssl::validateHelloLimit(result.tls_hello_record_bytes_);
             const auto host = body.try_at("proxyHostName");
             const auto type = body.try_at("proxyType");
             const auto user = body.try_at("proxyUsername");
@@ -108,7 +116,7 @@ namespace netdisk::controller::http
                 input.source_ = decode(body.at("URL"));
                 const auto dest = decode(body.at("outPath"));
                 input.destination_ = std::u8string(dest.begin(), dest.end());
-                input.proxy_ = readProxy(body);
+                input.proxy_ = readProxy(body, config);
             }
             catch (const std::exception&)
             {
@@ -165,12 +173,12 @@ namespace netdisk::controller::http
             bool valid{};
             try
             {
-                proxy = readProxy(body);
+                proxy = readProxy(body, config);
                 host = body.at("host").as_string();
                 username = body.at("username").as_string();
                 password = body.at("password").as_string();
                 query_capabilities = body.at("queryCapabilities").as_bool();
-                valid = proxy.type_ == svc::ProxyType::socks5;
+                valid = proxy.type_ != svc::ProxyType::direct || body.try_at("tlsHelloRecordBytes");
             }
             catch (const std::exception&)
             {
@@ -243,7 +251,7 @@ namespace netdisk::controller::http
                     std::from_chars(number.data(), number.data() + number.size(), input.level_);
                 if (ec != std::errc{} || end != number.data() + number.size())
                     throw std::invalid_argument("Invalid level");
-                input.proxy_ = readProxy(body);
+                input.proxy_ = readProxy(body, config);
                 id = body.at("sessionID").as_int64();
             }
             catch (const std::exception&)

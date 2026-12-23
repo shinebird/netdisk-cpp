@@ -1,5 +1,6 @@
 #pragma once
 
+#include "netdisk-cpp/service/generic/network/tcp/OutboundOptions.hpp"
 #include "netdisk-cpp/utils/compression/ArchiveConflict.hpp"
 #include "netdisk-cpp/utils/compression/ArchiveLinks.hpp"
 #include "netdisk-cpp/utils/ssl/TrustStore.hpp"
@@ -63,6 +64,7 @@ namespace netdisk::client
             std::stop_token stop_;
             std::function<void(const Progress&)> progress_;
             utils::ssl::TrustStore trust_;
+            service::generic::network::tcp::OutboundOptions outbound_;
             std::function<void(const service::transfer::PreflightProgress&)> preflight_progress_;
             bool compare_content_{};
     };

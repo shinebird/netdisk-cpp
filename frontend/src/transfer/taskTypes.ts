@@ -25,6 +25,8 @@ export interface Task {
   instanceId?:string
   displayName?:string
   nameVersion?:number
+  proxyType?:"http"|"socks5"
+  tlsHelloRecordBytes?:number
   hidden?:boolean
   kind:Kind
   state:State

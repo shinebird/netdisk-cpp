@@ -240,8 +240,9 @@ namespace
         co_return code;
     }
 
-    auto run(client::TransferTaskClient& api, Command& cmd, int& code) -> cobalt::task<void>
+    auto run(const client::ClientOptions& options, Command& cmd, int& code) -> cobalt::task<void>
     {
+        client::TransferTaskClient api(options);
         co_await api.login(std::move(cmd.password_));
         if (cmd.preflight_)
         {
@@ -336,7 +337,7 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
         throw std::invalid_argument("Unknown task command");
     client::ClientOptions options;
     auto& peer = cmd.peer_;
-    auto& proxy = upload ? peer.proxy_ : cmd.extraction_.proxy_;
+    auto& proxy = (upload || cmd.action_ == "verify") ? peer.proxy_ : cmd.extraction_.proxy_;
     std::string protocol = "http", mode = "auto";
     std::string peer_protocol = "http";
     unsigned port{}, proxy_port{}, peer_port{};
@@ -379,6 +380,14 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
             "Progress with watch, list --watch or --wait: auto (default), wss or poll");
     if (reference)
         desc.add_options()("task", po::value(&cmd.id_), "32 lowercase hex digits");
+    if (create || cmd.action_ == "verify")
+        desc.add_options()("tls-hello-record-bytes", po::value<unsigned>(),
+                           "Data connection ClientHello record limit")(
+            "proxy-type", po::value(&proxy.type_), "http or socks5 on the server data path")(
+            "proxy-host", po::value(&proxy.host_),
+            "Proxy host")("proxy-port", po::value(&proxy_port),
+                          "Proxy port")("proxy-username", po::value(&proxy.username_),
+                                        "SOCKS5 username (also read proxy password)");
     if (cmd.action_ == "verify")
         desc.add_options()("peer", po::value(&peer.peer_),
                            "Original receiving server HTTPS origin")(
@@ -390,12 +399,7 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
             "preflight", "Inspect an archive without starting a task")(
             "directory", po::value(upload ? &peer.directory_ : &cmd.extraction_.directory_),
             "Destination directory on receiving server")(
-            "wait", "Wait for completion. Interrupting detaches without stopping the task")(
-            "proxy-type", po::value(&proxy.type_), "http or socks5 on the server data path")(
-            "proxy-host", po::value(&proxy.host_),
-            "Proxy host")("proxy-port", po::value(&proxy_port),
-                          "Proxy port")("proxy-username", po::value(&proxy.username_),
-                                        "SOCKS5 username (also read proxy password)");
+            "wait", "Wait for completion. Interrupting detaches without stopping the task");
         desc.add_options()(
             "source", po::value(&peer.sources_)->composing(),
             upload ? "File or directory on --server (repeatable)"
@@ -426,6 +430,7 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
                                "Expected SHA-256 of the archive from --peer")(
                 "source-stdin", "Read one source line after passwords, e.g. a private URL");
     }
+    netdisk::tools::addNetworkOptions(desc, true);
     po::variables_map vm;
     try
     {
@@ -534,6 +539,17 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
         throw std::invalid_argument("Check --protocol and --grpc-port");
     if (cmd.action_ == "verify" && (peer.peer_.empty() || peer.username_.empty()))
         throw std::invalid_argument("Specify --peer and --peer-username");
+    if (vm.count("proxy-type") || vm.count("proxy-host") || vm.count("proxy-port") ||
+        vm.count("proxy-username"))
+    {
+        if (proxy.host_.empty() || !proxy_port || proxy_port > 65535 ||
+            (proxy.type_ != "http" && proxy.type_ != "socks5") ||
+            (vm.count("proxy-username") && (proxy.type_ != "socks5" || proxy.username_.empty())))
+            throw std::invalid_argument("Check proxy options");
+        proxy.port_ = static_cast<std::uint16_t>(proxy_port);
+    }
+    if (vm.count("tls-hello-record-bytes"))
+        proxy.hello_bytes_ = vm.at("tls-hello-record-bytes").as<unsigned>();
     if (reference && !tx::validTaskId(cmd.id_))
         throw std::invalid_argument("Specify a valid --task");
     if (create)
@@ -548,10 +564,8 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
             throw std::invalid_argument("Specify --peer and --peer-username");
         if (pull)
         {
-            if (vm.count("source-stdin") || vm.count("proxy-type") || vm.count("proxy-host") ||
-                vm.count("proxy-port") || vm.count("proxy-username"))
-                throw std::invalid_argument(
-                    "Archive pull requires --source and a direct connection");
+            if (vm.count("source-stdin"))
+                throw std::invalid_argument("Archive pull requires --source");
             peer.directory_ = std::move(cmd.extraction_.directory_);
             if (vm.count("sha256"))
                 cmd.expected_ = tx::binary(vm.at("sha256").as<std::string>(), 32);
@@ -568,16 +582,6 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
         }
         if (vm.count("level"))
             peer.level_ = level;
-        if (vm.count("proxy-type") || vm.count("proxy-host") || vm.count("proxy-port") ||
-            vm.count("proxy-username"))
-        {
-            if (proxy.host_.empty() || !proxy_port || proxy_port > 65535 ||
-                (proxy.type_ != "http" && proxy.type_ != "socks5") ||
-                (vm.count("proxy-username") &&
-                 (proxy.type_ != "socks5" || proxy.username_.empty())))
-                throw std::invalid_argument("Check proxy options");
-            proxy.port_ = static_cast<std::uint16_t>(proxy_port);
-        }
         if (vm.count("https-mode"))
         {
             const auto& https = vm.at("https-mode").as<std::string>();
@@ -590,10 +594,10 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
         }
         if (peer.verified_https_)
         {
-            if (vm.count("peer-grpc-port") || !proxy.type_.empty())
-                throw std::invalid_argument("Verified HTTPS upload requires a direct HTTPS target");
+            if (vm.count("peer-grpc-port"))
+                throw std::invalid_argument("Verified HTTPS upload requires an HTTPS target");
         }
-        else if (peer_protocol == "grpc" && peer_port && peer_port <= 65535 && proxy.type_.empty())
+        else if (peer_protocol == "grpc" && peer_port && peer_port <= 65535)
         {
             peer.peer_protocol_ = tx::PeerProtocol::grpc;
             peer.peer_grpc_port_ = static_cast<std::uint16_t>(peer_port);
@@ -610,11 +614,11 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
         peer.incremental_ = vm.count("incremental") != 0;
         if (peer.incremental_ &&
             (vm.count("preflight") || vm.count("compare-content") || vm.count("sha256") ||
-             !proxy.type_.empty() ||
+
              (!pull && (!upload || (!peer.verified_https_ && peer_protocol != "grpc"))) ||
              !comparesExisting(peer.conflict_) ||
              !netdisk::utils::compression::supportsIncremental(peer.method_)))
-            throw std::invalid_argument("--incremental requires direct verified tar transfer with "
+            throw std::invalid_argument("--incremental requires verified tar transfer with "
                                         "skip-identical or overwrite-if-different");
 
         if (vm.count("relative-to"))
@@ -636,18 +640,19 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
         })
                   << std::endl;
     };
+    netdisk::tools::readNetworkOptions(options, vm, true);
     if (vm.count("tls-ca-file"))
         options.trust_ = netdisk::utils::ssl::TrustStore(vm.at("tls-ca-file").as<std::string>());
     options.compare_content_ = vm.count("compare-content") != 0;
     if (options.compare_content_ && (!vm.count("preflight") || !comparesExisting(peer.conflict_) ||
-                                     !proxy.type_.empty() || (!upload && !vm.count("peer"))))
+                                     (!upload && !vm.count("peer"))))
         throw std::invalid_argument("--compare-content requires --preflight with skip-identical or "
                                     "overwrite-if-different and verified archive extraction");
     netdisk::tools::PreflightDisplay preflight_display;
     if (vm.count("preflight"))
         options.preflight_progress_ = std::ref(preflight_display);
     TransferRuntime runtime(options, mode);
-    client::TransferTaskClient api(options);
+
     const bool pipe = vm.count("password-stdin") != 0;
     if (!pipe)
         std::cerr << "Executing server ";
@@ -665,6 +670,9 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
             std::cerr << "SOCKS5 ";
         proxy.password_ = password(pipe);
     }
+    if (cmd.action_ == "extract" && vm.count("peer"))
+        peer.proxy_ = std::move(proxy);
+    netdisk::tools::readProxyPassword(options, pipe);
     if (vm.count("source-stdin"))
     {
         if (!pipe)
@@ -674,7 +682,7 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
     int code = 0;
     try
     {
-        const int rc = runtime.run(run(api, cmd, code));
+        const int rc = runtime.run(run(options, cmd, code));
         return rc ? rc : code;
     }
     catch (const client::UnconfirmedTask& error)

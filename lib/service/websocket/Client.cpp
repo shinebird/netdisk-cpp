@@ -10,6 +10,16 @@
 #include <boost/cobalt/op.hpp>
 #include <boost/json.hpp>
 
+namespace netdisk::utils::ssl
+{
+    template <class Handler>
+    void async_teardown(boost::beast::role_type role, ClientSocket& socket, Handler&& handler)
+    {
+        boost::beast::websocket::async_teardown(role,
+                                                static_cast<boost::asio::ip::tcp::socket&>(socket),
+                                                std::forward<Handler>(handler));
+    }
+} // namespace netdisk::utils::ssl
 namespace netdisk::service::websocket
 {
     namespace beast = boost::beast;

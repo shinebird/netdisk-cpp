@@ -78,7 +78,7 @@ HTTPS `POST /service/session/logout` 和 gRPC `Transfer.Logout` 共用会话。�
 
 ### 服务器后台任务
 
-两台网盘之间可以从源端「批量上传」，也可以在接收端打开「下载并解压」，选择「远端网盘」，填写源网盘的主机和登录端口、账号、文件或目录绝对路径及接收端保存目录。命令行使用 [`netdisk task extract --peer`](docs/transfer-tasks.md#从远端网盘主动拉取)。两种拉取协议均通过 TLS 直连，默认不覆盖。源端实时压缩，接收端流式解包，网页或终端无需中转文件。
+两台网盘之间可以从源端「批量上传」，也可以在接收端打开「下载并解压」，选择「远端网盘」，填写源网盘的主机和登录端口、账号、文件或目录绝对路径及接收端保存目录。命令行使用 [`netdisk task extract --peer`](docs/transfer-tasks.md#从远端网盘主动拉取)。两种拉取协议均通过 TLS 连接，支持[代理](docs/outbound-network.md)和 [TLS 握手分段](docs/tls-hello-records.md)，默认不覆盖。源端实时压缩，接收端流式解包，网页或终端无需中转文件。
 
 需要补齐目标目录缺少的文件时，在校验上传或远端网盘拉取中选择「跳过已有的同名普通文件」，或在原生命令后加 [`--on-conflict skip`](docs/native-archive-upload.md#同名文件处理)。它只按归档内相对路径判断，**不会比较或更新已有文件内容**。建议先加 `--preflight` 核对预计跳过的数量。归档仍会完整传输。
 
@@ -98,7 +98,7 @@ HTTPS 与 gRPC 可交叉启动、查询和停止任务。任务结束后保留�
 
 「后台任务」可按当前筛选结果批量停止传输，或隐藏、恢复已结束的记录。命令行可先用 `netdisk task manage --server https://localhost:8443 --username user --action hide --all --dry-run` 预览将隐藏的成功记录。隐藏对同一账号的其他设备生效，文件和历史保留期限不变。详见[批量管理与记录整理](docs/transfer-tasks.md#批量管理与记录整理)。
 
-使用 [服务器后台任务命令](docs/transfer-tasks.md#原生客户端)从一台网盘向另一台网盘发送目录时，数据直接在两台服务器之间传输。网页在发送端支持时优先选择 [HTTPS 校验上传](docs/transfer-tasks.md#服务器间-https-校验上传)。命令行使用 `netdisk task upload --https-mode verified`，也可选择 [gRPC 直连](docs/transfer-tasks.md#服务器间-grpc-批量上传) `--peer-protocol grpc --peer-grpc-port <接收端端口>`。两者默认不覆盖，成功后可核对归档 SHA-256 和文件数量。**命令行省略传输选项时仍使用 [HTTPS 兼容上传](docs/transfer-tasks.md#服务器间-https-校验上传)，可能覆盖同名文件。** 向原 Java 版网盘发送时，请显式选择 [HTTPS（原 Java 版）](docs/transfer-tasks.md#向原-java-版上传) 或使用 `--https-mode java`，跳过接收端不支持的能力查询。
+使用 [服务器后台任务命令](docs/transfer-tasks.md#原生客户端)从一台网盘向另一台网盘发送目录时，数据直接在两台服务器之间传输。网页在发送端支持时优先选择 [HTTPS 校验上传](docs/transfer-tasks.md#服务器间-https-校验上传)。命令行使用 `netdisk task upload --https-mode verified`，也可选择 [gRPC 传输](docs/transfer-tasks.md#服务器间-grpc-批量上传) `--peer-protocol grpc --peer-grpc-port <接收端端口>`。两者默认不覆盖，成功后可核对归档 SHA-256 和文件数量。**命令行省略传输选项时仍使用 [HTTPS 兼容上传](docs/transfer-tasks.md#服务器间-https-校验上传)，可能覆盖同名文件。** 向原 Java 版网盘发送时，请显式选择 [HTTPS（原 Java 版）](docs/transfer-tasks.md#向原-java-版上传) 或使用 `--https-mode java`，跳过接收端不支持的能力查询。
 
 ### 文件列表、名称搜索与属性
 

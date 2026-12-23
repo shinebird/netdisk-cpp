@@ -100,7 +100,7 @@ namespace netdisk::service::http
                     auto capacity = static_cast<std::size_t>(block);
                     TransferConnection peer(executor, tls_, url.authority(), x.options_.stop_,
                                             tar ? capacity + detail::tls_output_overhead : 0);
-                    co_await peer.connect(true, {});
+                    co_await peer.connect(true, x.options_.outbound_);
                     auto& stream = peer.stream();
                     wire::request<wire::empty_body> request(wire::verb::post,
                                                             "/service/file/upload/archive", 11);

@@ -222,7 +222,8 @@ namespace netdisk::repository::sqlite
                 digest_verified,receipt_id,receipt_recovered,t.archive_size,t.extracted_size,t.file_count,
                 t.directory_count,t.sha256,incomplete,c.peer_port,c.peer_fingerprint,c.archive_size,
                 c.extracted_size,c.file_count,c.directory_count,c.sha256,h.sequence,n.display_name,n.name_version,
-l.symbolic,l.hard,l.copied_symbolic,l.copied_hard,l.copied_bytes,l.allow_copy,s.sequence,s.skipped_files,s.skipped_bytes,b.policy,b.created_files,b.created_bytes,b.replaced_files,b.replaced_bytes,i.selected_files,i.selected_bytes,i.hashed_bytes,i.plan_digest FROM transfer_tasks t
+l.symbolic,l.hard,l.copied_symbolic,l.copied_hard,l.copied_bytes,l.allow_copy,s.sequence,s.skipped_files,s.skipped_bytes,b.policy,b.created_files,b.created_bytes,b.replaced_files,b.replaced_bytes,i.selected_files,i.selected_bytes,i.hashed_bytes,i.plan_digest,r.proxy_type,r.hello_bytes FROM transfer_tasks t
+LEFT JOIN transfer_task_network r ON r.sequence=t.sequence
 LEFT JOIN transfer_task_incremental i ON i.sequence=t.sequence
 LEFT JOIN transfer_task_comparisons b ON b.sequence=t.sequence
 LEFT JOIN transfer_task_skips s ON s.sequence=t.sequence
@@ -336,6 +337,16 @@ LEFT JOIN transfer_task_links l ON l.sequence=t.sequence
                     }
                 }
                 info.instance_id_ = newTaskInstance();
+                if (!q.isColumnNull(59))
+                {
+                    info.proxy_type_ = text(59);
+                    const auto bytes = number(60);
+                    if ((!info.proxy_type_.empty() && info.proxy_type_ != "socks5" &&
+                         info.proxy_type_ != "http") ||
+                        (bytes && (bytes < 64 || bytes > 16384)))
+                        throw std::runtime_error("Invalid task network settings");
+                    info.hello_bytes_ = static_cast<unsigned>(bytes);
+                }
                 info.hidden_ = !q.isColumnNull(38);
                 if (!q.isColumnNull(40))
                 {
@@ -400,7 +411,11 @@ LEFT JOIN transfer_task_links l ON l.sequence=t.sequence
         if (!db.execAndGet("SELECT count(*)=1 AND min(version)=1 FROM task_meta").getInt())
             throw std::runtime_error("Incompatible transfer task schema");
         db.exec(R"sql(
-            CREATE TABLE IF NOT EXISTS transfer_task_names(
+            CREATE TABLE IF NOT EXISTS transfer_task_network(
+sequence INTEGER PRIMARY KEY REFERENCES transfer_tasks(sequence) ON DELETE CASCADE,
+proxy_type TEXT NOT NULL CHECK(proxy_type IN ('','http','socks5')),
+hello_bytes INTEGER NOT NULL CHECK(hello_bytes=0 OR hello_bytes BETWEEN 64 AND 16384));
+CREATE TABLE IF NOT EXISTS transfer_task_names(
                 sequence INTEGER PRIMARY KEY REFERENCES transfer_tasks(sequence) ON DELETE CASCADE,
                 display_name TEXT NOT NULL,
                 name_version INTEGER NOT NULL CHECK(name_version BETWEEN 1 AND 4294967295)))sql");
@@ -464,6 +479,17 @@ PRIMARY KEY(sequence),FOREIGN KEY(sequence) REFERENCES transfer_tasks(sequence) 
                 policy.bind(2, std::string(comparisonName(info.conflict_)));
                 policy.exec();
             }
+        }
+        if (info.hello_bytes_)
+        {
+            SQLite::Statement route(
+                db,
+                "INSERT INTO transfer_task_network(sequence,proxy_type,hello_bytes) VALUES(?,?,?)");
+            route.bind(1, row.sequence_);
+            route.bind(2, info.proxy_type_);
+            route.bind(3, static_cast<int>(*info.hello_bytes_));
+            if (route.exec() != 1)
+                throw std::runtime_error("Failed to store task network settings");
         }
         if (!info.display_name_.empty())
         {

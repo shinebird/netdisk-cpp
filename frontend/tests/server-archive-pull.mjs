@@ -24,7 +24,8 @@ try{
   await page.getByLabel('远端文件及目录').fill(file+'\n'+folder)
   await page.getByLabel('保存路径').fill(dest)
   await page.getByText('传输设置',{exact:true}).click()
-  assert.equal(await page.getByLabel('使用代理').count(),0)
+  await page.getByLabel('TLS 握手分段').selectOption('128')
+  assert(await page.getByLabel('使用代理').isEnabled())
   if(port){
     await protocol.selectOption('grpc')
     await page.getByLabel('源网盘 gRPC 端口').fill(port)

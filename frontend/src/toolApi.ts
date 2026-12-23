@@ -62,6 +62,7 @@ export interface Capabilities {
   batchDownloadLinks?:boolean
   resumableUpload?:ResumableUpload
   socks5Proxy?:boolean
+  outboundVersion?:number
   websocketAuth?:boolean
   download:Profile[]
   batchDownloadArchive:boolean

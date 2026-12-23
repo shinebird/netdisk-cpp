@@ -29,6 +29,14 @@ const socksSupported=ref(false)
 const proxyType=ref(saved<'http'|'socks5'>('transferProxyType','http'))
 const proxyUsername=ref(''), proxyPassword=ref('')
 watch(proxyType,value=>localStorage.setItem('transferProxyType',JSON.stringify(value)))
+const outboundSupported=ref(false), hello=ref(''), customHello=ref<number>()
+function helloOptions(){
+  if(!hello.value)return {}
+  const n=hello.value==='custom'?customHello.value:Number(hello.value)
+  if(!outboundSupported.value||n===undefined||!Number.isInteger(n)||(n!==0&&(n<64||n>16384)))
+    throw new Error('请填写 64 至 16384 的整数，或选择关闭分段。')
+  return {tlsHelloRecordBytes:n}
+}
 function proxyOptions() {
   if (!proxy.useProxy) return {}
   const address={proxyHostName:proxy.proxy.hostname,proxyPort:Number(proxy.proxy.port)}
@@ -77,13 +85,15 @@ function origin(){
 async function credentials(queryCapabilities=false){
   const url=origin()
   const account={username:fields.username,password:fields.password}
-  const socks=!pull.value && proxy.useProxy && proxyType.value==='socks5'
-  const data=socks
-    ? await post('/service/util/loginUploadPeer',{host:new URL(url).host,...account,queryCapabilities,...proxyOptions()})
+  const route=helloOptions()
+  if(proxy.useProxy&&checkedTransfer.value&&!outboundSupported.value)throw new Error('当前执行端不支持校验传输使用代理。')
+  const viaExecutor=Boolean(hello.value)||proxy.useProxy&&(outboundSupported.value||proxyType.value==='socks5')
+  const data=viaExecutor
+    ? await post('/service/util/loginUploadPeer',{host:new URL(url).host,...account,queryCapabilities,...proxyOptions(),...route})
     : await post(url+'/login',account,{})
   if(data.loginStatus!=='success'||!data.Token)throw new Error(data.reason || '远端服务器登录失败，请检查用户名和密码')
   const headers={username:account.username,Token:String(data.Token)}
-  const remote=queryCapabilities?(socks?parseCapabilities(data.capabilities):await capabilities(url,headers)):undefined
+  const remote=queryCapabilities?(viaExecutor?parseCapabilities(data.capabilities):await capabilities(url,headers)):undefined
   return {headers,remote}
 }
 watch(pull,()=>{
@@ -92,7 +102,7 @@ watch(pull,()=>{
   profiles.value=pull.value?local.value:legacy
 })
 watch(()=>[peerProtocol.value,grpcPort.value,fields.host,fields.dest,fields.username,fields.source,paths.value,keepTree.value,basePath.value],()=>{conflict.value='error'})
-watch(()=>[peerProtocol.value,fields.host,fields.username,fields.password,proxy.useProxy,proxyType.value,proxy.proxy.hostname,proxy.proxy.port,proxyUsername.value,proxyPassword.value],()=>{
+watch(()=>[peerProtocol.value,fields.host,fields.username,fields.password,proxy.useProxy,proxyType.value,proxy.proxy.hostname,proxy.proxy.port,proxyUsername.value,proxyPassword.value,hello.value,customHello.value],()=>{
   profiles.value=checkedTransfer.value?local.value:peerProtocol.value==='java'?javaProfiles.value:legacy
   probeVersion++;probing.value=false;notice.value=''
 })
@@ -104,7 +114,7 @@ async function probe(){
   const version=++probeVersion
   probing.value=true;error.value=''
   try{
-    if(peerProtocol.value==='verified'&&proxy.useProxy)throw new Error('请先关闭代理，或手动选择兼容模式。')
+    if(proxy.useProxy&&!outboundSupported.value&&checkedTransfer.value)throw new Error('当前执行端不支持此代理设置。')
     const {remote}=await credentials(true)
     if(version!==probeVersion)return
     const matches:Profile[]=[]
@@ -137,13 +147,13 @@ function sources(){
 }
 const compareContent=ref(false),contentSupported=ref(false)
 const canCompare=computed(()=>contentSupported.value&&preflight.value&&background.value&&comparing.value&&
-  checkedTransfer.value&&!preserveLinks.value&&(pull.value||!proxy.useProxy))
+  checkedTransfer.value&&!preserveLinks.value&&(outboundSupported.value||!proxy.useProxy))
 const incremental=ref(false),incrementalMethods=ref<string[]>([])
 const canIncrement=computed(()=>background.value&&checkedTransfer.value&&comparing.value&&!preserveLinks.value&&
-  (pull.value?!digest.value:!proxy.useProxy)&&incrementalMethods.value.includes(archive.value.method))
+  (!pull.value||!digest.value)&&(outboundSupported.value||!proxy.useProxy)&&incrementalMethods.value.includes(archive.value.method))
 watch(canIncrement,enabled=>{if(!enabled)incremental.value=false})
 watch(canCompare,enabled=>{if(!enabled)compareContent.value=false})
-watch([fields,archive,keepTree,paths,basePath,peerProtocol,grpcPort,pull,conflict,preserveLinks,copyLinks,digest,proxy,proxyType,compareContent,incremental],check.reset,{deep:true})
+watch([fields,archive,keepTree,paths,basePath,peerProtocol,grpcPort,pull,conflict,preserveLinks,copyLinks,digest,proxy,proxyType,hello,customHello,proxyUsername,proxyPassword,compareContent,incremental],check.reset,{deep:true})
 async function submitBackground(inspect=false){
   try{
     const skip=conflict.value==='skip'
@@ -157,8 +167,13 @@ async function submitBackground(inspect=false){
       if(label===undefined)throw new Error('请使用不超过 64 个字符的单行任务名称。')
       if(label)input.displayName=label
     }
-    if(!pull.value&&proxy.useProxy)input.proxy={type:proxyType.value,host:proxy.proxy.hostname,port:Number(proxy.proxy.port),
+    if(proxy.useProxy)input.proxy={type:proxyType.value,host:proxy.proxy.hostname,port:Number(proxy.proxy.port),
       ...(proxyType.value==='socks5'&&proxyUsername.value?{username:proxyUsername.value,password:proxyPassword.value}:{})}
+    if(hello.value||checkedTransfer.value&&proxy.useProxy){
+      if(!outboundSupported.value)throw new Error('当前执行端不支持所选网络设置。')
+      input.outbound={...helloOptions(),...(input.proxy?{proxy:input.proxy}:{})}
+      delete input.proxy
+    }
     if(props.upload){
       const url=new URL(origin())
       const verified=peerProtocol.value==='verified'
@@ -167,7 +182,7 @@ async function submitBackground(inspect=false){
         :verified?{verifiedHttpsTarget:{host:url.hostname,port:Number(url.port||443),confirmed:confirmed.value}}
         :{host:fields.host.trim(),...(peerProtocol.value==='java'?{javaCompatible:true}:{})}
       const selection=archiveSelection(treeMode.value?selectedPaths.value:sources(),treeMode.value?basePath.value:undefined)
-      const {headers,remote}=inspect&&(peerProtocol.value==='java'||proxy.useProxy)
+      const {headers,remote}=inspect&&(peerProtocol.value==='java'||proxy.useProxy&&!checkedTransfer.value)
         ?{headers:{username:fields.username,Token:''},remote:undefined}
         :await credentials(verified&&!inspect)
       if(page.signal.aborted)return
@@ -264,12 +279,12 @@ function start(inspect=false){
   check.reset()
   error.value='';notice.value=''
   if(peerProtocol.value==='grpc'){
-    if(!background.value||!grpcSupported.value||(!pull.value&&proxy.useProxy)){error.value='使用 gRPC 需要执行端支持，并且只能直连。';return}
+    if(!background.value||!grpcSupported.value||(!outboundSupported.value&&proxy.useProxy)){error.value='执行端不支持此 gRPC 连接方式。';return}
     const port=grpcPort.value
     if(!port||!Number.isInteger(port)||port<1||port>65535){error.value='请填写有效的目标 gRPC 端口。';return}
   }
-  if(peerProtocol.value==='verified'&&(!verifiedSupported.value||proxy.useProxy)){
-    error.value='校验上传需要直连，请关闭代理或手动选择兼容模式。';return
+  if(peerProtocol.value==='verified'&&(!verifiedSupported.value||proxy.useProxy&&!outboundSupported.value)){
+    error.value='当前执行端不支持此校验上传配置。';return
   }
   if(preserveLinks.value&&(!canPreserve.value||!methods.value.includes(archive.value.method))){
     error.value='请使用支持链接的 tar 格式和校验传输。';return
@@ -288,10 +303,10 @@ function start(inspect=false){
   }
   if(!inspect&&(confirmed.value||conflict.value==='overwrite-if-different')&&checkedTransfer.value&&
     !window.confirm((confirmed.value?'允许覆盖 ':'仅在内容不同时覆盖 ')+(pull.value?'当前网盘':fields.host)+' 的 '+fields.dest+' 下的同名文件？'))return
-  if(!pull.value&&proxy.useProxy&&(!proxy.proxy.hostname.trim()||!Number.isInteger(proxy.proxy.port)||proxy.proxy.port<1||proxy.proxy.port>65535)){
+  if(proxy.useProxy&&(!proxy.proxy.hostname.trim()||!Number.isInteger(proxy.proxy.port)||proxy.proxy.port<1||proxy.proxy.port>65535)){
     error.value='请在传输设置中填写代理地址和有效端口';return
   }
-  try{if(!pull.value)proxyOptions()}catch(e){error.value=message(e);return}
+  try{proxyOptions();helloOptions()}catch(e){error.value=message(e);return}
   busy.value=true;started.value=false;session.value=undefined;stats.value={};phase.value='正在建立连接'
   if(background.value)void submitBackground(inspect)
   else connect(++generation)
@@ -308,6 +323,7 @@ async function stop(){
 onMounted(async()=>{
   const info=await capabilities()
   if(page.signal.aborted)return
+  outboundSupported.value=(info?.outboundVersion??0)>=1
   socksSupported.value=info?.socks5Proxy===true
   canPull.value=!props.upload&&info?.transferTasks===true&&info.backgroundExtraction===true&&info.backgroundArchivePull===true
   grpcSupported.value=(props.upload?info?.backgroundGrpcUpload:info?.backgroundGrpcPull)===true
@@ -354,17 +370,17 @@ onBeforeUnmount(()=>{page.abort();generation++;probeVersion++;busy.value=false;d
 <div v-if="(upload||pull)&&background" class="options peer">
   <label>服务器间传输协议<select v-model="peerProtocol">
     <option v-if="verifiedSupported" value="verified">HTTPS（完整性校验，推荐）</option>
-    <option value="http">{{ pull?'HTTPS（TLS 直连）':'HTTPS（兼容模式，自动检测）' }}</option>
+    <option value="http">{{ pull?'HTTPS（TLS）':'HTTPS（兼容模式，自动检测）' }}</option>
     <option v-if="upload&&javaProfiles.length" value="java">HTTPS（原 Java 版）</option>
-    <option value="grpc" :disabled="!grpcSupported||(!pull&&proxy.useProxy)">gRPC（TLS 直连）</option>
+    <option value="grpc" :disabled="!grpcSupported||(!outboundSupported&&proxy.useProxy)">gRPC（TLS）</option>
   </select></label>
   <template v-if="peerProtocol==='grpc'">
     <label class="float"><input v-model.number="grpcPort" type="number" min="1" max="65535" required placeholder="请输入目标 gRPC 端口"><span>{{ pull?'源网盘 gRPC 端口':'目标 gRPC 端口' }}</span></label>
     <p>上方主机地址用于 HTTPS 登录。执行端会在传输前通过 gRPC 核对压缩格式和级别。</p>
   </template>
   <template v-else-if="peerProtocol==='verified'">
-    <p v-if="proxy.useProxy">已保存代理设置。请在传输设置中关闭代理，或手动选择兼容模式。</p>
-    <p v-else>通过 HTTPS 直连，校验归档 SHA-256 后发布文件。目标为原 Java 版时请选择「HTTPS（原 Java 版）」。</p>
+    <p v-if="proxy.useProxy&&!outboundSupported">已保存代理设置。请在传输设置中关闭代理，或手动选择兼容模式。</p>
+    <p v-else>通过 HTTPS 传输，校验归档 SHA-256 后发布文件。目标为原 Java 版时请选择「HTTPS（原 Java 版）」。</p>
   </template>
   <template v-else-if="peerProtocol==='java'">
     <p>仅用于原 Java 版网盘。登录后直接上传，跳过压缩能力检测，可能覆盖同名文件。原 Java 版不提供归档校验回执。</p>
@@ -372,7 +388,7 @@ onBeforeUnmount(()=>{page.abort();generation++;probeVersion++;busy.value=false;d
   <template v-else-if="!pull">
     <p>HTTPS 上传可能覆盖目标目录中的同名文件。</p>
     <p v-if="!grpcSupported">当前发送服务器不支持 gRPC 后台上传。</p>
-    <p v-else-if="proxy.useProxy">如需使用 gRPC，请先在传输设置中关闭代理。</p>
+    <p v-else-if="proxy.useProxy&&!outboundSupported">如需使用 gRPC，请先在传输设置中关闭代理。</p>
   </template>
   <div v-if="checkedTransfer" role="radiogroup" aria-label="同名文件处理">
     <label><input v-model="conflict" type="radio" value="error"> 遇到同名文件时停止</label>
@@ -429,7 +445,17 @@ onBeforeUnmount(()=>{page.abort();generation++;probeVersion++;busy.value=false;d
 </template>
 <template v-if="upload||pull"><button v-if="local.length&&peerProtocol!=='grpc'&&peerProtocol!=='java'" type="button" :disabled="probing" @click="probe">{{ probing?'正在检测…':'检测双方支持的压缩格式' }}</button><ArchiveOptions :profiles="preserveLinks&&linked.length?linked:profiles" :storage-key="(pull?'archivePullProfile':'uploadProfile')+(preserveLinks?'Links':'')" @change="archive=$event"/></template>
 <label v-if="pull">归档 SHA-256（可选）<input v-model.trim="digest" pattern="[a-fA-F0-9]{64}" placeholder="64 位十六进制摘要"></label>
-<template v-else><label><input v-model="proxy.useProxy" type="checkbox" :disabled="peerProtocol==='grpc'||(peerProtocol==='verified'&&!proxy.useProxy)"> 使用代理</label><template v-if="proxy.useProxy"><label>代理协议<select v-model="proxyType"><option value="http">HTTP</option><option value="socks5" :disabled="!socksSupported">SOCKS5</option></select></label><div class="pair"><label>代理主机<input v-model.trim="proxy.proxy.hostname" required></label><label>端口<input type="number" v-model.number="proxy.proxy.port" min="1" max="65535" required></label></div><div v-if="proxyType==='socks5'" class="pair"><label>代理用户名（可选）<input v-model="proxyUsername" autocomplete="off" :required="!!proxyPassword"></label><label>代理密码<input type="password" v-model="proxyPassword" autocomplete="off" :required="!!proxyUsername"></label></div></template></template></div></details>
+<template v-if="!pull||outboundSupported||proxy.useProxy"><label><input v-model="proxy.useProxy" type="checkbox" :disabled="!outboundSupported&&checkedTransfer&&!proxy.useProxy"> 使用代理</label><template v-if="proxy.useProxy"><label>代理协议<select v-model="proxyType"><option value="http">HTTP</option><option value="socks5" :disabled="!socksSupported">SOCKS5</option></select></label><div class="pair"><label>代理主机<input v-model.trim="proxy.proxy.hostname" required></label><label>端口<input type="number" v-model.number="proxy.proxy.port" min="1" max="65535" required></label></div><div v-if="proxyType==='socks5'" class="pair"><label>代理用户名（可选）<input v-model="proxyUsername" autocomplete="off" :required="!!proxyPassword"></label><label>代理密码<input type="password" v-model="proxyPassword" autocomplete="off" :required="!!proxyUsername"></label></div></template></template>
+<template v-if="outboundSupported">
+  <label>TLS 握手分段<select v-model="hello">
+    <option value="">使用服务器默认设置</option><option value="0">关闭</option>
+    <option v-for="size in [64,128,256,512]" :key="size" :value="String(size)">{{size}} 字节</option>
+    <option value="custom">自定义</option>
+  </select></label>
+  <label v-if="hello==='custom'">每条记录的正文上限（字节）<input v-model.number="customHello" type="number" min="64" max="16384" required></label>
+  <small v-if="(upload||pull)&&(hello||proxy.useProxy)">将由当前网盘使用所选网络设置登录对端。对端密码会发送给当前网盘，请确认信任该服务器。</small>
+</template>
+</div></details>
 <p v-if="notice" role="status">{{ notice }}</p><button v-if="preflight&&background" type="button" :disabled="probing||checking||check.running.value" @click="start(true)">归档预检</button>
 <button class="primary start" :disabled="check.running.value||probing||checking||(treeMode&&!checkedTransfer)||(preserveLinks&&!canPreserve)">{{ upload?'开始上传':'开始下载' }}</button></fieldset></form>
 <PreflightResult :check="check" :disabled="busy||probing||checking||!preflight||!background" @retry="start(true)"/>

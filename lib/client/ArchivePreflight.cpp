@@ -323,11 +323,11 @@ namespace netdisk::client
         if (!in.validArchiveTree() || !tx::localPath(in.destination_).is_absolute())
             throw std::invalid_argument("Invalid peer request");
         const bool pull = in.kind_ != tx::TaskKind::batch_upload;
-        if (in.compare_content_ && (!comparesExisting(in.conflict_) || in.links_ != Mode::off ||
-                                    in.java_compatible_ || !in.proxy_type_.empty() ||
-                                    (pull ? !in.pull_port_
-                                          : (in.peer_protocol_ != tx::PeerProtocol::grpc &&
-                                             (!verify || !in.verified_https_port_)))))
+        if (in.compare_content_ &&
+            (!comparesExisting(in.conflict_) || in.links_ != Mode::off || in.java_compatible_ ||
+             (pull ? !in.pull_port_
+                   : (in.peer_protocol_ != tx::PeerProtocol::grpc &&
+                      (!verify || !in.verified_https_port_)))))
             throw std::invalid_argument("Content comparison requires verified peer");
         Check check{workers, stop};
         check.progress_ = &progress;
@@ -340,7 +340,9 @@ namespace netdisk::client
         }
         check.source_ = {in.paths_, in.method_, in.codec_, in.level_, in.base_path_, in.links_};
         const bool grpc = in.peer_protocol_ == tx::PeerProtocol::grpc;
-        if (!pull && (in.java_compatible_ || !in.proxy_type_.empty() || (!verify && !grpc)))
+        if (!pull &&
+            (in.java_compatible_ ||
+             (!in.proxy_type_.empty() && !grpc && !in.verified_https_port_) || (!verify && !grpc)))
             co_return co_await check.upload(nullptr);
         if (!verify && pull)
             throw std::invalid_argument("Verified TLS required");
@@ -357,6 +359,7 @@ namespace netdisk::client
             throw std::invalid_argument("Invalid peer port");
         ClientOptions options;
         options.server_ = "https://" + in.host_;
+        options.outbound_ = in.outbound();
         if (!legacy)
             options.server_ += ":" + std::to_string(port);
         options.username_ = in.username_;

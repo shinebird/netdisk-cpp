@@ -27,7 +27,7 @@
 
 HTTPS 校验上传、gRPC 上传和远端网盘拉取的网页默认遇到重名就停止。可以选择全部覆盖、按路径跳过，或逐字节比较后「内容相同则跳过，不同则停止」「内容相同则跳过，不同则覆盖」。两种覆盖都需在提交前确认。取消确认不会发起任务。切换目标、来源或链接策略后，请重新核对选择。
 
-原生 `task upload --https-mode verified`、`task upload --peer-protocol grpc` 及 `task extract --peer` 可附加 [`--on-conflict error|overwrite|skip|skip-identical|overwrite-if-different`](native-archive-upload.md#同名文件处理)。兼容上传、Java 模式、代理上传、服务器本地归档或直链后台解包保持原行为。保留链接与按路径跳过、按内容比较均互斥。
+原生 `task upload --https-mode verified`、`task upload --peer-protocol grpc` 及 `task extract --peer` 可附加 [`--on-conflict error|overwrite|skip|skip-identical|overwrite-if-different`](native-archive-upload.md#同名文件处理)。兼容上传、Java 模式、服务器本地归档或直链后台解包保持原行为。保留链接与按路径跳过、按内容比较均互斥。
 
 控制端依据 `archiveConflicts` 中的 `backgroundPush` 和 `backgroundPull` 展示选项。跳过时使用 `skipExistingDestination` 代替顶层 `destination`，gRPC 对应 `skip_existing_destination`。执行推送还要求目标网盘支持跳过。拉取由当前网盘处理同名文件。预检不替代实际执行时的检查。
 
@@ -157,8 +157,8 @@ netdisk task upload --server https://source.example.com:8443 --username sender `
 
 | 上传方式 | 命令行选项 | 同名文件 | 代理 |
 | --- | --- | --- | --- |
-| HTTPS 校验上传 | `--https-mode verified` | 默认拒绝，显式 `--confirmed` 可覆盖 | 直连 |
-| gRPC | `--peer-protocol grpc --peer-grpc-port 8444` | 默认拒绝，显式 `--confirmed` 可覆盖 | 直连 |
+| HTTPS 校验上传 | `--https-mode verified` | 默认拒绝，显式 `--confirmed` 可覆盖 | 直连、HTTP CONNECT、SOCKS5 |
+| gRPC | `--peer-protocol grpc --peer-grpc-port 8444` | 默认拒绝，显式 `--confirmed` 可覆盖 | 直连、HTTP CONNECT、SOCKS5 |
 | HTTPS 兼容上传 | `--https-mode legacy` 或省略数据传输选项 | 可能覆盖，不接受 `--confirmed` | 支持 |
 | [HTTPS 原 Java 版](#向原-java-版上传) | `--https-mode java` | 可能覆盖，不接受 `--confirmed` | 支持 |
 
@@ -184,7 +184,7 @@ Java 模式以发送完成和目标返回 HTTP 200 判断成功。接收端不�
 
 ### 服务器间 gRPC 批量上传
 
-网页在「批量上传」中选择「服务器间传输协议」。主机地址仍填接收端的 HTTPS 登录地址，另填同一主机的 gRPC 端口。网页只负责登录、提交任务和观察进度。选择 gRPC 后可选发送端支持的压缩配置，任务执行时还会检查接收端。启用代理时可选择 HTTPS 兼容上传或原 Java 版模式。
+网页在「批量上传」中选择「服务器间传输协议」。主机地址仍填接收端的 HTTPS 登录地址，另填同一主机的 gRPC 端口。网页只负责登录、提交任务和观察进度。选择 gRPC 后可选发送端支持的压缩配置，任务执行时还会检查接收端。新版执行端也可通过代理执行 HTTPS 校验上传、gRPC 上传和远端拉取。
 
 以下命令使用 HTTPS 管理发送端，由发送端通过 gRPC 向接收端传输归档。
 
@@ -198,7 +198,7 @@ netdisk task upload @server --peer https://backup.example.com:8443 `
 | --- | --- |
 | 网页或 CLI → 发送端 | `--protocol http` 为默认 HTTPS。CLI 也可用 `--protocol grpc --grpc-port 8444` 控制任务 |
 | 网页或 CLI → 接收端 | `--peer` 是 HTTPS 登录地址。gRPC 数据模式下直接登录，任务只携带目标账号和令牌 |
-| 发送端 → 接收端 | `--peer-protocol http` 为默认 HTTPS。选择 `grpc` 必须提供 `--peer-grpc-port`，范围 1～65535。仅 TLS 直连，不使用代理 |
+| 发送端 → 接收端 | `--peer-protocol http` 为默认 HTTPS。选择 `grpc` 必须提供 `--peer-grpc-port`，范围 1～65535。支持 TLS 直连和代理隧道 |
 
 使用 gRPC 发送需要发送端构建时启用 gRPC。用 HTTPS 控制时，发送端可以不开 gRPC 监听，CLI 也可以是关闭 gRPC 的构建。接收端必须开启 gRPC 监听，发送端需信任它的证书。目标账号需有上传权限。能力不匹配、证书校验失败、令牌无效或端口不可用时任务失败，不会切换到 HTTPS 或自动重传。
 
@@ -238,7 +238,7 @@ netdisk task extract --server https://backup.example.com:8443 --username receive
 
 - `--server` 是接收并解包的执行端，`--directory` 指它的绝对目录。`--peer` 是源网盘的 HTTPS 登录地址，重复的 `--source` 指源端绝对路径。若两个地址指向同一台机器，请将目标放在源目录树以外。
 - 默认 HTTPS 拉取。增加 `--peer-protocol grpc --peer-grpc-port 8444` 可从同一主机的 gRPC 监听拉取。控制协议仍由 `--protocol` 决定。执行端需编译相应的出站支持，使用 HTTPS 控制时无需打开自身 gRPC 监听。
-- 只允许 TLS 直连，不能与代理或 `--source-stdin` 合用。两端的账号均需具备下载权限，执行端服务账号还需能写入目标。请仅向可信执行端提交任务，它将使用源账号的令牌。自签名证书见[本地信任配置](local-tls.md#从接收端发起下载)。
+- 支持 TLS 直连和代理，不能与 `--source-stdin` 合用。两端的账号均需具备下载权限，执行端服务账号还需能写入目标。请仅向可信执行端提交任务，它将使用源账号的令牌。自签名证书见[本地信任配置](local-tls.md#从接收端发起下载)。
 - 执行端在获取解包许可后检查源端能力，再请求实时归档。排队到源令牌过期会导致新请求失败。正文无固定总时限。无法拉取时不会切换协议、重放任务或改用旧直链接口。原版 Java 服务器仍可使用原来的直链和本机归档方式。
 - 两种协议默认拒绝同名文件。`--confirmed` 允许替换同名文件，网页需再次确认。接收端使用有界管道解包至目标目录中的临时文件，收到完整归档并通过校验后逐文件发布。不会在磁盘上中转整个压缩包。中断时清理未发布的暂存文件，已创建的目录和已发布文件可能保留。
 - 可选 `--sha256` 接受 64 位十六进制的**整个压缩归档正文**摘要。归档元数据或压缩方式变化都可能改变摘要。未提供时仍计算并返回实际值。任务不支持按归档字节偏移续传。
@@ -373,10 +373,12 @@ netdisk task watch @server --task $id --watch-mode poll
 
 ### 凭据和代理
 
-使用 `--password-stdin` 时每项一行，依次输入执行端密码、上传时的接收端密码或拉取时的源端密码、启用 SOCKS5 认证时的代理密码、使用 `--source-stdin` 时的来源。跳过不适用的项目。命令不创建本地续传记录，不保存密码或令牌。执行端需受信任，它会在任务中使用对端令牌和指定的代理凭据。
+新配置、控制连接与数据连接的区别以及回执恢复见[出站代理](outbound-network.md)和 [TLS 握手分段](tls-hello-records.md)。
+
+使用 `--password-stdin` 时每项一行，依次输入执行端密码、上传时的接收端密码或拉取时的源端密码、按需提供数据连接和控制连接的 SOCKS5 密码、使用 `--source-stdin` 时的来源。跳过不适用的项目。命令不创建本地续传记录，不保存密码或令牌。执行端需受信任，它会在任务中使用对端令牌和指定的代理凭据。
 
 - 使用 `--proxy-type http --proxy-host 127.0.0.1 --proxy-port 8080` 设置执行端使用的 HTTP 代理。HTTPS 数据连接使用 CONNECT。代理地址按执行端网络解释。
-- 改用 `--proxy-type socks5` 选择 SOCKS5，认证时增加 `--proxy-username`。直连和 HTTP 代理模式下，命令行所在计算机需要能直接登录接收端。SOCKS5 模式沿用网页的 HTTPS 登录辅助接口，接收端密码会交给执行端代为登录。
+- 改用 `--proxy-type socks5` 选择 SOCKS5，认证时增加 `--proxy-username`。新版执行端使用代理或显式设置分段时会收到对端密码并代为登录。请确认执行端可信。
 - 每个命令均可使用 `--work-mode` 指定本地工作模式，默认 `auto`，不修改服务器工作池。
 
 ## 双协议控制接口

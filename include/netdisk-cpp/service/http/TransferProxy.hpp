@@ -1,29 +1,9 @@
 #pragma once
-
-#include <stdexcept>
-#include <string>
+#include "netdisk-cpp/service/generic/network/tcp/OutboundOptions.hpp"
 
 namespace netdisk::service::http
 {
-    enum class ProxyType
-    {
-        direct,
-        http,
-        socks5
-    };
-
-    struct TransferProxy
-    {
-            ProxyType type_{ProxyType::direct};
-            std::string host_;
-            std::string port_;
-            std::string username_;
-            std::string password_;
-    };
-
-    class ProxyError : public std::runtime_error
-    {
-        public:
-            using std::runtime_error::runtime_error;
-    };
+    using TransferProxy = generic::network::tcp::OutboundOptions;
+    using generic::network::tcp::ProxyError;
+    using generic::network::tcp::ProxyType;
 } // namespace netdisk::service::http

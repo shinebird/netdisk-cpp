@@ -1,4 +1,5 @@
 #pragma once
+#include "netdisk-cpp/service/generic/network/tcp/OutboundOptions.hpp"
 
 #include "netdisk-cpp/repository/generic/TransferTaskRecord.hpp"
 #include "netdisk-cpp/utils/compression/ArchiveConflict.hpp"
@@ -68,6 +69,8 @@ namespace netdisk::service::transfer
             bool incremental_{};
             std::string proxy_type_, proxy_host_, proxy_username_, proxy_password_;
             std::uint32_t proxy_port_{};
+            std::optional<unsigned> hello_bytes_;
+            auto outbound() const -> generic::network::tcp::OutboundOptions;
     };
 
     struct TransferFile

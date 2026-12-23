@@ -1,4 +1,5 @@
 #include "netdisk-cpp/service/grpc/FileClient.hpp"
+#include "netdisk-cpp/service/grpc/ChannelFactory.hpp"
 #include "netdisk/transfer/v1/transfer.grpc.pb.h"
 
 #include <chrono>
@@ -27,11 +28,7 @@ namespace netdisk::service::grpc
 
         auto makeStub(const client::ClientOptions& options) -> std::unique_ptr<Stub>
         {
-            const auto url = boost::urls::parse_uri(options.server_).value();
-            const auto target =
-                std::string(url.encoded_host()) + ":" + std::to_string(options.grpc_port_);
-            return pb::Transfer::NewStub(::grpc::CreateChannel(
-                target, ::grpc::SslCredentials({options.trust_.pem(), {}, {}})));
+            return pb::Transfer::NewStub(createChannel(options));
         }
 
         void checkStatus(const ::grpc::Status& status)

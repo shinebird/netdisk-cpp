@@ -177,6 +177,7 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
         args.insert(args.begin(), "upload");
     po::positional_options_description positional;
     positional.add("command", 1);
+    netdisk::tools::addNetworkOptions(desc);
     po::variables_map vm;
     po::store(
         po::command_line_parser(args)
@@ -329,6 +330,7 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
     options.grpc_port_ = static_cast<std::uint16_t>(port);
     Display display;
     options.progress_ = std::ref(display);
+    netdisk::tools::readNetworkOptions(options, vm);
     if (vm.count("tls-ca-file"))
         options.trust_ = netdisk::utils::ssl::TrustStore(vm.at("tls-ca-file").as<std::string>());
     options.compare_content_ = vm.count("compare-content") != 0;
@@ -346,6 +348,7 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
         auto run = [&]() -> cobalt::task<void>
         {
             auto secret = password(vm.count("password-stdin") != 0);
+            netdisk::tools::readProxyPassword(options, vm.count("password-stdin") != 0);
             auto report = co_await client::inspectUpload(options, runtime.workers_,
                                                          std::move(secret), archive);
             code = netdisk::tools::outputPreflight(report);
@@ -353,12 +356,19 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
         auto rc = runtime.run(run());
         return rc ? rc : code;
     }
-    client::UploadClient api(options, runtime.workers_);
+
     std::cerr << "Signing in to " << server << " as " << username << '\n';
     auto secret = password(vm.count("password-stdin") != 0);
-    if (query)
-        return runtime.run(queryReceipt(api, std::move(secret), std::move(receipt_id)));
-    if (batch)
-        return runtime.run(processArchive(api, std::move(secret), archive, options.protocol_));
-    return runtime.run(process(api, std::move(secret), queue, display));
+    netdisk::tools::readProxyPassword(options, vm.count("password-stdin") != 0);
+    auto run = [&]() -> cobalt::task<void>
+    {
+        client::UploadClient api(options, runtime.workers_);
+        if (query)
+            co_await queryReceipt(api, std::move(secret), std::move(receipt_id));
+        else if (batch)
+            co_await processArchive(api, std::move(secret), archive, options.protocol_);
+        else
+            co_await process(api, std::move(secret), queue, display);
+    };
+    return runtime.run(run());
 }

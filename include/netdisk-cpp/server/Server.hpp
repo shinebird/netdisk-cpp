@@ -33,6 +33,7 @@ namespace netdisk::server
             unsigned threads_ = std::max(1U, std::thread::hardware_concurrency());
             std::chrono::seconds shutdown_timeout_{30};
             core::work::WorkOptions work_;
+            unsigned hello_bytes_{};
             bool tls_verify_peer_ = true;
             std::filesystem::path tls_cert_chain_;
             std::filesystem::path tls_private_key_;

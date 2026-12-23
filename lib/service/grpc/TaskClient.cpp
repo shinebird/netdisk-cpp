@@ -4,6 +4,7 @@
 #include "netdisk-cpp/service/grpc/ArchiveConflict.hpp"
 #include "netdisk-cpp/service/grpc/ArchiveLinks.hpp"
 #include "netdisk-cpp/service/grpc/ArchivePreflight.hpp"
+#include "netdisk-cpp/service/grpc/ChannelFactory.hpp"
 #include "netdisk/transfer/v1/transfer.grpc.pb.h"
 
 #include <chrono>
@@ -75,6 +76,9 @@ namespace netdisk::service::grpc
             out.hidden_ = item.hidden();
             out.display_name_ = item.display_name();
             out.name_version_ = item.name_version();
+            out.proxy_type_ = item.proxy_type();
+            if (item.has_tls_hello_record_bytes())
+                out.hello_bytes_ = item.tls_hello_record_bytes();
             if (item.kind() == pb::BATCH_UPLOAD)
                 out.kind_ = tx::TaskKind::batch_upload;
             else if (item.kind() != pb::DOWNLOAD_AND_EXTRACT)
@@ -237,11 +241,7 @@ namespace netdisk::service::grpc
                 Channel(const client::ClientOptions& options, const std::string& token)
                     : token_(token), stop_(options.stop_)
                 {
-                    const auto url = boost::urls::parse_uri(options.server_).value();
-                    auto target =
-                        std::string(url.encoded_host()) + ":" + std::to_string(options.grpc_port_);
-                    stub_ = pb::Transfer::NewStub(::grpc::CreateChannel(
-                        target, ::grpc::SslCredentials({options.trust_.pem(), {}, {}})));
+                    stub_ = pb::Transfer::NewStub(createChannel(options));
                 }
 
                 auto features() -> cobalt::task<tx::TaskCapabilities>
@@ -275,6 +275,7 @@ namespace netdisk::service::grpc
                         management.history_visibility())
                         caps.management_limit_ = management.max_items();
                     caps.upload_ = res.background_batch_upload();
+                    caps.outbound_ = res.outbound_version() >= 1;
                     caps.verified_https_upload_ = res.background_verified_https_upload();
                     caps.grpc_upload_ = res.background_grpc_upload();
                     caps.extract_ = res.background_extraction();
@@ -363,7 +364,23 @@ namespace netdisk::service::grpc
                     req.set_method(in.method_);
                     req.set_codec(in.codec_);
                     req.set_level(in.level_);
-                    if (!in.proxy_type_.empty())
+                    if (in.hello_bytes_ ||
+                        (!in.proxy_type_.empty() &&
+                         (in.pull_port_ || in.peer_grpc_port_ || in.verified_https_port_)))
+                    {
+                        auto* route = req.mutable_outbound();
+                        auto* address = req.has_grpc_target()
+                                            ? req.mutable_grpc_target()->mutable_host()
+                                        : req.has_verified_https_target()
+                                            ? req.mutable_verified_https_target()->mutable_host()
+                                            : req.mutable_host();
+                        route->mutable_address()->swap(*address);
+                        if (!in.proxy_type_.empty())
+                            setProxy(in, *route->mutable_proxy());
+                        if (in.hello_bytes_)
+                            route->set_tls_hello_record_bytes(*in.hello_bytes_);
+                    }
+                    else if (!in.proxy_type_.empty())
                         setProxy(in, *req.mutable_proxy());
                     return req;
                 }
@@ -402,7 +419,21 @@ namespace netdisk::service::grpc
                     else
                         skipwire::setDestination(req, in.conflict_, in.destination_);
                     req.set_display_name(in.display_name_);
-                    if (!in.proxy_type_.empty())
+                    if (in.hello_bytes_ ||
+                        (!in.proxy_type_.empty() &&
+                         (in.pull_port_ || in.peer_grpc_port_ || in.verified_https_port_)))
+                    {
+                        auto* route = req.mutable_outbound();
+                        auto* address = req.has_peer_archive()
+                                            ? req.mutable_peer_archive()->mutable_host()
+                                            : req.mutable_source();
+                        route->mutable_address()->swap(*address);
+                        if (!in.proxy_type_.empty())
+                            setProxy(in, *route->mutable_proxy());
+                        if (in.hello_bytes_)
+                            route->set_tls_hello_record_bytes(*in.hello_bytes_);
+                    }
+                    else if (!in.proxy_type_.empty())
                         setProxy(in, *req.mutable_proxy());
                     return req;
                 }
@@ -444,7 +475,17 @@ namespace netdisk::service::grpc
                         pb::VerifyTransferTaskRequest req;
                         req.set_task_id(id);
                         req.set_receipt_id(in.receipt_id_);
-                        req.set_host(in.host_);
+                        if (in.hello_bytes_ || !in.proxy_type_.empty())
+                        {
+                            auto* route = req.mutable_outbound();
+                            route->set_address(in.host_);
+                            if (in.hello_bytes_)
+                                route->set_tls_hello_record_bytes(*in.hello_bytes_);
+                            if (!in.proxy_type_.empty())
+                                setProxy(in, *route->mutable_proxy());
+                        }
+                        else
+                            req.set_host(in.host_);
                         req.set_username(in.username_);
                         req.set_token(in.token_);
                         co_await unary(&Stub::async::VerifyTransferTask, req, res);

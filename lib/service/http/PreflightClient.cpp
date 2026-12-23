@@ -43,7 +43,7 @@ namespace netdisk::service::http
                         auto ex = co_await cobalt::this_coro::executor;
                         connection_ =
                             std::make_unique<TransferConnection>(ex, tls_, origin_, options_.stop_);
-                        co_await connection_->connect(true, {});
+                        co_await connection_->connect(true, options_.outbound_);
                     }
                     wire::request<wire::string_body> req(
                         wire::verb::post,
@@ -267,7 +267,7 @@ namespace netdisk::service::http
             });
         utils::ssl::ClientTLS tls(true, options.trust_);
         TransferConnection connection(ex, tls, origin, stop.get_token());
-        co_await connection.connect(true, {});
+        co_await connection.connect(true, options.outbound_);
         std::string path = "/service/file/archive/preflight/";
         path += action;
         wire::request<wire::string_body> req(wire::verb::post, path, 11);

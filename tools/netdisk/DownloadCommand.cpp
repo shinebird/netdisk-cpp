@@ -185,6 +185,7 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
         args.insert(args.begin(), "download");
     po::positional_options_description positional;
     positional.add("command", 1);
+    netdisk::tools::addNetworkOptions(desc);
     po::variables_map vm;
     po::store(
         po::command_line_parser(args)
@@ -228,9 +229,9 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
     }
     if (direct &&
         (!extract || !std::ranges::all_of(sources, isLink) || vm.count("server") ||
-         vm.count("username") || vm.count("password-stdin") || vm.count("grpc-port") ||
-         (!protocol.empty() && protocol != "http") || vm.count("method") || vm.count("codec") ||
-         vm.count("level") || (vm.count("sha256") && sources.size() != 1)))
+         vm.count("username") || (vm.count("password-stdin") && !vm.count("proxy-username")) ||
+         vm.count("grpc-port") || (!protocol.empty() && protocol != "http") || vm.count("method") ||
+         vm.count("codec") || vm.count("level") || (vm.count("sha256") && sources.size() != 1)))
         throw std::invalid_argument(
             "Use --archive --extract with only HTTP(S) links, no Netdisk login or compression "
             "options, and --sha256 only for a single link");
@@ -347,6 +348,7 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
     options.grpc_port_ = static_cast<std::uint16_t>(port);
     Display display;
     options.progress_ = std::ref(display);
+    netdisk::tools::readNetworkOptions(options, vm);
     if (vm.count("tls-ca-file"))
         options.trust_ = netdisk::utils::ssl::TrustStore(vm.at("tls-ca-file").as<std::string>());
     options.compare_content_ = vm.count("compare-content") != 0;
@@ -364,6 +366,7 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
         auto run = [&]() -> cobalt::task<void>
         {
             auto secret = direct ? std::string{} : password(vm.count("password-stdin") != 0);
+            netdisk::tools::readProxyPassword(options, vm.count("password-stdin") != 0);
             for (auto& req : queue)
             {
                 auto report = co_await client::inspectDownload(options, runtime.workers_,
@@ -377,9 +380,18 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
         return rc ? rc : code;
     }
     if (direct)
+    {
+        netdisk::tools::readProxyPassword(options, vm.count("password-stdin") != 0);
         return runtime.run(extractUrls(options, runtime.workers_, queue, display));
-    client::DownloadClient api(options, runtime.workers_);
+    }
+
     std::cerr << "Signing in to " << server << " as " << username << '\n';
     auto secret = password(vm.count("password-stdin") != 0);
-    return runtime.run(process(api, std::move(secret), extract, options.protocol_, queue, display));
+    netdisk::tools::readProxyPassword(options, vm.count("password-stdin") != 0);
+    auto run = [&]() -> cobalt::task<void>
+    {
+        client::DownloadClient api(options, runtime.workers_);
+        co_await process(api, std::move(secret), extract, options.protocol_, queue, display);
+    };
+    return runtime.run(run());
 }

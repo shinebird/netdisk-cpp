@@ -116,6 +116,7 @@ namespace netdisk::service::transfer
             }
             options.username_ = std::move(in.username_);
             options.trust_ = trust;
+            options.outbound_ = in.outbound();
             options.mode_ = client::ResumeMode::off;
             job.token_ = std::move(in.token_);
             return job;

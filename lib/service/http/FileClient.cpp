@@ -135,7 +135,7 @@ namespace netdisk::service::http
                     }
                     request.body() = json::serialize(body);
                     request.prepare_payload();
-                    co_await connection_.connect(true, {});
+                    co_await connection_.connect(true, options.outbound_);
                     auto& socket = connection_.stream();
                     co_await wire::async_write(socket, request, cobalt::use_op);
                     if (list)
@@ -177,7 +177,7 @@ namespace netdisk::service::http
         request.set("username", options.username_);
         request.set("Token", token);
         request.keep_alive(false);
-        co_await peer.connection_.connect(true, {});
+        co_await peer.connection_.connect(true, options.outbound_);
         auto& socket = peer.connection_.stream();
         co_await wire::async_write(socket, request, cobalt::use_op);
         wire::response_parser<wire::string_body> response;

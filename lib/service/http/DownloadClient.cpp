@@ -88,7 +88,7 @@ namespace netdisk::service::http
 
                     try
                     {
-                        co_await connection.connect(true, {});
+                        co_await connection.connect(true, x.options_.outbound_);
                         auto& socket = connection.stream();
                         co_await wire::async_write(socket, request, cobalt::use_op);
                         boost::beast::flat_buffer input;

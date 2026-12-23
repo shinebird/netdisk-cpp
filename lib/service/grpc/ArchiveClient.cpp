@@ -2,6 +2,7 @@
 #include "netdisk-cpp/service/generic/transfer/TransferTask.hpp"
 #include "netdisk-cpp/service/grpc/ArchiveLinks.hpp"
 #include "netdisk-cpp/service/grpc/ArchivePreflight.hpp"
+#include "netdisk-cpp/service/grpc/ChannelFactory.hpp"
 #include "netdisk/transfer/v1/transfer.grpc.pb.h"
 
 #include <chrono>
@@ -70,14 +71,7 @@ namespace netdisk::service::grpc
 
                 auto receive(tx::ArchiveTransfer& x) -> cobalt::task<void>
                 {
-                    const auto url = boost::urls::parse_uri(x.options_.server_).value();
-                    const auto target = std::string(url.encoded_host()) + ":" +
-                                        std::to_string(x.options_.grpc_port_);
-                    ::grpc::ChannelArguments args;
-                    if (task_)
-                        args.SetInt(GRPC_ARG_ENABLE_HTTP_PROXY, 0);
-                    auto stub = pb::Transfer::NewStub(::grpc::CreateCustomChannel(
-                        target, ::grpc::SslCredentials({x.options_.trust_.pem(), {}, {}}), args));
+                    auto stub = pb::Transfer::NewStub(createChannel(x.options_, task_ != nullptr));
                     pb::DownloadArchiveRequest request;
                     const auto& base = x.request_.base_path_;
                     if (x.input_.plan_)

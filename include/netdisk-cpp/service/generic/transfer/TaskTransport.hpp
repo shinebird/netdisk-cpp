@@ -35,7 +35,7 @@ namespace netdisk::service::transfer
             bool skip_push_{}, skip_pull_{}, skip_identical_{}, overwrite_if_different_{};
             std::size_t management_limit_{};
             bool upload_{}, extract_{}, grpc_upload_{}, pull_{}, grpc_pull_{},
-                verified_https_upload_{};
+                verified_https_upload_{}, outbound_{};
             std::vector<Profile> profiles_;
     };
     // A definitive refusal differs from a lost reply after a start request.

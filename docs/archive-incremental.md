@@ -29,7 +29,7 @@ netdisk task upload --server https://localhost:8443 --username user --peer https
 netdisk task extract --server https://localhost:8443 --username user --peer https://peer.example:8443 --peer-username user --peer-protocol grpc --peer-grpc-port 8444 --source "E:\备份\项目" --directory "D:\恢复" --method tar --on-conflict skip-identical --incremental --wait
 ```
 
-网页的批量上传和远端网盘拉取页可在传输设置中选择 TAR 或相应的压缩格式，选定按内容处理同名文件的策略后，勾选“文件级增量传输”。覆盖不同文件仍要确认。网页只提交任务并展示进度和回执，数据在两个网盘进程间传输。任务控制协议和数据协议可以不同。HTTPS 兼容上传、原 Java 模式、代理、直链、保存完整归档以及本地归档解包不提供此选项。不会自动退回到全量覆盖。
+网页的批量上传和远端网盘拉取页可在传输设置中选择 TAR 或相应的压缩格式，选定按内容处理同名文件的策略后，勾选“文件级增量传输”。覆盖不同文件仍要确认。网页只提交任务并展示进度和回执，数据在两个网盘进程间传输。任务控制协议和数据协议可以不同，也可以[分别配置代理和握手分段](outbound-network.md)。HTTPS 兼容上传、原 Java 模式、直链、保存完整归档以及本地归档解包不提供此选项。不会自动退回到全量覆盖。
 
 ## 如何核对结果
 

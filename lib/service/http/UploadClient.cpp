@@ -99,6 +99,7 @@ namespace netdisk::service::http
         }
         class Peer
         {
+                const client::ClientOptions& options_;
                 cobalt::executor executor_;
                 std::string authority_;
                 utils::ssl::ClientTLS tls_;
@@ -109,7 +110,7 @@ namespace netdisk::service::http
 
             public:
                 Peer(cobalt::executor ex, const client::ClientOptions& options)
-                    : executor_(std::move(ex)), tls_(true, options.trust_),
+                    : options_(options), executor_(std::move(ex)), tls_(true, options.trust_),
                       user_stop_(options.stop_)
                 {
                     auto url = boost::urls::parse_uri(options.server_).value();
@@ -150,7 +151,7 @@ namespace netdisk::service::http
                     {
                         auto& socket = connection_->stream();
                         if (!socket.next_layer().is_open())
-                            co_await connection_->connect(true, {});
+                            co_await connection_->connect(true, options_.outbound_);
                         header.set(wire::field::host, authority_);
                         wire::request_serializer<wire::empty_body> writer(header);
                         co_await wire::async_write_header(socket, writer, cobalt::use_op);

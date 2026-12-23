@@ -68,6 +68,7 @@ namespace netdisk::service::transfer
                 options.server_ += ":" + std::to_string(port);
             options.mode_ = client::ResumeMode::off;
             options.trust_ = trust;
+            options.outbound_ = request.outbound();
             return [&workers, plan, send, options = std::move(options), input = std::move(input),
                     token = std::move(request.token_)](
                        std::shared_ptr<TaskSession> session,

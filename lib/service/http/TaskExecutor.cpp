@@ -37,33 +37,6 @@ namespace netdisk::service::http
             require(file.is_absolute());
             return file;
         }
-        auto proxy(const transfer::TaskRequest& in) -> TransferProxy
-        {
-            TransferProxy result;
-            if (in.proxy_type_.empty())
-            {
-                require(in.proxy_host_.empty() && !in.proxy_port_ && in.proxy_username_.empty() &&
-                        in.proxy_password_.empty());
-                return result;
-            }
-            require(in.proxy_type_ == "http" || in.proxy_type_ == "socks5");
-            result.type_ = in.proxy_type_ == "http" ? ProxyType::http : ProxyType::socks5;
-            require(clean(in.proxy_host_) && in.proxy_port_ > 0 && in.proxy_port_ <= 65535);
-            result.host_ = in.proxy_host_;
-            if (result.host_.starts_with('[') && result.host_.ends_with(']'))
-                result.host_ = result.host_.substr(1, result.host_.size() - 2);
-            require(!result.host_.empty());
-            result.port_ = std::to_string(in.proxy_port_);
-            if (!in.proxy_username_.empty() || !in.proxy_password_.empty())
-            {
-                require(result.type_ == ProxyType::socks5 && clean(in.proxy_username_) &&
-                        clean(in.proxy_password_) && in.proxy_username_.size() <= 255 &&
-                        in.proxy_password_.size() <= 255);
-                result.username_ = in.proxy_username_;
-                result.password_ = in.proxy_password_;
-            }
-            return result;
-        }
     } // namespace
 
     auto taskMessage(const transfer::TaskSnapshot& item) -> boost::json::object
@@ -97,6 +70,12 @@ namespace netdisk::service::http
         }
         if (item.restored_)
             out["restored"] = true;
+        if (item.hello_bytes_)
+        {
+            out["tlsHelloRecordBytes"] = *item.hello_bytes_;
+            if (!item.proxy_type_.empty())
+                out["proxyType"] = item.proxy_type_;
+        }
         if (item.progress_incomplete_)
             out["progressIncomplete"] = true;
         if (item.can_verify_)
@@ -216,7 +195,7 @@ namespace netdisk::service::http
                 else
                     path(request.source_);
                 ExtractionRequest input{std::move(request.source_), path(request.destination_),
-                                        proxy(request)};
+                                        request.outbound()};
                 return [&config, input = std::move(input)](std::shared_ptr<TransferSession> session,
                                                            core::work::WorkPermit& permit)
                 { return downloadAndExtract(input, config, std::move(session), permit); };
@@ -238,7 +217,7 @@ namespace netdisk::service::http
             if (input.java_compatible_)
                 require(transfer::isJavaArchive(input.profile_->method_, input.profile_->codec_));
             input.level_ = request.level_;
-            input.proxy_ = proxy(request);
+            input.proxy_ = request.outbound();
             for (auto& item : request.paths_)
                 input.paths_.push_back(path(item));
             return [&config, input = std::move(input)](std::shared_ptr<TransferSession> session,

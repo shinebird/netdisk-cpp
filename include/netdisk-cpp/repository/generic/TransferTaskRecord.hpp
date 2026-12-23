@@ -54,6 +54,8 @@ namespace netdisk::repository
             bool hidden_{};
             std::string display_name_;
             std::uint32_t name_version_{};
+            std::string proxy_type_;
+            std::optional<unsigned> hello_bytes_;
             auto operator==(const TaskSnapshot&) const -> bool = default;
     };
 

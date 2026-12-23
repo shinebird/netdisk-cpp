@@ -33,6 +33,7 @@ namespace netdisk::client
     {
             std::string type_, host_, username_, password_;
             std::uint16_t port_{};
+            std::optional<unsigned> hello_bytes_;
     };
     struct ExtractionOptions
     {

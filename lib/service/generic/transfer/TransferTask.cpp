@@ -2,11 +2,51 @@
 #include "netdisk-cpp/service/generic/transfer/ArchiveDownload.hpp"
 #include "netdisk-cpp/utils/compression/CompressUtil.hpp"
 
+#include "netdisk-cpp/utils/ssl/HelloRecord.hpp"
 #include <algorithm>
 #include <array>
 
 namespace netdisk::service::transfer
 {
+    auto TaskRequest::outbound() const -> generic::network::tcp::OutboundOptions
+    {
+        using namespace generic::network::tcp;
+        const auto& in = *this;
+        auto clean = [](std::string_view s)
+        { return !s.empty() && !s.contains('\0') && s.find_first_of("\r\n") == s.npos; };
+        auto require = [](bool valid)
+        {
+            if (!valid)
+                throw std::invalid_argument("Invalid outbound route");
+        };
+        OutboundOptions result;
+        result.tls_hello_record_bytes_ = hello_bytes_.value_or(0);
+        utils::ssl::validateHelloLimit(result.tls_hello_record_bytes_);
+        if (in.proxy_type_.empty())
+        {
+            require(in.proxy_host_.empty() && !in.proxy_port_ && in.proxy_username_.empty() &&
+                    in.proxy_password_.empty());
+            return result;
+        }
+        require(in.proxy_type_ == "http" || in.proxy_type_ == "socks5");
+        result.type_ = in.proxy_type_ == "http" ? ProxyType::http : ProxyType::socks5;
+        require(clean(in.proxy_host_) && in.proxy_port_ > 0 && in.proxy_port_ <= 65535);
+        result.host_ = in.proxy_host_;
+        if (result.host_.starts_with('[') && result.host_.ends_with(']'))
+            result.host_ = result.host_.substr(1, result.host_.size() - 2);
+        require(!result.host_.empty());
+        result.port_ = std::to_string(in.proxy_port_);
+        if (!in.proxy_username_.empty() || !in.proxy_password_.empty())
+        {
+            require(result.type_ == ProxyType::socks5 && clean(in.proxy_username_) &&
+                    clean(in.proxy_password_) && in.proxy_username_.size() <= 255 &&
+                    in.proxy_password_.size() <= 255);
+            result.username_ = in.proxy_username_;
+            result.password_ = in.proxy_password_;
+        }
+        return result;
+    }
+
     auto TaskRequest::validArchiveTree() const -> bool
     {
         if (!utils::compression::validConflictPolicy(conflict_, links_))

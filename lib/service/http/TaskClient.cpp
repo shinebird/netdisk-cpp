@@ -59,6 +59,10 @@ namespace netdisk::service::http
                 out.instance_id_ = instance->as_string();
             if (auto* hidden = doc.if_contains("hidden"))
                 out.hidden_ = hidden->as_bool();
+            if (auto* proxy = doc.if_contains("proxyType"))
+                out.proxy_type_ = proxy->as_string();
+            if (auto* n = doc.if_contains("tlsHelloRecordBytes"))
+                out.hello_bytes_ = n->to_number<unsigned>();
             if (doc.contains("displayName") || doc.contains("nameVersion"))
             {
                 out.display_name_ = doc.at("displayName").as_string();
@@ -211,6 +215,33 @@ namespace netdisk::service::http
                 obj["paths"] = json::value_from(in.paths_);
         }
 
+        void writeOutbound(json::object& doc, const tx::TaskRequest& in, bool verify)
+        {
+            if (!in.proxy_type_.empty())
+            {
+                json::object proxy{
+                    {"type", in.proxy_type_},
+                    {"host", in.proxy_host_},
+                    {"port", in.proxy_port_}
+                };
+                if (!in.proxy_username_.empty())
+                {
+                    proxy["username"] = in.proxy_username_;
+                    proxy["password"] = in.proxy_password_;
+                }
+                if (verify || in.hello_bytes_ || in.pull_port_ || in.peer_grpc_port_ ||
+                    in.verified_https_port_)
+                    doc["outbound"].emplace_object()["proxy"] = std::move(proxy);
+                else
+                    doc["proxy"] = std::move(proxy);
+            }
+            if (in.hello_bytes_)
+            {
+                if (!doc.contains("outbound"))
+                    doc["outbound"].emplace_object();
+                doc.at("outbound").as_object()["tlsHelloRecordBytes"] = *in.hello_bytes_;
+            }
+        }
         auto encode(const tx::TaskRequest& in) -> json::object
         {
             using Policy = utils::compression::ArchiveConflictPolicy;
@@ -270,20 +301,7 @@ namespace netdisk::service::http
             }
             else
                 doc["source"] = in.source_;
-            if (!in.proxy_type_.empty())
-            {
-                json::object proxy{
-                    {"type", in.proxy_type_},
-                    {"host", in.proxy_host_},
-                    {"port", in.proxy_port_}
-                };
-                if (!in.proxy_username_.empty())
-                {
-                    proxy["username"] = in.proxy_username_;
-                    proxy["password"] = in.proxy_password_;
-                }
-                doc["proxy"] = std::move(proxy);
-            }
+            writeOutbound(doc, in, false);
             return doc;
         }
 
@@ -370,7 +388,7 @@ namespace netdisk::service::http
                     {
                         auto& stream = connection_->stream();
                         if (!stream.next_layer().is_open())
-                            co_await connection_->connect(true, {});
+                            co_await connection_->connect(true, options_.outbound_);
                         co_await wire::async_write(stream, req, cobalt::use_op);
                         wire::response_parser<wire::string_body> res;
                         res.body_limit(path.starts_with("/service/transfer/preflight/")
@@ -433,6 +451,8 @@ namespace netdisk::service::http
                                      doc.at("backgroundBatchUpload") == true;
                     result.extract_ = doc.try_at("backgroundExtraction") &&
                                       doc.at("backgroundExtraction") == true;
+                    result.outbound_ = doc.try_at("outboundVersion") &&
+                                       doc.at("outboundVersion").to_number<unsigned>() >= 1;
                     result.verified_https_upload_ = doc.try_at("backgroundVerifiedHttpsUpload") &&
                                                     doc.at("backgroundVerifiedHttpsUpload") == true;
                     result.grpc_upload_ = doc.try_at("backgroundGrpcUpload") &&
@@ -521,6 +541,7 @@ namespace netdisk::service::http
                             { "username",            in.username_},
                             {    "token",               in.token_}
                         };
+                        writeOutbound(body, in, true);
                         auto doc = co_await request("/service/transfer/verify", body);
                         result.push_back(decode(doc));
                         co_return result;
@@ -603,19 +624,26 @@ namespace netdisk::service::http
     {
         std::string peer_token;
         json::value capabilities;
-        if (in.proxy_type_ == "socks5")
+        if (!in.proxy_type_.empty() || in.hello_bytes_)
         {
             // As on the web, the server reaches the peer through its own SOCKS5 tunnel.
             Channel control(options, token);
             json::object data{
-                {             "host",             in.host_},
-                {         "username",         in.username_},
-                {         "password",             password},
-                {"queryCapabilities", !in.java_compatible_},
-                {        "proxyType",             "socks5"},
-                {    "proxyHostName",       in.proxy_host_},
-                {        "proxyPort",       in.proxy_port_}
+                {             "host",                                                        in.host_},
+                {         "username",                                                    in.username_},
+                {         "password",                                                        password},
+                {"queryCapabilities", !in.java_compatible_ && !in.pull_port_ &&
+ !in.verified_https_port_ && !in.peer_grpc_port_ &&
+ in.receipt_id_.empty()                                         }
             };
+            if (!in.proxy_type_.empty())
+            {
+                data["proxyType"] = in.proxy_type_;
+                data["proxyHostName"] = in.proxy_host_;
+                data["proxyPort"] = in.proxy_port_;
+            }
+            if (in.hello_bytes_)
+                data["tlsHelloRecordBytes"] = *in.hello_bytes_;
             if (!in.proxy_username_.empty())
             {
                 data["proxyUsername"] = in.proxy_username_;
@@ -623,10 +651,13 @@ namespace netdisk::service::http
             }
             auto reply = co_await control.request("/service/util/loginUploadPeer", data);
             if (!reply.try_at("loginStatus") || reply.at("loginStatus") != "success")
-                throw std::runtime_error("Peer login through SOCKS5 failed");
+                throw std::runtime_error("Peer login through executor failed");
             peer_token = reply.at("Token").as_string();
             if (peer_token.empty() || peer_token.find_first_of("\r\n") != std::string::npos)
                 throw std::runtime_error("Invalid peer login response");
+            if (in.pull_port_ || in.verified_https_port_ || in.peer_grpc_port_ ||
+                !in.receipt_id_.empty() || in.java_compatible_)
+                co_return peer_token;
             if (auto p = reply.try_at("capabilities"))
                 capabilities = *p;
         }

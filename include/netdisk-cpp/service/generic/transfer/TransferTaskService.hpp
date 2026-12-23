@@ -50,6 +50,7 @@ namespace netdisk::service::transfer
             std::function<boost::cobalt::task<PreflightReport>(TaskRequest, std::stop_token,
                                                                PreflightSession&)>
                 inspect_peer_;
+            unsigned hello_bytes_{};
             bool allow_archive_links_{};
             using Operation = std::function<boost::cobalt::task<void>(std::shared_ptr<TaskSession>,
                                                                       core::work::WorkPermit&)>;

@@ -735,6 +735,9 @@ namespace netdisk::controller::grpc
             out.set_hidden(in.hidden_);
             out.set_display_name(in.display_name_);
             out.set_name_version(in.name_version_);
+            out.set_proxy_type(in.proxy_type_);
+            if (in.hello_bytes_)
+                out.set_tls_hello_record_bytes(*in.hello_bytes_);
             if (in.peer_protocol_)
             {
                 const bool grpc = *in.peer_protocol_ == tx::PeerProtocol::grpc;
@@ -1066,6 +1069,7 @@ namespace netdisk::controller::grpc
                     response->set_background_batch_upload(tasks);
                     response->set_background_grpc_upload(grpc_upload);
                     response->set_background_verified_https_upload(verified_upload);
+                    response->set_outbound_version(1);
                     response->set_background_archive_pull(pull);
                     response->set_background_grpc_pull(grpc_pull);
                     response->set_session_logout(sessions);
@@ -1136,6 +1140,19 @@ namespace netdisk::controller::grpc
         return result;
     }
 
+    static auto readOutbound(const v1::OutboundOptions& route, tx::TaskRequest& in,
+                             std::string& address) -> ::grpc::Status
+    {
+        if (!address.empty() || route.address().empty() || !in.proxy_type_.empty() ||
+            (route.has_proxy() && route.proxy().type().empty()) ||
+            (!route.has_proxy() && !route.has_tls_hello_record_bytes()))
+            return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Invalid outbound configuration");
+        address = route.address();
+        setProxy(in, route.proxy());
+        if (route.has_tls_hello_record_bytes())
+            in.hello_bytes_ = route.tls_hello_record_bytes();
+        return ::grpc::Status::OK;
+    }
     static auto readTask(const transfer::v1::StartDownloadAndExtractRequest* request,
                          tx::TaskRequest& in, bool start) -> ::grpc::Status
     {
@@ -1193,6 +1210,8 @@ namespace netdisk::controller::grpc
             }
             in.expected_ = peer.sha256();
         }
+        if (request->has_outbound())
+            return readOutbound(request->outbound(), in, in.pull_port_ ? in.host_ : in.source_);
         return ::grpc::Status::OK;
     }
     auto TransferController::StartDownloadAndExtract(
@@ -1291,6 +1310,8 @@ namespace netdisk::controller::grpc
         in.method_ = request->method();
         in.codec_ = request->codec();
         in.level_ = request->level();
+        if (request->has_outbound())
+            return readOutbound(request->outbound(), in, in.host_);
         return ::grpc::Status::OK;
     }
     auto TransferController::StartBatchUpload(::grpc::CallbackServerContext* context,
@@ -1389,6 +1410,12 @@ namespace netdisk::controller::grpc
                 in.host_ = request->host();
                 in.username_ = request->username();
                 in.token_ = request->token();
+                if (request->has_outbound())
+                {
+                    auto status = readOutbound(request->outbound(), in, in.host_);
+                    if (!status.ok())
+                        co_return status;
+                }
                 auto result = co_await tasks->verify(call.owner_, std::move(in), stop);
                 co_return taskReply(std::move(result), *response);
             });

@@ -46,6 +46,12 @@ namespace netdisk::client
 
         void checkReceipt(const TaskSnapshot& item)
         {
+            if ((!item.proxy_type_.empty() &&
+                 (!item.hello_bytes_ ||
+                  (item.proxy_type_ != "http" && item.proxy_type_ != "socks5"))) ||
+                (item.hello_bytes_ && *item.hello_bytes_ &&
+                 (*item.hello_bytes_ < 64 || *item.hello_bytes_ > 16384)))
+                throw std::runtime_error("Invalid network summary");
             if ((!item.display_name_.empty() && !item.name_version_) ||
                 (item.name_version_ && item.instance_id_.empty()) ||
                 tx::normalizedTaskName(item.display_name_) != item.display_name_)
@@ -565,6 +571,7 @@ namespace netdisk::client
 
         void setProxy(tx::TaskRequest& in, TaskProxy proxy)
         {
+            in.hello_bytes_ = proxy.hello_bytes_;
             const bool credentials = !proxy.username_.empty() || !proxy.password_.empty();
             if (proxy.type_.empty() && proxy.host_.empty() && !proxy.port_ && !credentials)
                 return;
@@ -655,6 +662,8 @@ namespace netdisk::client
         in.destination_ = std::move(request.directory_);
         in.display_name_ = std::move(request.display_name_);
         setProxy(in, std::move(request.proxy_));
+        if (in.hello_bytes_ && !x.features_.outbound_)
+            throw std::runtime_error("Executor lacks outbound options");
         co_return co_await x.start(in);
     }
 
@@ -679,7 +688,20 @@ namespace netdisk::client
         validateOptions(options);
         in.host_ = boost::urls::parse_uri(options.server_).value().encoded_authority();
         in.username_ = options.username_;
-        in.token_ = co_await service::http::login(options, peer.password_);
+        if (!item.proxy_type_.empty() && peer.proxy_.type_.empty())
+            throw std::invalid_argument("Specify the proxy for receipt verification");
+        if (!peer.proxy_.hello_bytes_)
+            peer.proxy_.hello_bytes_ = item.hello_bytes_;
+        setProxy(in, std::move(peer.proxy_));
+        if (in.hello_bytes_ || !in.proxy_type_.empty())
+        {
+            if (!x.features_.outbound_)
+                throw std::runtime_error("Executor lacks outbound options");
+            in.token_ =
+                co_await service::http::loginTaskPeer(x.options_, x.token_, in, peer.password_);
+        }
+        else
+            in.token_ = co_await service::http::login(options, peer.password_);
         peer.password_.clear();
         auto checked = co_await x.single(TaskAction::verify, in);
         if (checked.receipt_id_ != item.receipt_id_ || checked.created_ != item.created_ ||
@@ -723,7 +745,7 @@ namespace netdisk::client
         auto in = co_await x.preparePeer(std::move(request), pull, std::move(expected), true);
         in.compare_content_ = x.options_.compare_content_;
         if (in.compare_content_ &&
-            (!comparesExisting(in.conflict_) || in.java_compatible_ || !in.proxy_type_.empty() ||
+            (!comparesExisting(in.conflict_) || in.java_compatible_ ||
              (!pull && in.peer_protocol_ != tx::PeerProtocol::grpc && !in.verified_https_port_)))
             throw std::invalid_argument("Content comparison requires verified peer");
         auto report = co_await controlledPreflight(
@@ -787,8 +809,8 @@ namespace netdisk::client
         if (request.verified_https_)
         {
             if (pull || request.peer_protocol_ != tx::PeerProtocol::https ||
-                request.peer_grpc_port_ || !in.proxy_type_.empty())
-                throw std::invalid_argument("Verified HTTPS upload requires a direct HTTPS target");
+                request.peer_grpc_port_)
+                throw std::invalid_argument("Verified HTTPS upload requires an HTTPS target");
             if (!features_.verified_https_upload_)
                 throw std::runtime_error("Server does not support verified HTTPS upload");
             const auto url = boost::urls::parse_uri(peer.server_).value();
@@ -798,7 +820,7 @@ namespace netdisk::client
         }
         else if (pull)
         {
-            if (!in.proxy_type_.empty() || (!expected.empty() && expected.size() != 32))
+            if ((!expected.empty() && expected.size() != 32))
                 throw std::invalid_argument("Invalid archive pull options");
             if (request.peer_protocol_ == tx::PeerProtocol::grpc && !features_.grpc_pull_)
                 throw std::runtime_error("Server does not support background gRPC pull");
@@ -817,8 +839,8 @@ namespace netdisk::client
         {
             if (!features_.grpc_upload_)
                 throw std::runtime_error("Server does not support background gRPC upload");
-            if (!request.peer_grpc_port_ || !in.proxy_type_.empty())
-                throw std::invalid_argument("Expected direct gRPC peer with a port");
+            if (!request.peer_grpc_port_)
+                throw std::invalid_argument("Expected gRPC peer with a port");
             in.peer_protocol_ = request.peer_protocol_;
             in.peer_grpc_port_ = request.peer_grpc_port_;
             in.conflict_ = request.conflict_;
@@ -855,8 +877,21 @@ namespace netdisk::client
             throw std::runtime_error("Executing server does not support relative archive tasks");
         if (!in.validArchiveTree())
             throw std::invalid_argument("Invalid archive selection or unsupported transfer mode");
-        if (inspect && (in.java_compatible_ || !in.proxy_type_.empty()))
+        const bool routed = in.hello_bytes_ || !in.proxy_type_.empty();
+        const bool checked =
+            pull || request.verified_https_ || in.peer_protocol_ == tx::PeerProtocol::grpc;
+        if ((in.hello_bytes_ || (routed && checked)) && !features_.outbound_)
+            throw std::runtime_error("Executor lacks outbound options");
+        if (inspect && (in.java_compatible_ || (routed && !checked)))
             in.token_.clear();
+        else if (routed && (features_.outbound_ || in.proxy_type_ == "socks5"))
+        {
+            auto host = in.host_;
+            in.host_ = boost::urls::parse_uri(peer.server_).value().encoded_authority();
+            in.token_ =
+                co_await service::http::loginTaskPeer(options_, token_, in, request.password_);
+            in.host_ = std::move(host);
+        }
         else if (pull || request.verified_https_)
         {
             peer.username_ = in.username_;

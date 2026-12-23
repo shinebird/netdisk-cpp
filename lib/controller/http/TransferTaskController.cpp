@@ -74,6 +74,43 @@ namespace netdisk::controller::http::response
                 in.paths_.emplace_back(item.as_string());
         }
 
+        auto readOutbound(const json::object& obj, tx::TaskRequest& in) -> std::size_t
+        {
+            std::size_t fields = 0;
+            const auto* value = obj.if_contains("proxy");
+            if (auto* route = obj.if_contains("outbound"))
+            {
+                ++fields;
+                const auto& data = route->as_object();
+                if (value || data.empty() ||
+                    data.size() != static_cast<std::size_t>(data.contains("proxy")) +
+                                       data.contains("tlsHelloRecordBytes"))
+                    throw std::invalid_argument("Invalid outbound configuration");
+                value = data.if_contains("proxy");
+                if (auto* n = data.if_contains("tlsHelloRecordBytes"))
+                    in.hello_bytes_ = n->to_number<unsigned>();
+            }
+            else if (value)
+                ++fields;
+            if (value)
+            {
+
+                const auto& proxy = value->as_object();
+                in.proxy_type_ = proxy.at("type").as_string();
+                if (in.proxy_type_.empty())
+                    throw std::invalid_argument("Missing proxy type");
+                in.proxy_host_ = proxy.at("host").as_string();
+                in.proxy_port_ = proxy.at("port").to_number<std::uint32_t>();
+                if (proxy.size() != 3)
+                {
+                    if (proxy.size() != 5)
+                        throw std::invalid_argument("Invalid proxy");
+                    in.proxy_username_ = proxy.at("username").as_string();
+                    in.proxy_password_ = proxy.at("password").as_string();
+                }
+            }
+            return fields;
+        }
         auto parseTask(const json::object& obj, bool upload, bool inspect = false)
             -> tx::TaskRequest
         {
@@ -185,21 +222,7 @@ namespace netdisk::controller::http::response
             }
             else
                 in.source_ = obj.at("source").as_string();
-            if (auto* value = obj.if_contains("proxy"))
-            {
-                ++fields;
-                const auto& proxy = value->as_object();
-                in.proxy_type_ = proxy.at("type").as_string();
-                in.proxy_host_ = proxy.at("host").as_string();
-                in.proxy_port_ = proxy.at("port").to_number<std::uint32_t>();
-                if (proxy.size() != 3)
-                {
-                    if (proxy.size() != 5)
-                        throw std::invalid_argument("Invalid proxy");
-                    in.proxy_username_ = proxy.at("username").as_string();
-                    in.proxy_password_ = proxy.at("password").as_string();
-                }
-            }
+            fields += readOutbound(obj, in);
             if (auto* name = obj.if_contains("displayName"))
             {
                 ++fields;
@@ -345,7 +368,8 @@ namespace netdisk::controller::http::response
                         task = co_await tasks->rename(owner, std::move(input));
                     }
                 }
-                else if (target == "/service/transfer/verify" && obj->size() == 5)
+                else if (target == "/service/transfer/verify" &&
+                         obj->size() == 5U + obj->contains("outbound"))
                 {
                     std::optional<tx::TaskRequest> input;
                     try
@@ -354,6 +378,7 @@ namespace netdisk::controller::http::response
                         in.id_ = obj->at("taskId").as_string();
                         in.receipt_id_ = tx::binary(obj->at("receiptId").as_string(), 16);
                         in.host_ = obj->at("host").as_string();
+                        readOutbound(*obj, in);
                         in.username_ = obj->at("username").as_string();
                         in.token_ = obj->at("token").as_string();
                         input = std::move(in);

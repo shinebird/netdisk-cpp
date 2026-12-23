@@ -114,6 +114,7 @@ auto netdisk::tools::runFileCommand(std::vector<std::string> args) -> int
             "limit", po::value(&search.limit_), "Maximum results (default 1000, up to 10000)")(
             "max-depth", po::value(&search.max_depth_), "Recursive depth (default 32, up to 64)");
     }
+    netdisk::tools::addNetworkOptions(desc);
     po::variables_map vm;
     po::store(
         po::command_line_parser(args)
@@ -165,12 +166,15 @@ auto netdisk::tools::runFileCommand(std::vector<std::string> args) -> int
     else if (protocol != "http" || vm.count("grpc-port"))
         throw std::invalid_argument("Check --protocol and --grpc-port");
 
+    netdisk::tools::readNetworkOptions(options, vm);
     if (vm.count("tls-ca-file"))
         options.trust_ = netdisk::utils::ssl::TrustStore(vm.at("tls-ca-file").as<std::string>());
     TransferRuntime runtime(options, mode);
-    client::FileClient api(options);
+
     std::cerr << "Signing in to " << options.server_ << " as " << options.username_ << '\n';
     auto secret = password(vm.count("password-stdin") != 0);
+    netdisk::tools::readProxyPassword(options, vm.count("password-stdin") != 0);
+    client::FileClient api(options);
     int result = 0;
     const auto status =
         runtime.run(query(api, runtime.workers_, std::move(secret), path, inspection, list,

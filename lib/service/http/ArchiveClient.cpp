@@ -118,7 +118,7 @@ namespace netdisk::service::http
                         }
                     }
                     request.prepare_payload();
-                    co_await connection.connect(true, {});
+                    co_await connection.connect(true, x.options_.outbound_);
                     auto& socket = connection.stream();
                     co_await wire::async_write(socket, request, cobalt::use_op);
                     boost::beast::flat_buffer input;
@@ -151,6 +151,7 @@ namespace netdisk::service::http
         struct DirectSource
         {
                 const std::string& url_;
+                const TransferProxy& direct;
                 utils::ssl::ClientTLS tls_;
                 auto receive(tx::ArchiveReceiver& receiver) -> cobalt::task<void>
                 {
@@ -164,7 +165,7 @@ namespace netdisk::service::http
                                 throw std::runtime_error("Extraction stopped");
                         }
                     };
-                    const TransferProxy direct;
+
                     co_await fetchArchive(url_, tls_, direct, receiver.stop(), consume);
                 }
         };
@@ -174,7 +175,8 @@ namespace netdisk::service::http
                     const client::DownloadRequest& request)
         -> cobalt::task<client::ExtractionResult>
     {
-        DirectSource source{request.source_, utils::ssl::ClientTLS(true, options.trust_)};
+        DirectSource source{request.source_, options.outbound_,
+                            utils::ssl::ClientTLS(true, options.trust_)};
         co_return co_await tx::extractDownload(
             options, workers, request, {}, pro::make_proxy_view<tx::ArchiveDownloadSource>(source));
     }

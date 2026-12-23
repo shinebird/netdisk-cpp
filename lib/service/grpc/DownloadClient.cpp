@@ -1,4 +1,5 @@
 #include "netdisk-cpp/service/grpc/DownloadClient.hpp"
+#include "netdisk-cpp/service/grpc/ChannelFactory.hpp"
 #include "netdisk/transfer/v1/transfer.grpc.pb.h"
 
 #include <exception>
@@ -58,11 +59,7 @@ namespace netdisk::service::grpc
             DownloadSession(const client::ClientOptions& options, const std::string& token)
                 : token_(token)
             {
-                const auto url = boost::urls::parse_uri(options.server_).value();
-                const auto target =
-                    std::string(url.encoded_host()) + ":" + std::to_string(options.grpc_port_);
-                stub_ = pb::Transfer::NewStub(::grpc::CreateChannel(
-                    target, ::grpc::SslCredentials({options.trust_.pem(), {}, {}})));
+                stub_ = pb::Transfer::NewStub(createChannel(options));
             }
 
             auto receive(tx::DownloadTransfer& x) -> cobalt::task<void>

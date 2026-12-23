@@ -90,6 +90,7 @@ message GetCapabilitiesResponse {
   ArchivePreflightCapabilities archive_preflight = 30;
   ArchiveConflictCapabilities archive_conflicts = 31;
   ArchiveIncrementalCapabilities archive_incremental = 32;
+  uint32 outbound_version = 33;
 }
 
 enum ArchiveLinkFallback {
@@ -226,6 +227,7 @@ message VerifyTransferTaskRequest {
   string host = 3;
   string username = 4;
   string token = 5;
+  OutboundOptions outbound = 6;
 }
 
 // The caller supplies a random 16-byte task_id. IDs are scoped to this user and server.
@@ -235,6 +237,14 @@ message TransferProxy {
   uint32 port = 3;
   string username = 4;
   string password = 5;
+}
+
+// Move the required peer address or URL out of the legacy field so an
+// older executor cannot silently ignore an explicit connection policy.
+message OutboundOptions {
+  string address = 1;
+  TransferProxy proxy = 2;
+  optional uint32 tls_hello_record_bytes = 3;
 }
 
 message PeerArchiveSource {
@@ -268,6 +278,7 @@ message StartDownloadAndExtractRequest {
   optional string overwrite_if_different_destination = 9;
   bool compare_content = 10; // Preflight only.
   IncrementalDestination incremental = 11;
+  OutboundOptions outbound = 12;
 }
 
 message GrpcBatchUploadTarget {
@@ -295,7 +306,7 @@ message StartBatchUploadRequest {
   TransferProxy proxy = 10;
   // Set grpc_target instead of host. Old senders must reject a missing HTTPS host.
   GrpcBatchUploadTarget grpc_target = 11;
-  // Direct TLS only. Omit host, proxy and grpc_target so older servers reject this request.
+  // Omit host, proxy and grpc_target. Routed requests put the host in outbound.
   VerifiedHttpsUploadTarget verified_https_target = 12;
   // Original Java receiver. Only valid with host, without capability discovery.
   bool java_compatible = 13;
@@ -309,6 +320,7 @@ message StartBatchUploadRequest {
   optional string overwrite_if_different_destination = 19;
   bool compare_content = 20; // Preflight only.
   IncrementalDestination incremental = 21;
+  OutboundOptions outbound = 22;
 }
 
 message TaskNamingCapabilities {
@@ -458,6 +470,8 @@ message TransferTask {
   ArchiveSkipStats skipping = 25;
   string conflict_policy = 26;
   optional uint64 compared_bytes = 27;
+  string proxy_type = 28;
+  optional uint32 tls_hello_record_bytes = 29;
 }
 
 enum LogoutScope {

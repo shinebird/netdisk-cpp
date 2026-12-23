@@ -464,6 +464,7 @@ namespace netdisk::controller::http
                     {        "backgroundBatchUpload",                             config.tasks_ != nullptr},
                     {        "backgroundArchivePull",       config.tasks_ && config.tasks_->supportsPull()},
                     {           "backgroundGrpcPull",   config.tasks_ && config.tasks_->supportsGrpcPull()},
+                    {              "outboundVersion",                                                    1},
                     {"backgroundVerifiedHttpsUpload",
                      config.tasks_ && config.tasks_->supportsVerifiedHttpsUpload()                        },
                     {         "backgroundGrpcUpload", config.tasks_ && config.tasks_->supportsGrpcUpload()},

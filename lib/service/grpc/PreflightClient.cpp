@@ -2,6 +2,7 @@
 #include "netdisk-cpp/service/grpc/ArchiveConflict.hpp"
 #include "netdisk-cpp/service/grpc/ArchiveLinks.hpp"
 #include "netdisk-cpp/service/grpc/ArchivePreflight.hpp"
+#include "netdisk-cpp/service/grpc/ChannelFactory.hpp"
 #include "netdisk/transfer/v1/transfer.grpc.pb.h"
 
 #include <chrono>
@@ -33,13 +34,7 @@ namespace netdisk::service::grpc
                 Peer(const client::ClientOptions& options, const std::string& token)
                     : options_(options), token_(token)
                 {
-                    auto url = boost::urls::parse_uri(options.server_).value();
-                    auto target =
-                        std::string(url.encoded_host()) + ":" + std::to_string(options.grpc_port_);
-                    ::grpc::ChannelArguments args;
-                    args.SetInt(GRPC_ARG_ENABLE_HTTP_PROXY, 0);
-                    stub_ = pb::Transfer::NewStub(::grpc::CreateCustomChannel(
-                        target, ::grpc::SslCredentials({options.trust_.pem(), {}, {}}), args));
+                    stub_ = pb::Transfer::NewStub(createChannel(options, true));
                 }
                 auto exchange(std::string_view action, const tx::IncrementalFrame& frame)
                     -> cobalt::task<tx::IncrementalFrame> override
