@@ -87,6 +87,83 @@ def check_http(f, folder):
     print("PASS HTTPS authorization, error statuses, keep-alive, legacy file listing and attributes")
 
 
+def check_links(f, grpc):
+    root = f.root / "链接属性"
+    root.mkdir()
+    real = root / "实际文件.txt"
+    real.write_bytes(b"x" * 377)
+    alias, copy = root / "hard", root / "copy"
+    alias.hardlink_to(real)
+    copy.write_bytes(real.read_bytes())
+    target = root / "sub"
+    target.mkdir()
+    (target / "empty").touch()
+    (root / "relative").symlink_to(real.name)
+    (root / "missing").symlink_to("absent")
+    (root / "absolute").symlink_to(real)
+    (root / "self").symlink_to("self")
+    (root / "hidden").symlink_to(".netdisk-download-x.part")
+    (root / "dir").symlink_to("sub", target_is_directory=True)
+    (root / ".netdisk-upload-x.part").touch()
+    # The executable is a private fixture copy. Ordinary queries do not create this database.
+    database = f.root / "bin" / "uploads.db"
+    database.touch(exist_ok=False)
+    (root / "db-alias").hardlink_to(database)
+    auth = f.login()
+    with closing(f.connect()) as conn:
+        conn.request("GET", "/service/capabilities", headers=auth)
+        assert json.load(conn.getresponse())["fileLinks"] == dict(version=1, inspect=True, compare=True)
+        req = dict(path=str(root), inspectLinks=True)
+        for op in ("list", "info"):
+            query(conn, op, req, {}, 401)
+            query(conn, op, dict(req, inspectLinks=1), auth, 400)
+        query(conn, "list", dict(req, sameFileAs=str(real)), auth, 400)
+        query(conn, "info", dict(path=str(real), sameFileAs=str(alias)), auth, 400)
+        query(conn, "info", dict(req, path=str(real), sameFileAs=str(root / "db-alias")), auth, 403)
+        query(conn, "info", dict(req, path=str(real), sameFileAs=str(root / "relative")), auth, 412)
+        rows = query(conn, "list", req, auth)
+        indexed = {r["fileName"]: r["linkInfo"] for r in rows}
+        assert set(indexed) == {real.name, "hard", "copy", "sub", "relative", "missing",
+                                "absolute", "self", "hidden", "dir"}, indexed
+        assert indexed["hard"] == indexed[real.name] == dict(kind="REGULAR", hardLinkCount="2")
+        assert indexed["relative"] == indexed["dir"] == dict(kind="SYMBOLIC_LINK")
+        for name, text in [("absolute", None), ("hidden", None), ("missing", "absent"), ("self", "self")]:
+            item = query(conn, "info", dict(req, path=str(root / name)), auth)
+            assert item["linkInfo"].get("target") == text and item["fileSize"] is None, item
+    for protocol in (["http", "grpc"] if grpc else ["http"]):
+        def run(op, path, *args, **kw):
+            return f.run(op, "--path", path, *args, protocol=protocol, **kw)
+        flag = "--inspect-links"
+        assert run("ls", root, flag) == rows
+        assert run("ls", root / "sub", flag)[0]["fileSize"] == "0"
+        assert "linkInfo" not in run("stat", real)[0]
+        link, = run("stat", root / "relative", flag, user="admin")
+        assert link["linkInfo"] == dict(kind="SYMBOLIC_LINK", target=real.name)
+        assert not link["isRegularFile"] and not link["isDirectory"]
+        assert run("stat", real, "--same-file-as", alias)[0]["sameFile"] is True
+        assert run("stat", real, "--same-file-as", copy)[0]["sameFile"] is False
+        run("stat", real, "--same-file-as", root / "relative", expected=1)
+        run("stat", root / "dir" / "empty", flag, expected=1)
+        run("stat", root / "db-alias", flag, expected=1)
+        run("stat", real, "--same-file-as", root / "db-alias", expected=1)
+        assert run("ls", root / "dir", flag)[0]["linkInfo"]["kind"] == "SYMBOLIC_LINK"
+    # A previous listing is not a snapshot. Re-query the same name after replacing the entry.
+    changed = root / "changed"
+    changed.hardlink_to(real)
+    auth = f.login()
+    with closing(f.connect()) as conn:
+        request = dict(path=str(changed), sameFileAs=str(real), inspectLinks=True)
+        assert query(conn, "info", request, auth)["sameFile"]
+        copy.replace(changed)
+        assert not query(conn, "info", request, auth)["sameFile"]
+        changed.unlink()
+        query(conn, "info", request, auth, 404)
+        changed.symlink_to(real.name)
+        query(conn, "info", request, auth, 412)
+        assert query(conn, "info", dict(path=str(changed), inspectLinks=True), auth)["linkInfo"]["target"] == real.name
+    print("PASS no-follow listing, stat, hard-link identity, replacement, deletion and protected entries")
+
+
 def check_clients(f, grpc):
     folder = f.root / "query"
     (folder / "empty").mkdir(parents=True)
@@ -169,6 +246,7 @@ def many(f, args, folder):
     for protocol in (["http", "grpc"] if args.grpc else ["http"]):
         if args.signals:
             interrupt(f, large, protocol)
+            interrupt(f, large, protocol, "ls", "--inspect-links")
             assert f.run("ls", "--path", folder / "empty", protocol=protocol) == []
         rows = f.run("ls", "--path", large, protocol=protocol)
         entries = {row["fileName"]: row for row in rows}
@@ -177,6 +255,9 @@ def many(f, args, folder):
         if reference is not None:
             assert entries == reference
         reference = entries
+        inspected = f.run("ls", "--path", large, "--inspect-links", protocol=protocol)
+        assert {r["fileName"] for r in inspected} == names and len(inspected) == len(names)
+        assert all(r["linkInfo"] == {"kind": "REGULAR", "hardLinkCount": "1"} for r in inspected)
         print("PASS 10,000 UTF-8 entries, streamed and checked,", protocol)
     return large
 
@@ -419,6 +500,7 @@ def run(args):
         with process(f.base, f.root):
             f.login()
             folder = check_clients(f, args.grpc)
+            check_links(f, args.grpc)
             large = many(f, args, folder)
             batch_limits(f, args, large)
         if args.lifecycle:

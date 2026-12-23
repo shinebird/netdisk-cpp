@@ -73,6 +73,7 @@ message GetCapabilitiesResponse {
   ArchiveTreeCapabilities background_archive_tree = 26;
   ArchiveLinkCapabilities archive_links = 27;
   ArchiveLinkCapabilities background_archive_links = 28;
+  FileLinkCapabilities file_links = 29;
 }
 
 enum ArchiveLinkFallback {
@@ -388,6 +389,27 @@ message ArchiveProfile {
   int32 default_level = 5;
 }
 
+message FileLinkCapabilities {
+  uint32 version = 1;
+  bool inspect = 2;
+  bool compare = 3;
+}
+
+message FileLinkInfo {
+  enum Kind {
+    UNSPECIFIED = 0;
+    REGULAR = 1;
+    DIRECTORY = 2;
+    SYMBOLIC_LINK = 3;
+    REPARSE_POINT = 4;
+    OTHER = 5;
+  }
+  Kind kind = 1;
+  optional uint64 hard_link_count = 2;
+  // Relative text only, on explicit detail queries. Does not imply a valid target.
+  optional string target = 3;
+}
+
 message FileInfo {
   string file_name = 1;
   string absolute_path = 2;
@@ -395,11 +417,13 @@ message FileInfo {
   // Absent if unavailable. A volume root reports its capacity.
   optional uint64 file_size = 4;
   int64 last_modified_ms = 5;
+  FileLinkInfo link_info = 6;
 }
 
 message ListFilesRequest {
   // Absolute UTF-8 path, or "root" for the list of filesystem roots.
   string path = 1;
+  bool inspect_links = 2;
 }
 
 message ListFilesResponse {
@@ -418,6 +442,8 @@ enum FileSearchType {
   FILE_SEARCH_ALL = 0;
   FILE_SEARCH_FILE = 1;
   FILE_SEARCH_DIRECTORY = 2;
+  FILE_SEARCH_SYMLINK = 3;
+  FILE_SEARCH_HARDLINKED = 4;
 }
 
 message SearchFilesRequest {
@@ -428,6 +454,7 @@ message SearchFilesRequest {
   bool case_sensitive = 5;
   optional uint32 limit = 6;
   optional uint32 max_depth = 7;
+  bool inspect_links = 8;
 }
 
 message FileSearchSummary {
@@ -455,11 +482,14 @@ message SearchFilesResponse {
 message GetFileInfoRequest {
   // Absolute UTF-8 path of a file or directory.
   string path = 1;
+  bool inspect_links = 2;
+  optional string same_file_as = 3;
 }
 
 message GetFileInfoResponse {
   FileInfo file = 1;
   bool is_regular_file = 2;
+  optional bool same_file = 3;
 }
 
 message ByteRange {

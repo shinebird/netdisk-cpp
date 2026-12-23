@@ -238,8 +238,9 @@ namespace netdisk::controller::grpc
 
         using Writer = agrpc::ServerWriteReactor<v1::ListFilesResponse>;
 
-        auto listFiles(Writer& reactor, Request& call, std::stop_token stop, std::string_view path,
-                       std::counting_semaphore<32>& listings) -> cobalt::task<::grpc::Status>
+        auto listFiles(Writer& reactor, Request& call, std::stop_token stop,
+                       const v1::ListFilesRequest& request, std::counting_semaphore<32>& listings)
+            -> cobalt::task<::grpc::Status>
         {
             if (!listings.try_acquire())
                 throw work::WorkException(work::WorkError::busy);
@@ -252,7 +253,7 @@ namespace netdisk::controller::grpc
                 {
                     call.check(stop);
                     if (!cursor)
-                        cursor.emplace(path);
+                        cursor.emplace(request.path(), request.inspect_links());
                     return cursor->next(stop);
                 };
                 auto batch =
@@ -270,13 +271,13 @@ namespace netdisk::controller::grpc
             co_return ::grpc::Status::OK;
         }
 
-        auto getFileInfo(Request& call, std::stop_token stop, std::string_view path,
+        auto getFileInfo(Request& call, std::stop_token stop, const v1::GetFileInfoRequest& request,
                          v1::GetFileInfoResponse& response) -> cobalt::task<::grpc::Status>
         {
             auto query = [&]
             {
                 call.check(stop);
-                return service::grpc::getFileInfo(path);
+                return service::grpc::getFileInfo(request);
             };
             response =
                 co_await work::run(call.workers_, work::WorkKind::file, std::move(query), stop);
@@ -1410,7 +1411,7 @@ namespace netdisk::controller::grpc
         return startCall<Writer>(
             executor_, {*context, authentication_, workers_, ready_.load(), bearer(*context)},
             [request, slots = &listings_](Writer& reactor, Request& call, std::stop_token stop)
-            { return listFiles(reactor, call, stop, request->path(), *slots); });
+            { return listFiles(reactor, call, stop, *request, *slots); });
     }
 
     auto TransferController::GetFileInfo(::grpc::CallbackServerContext* context,
@@ -1421,7 +1422,7 @@ namespace netdisk::controller::grpc
         return startCall<agrpc::ServerUnaryReactor>(
             executor_, {*context, authentication_, workers_, ready_.load(), bearer(*context)},
             [request, response](agrpc::ServerUnaryReactor&, Request& call, std::stop_token stop)
-            { return getFileInfo(call, stop, request->path(), *response); });
+            { return getFileInfo(call, stop, *request, *response); });
     }
 
     auto TransferController::DownloadFile(::grpc::CallbackServerContext* context,

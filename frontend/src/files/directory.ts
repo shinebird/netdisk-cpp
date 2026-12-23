@@ -9,12 +9,14 @@ export function useDirectory(signal:AbortSignal,configure:(caps?:Capabilities)=>
   const path=ref('root'),target=ref(''),requested=ref('root')
   const entries=shallowRef<Entry[]>([]),preview=shallowRef<Entry[]>([])
   const loading=ref(true),loaded=ref(false),received=ref(0),error=ref(''),cancelled=ref(false)
-  const canInspect=ref(false)
+  const canInspect=ref(false),inspectLinks=ref(false),canShowLinks=ref(false),canCompare=ref(false)
   let capabilities:ReturnType<typeof discoverFiles>|undefined
   function discover(){
     return capabilities??=discoverFiles(signal).then(caps=>{
       signal.throwIfAborted()
       canInspect.value=caps?.getFileInfo===true
+      canShowLinks.value=canInspect.value&&caps?.listFiles===true&&caps.fileLinks?.version===1&&caps.fileLinks.inspect===true
+      canCompare.value=canShowLinks.value&&caps?.fileLinks?.compare===true
       configure(caps)
       return caps
     }).catch(e=>{
@@ -35,7 +37,7 @@ export function useDirectory(signal:AbortSignal,configure:(caps?:Capabilities)=>
     target.value=path.value==='root'?'':path.value
   }
 
-  async function list(next:string){
+  async function list(next:string,inspect=inspectLinks.value){
     if(signal.aborted)return
     const id=++sequence
     active?.abort()
@@ -55,8 +57,9 @@ export function useDirectory(signal:AbortSignal,configure:(caps?:Capabilities)=>
         if(id!==sequence)return
         received.value=partial.length
         if(preview.value.length<pageSize)preview.value=partial.slice(0,pageSize)
-      })
+      },inspect)
       if(id!==sequence)return
+      inspectLinks.value=inspect
       entries.value=rows
       loaded.value=true
       path.value=next
@@ -87,5 +90,5 @@ export function useDirectory(signal:AbortSignal,configure:(caps?:Capabilities)=>
   signal.addEventListener('abort',cancel,{once:true})
   onMounted(()=>void list('root'))
   return {path,target,requested,entries,preview,loading,loaded,received,error,cancelled,
-    list,cancel,parent,refresh,canInspect}
+    list,cancel,parent,refresh,canInspect,inspectLinks,canShowLinks,canCompare}
 }

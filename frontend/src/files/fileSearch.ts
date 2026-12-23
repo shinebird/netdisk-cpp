@@ -42,7 +42,7 @@ export function archiveConflict(selected:Map<string,Entry>,relative=false){
 }
 
 export function useFileSearch(path:Ref<string>,entries:Ref<Entry[]>,loading:Ref<boolean>,
-  enabled:Ref<boolean>,signal:AbortSignal){
+  enabled:Ref<boolean>,signal:AbortSignal,inspectLinks:Ref<boolean>){
   const name=ref(''),kind=ref('all'),sensitive=ref(false),recursive=ref(false)
   const searching=ref(false),message=ref(''),warning=ref('')
   const results=shallowRef<Entry[]>()
@@ -53,7 +53,16 @@ export function useFileSearch(path:Ref<string>,entries:Ref<Entry[]>,loading:Ref<
     if(results.value)return results.value
     if(!filtering.value)return entries.value
     const text=sensitive.value?name.value:fold(name.value)
-    return entries.value.filter(e=>(kind.value==='all'||e.isDirectory===(kind.value==='directory'))&&
+    function matches(e:Entry){
+      switch(kind.value){
+        case 'file':return e.linkInfo?e.linkInfo.kind==='REGULAR':!e.isDirectory
+        case 'directory':return e.isDirectory
+        case 'symlink':return e.linkInfo?.kind==='SYMBOLIC_LINK'
+        case 'hardlinked':return (e.linkInfo?.hardLinkCount??0n)>1n
+        default:return true
+      }
+    }
+    return entries.value.filter(e=>matches(e)&&
       (sensitive.value?e.fileName:fold(e.fileName)).includes(text))
   }
   watch([entries,results,name,kind,sensitive],()=>{shown.value=filtered()},{flush:'sync',immediate:true})
@@ -102,7 +111,7 @@ export function useFileSearch(path:Ref<string>,entries:Ref<Entry[]>,loading:Ref<
     let scanned=0,skipped=0,summary=''
     try{
       const response=await query('search',path.value,request.signal,{name:name.value,type:kind.value,
-        recursive:true,caseSensitive:sensitive.value,limit})
+        recursive:true,caseSensitive:sensitive.value,limit,inspectLinks:inspectLinks.value||undefined})
       const rows=await readEntries(ndjson(response),request.signal,partial=>{
         if(active!==request)return
         if(results.value&&results.value.length<pageSize)results.value=partial.slice(0,pageSize)
@@ -111,7 +120,7 @@ export function useFileSearch(path:Ref<string>,entries:Ref<Entry[]>,loading:Ref<
         request.signal.throwIfAborted()
         if(row.type==='file'){
           if(received>=limit)invalid()
-          return entry(row.file)
+          return entry(row.file,inspectLinks.value)
         }
         if(row.type!=='progress'&&row.type!=='end')invalid()
         const n=count(row.scanned),omitted=count(row.skipped)

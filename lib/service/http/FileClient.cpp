@@ -47,6 +47,15 @@ namespace netdisk::service::http
             if (file.absolute_path_.empty() || file.absolute_path_.contains('\0') ||
                 file.file_name_.contains('\0'))
                 throw std::runtime_error("Invalid file metadata");
+            if (auto* info = object.if_contains("linkInfo"))
+            {
+                auto& links = file.link_info_.emplace();
+                links.kind_ = utils::filesystem::parseEntryKind(info->at("kind").as_string());
+                if (auto* count = info->as_object().if_contains("hardLinkCount"))
+                    links.hard_link_count_ = number<std::uint64_t>(*count);
+                if (auto* target = info->as_object().if_contains("target"))
+                    links.target_ = std::string(target->as_string());
+            }
             return file;
         }
 
@@ -94,8 +103,8 @@ namespace netdisk::service::http
                 }
 
                 auto open(const client::ClientOptions& options, const std::string& token,
-                          const std::string& path, bool list,
-                          const files::SearchOptions* search = nullptr)
+                          const std::string& path, bool list, bool inspect,
+                          const std::string* compare, const files::SearchOptions* search = nullptr)
                     -> cobalt::task<core::http::StreamSource>
                 {
                     wire::request<wire::string_body> request(wire::verb::post,
@@ -111,6 +120,10 @@ namespace netdisk::service::http
                     json::object body{
                         {"path", path}
                     };
+                    if (inspect)
+                        body["inspectLinks"] = true;
+                    if (compare)
+                        body["sameFileAs"] = *compare;
                     if (search)
                     {
                         body["name"] = search->name_;
@@ -145,13 +158,52 @@ namespace netdisk::service::http
         };
     } // namespace
 
+    static auto requireLinks(const client::ClientOptions& options, const std::string& token,
+                             bool compare) -> cobalt::task<void>
+    {
+        auto ex = co_await cobalt::this_coro::executor;
+        std::stop_source stop;
+        std::stop_callback cancel(options.stop_, [&] { stop.request_stop(); });
+        boost::asio::steady_timer timer(ex, std::chrono::seconds(60));
+        timer.async_wait(
+            [stop](boost::system::error_code ec) mutable
+            {
+                if (!ec)
+                    stop.request_stop();
+            });
+        Peer peer(ex, options, stop.get_token());
+        wire::request<wire::empty_body> request(wire::verb::get, "/service/capabilities", 11);
+        request.set(wire::field::host, peer.origin_.buffer());
+        request.set("username", options.username_);
+        request.set("Token", token);
+        request.keep_alive(false);
+        co_await peer.connection_.connect(true, {});
+        auto& socket = peer.connection_.stream();
+        co_await wire::async_write(socket, request, cobalt::use_op);
+        wire::response_parser<wire::string_body> response;
+        response.body_limit(files::max_bytes);
+        co_await wire::async_read(socket, peer.input_, response, cobalt::use_op);
+        if (response.get().result() != wire::status::not_found)
+        {
+            checkStatus(response.get().result());
+            auto doc = json::parse(response.get().body());
+            auto* value = doc.as_object().if_contains("fileLinks");
+            if (value && value->is_object() && value->at("version") == 1 &&
+                value->at("inspect") == true && (!compare || value->at("compare") == true))
+                co_return;
+        }
+        throw std::runtime_error("Server does not support link inspection or comparison");
+    }
+
     static auto readFiles(const client::ClientOptions& options, const std::string& token,
                           const std::string& path, const client::FileConsumer& consume,
-                          const files::SearchOptions* search, const client::SearchObserver* observe)
-        -> cobalt::task<files::SearchProgress>
+                          const files::SearchOptions* search, const client::SearchObserver* observe,
+                          bool inspect) -> cobalt::task<files::SearchProgress>
     {
+        if (inspect)
+            co_await requireLinks(options, token, false);
         Peer peer(co_await cobalt::this_coro::executor, options, options.stop_);
-        auto source = co_await peer.open(options, token, path, true, search);
+        auto source = co_await peer.open(options, token, path, true, inspect, nullptr, search);
         files::SearchProgress progress;
         std::array<char, 64 * 1024> buffer;
         std::string line;
@@ -215,6 +267,7 @@ namespace netdisk::service::http
                 if (search && count >= search->limit_)
                     throw std::runtime_error("Too many search results");
                 batch.push_back(decode(search ? object.at("file").as_object() : object));
+                files::validateLinks(batch.back(), inspect);
                 ++count;
                 if (batch.size() == files::max_files)
                 {
@@ -234,22 +287,26 @@ namespace netdisk::service::http
     }
 
     auto listFiles(const client::ClientOptions& options, const std::string& token,
-                   const std::string& path, const client::FileConsumer& consume)
+                   const std::string& path, const client::FileConsumer& consume, bool inspect)
         -> cobalt::task<void>
     {
-        co_await readFiles(options, token, path, consume, nullptr, nullptr);
+        co_await readFiles(options, token, path, consume, nullptr, nullptr, inspect);
     }
 
     auto searchFiles(const client::ClientOptions& options, const std::string& token,
                      const files::SearchOptions& query, const client::FileConsumer& consume,
                      const client::SearchObserver& observe) -> cobalt::task<files::SearchProgress>
     {
-        co_return co_await readFiles(options, token, query.path_, consume, &query, &observe);
+        co_return co_await readFiles(options, token, query.path_, consume, &query, &observe,
+                                     query.inspect_links_);
     }
 
     auto fileInfo(const client::ClientOptions& options, const std::string& token,
-                  const std::string& path) -> cobalt::task<files::FileDetails>
+                  const std::string& path, const files::QueryOptions& query)
+        -> cobalt::task<files::FileDetails>
     {
+        if (query.inspect_links_)
+            co_await requireLinks(options, token, query.same_file_as_.has_value());
         const auto ex = co_await cobalt::this_coro::executor;
         std::stop_source stop;
         std::stop_callback cancel(options.stop_, [&] { stop.request_stop(); });
@@ -261,13 +318,21 @@ namespace netdisk::service::http
                     stop.request_stop();
             });
         Peer peer(ex, options, stop.get_token());
-        auto source = co_await peer.open(options, token, path, false);
+        auto source = co_await peer.open(options, token, path, false, query.inspect_links_,
+                                         query.same_file_as_ ? &*query.same_file_as_ : nullptr);
         std::string body;
         std::array<char, 16384> block;
         while (auto n = co_await source(block))
             body.append(block.data(), n);
         const auto result = json::parse(body);
         const auto& object = result.as_object();
-        co_return files::FileDetails{decode(object), object.at("isRegularFile").as_bool()};
+        files::FileDetails details{decode(object), object.at("isRegularFile").as_bool()};
+        files::validateLinks(details.file_, query.inspect_links_, details.is_regular_file_);
+        if (auto* same = object.if_contains("sameFile"))
+            details.same_file_ = same->as_bool();
+        if (details.same_file_.has_value() != query.same_file_as_.has_value() ||
+            (details.same_file_ && !details.is_regular_file_))
+            throw std::runtime_error("Invalid file comparison");
+        co_return details;
     }
 } // namespace netdisk::service::http

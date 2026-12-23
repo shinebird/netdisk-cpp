@@ -1,6 +1,8 @@
 import {query} from './fileApi'
 
+export type LinkKind='REGULAR'|'DIRECTORY'|'SYMBOLIC_LINK'|'REPARSE_POINT'|'OTHER'
 export interface Entry {
+  linkInfo?:{kind:LinkKind;hardLinkCount?:bigint;target?:string}
   fileName:string
   absolutePath:string
   isDirectory:boolean
@@ -32,10 +34,26 @@ function integer(value:unknown,signed=false){
   return n
 }
 
-export function entry(value:unknown):Entry {
+export function entry(value:unknown,inspect=false,detail=false):Entry {
   const row=record(value)
-  return {...identity(row),fileSize:row.fileSize===null?null:integer(row.fileSize),
+  const result:Entry={...identity(row),fileSize:row.fileSize===null?null:integer(row.fileSize),
     lastModified:integer(row.lastModifiedMs,true)}
+  if(!inspect)return result
+  const {kind,hardLinkCount,target}=record(row.linkInfo)
+  if(kind!=='REGULAR'&&kind!=='DIRECTORY'&&kind!=='SYMBOLIC_LINK'&&kind!=='REPARSE_POINT'&&kind!=='OTHER')invalid()
+  if(result.isDirectory!==(kind==='DIRECTORY')||(detail&&row.isRegularFile!==(kind==='REGULAR')))invalid()
+  result.linkInfo={kind}
+  if(hardLinkCount!==undefined){
+    const n=integer(hardLinkCount)
+    if(kind!=='REGULAR'||n===0n)invalid()
+    result.linkInfo.hardLinkCount=n
+  }
+  if(target!==undefined){
+    if(!detail||kind!=='SYMBOLIC_LINK'||typeof target!=='string'||!target||
+      target.startsWith('/')||/[\\:\x00-\x1f\x7f]/.test(target)||new TextEncoder().encode(target).length>4096)invalid()
+    result.linkInfo.target=target
+  }
+  return result
 }
 
 function legacyEntry(value:unknown):Entry {
@@ -49,13 +67,15 @@ function legacyEntry(value:unknown):Entry {
     fileSize:fileSizeAvailable===false||!Number.isSafeInteger(fileSize)?null:BigInt(fileSize)}
 }
 
-export async function getFileInfo(path:string,signal:AbortSignal){
-  const response=await query('info',path,AbortSignal.any([signal,AbortSignal.timeout(60000)]))
+export async function getFileInfo(path:string,signal:AbortSignal,inspect=false,sameFileAs?:string){
+  const response=await query('info',path,AbortSignal.any([signal,AbortSignal.timeout(60000)]),
+    inspect?{inspectLinks:true,sameFileAs}:undefined)
   const row=record(await response.json())
-  const info=entry(row)
+  const info=entry(row,inspect,true)
+  if(sameFileAs!==undefined&&(typeof row.sameFile!=='boolean'||row.isRegularFile!==true))invalid()
   if(typeof row.isRegularFile!=='boolean'||(row.isRegularFile&&info.isDirectory)||
     info.absolutePath!==path)invalid()
-  return {...info,isRegularFile:row.isRegularFile}
+  return {...info,isRegularFile:row.isRegularFile,sameFile:row.sameFile}
 }
 
 // A transport chunk can contain many lines, or just part of one UTF-8 character.
@@ -119,24 +139,25 @@ export async function readEntries(body:ReadableStream<Uint8Array>,signal:AbortSi
   }finally{reader.releaseLock()}
 }
 
-export async function listFiles(path:string,stream:boolean,signal:AbortSignal,progress:Progress){
-  const response=await query(stream?'list':'listFiles',path,signal)
+export async function listFiles(path:string,stream:boolean,signal:AbortSignal,progress:Progress,inspect=false){
+  if(inspect&&!stream)invalid()
+  const response=await query(stream?'list':'listFiles',path,signal,inspect?{inspectLinks:true}:undefined)
   if(!stream){
     const rows=await response.json()
     if(!Array.isArray(rows))invalid()
     return rows.map(legacyEntry)
   }
-  return readList(ndjson(response),signal,progress)
+  return readList(ndjson(response),signal,progress,inspect)
 }
 
-export function readList(body:ReadableStream<Uint8Array>,signal:AbortSignal,progress:Progress){
+export function readList(body:ReadableStream<Uint8Array>,signal:AbortSignal,progress:Progress,inspect=false){
   return readEntries(body,signal,progress,(row,count)=>{
     if('end' in row){
       if(row.end!==true||Object.keys(row).length!==2||row.count!==String(count))
         throw new Error('目录列表结束记录或项目数不正确')
       return 'end'
     }
-    return entry(row)
+    return entry(row,inspect)
   })
 }
 

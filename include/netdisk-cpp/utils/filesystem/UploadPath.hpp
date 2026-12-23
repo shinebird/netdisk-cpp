@@ -16,5 +16,6 @@ namespace netdisk::utils::filesystem
     auto uploadSnapshot(const std::filesystem::path& path, bool unique)
         -> std::optional<UploadSnapshot>;
     auto uploadDatabasePath() -> const std::filesystem::path&;
+    auto protectedEntryName(const std::filesystem::path& path) -> bool;
     auto reservedUploadPath(const std::filesystem::path& path) -> bool;
 } // namespace netdisk::utils::filesystem

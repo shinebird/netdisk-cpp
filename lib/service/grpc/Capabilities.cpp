@@ -10,6 +10,10 @@ namespace netdisk::service::grpc
         response.Clear();
         response.set_version(1);
         response.set_list_files(true);
+        auto& file_links = *response.mutable_file_links();
+        file_links.set_version(1);
+        file_links.set_inspect(true);
+        file_links.set_compare(true);
         auto& search = *response.mutable_file_search();
         search.set_version(1);
         search.set_max_results(files::max_results);

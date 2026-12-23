@@ -1,5 +1,7 @@
 #pragma once
 
+#include "netdisk-cpp/utils/filesystem/FileLinks.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -20,23 +22,34 @@ namespace netdisk::service::files
             std::optional<std::uint64_t> file_size_;
             std::int64_t last_modified_ms_{};
             bool is_directory_{};
+            std::optional<utils::filesystem::LinkInfo> link_info_{};
     };
 
     struct FileDetails
     {
             FileInfo file_;
             bool is_regular_file_{};
+            std::optional<bool> same_file_{};
     };
 
-    auto absolutePath(std::string_view text) -> std::filesystem::path;
+    struct QueryOptions
+    {
+            bool inspect_links_{};
+            std::optional<std::string> same_file_as_{};
+    };
+
+    void validateLinks(const FileInfo& file, bool inspect, std::optional<bool> regular = {});
+    auto inspectedFile(const std::filesystem::path& path, utils::filesystem::InspectedEntry entry)
+        -> FileInfo;
+    auto absolutePath(std::string_view text, bool inspect = false) -> std::filesystem::path;
     auto checkedStatus(const std::filesystem::path& path) -> std::filesystem::file_status;
-    auto getFileInfo(std::string_view path) -> FileDetails;
+    auto getFileInfo(std::string_view path, const QueryOptions& options = {}) -> FileDetails;
 
     // Owned by one request. Construct and advance only on file workers.
     class FileListing
     {
         public:
-            explicit FileListing(std::string_view path);
+            explicit FileListing(std::string_view path, bool inspect = false);
             FileListing(const FileListing&) = delete;
             auto operator=(const FileListing&) -> FileListing& = delete;
 
@@ -47,5 +60,8 @@ namespace netdisk::service::files
             std::vector<std::filesystem::path> paths_;
             std::size_t index_{};
             std::filesystem::directory_iterator directory_;
+            bool inspect_{};
+            std::unique_ptr<utils::filesystem::LinkDirectory> links_;
+            std::optional<FileInfo> single_;
     };
 } // namespace netdisk::service::files

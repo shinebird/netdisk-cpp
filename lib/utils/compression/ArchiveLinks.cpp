@@ -1,4 +1,5 @@
 #include "netdisk-cpp/utils/compression/ArchiveLinks.hpp"
+#include "../filesystem/FileIdentity.hpp"
 #include "ExtractionDirectory.hpp"
 #include "LinkedSource.hpp"
 #include "netdisk-cpp/utils/compression/StagedExtraction.hpp"
@@ -67,13 +68,8 @@ namespace netdisk::utils::compression
                 (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_DEVICE | FILE_ATTRIBUTE_REPARSE_POINT))
                 invalid();
             info.multiple_ = s.nNumberOfLinks > 1;
-            FILE_ID_INFO id{};
-            if (GetFileInformationByHandleEx(h, FileIdInfo, &id, sizeof(id)))
-            {
-                info.id_ = std::to_string(id.VolumeSerialNumber) + ":";
-                info.id_.append(reinterpret_cast<const char*>(id.FileId.Identifier),
-                                sizeof(id.FileId.Identifier));
-            }
+            if (auto key = filesystem::fileIdentity(h))
+                info.id_ = std::move(*key);
             else
             {
                 if (info.multiple_)
@@ -108,7 +104,7 @@ namespace netdisk::utils::compression
             if (fstat(fd.get(), &s) || !S_ISREG(s.st_mode))
                 invalid();
             info.multiple_ = s.st_nlink > 1;
-            info.id_ = std::format("{}:{}", s.st_dev, s.st_ino);
+            info.id_ = filesystem::fileIdentity(s);
             info.version_ =
                 info.id_ + std::format(":{}:{}:{}:{}:{}", s.st_size, s.st_mtim.tv_sec,
                                        s.st_mtim.tv_nsec, s.st_ctim.tv_sec, s.st_ctim.tv_nsec);

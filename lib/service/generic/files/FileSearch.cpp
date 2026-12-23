@@ -94,6 +94,10 @@ namespace netdisk::service::files
             return "file";
         case SearchType::directory:
             return "directory";
+        case SearchType::symlink:
+            return "symlink";
+        case SearchType::hardlinked:
+            return "hardlinked";
         }
         throw std::invalid_argument("Invalid search type");
     }
@@ -105,6 +109,9 @@ namespace netdisk::service::files
             !options.limit_ || options.limit_ > max_results || !options.max_depth_ ||
             options.max_depth_ > max_depth)
             throw std::invalid_argument("Invalid search parameters");
+        if (!options.inspect_links_ &&
+            (options.type_ == SearchType::symlink || options.type_ == SearchType::hardlinked))
+            throw std::invalid_argument("Link search requires link inspection");
         (void)searchType(options.type_);
     }
 
@@ -137,15 +144,48 @@ namespace netdisk::service::files
         budget_.owners_[slot_].reset();
     }
 
+    FileSearch::Cursor::Cursor(const fs::path& root, bool inspect)
+    {
+        if (inspect)
+        {
+            links_ = std::make_unique<utils::filesystem::LinkDirectory>(root);
+            path_ = links_->next();
+        }
+        else
+        {
+            it_ = fs::directory_iterator(root);
+            if (it_ != fs::directory_iterator{})
+                path_ = it_->path();
+        }
+    }
+    void FileSearch::Cursor::advance()
+    {
+        if (links_)
+            path_ = links_->next();
+        else
+        {
+            ++it_;
+            path_ = it_ == fs::directory_iterator{} ? fs::path{} : it_->path();
+        }
+    }
+
     FileSearch::FileSearch(SearchOptions options)
         : options_(std::move(options)), last_(std::chrono::steady_clock::now())
     {
         validateSearch(options_);
-        auto root = absolutePath(options_.path_);
+        auto root = absolutePath(options_.path_, options_.inspect_links_);
+        if (options_.inspect_links_)
+        {
+            if (utils::filesystem::inspectEntry(root).links_.kind_ !=
+                utils::filesystem::EntryKind::directory)
+                throw std::system_error(std::make_error_code(std::errc::operation_not_supported));
+            stack_.emplace_back(root, true);
+            return;
+        }
         transfer::checkBatchPath(root);
         if (!fs::is_directory(checkedStatus(root)))
             throw std::system_error(std::make_error_code(std::errc::operation_not_supported));
-        stack_.emplace_back(root);
+        stack_.emplace_back(root, false);
     }
 
     auto FileSearch::next(std::stop_token stop) -> SearchBatch
@@ -158,65 +198,86 @@ namespace netdisk::service::files
         {
             if (stop.stop_requested())
                 throw work::WorkException(work::WorkError::cancelled);
-            while (!stack_.empty() && stack_.back() == fs::directory_iterator{})
+            while (!stack_.empty() && stack_.back().path_.empty())
                 stack_.pop_back();
             if (stack_.empty() || progress_.matched_ == options_.limit_ ||
                 progress_.scanned_ == max_scanned)
                 break;
-            const auto entry = *stack_.back();
-            const auto& path = entry.path();
+            auto& cursor = stack_.back();
+            const auto& path = cursor.path_;
             // Each native code unit takes at most six bytes even as a JSON escape.
-            const auto cost = 256 + 6 * (path.native().size() + path.filename().native().size());
+            const auto cost = (options_.inspect_links_ ? 512 : 256) +
+                              6 * (path.native().size() + path.filename().native().size());
             if (cost > budget && !batch.files_.empty())
                 break;
-            std::error_code ec;
-            stack_.back().increment(ec);
-            if (ec)
-                throw std::system_error(ec);
+            auto current = std::move(cursor.path_);
+            std::optional<fs::directory_entry> entry;
+            if (!cursor.links_)
+                entry = *cursor.it_;
+            cursor.advance();
             ++progress_.scanned_;
             try
             {
-                const auto type = kind(path);
-                if (!type || utils::filesystem::reservedUploadPath(path))
-                {
-                    ++progress_.skipped_;
-                    continue;
-                }
-                const auto name = text(path.filename());
+                auto name = text(current.filename());
                 if (!validText(name))
                 {
                     ++progress_.skipped_;
                     continue;
                 }
-                const bool dir = *type == SearchType::directory;
-                if ((options_.type_ == SearchType::all || options_.type_ == *type) &&
-                    matches(name, options_))
+                const bool hit = matches(name, options_);
+                bool dir{};
+                if (cursor.links_)
                 {
-                    const data::ShareableFile info(entry);
-                    batch.files_.push_back(
-                        {name, text(path), info.file_size_, info.last_modified_, dir});
-                    ++progress_.matched_;
-                    budget -= std::min(budget, cost);
+                    using Kind = utils::filesystem::EntryKind;
+                    auto metadata = cursor.links_->inspect(current);
+                    const auto type = metadata.links_.kind_;
+                    const auto filter = options_.type_;
+                    dir = type == Kind::directory;
+                    if (hit &&
+                        (filter == SearchType::all || (filter == SearchType::directory && dir) ||
+                         (filter == SearchType::file && type == Kind::regular) ||
+                         (filter == SearchType::symlink && type == Kind::symbolic_link) ||
+                         (filter == SearchType::hardlinked &&
+                          metadata.links_.hard_link_count_ > 1)))
+                    {
+                        batch.files_.push_back(inspectedFile(current, std::move(metadata)));
+                        ++progress_.matched_;
+                        budget -= std::min(budget, cost);
+                    }
+                }
+                else
+                {
+                    const auto type = kind(current);
+                    if (!type || utils::filesystem::reservedUploadPath(current))
+                    {
+                        ++progress_.skipped_;
+                        continue;
+                    }
+                    dir = *type == SearchType::directory;
+                    if (hit && (options_.type_ == SearchType::all || options_.type_ == *type))
+                    {
+                        const data::ShareableFile info(*entry);
+                        batch.files_.push_back({std::move(name), text(current), info.file_size_,
+                                                info.last_modified_, dir});
+                        ++progress_.matched_;
+                        budget -= std::min(budget, cost);
+                    }
                 }
                 if (options_.recursive_ && dir)
                 {
                     if (stack_.size() >= options_.max_depth_)
                         depth_limited_ = true;
+                    else if (!cursor.links_ && kind(current) != SearchType::directory)
+                        ++progress_.skipped_;
                     else
-                    {
-                        if (kind(path) != SearchType::directory)
-                        {
-                            ++progress_.skipped_;
-                            continue;
-                        }
-                        stack_.emplace_back(path);
-                    }
+                        stack_.emplace_back(current, options_.inspect_links_);
                 }
             }
             catch (const std::system_error& error)
             {
                 const auto code = error.code();
-                if (code != std::errc::permission_denied &&
+                if ((!options_.inspect_links_ || code != std::errc::operation_not_supported) &&
+                    code != std::errc::permission_denied &&
                     code != std::errc::operation_not_permitted &&
                     code != std::errc::no_such_file_or_directory &&
                     code != std::errc::not_a_directory && code != std::errc::illegal_byte_sequence)
@@ -224,7 +285,7 @@ namespace netdisk::service::files
                 ++progress_.skipped_;
             }
         }
-        while (!stack_.empty() && stack_.back() == fs::directory_iterator{})
+        while (!stack_.empty() && stack_.back().path_.empty())
             stack_.pop_back();
         if (stack_.empty())
             progress_.end_ = depth_limited_ ? SearchEnd::depth_limit : SearchEnd::completed;

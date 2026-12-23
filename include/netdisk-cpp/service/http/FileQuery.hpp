@@ -22,6 +22,6 @@ namespace netdisk::service::http
     auto searchFiles(files::SearchOptions options, core::http::Connection& connection,
                      core::http::Config& config) -> boost::cobalt::task<void>;
     auto queryFiles(std::string_view path, core::http::Connection& connection,
-                    core::http::Config& config, std::counting_semaphore<32>* listings)
-        -> boost::cobalt::task<void>;
+                    core::http::Config& config, std::counting_semaphore<32>* listings,
+                    const files::QueryOptions& options) -> boost::cobalt::task<void>;
 } // namespace netdisk::service::http

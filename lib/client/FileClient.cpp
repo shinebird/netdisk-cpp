@@ -39,7 +39,8 @@ namespace netdisk::client
             throw std::logic_error("File client busy");
     }
 
-    auto FileClient::list(std::string path, FileConsumer consume) -> boost::cobalt::task<void>
+    auto FileClient::list(std::string path, FileConsumer consume, bool inspect)
+        -> boost::cobalt::task<void>
     {
         if (!consume)
             throw std::invalid_argument("Missing file consumer");
@@ -47,9 +48,9 @@ namespace netdisk::client
         boost::scope::scope_exit release([&] { busy_ = false; });
 #ifdef NETDISK_ENABLE_GRPC
         if (options_.protocol_ == Protocol::grpc)
-            co_return co_await service::grpc::listFiles(options_, token_, path, consume);
+            co_return co_await service::grpc::listFiles(options_, token_, path, consume, inspect);
 #endif
-        co_await service::http::listFiles(options_, token_, path, consume);
+        co_await service::http::listFiles(options_, token_, path, consume, inspect);
     }
 
     auto FileClient::search(service::files::SearchOptions query, FileConsumer consume,
@@ -69,14 +70,18 @@ namespace netdisk::client
         co_return co_await service::http::searchFiles(options_, token_, query, consume, observe);
     }
 
-    auto FileClient::stat(std::string path) -> boost::cobalt::task<FileDetails>
+    auto FileClient::stat(std::string path, service::files::QueryOptions query)
+        -> boost::cobalt::task<FileDetails>
     {
+        if (query.same_file_as_ && (!query.inspect_links_ || query.same_file_as_->empty() ||
+                                    query.same_file_as_->contains('\0')))
+            throw std::invalid_argument("Invalid comparison path");
         beginQuery(path);
         boost::scope::scope_exit release([&] { busy_ = false; });
 #ifdef NETDISK_ENABLE_GRPC
         if (options_.protocol_ == Protocol::grpc)
-            co_return co_await service::grpc::fileInfo(options_, token_, path);
+            co_return co_await service::grpc::fileInfo(options_, token_, path, query);
 #endif
-        co_return co_await service::http::fileInfo(options_, token_, path);
+        co_return co_await service::http::fileInfo(options_, token_, path, query);
     }
 } // namespace netdisk::client

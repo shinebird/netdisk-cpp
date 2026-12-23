@@ -107,6 +107,8 @@ netdisk stat --server https://localhost:8443 --username user --protocol grpc --g
 
 标准输出每项一行 JSON。目录按服务端枚举顺序逐批返回，仅退出码为 0 才表示完整成功。`find` 只匹配文件名或目录名，默认查当前目录，最多返回 1,000 项。截断或跳过项目时退出码为 2，统计写入标准错误。HTTPS 接口为 `POST /service/file/list`、`POST /service/file/search` 和 `POST /service/file/info`。`netdisk upload list`、`netdisk download list` 仍查询本机任务。
 
+打包 LLVM 等包含文件别名的目录前，可用 `ls --inspect-links` 查看链接类型，用 `stat --inspect-links` 查看软链接的相对目标。`find --type symlink` 查找软链接，`find --type hardlinked` 查找拥有多个名称的普通文件。解包后，`stat --same-file-as` 可验证硬链接关系。网页可在「列表设置」中开启「显示链接信息」。[检查链接关系](docs/native-files.md#检查链接关系)和[打包时保留链接](docs/archive-links.md)可分别启用。
+
 网页「文件管理」按服务端能力启用流式目录预览和按需刷新属性。读完并校验后全局排序，每页 100 项，可跨页选择。取消或出错时保留上次成功打开的目录。输入关键词可即时筛选整个已加载目录，旧版服务端也可用。服务器支持搜索时，勾选「包含子目录」并按回车即可递归查找。详见[远端文件查询与双协议接口](docs/native-files.md)。
 
 点击「下载」保存普通文件或目录的 `.7z`。支持[浏览器下载与预览](docs/native-download.md#浏览器下载与预览)的服务端通过 HTTPS 正文接收路径，下载和预览地址均不含用户名、登录令牌或源路径。浏览器可为同一版本的文件请求剩余字节，能否自动恢复取决于浏览器。旧版服务端仍使用含登录信息的旧接口，请勿分享这些地址。

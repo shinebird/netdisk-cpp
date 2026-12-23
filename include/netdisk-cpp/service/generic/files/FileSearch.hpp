@@ -16,7 +16,9 @@ namespace netdisk::service::files
     {
         all,
         file,
-        directory
+        directory,
+        symlink,
+        hardlinked
     };
     enum class SearchEnd : std::uint8_t
     {
@@ -31,6 +33,7 @@ namespace netdisk::service::files
             SearchType type_ = SearchType::all;
             bool recursive_{}, case_sensitive_{};
             std::uint32_t limit_ = 1000, max_depth_ = 32;
+            bool inspect_links_{};
     };
     struct SearchProgress
     {
@@ -82,7 +85,15 @@ namespace netdisk::service::files
         private:
             SearchOptions options_;
             SearchProgress progress_;
-            std::vector<std::filesystem::directory_iterator> stack_;
+            struct Cursor
+            {
+                    std::filesystem::directory_iterator it_;
+                    std::unique_ptr<utils::filesystem::LinkDirectory> links_;
+                    std::filesystem::path path_;
+                    Cursor(const std::filesystem::path& root, bool inspect);
+                    void advance();
+            };
+            std::vector<Cursor> stack_;
             std::chrono::steady_clock::time_point last_;
             bool depth_limited_{};
     };

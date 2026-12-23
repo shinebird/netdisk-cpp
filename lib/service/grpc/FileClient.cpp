@@ -61,6 +61,23 @@ namespace netdisk::service::grpc
             }
         }
 
+        auto requireLinks(Stub& stub, const client::ClientOptions& options,
+                          const std::string& token, bool compare) -> cobalt::task<void>
+        {
+            pb::GetCapabilitiesRequest request;
+            pb::GetCapabilitiesResponse response;
+            auto ex = boost::asio::make_strand(co_await cobalt::this_coro::executor);
+            auto op = agrpc::make_reactor<agrpc::ClientUnaryReactor>(ex);
+            op->context().AddMetadata("authorization", "Bearer " + token);
+            op->context().set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(60));
+            op->start(&Stub::async::GetCapabilities, stub.async(), request, response);
+            std::stop_callback cancel(options.stop_, [&] { op->context().TryCancel(); });
+            checkStatus(co_await op->wait_for_finish(cobalt::use_op));
+            const auto& caps = response.file_links();
+            if (caps.version() != 1 || !caps.inspect() || (compare && !caps.compare()))
+                throw std::runtime_error("Server does not support link inspection or comparison");
+        }
+
         auto decode(const pb::FileInfo& input) -> files::FileInfo
         {
             if (input.absolute_path().empty() || input.absolute_path().contains('\0') ||
@@ -73,6 +90,36 @@ namespace netdisk::service::grpc
                 file.file_size_ = input.file_size();
             file.is_directory_ = input.is_directory();
             file.last_modified_ms_ = input.last_modified_ms();
+            if (input.has_link_info())
+            {
+                auto& links = file.link_info_.emplace();
+                const auto& info = input.link_info();
+                using Kind = utils::filesystem::EntryKind;
+                switch (info.kind())
+                {
+                case pb::FileLinkInfo::REGULAR:
+                    links.kind_ = Kind::regular;
+                    break;
+                case pb::FileLinkInfo::DIRECTORY:
+                    links.kind_ = Kind::directory;
+                    break;
+                case pb::FileLinkInfo::SYMBOLIC_LINK:
+                    links.kind_ = Kind::symbolic_link;
+                    break;
+                case pb::FileLinkInfo::REPARSE_POINT:
+                    links.kind_ = Kind::reparse_point;
+                    break;
+                case pb::FileLinkInfo::OTHER:
+                    links.kind_ = Kind::other;
+                    break;
+                default:
+                    throw std::runtime_error("Invalid file kind");
+                }
+                if (info.has_hard_link_count())
+                    links.hard_link_count_ = info.hard_link_count();
+                if (info.has_target())
+                    links.target_ = info.target();
+            }
             return file;
         }
     } // namespace
@@ -83,6 +130,8 @@ namespace netdisk::service::grpc
         -> cobalt::task<void>
     {
         auto stub = makeStub(options);
+        if (request.inspect_links())
+            co_await requireLinks(*stub, options, token, false);
         Message message;
         auto ex = boost::asio::make_strand(co_await cobalt::this_coro::executor);
         auto op = agrpc::make_reactor<agrpc::ClientReadReactor<Message>>(ex);
@@ -104,7 +153,10 @@ namespace netdisk::service::grpc
                     throw std::runtime_error("Invalid gRPC listing batch");
                 batch.clear();
                 for (const auto& file : message.files())
+                {
                     batch.push_back(decode(file));
+                    files::validateLinks(batch.back(), request.inspect_links());
+                }
                 co_await receive(message, batch);
             }
         }
@@ -120,10 +172,11 @@ namespace netdisk::service::grpc
     }
 
     auto listFiles(const client::ClientOptions& options, const std::string& token,
-                   const std::string& path, const client::FileConsumer& consume)
+                   const std::string& path, const client::FileConsumer& consume, bool inspect)
         -> cobalt::task<void>
     {
         pb::ListFilesRequest request;
+        request.set_inspect_links(inspect);
         request.set_path(path);
         auto receive = [&](const auto&, const std::vector<files::FileInfo>& batch)
         {
@@ -140,6 +193,7 @@ namespace netdisk::service::grpc
                      const client::SearchObserver& observe) -> cobalt::task<files::SearchProgress>
     {
         pb::SearchFilesRequest request;
+        request.set_inspect_links(query.inspect_links_);
         request.set_path(query.path_);
         request.set_name(query.name_);
         request.set_recursive(query.recursive_);
@@ -156,6 +210,12 @@ namespace netdisk::service::grpc
             break;
         case files::SearchType::directory:
             request.set_type(pb::FILE_SEARCH_DIRECTORY);
+            break;
+        case files::SearchType::symlink:
+            request.set_type(pb::FILE_SEARCH_SYMLINK);
+            break;
+        case files::SearchType::hardlinked:
+            request.set_type(pb::FILE_SEARCH_HARDLINKED);
             break;
         }
         files::SearchProgress progress;
@@ -201,10 +261,16 @@ namespace netdisk::service::grpc
     }
 
     auto fileInfo(const client::ClientOptions& options, const std::string& token,
-                  const std::string& path) -> cobalt::task<files::FileDetails>
+                  const std::string& path, const files::QueryOptions& query)
+        -> cobalt::task<files::FileDetails>
     {
         auto stub = makeStub(options);
+        if (query.inspect_links_)
+            co_await requireLinks(*stub, options, token, query.same_file_as_.has_value());
         pb::GetFileInfoRequest request;
+        request.set_inspect_links(query.inspect_links_);
+        if (query.same_file_as_)
+            request.set_same_file_as(*query.same_file_as_);
         request.set_path(path);
         pb::GetFileInfoResponse response;
         auto ex = boost::asio::make_strand(co_await cobalt::this_coro::executor);
@@ -216,6 +282,13 @@ namespace netdisk::service::grpc
         checkStatus(co_await op->wait_for_finish(cobalt::use_op));
         if (!response.has_file())
             throw std::runtime_error("Missing gRPC file information");
-        co_return files::FileDetails{decode(response.file()), response.is_regular_file()};
+        files::FileDetails details{decode(response.file()), response.is_regular_file()};
+        files::validateLinks(details.file_, query.inspect_links_, details.is_regular_file_);
+        if (response.has_same_file() != query.same_file_as_.has_value() ||
+            (response.has_same_file() && !details.is_regular_file_))
+            throw std::runtime_error("Invalid file comparison");
+        if (response.has_same_file())
+            details.same_file_ = response.same_file();
+        co_return details;
     }
 } // namespace netdisk::service::grpc

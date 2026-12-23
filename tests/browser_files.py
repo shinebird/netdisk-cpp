@@ -33,6 +33,13 @@ def run(root, exe, grpc):
         (nested / "Report.txt").write_bytes(name.encode() + b"x" * 377)
     for i in range(215):
         (tree / "Report A" / f"Doc{i}.TXT").touch()
+    links = root / "link-ui"
+    links.mkdir()
+    body = links / "实际文件"
+    body.write_bytes(b"n" * 377)
+    (links / "alias").symlink_to(body.name)
+    (links / "hard").hardlink_to(body)
+    (links / "copy").write_bytes(body.read_bytes())
     with process(f.base, root):
         f.login()
         rows = f.run("ls", "--path", folder)
@@ -44,10 +51,15 @@ def run(root, exe, grpc):
         expected = root / "expected.json"
         expected.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
         scripts = Path(__file__).resolve().parents[1] / "frontend" / "tests"
-        for script, args in [("file-search.mjs", [tree, folder, root / "tree.zip"]),
+        for script, args in [("file-links.mjs", [links, root / "linked.tar"]),
+                             ("file-search.mjs", [tree, folder, root / "tree.zip"]),
                              ("file-list.mjs", [folder, small, expected]), ("entry-pages.mjs", [])]:
             subprocess.run(["node", scripts / script, f.origin, "user", *args],
                            env={**f.env, "NETDISK_TEST_PASSWORD": f.secret}, check=True, timeout=240)
+        with tarfile.open(root / "linked.tar") as archive:
+            assert set(archive.getnames()) == {"alias", body.name}
+            assert archive.getmember("alias").issym() and archive.getmember("alias").linkname == body.name
+            assert archive.extractfile(body.name).read() == body.read_bytes()
         with zipfile.ZipFile(root / "tree.zip") as archive:
             assert sorted(archive.namelist()) == ["Report A/Report.txt", "Report B/Report.txt"]
             for name in archive.namelist():

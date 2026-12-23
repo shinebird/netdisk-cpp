@@ -34,10 +34,12 @@ namespace netdisk::client
             auto operator=(const FileClient&) -> FileClient& = delete;
 
             auto login(std::string password) -> boost::cobalt::task<void>;
-            auto list(std::string path, FileConsumer consume) -> boost::cobalt::task<void>;
+            auto list(std::string path, FileConsumer consume, bool inspect = false)
+                -> boost::cobalt::task<void>;
             auto search(service::files::SearchOptions query, FileConsumer consume,
                         SearchObserver observe = {})
                 -> boost::cobalt::task<service::files::SearchProgress>;
-            auto stat(std::string path) -> boost::cobalt::task<FileDetails>;
+            auto stat(std::string path, service::files::QueryOptions query = {})
+                -> boost::cobalt::task<FileDetails>;
     };
 } // namespace netdisk::client

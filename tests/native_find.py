@@ -118,6 +118,42 @@ def basic(f, protocols, auth):
     print("PASS link subtree skipped and link root denied")
 
 
+def find_links(f, protocols, auth):
+    root = f.root / "link-search"
+    root.mkdir()
+    folder = root / "sub"
+    folder.mkdir()
+    plain = folder / "test.data"
+    plain.touch()
+    (root / "test.hard").hardlink_to(plain)
+    (root / "test.link").symlink_to("sub/test.data")
+    (root / "test.self").symlink_to("test.self")
+    (root / "test.dir").symlink_to("sub", target_is_directory=True)
+    if sys.platform == "win32":
+        import _winapi
+        _winapi.CreateJunction(str(folder), str(root / "test.junction"))
+    base = dict(path=str(root), recursive=True, name="test", inspectLinks=True)
+    with closing(f.connect()) as conn:
+        search(conn, dict(base, type="symlink", inspectLinks=False), auth, 400)
+        search(conn, dict(base, inspectLinks="true"), auth, 400)
+        rows, end = search(conn, base, auth)
+        assert end["skipped"] == "0" and len(rows) == (6 if sys.platform == "win32" else 5)
+        if sys.platform == "win32":
+            assert next(e for e in rows if e["fileName"] == "test.junction")["linkInfo"]["kind"] == "REPARSE_POINT"
+        assert all("target" not in r["linkInfo"] for r in rows)
+    for protocol in protocols:
+        def find(*args, **kw):
+            return f.run("find", "--path", root, "--name", "test", "--recursive",
+                         *args, protocol=protocol, **kw)
+        assert find("--inspect-links") == rows
+        assert {e["fileName"] for e in find("--type", "symlink")} == {"test.self", "test.dir", "test.link"}
+        hard = find("--type", "hardlinked")
+        assert {e["fileName"] for e in hard} == {"test.data", "test.hard"}
+        assert find("--inspect-links", "--type", "file") == hard
+        assert len(find("--type", "hardlinked", "--limit", "1", expected=2)) == 1
+    print("PASS link filters, no directory link traversal, paired hard links and result limit")
+
+
 def rpc_checks(f, auth, root):
     import grpc
     from google.protobuf import message_factory
@@ -164,8 +200,11 @@ def large(f, auth, protocols, root, signals):
         assert not rows and summary["scanned"] == "100000" and summary["reason"] == "COMPLETED"
     for proto in protocols:
         assert len(f.run("find", "--path", root, "--name", "target", protocol=proto)) == 1
+        row, = f.run("find", "--path", root, "--name", "target", "--inspect-links", protocol=proto)
+        assert row["linkInfo"]["kind"] == "REGULAR"
         if signals:
             interrupt(f, root, proto, "find", "--name", "文档", "--limit", "10000")
+            interrupt(f, root, proto, "find", "--name", "文档", "--limit", "10000", "--inspect-links")
         print("PASS sparse search over 100,000 entries", proto)
     with ExitStack() as stalled:
         auth = f.login()
@@ -221,6 +260,7 @@ def run(args):
         protocols = ["http", "grpc"] if args.grpc else ["http"]
         with process(f.base, f.root):
             basic(f, protocols, f.login())
+            find_links(f, protocols, f.login())
             if args.grpc:
                 rpc_checks(f, f.login(), root)
             if args.large:

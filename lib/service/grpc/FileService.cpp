@@ -20,6 +20,34 @@ namespace netdisk::service::grpc
             if (file.file_size_)
                 result.set_file_size(*file.file_size_);
             result.set_last_modified_ms(file.last_modified_ms_);
+            if (file.link_info_)
+            {
+                auto& links = *file.link_info_;
+                auto& info = *result.mutable_link_info();
+                using enum utils::filesystem::EntryKind;
+                switch (links.kind_)
+                {
+                case regular:
+                    info.set_kind(v1::FileLinkInfo::REGULAR);
+                    break;
+                case directory:
+                    info.set_kind(v1::FileLinkInfo::DIRECTORY);
+                    break;
+                case symbolic_link:
+                    info.set_kind(v1::FileLinkInfo::SYMBOLIC_LINK);
+                    break;
+                case reparse_point:
+                    info.set_kind(v1::FileLinkInfo::REPARSE_POINT);
+                    break;
+                case other:
+                    info.set_kind(v1::FileLinkInfo::OTHER);
+                    break;
+                }
+                if (links.hard_link_count_)
+                    info.set_hard_link_count(*links.hard_link_count_);
+                if (links.target_)
+                    info.set_target(std::move(*links.target_));
+            }
             return result;
         }
 
@@ -45,9 +73,16 @@ namespace netdisk::service::grpc
         case v1::FILE_SEARCH_DIRECTORY:
             options.type_ = files::SearchType::directory;
             break;
+        case v1::FILE_SEARCH_SYMLINK:
+            options.type_ = files::SearchType::symlink;
+            break;
+        case v1::FILE_SEARCH_HARDLINKED:
+            options.type_ = files::SearchType::hardlinked;
+            break;
         default:
             throw std::invalid_argument("Invalid search type");
         }
+        options.inspect_links_ = input.inspect_links();
         options.recursive_ = input.recursive();
         options.case_sensitive_ = input.case_sensitive();
         if (input.has_limit())
@@ -92,16 +127,22 @@ namespace netdisk::service::grpc
         return response;
     }
 
-    auto getFileInfo(std::string_view path) -> transfer::v1::GetFileInfoResponse
+    auto getFileInfo(const ::netdisk::transfer::v1::GetFileInfoRequest& request)
+        -> transfer::v1::GetFileInfoResponse
     {
-        auto info = files::getFileInfo(path);
+        files::QueryOptions options{request.inspect_links()};
+        if (request.has_same_file_as())
+            options.same_file_as_ = request.same_file_as();
+        auto info = files::getFileInfo(request.path(), options);
         v1::GetFileInfoResponse response;
         *response.mutable_file() = describe(std::move(info.file_));
         response.set_is_regular_file(info.is_regular_file_);
+        if (info.same_file_)
+            response.set_same_file(*info.same_file_);
         return response;
     }
 
-    FileListing::FileListing(std::string_view path) : cursor_(path) {}
+    FileListing::FileListing(std::string_view path, bool inspect) : cursor_(path, inspect) {}
 
     auto FileListing::done() const noexcept -> bool { return !pending_ && cursor_.done(); }
 

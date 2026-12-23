@@ -69,7 +69,7 @@ namespace netdisk::utils::filesystem
 
     namespace
     {
-        auto reservedName(const fs::path& path) -> bool
+        auto normalizedName(const fs::path& path) -> fs::path::string_type
         {
             auto name = path.filename().native();
 #ifdef _WIN32
@@ -81,17 +81,37 @@ namespace netdisk::utils::filesystem
                 if (ch >= L'A' && ch <= L'Z')
                     ch += L'a' - L'A';
 #endif
-            if (name.starts_with(fs::path(".netdisk-upload-").native()) ||
-                name.starts_with(fs::path(".netdisk-download-").native()))
+            return name;
+        }
+        auto temporaryName(const fs::path::string_type& name) -> bool
+        {
+            return name.starts_with(fs::path(".netdisk-upload-").native()) ||
+                   name.starts_with(fs::path(".netdisk-download-").native());
+        }
+        auto databaseName(const fs::path::string_type& name) -> bool
+        {
+            return name == fs::path("uploads.db").native() ||
+                   name.starts_with(fs::path("uploads.db-").native());
+        }
+        auto reservedName(const fs::path& path) -> bool
+        {
+            const auto name = normalizedName(path);
+            if (temporaryName(name))
                 return true;
-            if (name != fs::path("uploads.db").native() &&
-                !name.starts_with(fs::path("uploads.db-").native()))
+            if (!databaseName(name))
                 return false;
             std::error_code ec;
             const auto parent = path.has_parent_path() ? path.parent_path() : fs::path(".");
             return fs::equivalent(parent, uploadDatabasePath().parent_path(), ec) || ec;
         }
     } // namespace
+
+    // The inspection path must not resolve a link, even to check its name.
+    auto protectedEntryName(const fs::path& path) -> bool
+    {
+        const auto name = normalizedName(path);
+        return temporaryName(name) || databaseName(name);
+    }
 
     auto reservedUploadPath(const fs::path& path) -> bool
     {

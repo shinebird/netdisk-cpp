@@ -24,6 +24,23 @@ netdisk stat --server https://localhost:8443 --username user --protocol grpc --g
 - 普通用户和管理员可以查询服务账号可访问的路径。暂存文件和上传任务数据库等保留路径不出现在列表中，直接查询这些路径会被拒绝。
 - 三条命令均可使用 [`--work-mode`](../README.md#工作调度)，默认 `auto`。按 Ctrl+C 取消。登录和单次属性查询有 60 秒超时，目录与搜索流没有固定的总时限。
 
+## 检查链接关系
+
+在 `ls`、`stat` 或 `find` 后加 `--inspect-links` 可检查目录项本身。该模式默认关闭，无须启用服务器的 `--allow-archive-links`。以下命令先查找 LLVM 文件别名，再查看某个别名的目标，最后比较两个普通文件是否具有相同身份。
+
+```powershell
+netdisk ls --server https://localhost:8443 --username user --path "D:\LLVM\bin" --inspect-links
+netdisk find --server https://localhost:8443 --username user --path "D:\LLVM" --name clang --type symlink --recursive
+netdisk stat --server https://localhost:8443 --username user --path "D:\LLVM\bin\clang-cl.exe" --inspect-links
+netdisk stat --server https://localhost:8443 --username user --protocol grpc --grpc-port 8444 --path "D:\SDK\a.exe" --same-file-as "D:\SDK\b.exe"
+```
+
+- 软链接的 `linkInfo.kind` 为 `SYMBOLIC_LINK`。仅 `stat` 尝试返回 `linkInfo.target`，内容为链接自身记录的相对路径。绝对目标、设备路径、保留名称、无效文本和超过 4096 个 UTF-8 字节的目标会省略。不会访问目标来判断它是否存在。断链或循环链接也可能返回目标文本。
+- 普通文件的类型为 `REGULAR`。可用时，`hardLinkCount` 是包含当前名称在内的链接总数，可能包括其他目录中的名称。目录为 `DIRECTORY`。Windows 联接点等重解析点为 `REPARSE_POINT`，其他特殊文件为 `OTHER`。
+- `stat --same-file-as PATH` 自动启用链接查询，两个路径都必须是当前用户可查询的普通文件。结果中的 `sameFile` 为布尔值。不同名称引用同一文件时为真，独立复制的文件即使内容相同也为假。比较不读取正文，不输出原始文件 ID。文件系统不能可靠比较时请求失败。
+- 使用真实目录作为起点。查询不进入目录链接或联接点，不经链接解析中间路径。Windows 下仅支持本地盘符路径。检查模式保守隐藏 `uploads.db`、`uploads.db-*` 和上传、下载暂存名称，并检查上传数据库及其日志的硬链接别名。
+- 查询结果只反映读取时的状态。是否可以[保留链接](archive-links.md)取决于完整的归档选择、路径和接收端。选择文件软链接时，还要选择中间链接和最终目标。
+
 ## 按名称搜索
 
 `find` 必须给出远端绝对目录和非空的名称子串。默认仅查直接子项。下面第一条命令查找当前目录中名称含「发票」的普通文件，第二条命令递归查找名称含 `Docs` 且大小写一致的目录。
@@ -37,13 +54,13 @@ netdisk find --server https://localhost:8443 --username user --protocol grpc --g
 | --- | --- | --- |
 | `--path` | `path` | 搜索起点，拒绝虚拟路径 `root`、普通文件和链接路径 |
 | `--name` | `name` | 1～256 个 UTF-8 字节。只匹配末级名称，空格按原样保留，`*`、`?` 等均为普通字符 |
-| `--type` | `type` | `all`（默认）、`file` 或 `directory`。筛选文件时仍可递归进入目录 |
+| `--type` | `type` | `all`（默认）、`file` 或 `directory`。另支持 `symlink` 和 `hardlinked`，命令行自动启用链接查询。筛选文件时仍可递归进入目录 |
 | `--case-sensitive` | `caseSensitive` | 默认 `false`，仅忽略 ASCII 字母大小写。其他字符按原文匹配 |
 | `--recursive` | `recursive` | 默认 `false`。开启后按深度优先顺序搜索 |
 | `--max-depth` | `maxDepth` | 1～64，默认 32。直接子项深度为 1，边界目录自身仍可命中 |
 | `--limit` | `limit` | 1～10,000，默认 1,000。搜索结果按枚举顺序返回 |
 
-不读取文件正文，也不建立索引。每次最多扫描 1,000,000 项。遇到链接、Windows 重解析点、保留路径、无法读取或已消失的子项时，跳过该项并计数。跳过的目录只计一次。搜索起点不可用时直接报错。目录在搜索期间可能变化。中止或重试后从头扫描。
+不读取文件正文，也不建立索引。每次最多扫描 1,000,000 项。默认跳过软链接和 Windows 重解析点，开启链接查询时可返回这些目录项。两种模式都只递归进入真实目录。保留路径、无法读取或已消失的子项会被跳过并计数。跳过的目录只计一次。搜索起点不可用时直接报错。目录在搜索期间可能变化。中止或重试后从头扫描。
 
 `find` 的标准输出与 `ls` 一致。进度和结果摘要写到标准错误。脚本应检查退出码，空结果也可能是完整成功。
 
@@ -89,7 +106,7 @@ $rows | ConvertFrom-Json | Select-Object fileName, fileSize, absolutePath
 | 搜索 | `POST /service/file/search` | `Transfer.SearchFiles` |
 | 属性 | `POST /service/file/info` | `Transfer.GetFileInfo` |
 
-HTTPS 请求带 `username`、`Token` 和 `Content-Type: application/json`，请求体上限 256 KiB。列表及属性查询仅含字符串字段 `path`。用 `GET /service/capabilities` 中的 `listFiles`、`getFileInfo` 判断新接口是否可用。gRPC 沿用 [v1](../proto/netdisk/transfer/v1/transfer.proto) 的 `list_files`、`get_file_info` 和 Bearer 鉴权。两种协议都在请求开始时鉴权。
+HTTPS 请求带 `username`、`Token` 和 `Content-Type: application/json`，请求体上限 256 KiB。普通列表及属性查询仅含字符串字段 `path`。用 `GET /service/capabilities` 中的 `listFiles`、`getFileInfo` 判断新接口是否可用。gRPC 沿用 [v1](../proto/netdisk/transfer/v1/transfer.proto) 的 `list_files`、`get_file_info` 和 Bearer 鉴权。两种协议都在请求开始时鉴权。
 
 ```json
 {"path":"D:\\资料"}
@@ -104,6 +121,20 @@ HTTPS 属性查询返回单个 JSON 对象。HTTP/1.1 列表使用 `application/
 `count` 是此前已发送的记录总数。客户端按换行解析，允许网络分段跨越 UTF-8 字符或记录边界。必须同时满足计数相符、结束记录唯一且在最后、HTTP 正常结束。CLI 不打印结束记录。gRPC 空目录可直接结束，客户端读取至流末尾后还须检查最终状态为 `OK`。
 
 服务端每批最多 128 项且编码后不超过 256 KiB。两种协议各自限制每个服务实例最多同时持有 32 个列表游标。等候网络写完成期间释放文件工作许可。首批读取失败时 HTTP 返回错误状态，已经开始发送后遇错则中断响应。
+
+### 链接查询扩展
+
+HTTPS 能力字段 `fileLinks` 和 gRPC 的 `file_links` 声明版本 1，`inspect` 与 `compare` 分别表示支持检查链接和比较身份。客户端显式请求这些操作时先检查所选协议的能力，旧服务器缺少能力时会报错。网页隐藏相应控件。原 Java 接口不变。
+
+三种查询请求均可增加 `inspectLinks: true`，gRPC 使用 `inspect_links`。启用后每项增加 `linkInfo`，gRPC 对应 `FileInfo.link_info`。搜索类型 `symlink` 和 `hardlinked` 要求启用链接查询。比较时在属性请求中同时给出 `sameFileAs`，gRPC 对应 `same_file_as`，返回的 `same_file` 有独立的字段存在标记。
+
+```json
+{"path":"D:/SDK/a.exe","inspectLinks":true,"sameFileAs":"D:/SDK/b.exe"}
+```
+
+```json
+{"fileName":"a.exe","absolutePath":"D:/SDK/a.exe","isDirectory":false,"fileSize":"377","lastModifiedMs":"1781234567000","isRegularFile":true,"linkInfo":{"kind":"REGULAR","hardLinkCount":"2"},"sameFile":true}
+```
 
 ### 搜索流
 
@@ -137,6 +168,8 @@ HTTPS 属性查询返回单个 JSON 对象。HTTP/1.1 列表使用 `application/
 
 ## 网页文件管理
 
+「列表设置」中的「显示链接信息」会重新读取目录。启用后可按软链接或硬链接筛选、递归搜索。单选软链接可刷新属性查看相对目标，网页不会自动预览或直接下载链接目标。选中两个普通文件后可点「比较文件身份」。另勾选「打包下载时保留文件软链接和硬链接」后，单选软链接时会读取其属性。若目标是当前列表中能按名称明确匹配的同目录文件，可点「同时选择目标」。网页不会自动扩充打包范围。
+
 「文件管理」与上传模块共用一次能力查询。服务端声明 `listFiles: true` 时，网页从列表流接收记录，在等待期间显示已读数量和最多 100 项只读预览。选择、下载和向当前目录上传文件要等结束记录及 HTTP 正文校验成功。读取期间可取消或直接转到其他路径。中断、计数不符或其他错误会丢弃本次预览，保留上次成功加载的目录和选择，可从头重试。
 
 - 全部项目按名称、修改时间、大小或扩展名排序后，每页显示 100 项。页码输入框支持直接跳转。「全选本页」和「取消本页选择」只作用于当前页。排序和翻页保留其他页的选择，打开新目录或重新加载成功后清除选择。
@@ -167,7 +200,7 @@ HTTPS 属性查询返回单个 JSON 对象。HTTP/1.1 列表使用 `application/
 
 ## 回归测试
 
-[测试脚本](../tests/native_files.py) 使用临时目录、临时用户数据库和回环 TLS 证书。需要 Python、OpenSSL。gRPC 测试还需要 `protoc`、`grpcio` 和 `protobuf`。
+[测试脚本](../tests/native_files.py) 使用临时目录、临时用户数据库和回环 TLS 证书。需要 Python、OpenSSL 和在测试目录创建文件软链接、硬链接的权限。gRPC 测试还需要 `protoc`、`grpcio` 和 `protobuf`。
 
 ```powershell
 python -B tests/native_files.py build/p10/ON/tools/netdisk/netdisk.exe --grpc --signals --lifecycle build/p10/ON/netdisk-server-test.exe

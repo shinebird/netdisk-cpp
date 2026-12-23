@@ -13,7 +13,7 @@ const sizes=new Intl.NumberFormat('zh-CN',{maximumFractionDigits:2})
 const dates=new Intl.DateTimeFormat('zh-CN',{dateStyle:'short',timeStyle:'medium',hour12:false})
 
 export function size(e:Entry){
-  if(e.isDirectory&&!drive(e))return '—'
+  if((e.isDirectory&&!drive(e))||(e.linkInfo&&!e.isDirectory&&e.linkInfo.kind!=='REGULAR'))return '—'
   if(e.fileSize===null)return '无法获取'
   let unit=0,scale=1n
   while(e.fileSize>=scale*1024n&&unit<units.length-1){

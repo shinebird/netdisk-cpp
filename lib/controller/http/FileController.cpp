@@ -486,6 +486,11 @@ namespace netdisk::controller::http
                     {  "maxSelections", service::transfer::archive_tree_selections},
                     {"maxRequestBytes",   service::transfer::archive_request_bytes}
                 };
+                result["fileLinks"] = boost::json::object{
+                    {"version",    1},
+                    {"inspect", true},
+                    {"compare", true}
+                };
                 result["fileSearch"] = boost::json::object{
                     {   "version",                           1},
                     {"maxResults", service::files::max_results},

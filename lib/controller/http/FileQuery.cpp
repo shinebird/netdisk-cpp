@@ -19,10 +19,19 @@ namespace netdisk::controller::http::response
         {
             const auto& body = std::any_cast<const boost::json::value&>(extra);
             const auto* field = body.is_object() ? body.as_object().if_contains("path") : nullptr;
-            if (!field || !field->is_string() || body.as_object().size() != 1)
+            const auto* inspect = field ? body.as_object().if_contains("inspectLinks") : nullptr;
+            const auto* compare = field ? body.as_object().if_contains("sameFileAs") : nullptr;
+            if (!field || !field->is_string() || (inspect && !inspect->is_bool()) ||
+                (compare && (slots || !compare->is_string())) ||
+                body.as_object().size() != 1U + (inspect != nullptr) + (compare != nullptr))
                 co_return co_await connection.errorReply(boost::beast::http::status::bad_request,
                                                          "Expected a path", config);
-            co_await service::http::queryFiles(field->as_string(), connection, config, slots.get());
+            service::files::QueryOptions options;
+            options.inspect_links_ = inspect && inspect->as_bool();
+            if (compare)
+                options.same_file_as_ = std::string(compare->as_string());
+            co_await service::http::queryFiles(field->as_string(), connection, config, slots.get(),
+                                               options);
         }
     } // namespace
 
@@ -52,6 +61,8 @@ namespace netdisk::controller::http::response
                     options.name_ = item.as_string();
                 else if (key == "recursive" && item.is_bool())
                     options.recursive_ = item.as_bool();
+                else if (key == "inspectLinks" && item.is_bool())
+                    options.inspect_links_ = item.as_bool();
                 else if (key == "caseSensitive" && item.is_bool())
                     options.case_sensitive_ = item.as_bool();
                 else if (key == "type" && item.is_string())
@@ -60,6 +71,10 @@ namespace netdisk::controller::http::response
                         options.type_ = SearchType::file;
                     else if (item.as_string() == "directory")
                         options.type_ = SearchType::directory;
+                    else if (item.as_string() == "symlink")
+                        options.type_ = SearchType::symlink;
+                    else if (item.as_string() == "hardlinked")
+                        options.type_ = SearchType::hardlinked;
                     else if (item.as_string() != "all")
                         return {};
                 }

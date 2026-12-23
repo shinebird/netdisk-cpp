@@ -17,6 +17,7 @@ from archive_receipts import cli, lookup
 from local_tls import issue
 from native_archive_upload import ENDPOINT, end, send, sha, wait_for
 from native_download import Downloads
+from native_files import Files
 from native_transfer_tasks import Tasks
 from resumable_upload import protocol
 from server import process
@@ -24,6 +25,8 @@ from server import process
 
 class Client(Tasks):
     def args(self, op, *args, protocol=None):
+        if op in ("stat", "ls", "find"):
+            return Files.args(self, op, *args, protocol=protocol)
         if op == "download":
             return Downloads.args(self, op, *args, protocol=protocol)
         return super().args(op, *args, protocol=protocol)
@@ -105,6 +108,10 @@ def local(f, src, body, transport, full):
     assert (dest / "chain").readlink() == Path("clang-cl")
     assert (dest / "clang-cl").readlink() == Path(body.name)
     assert (dest / "chain").samefile(dest / "hard")
+    detail, = f.call("stat", "--path", dest / "chain", "--inspect-links", protocol=transport)
+    assert detail["linkInfo"]["target"] == "clang-cl"
+    assert f.call("stat", "--path", dest / "hard", "--same-file-as", dest / body.name,
+                  protocol=transport)[0]["sameFile"]
     print("PASS standard tar, extracted download, rebase and identity", transport)
     return row["receiptId"], row["links"]
 
@@ -294,6 +301,11 @@ def run(f, args):
         with process(before.base, old):
             before.login()
             for p in transports:
+                assert "linkInfo" not in before.call("stat", "--path", body, protocol=p)[0]
+                for op in ("ls", "stat", "find"):
+                    extra = ["--name", "clang"] if op == "find" else []
+                    error = before.call(op, "--path", src, "--inspect-links", *extra, error=True, protocol=p)
+                    assert "does not support link inspection" in error, error
                 for op in ("upload", "download"):
                     before.call(op, "--archive", "--preserve-links", "--source", src, error=True, protocol=p)
             assert not list(before.destination.iterdir())

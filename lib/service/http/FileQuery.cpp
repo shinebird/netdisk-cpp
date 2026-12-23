@@ -34,6 +34,18 @@ namespace netdisk::service::http
             };
             if (file.file_size_)
                 result["fileSize"] = std::to_string(*file.file_size_);
+            if (file.link_info_)
+            {
+                const auto& links = *file.link_info_;
+                json::object info{
+                    {"kind", utils::filesystem::entryKindName(links.kind_)}
+                };
+                if (links.hard_link_count_)
+                    info["hardLinkCount"] = std::to_string(*links.hard_link_count_);
+                if (links.target_)
+                    info["target"] = *links.target_;
+                result["linkInfo"] = std::move(info);
+            }
             return result;
         }
 
@@ -96,6 +108,8 @@ namespace netdisk::service::http
     {
         auto object = fields(details.file_);
         object["isRegularFile"] = details.is_regular_file_;
+        if (details.same_file_)
+            object["sameFile"] = *details.same_file_;
         return json::serialize(object);
     }
 
@@ -188,8 +202,8 @@ namespace netdisk::service::http
     }
 
     auto queryFiles(std::string_view path, core::http::Connection& connection,
-                    core::http::Config& config, std::counting_semaphore<32>* listings)
-        -> cobalt::task<void>
+                    core::http::Config& config, std::counting_semaphore<32>* listings,
+                    const files::QueryOptions& options) -> cobalt::task<void>
     {
         if (listings && !listings->try_acquire())
             throw work::WorkException(work::WorkError::busy);
@@ -206,8 +220,8 @@ namespace netdisk::service::http
         auto prepare = [&]
         {
             if (!listings)
-                return fileJson(files::getFileInfo(path));
-            listing.cursor_.emplace(path);
+                return fileJson(files::getFileInfo(path, options));
+            listing.cursor_.emplace(path, options.inspect_links_);
             return listing.next(stop);
         };
         std::string first;
