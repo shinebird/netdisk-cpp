@@ -66,7 +66,7 @@ namespace netdisk::service::transfer
             void setPullLevel(std::optional<int> level);
             utils::compression::ArchiveConflictPolicy conflict_{};
             bool compare_content_{};
-            bool incremental_{};
+            bool incremental_{}, delta_{};
             std::string proxy_type_, proxy_host_, proxy_username_, proxy_password_;
             std::uint32_t proxy_port_{};
             std::optional<unsigned> hello_bytes_;
@@ -85,6 +85,17 @@ namespace netdisk::service::transfer
     struct TaskSession
     {
             std::atomic_bool running_{};
+            std::atomic<const char*> delta_phase_{nullptr};
+            void deltaProgress(std::string_view phase)
+            {
+                for (auto name : {"scanning", "comparing", "signing", "matching", "sealing",
+                                  "sending", "rebuilding", "verifying", "publishing"})
+                    if (phase == name)
+                    {
+                        delta_phase_ = name;
+                        return;
+                    }
+            }
             std::stop_source stop_;
             // Only the owning registry strand samples this single-producer channel.
             boost::lockfree::spsc_value<std::shared_ptr<TransferFile>,

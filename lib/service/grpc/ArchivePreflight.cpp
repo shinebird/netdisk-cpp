@@ -354,7 +354,11 @@ namespace netdisk::service::grpc
     }
     void encodeFrame(const tx::IncrementalFrame& f, incremental_wire::ArchiveIncrementalFrame& o)
     {
-        o.set_version(1);
+        o.set_version(f.version_);
+        o.set_entry_index(f.index_);
+        o.set_base_bytes(f.base_size_);
+        o.set_page(f.page_);
+        o.set_last_page(f.last_);
         o.set_sequence(f.sequence_);
         o.set_phase(f.phase_);
         o.set_policy(f.policy_);
@@ -380,10 +384,16 @@ namespace netdisk::service::grpc
     }
     auto decodeFrame(const incremental_wire::ArchiveIncrementalFrame& o) -> tx::IncrementalFrame
     {
-        if (o.version() != 1 || std::size_t(o.indexes_size()) > tx::manifest_batch ||
+        if ((o.version() != 1 && o.version() != 2) || o.page().size() > 147456 ||
+            std::size_t(o.indexes_size()) > tx::manifest_batch ||
             o.ByteSizeLong() > tx::archive_request_bytes)
             throw std::invalid_argument("Invalid incremental request");
         tx::IncrementalFrame f;
+        f.version_ = o.version();
+        f.index_ = o.entry_index();
+        f.base_size_ = o.base_bytes();
+        f.page_ = o.page();
+        f.last_ = o.last_page();
         f.sequence_ = o.sequence();
         f.phase_ = o.phase();
         f.policy_ = o.policy();
@@ -420,6 +430,17 @@ namespace netdisk::service::grpc
         o.set_source_read(s.source_read_);
         o.set_destination_read(s.destination_read_);
         o.set_plan_sha256(s.plan_digest_);
+        if (s.delta_)
+        {
+            auto& d = *o.mutable_delta();
+            d.set_patched_files(s.delta_->patched_files_);
+            d.set_reused_blocks(s.delta_->reused_blocks_);
+            d.set_reused_bytes(s.delta_->reused_bytes_);
+            d.set_literal_bytes(s.delta_->literal_bytes_);
+            d.set_signature_bytes(s.delta_->signature_bytes_);
+            d.set_instruction_bytes(s.delta_->instruction_bytes_);
+            d.set_fallback_files(s.delta_->fallback_files_);
+        }
     }
     auto decodeIncremental(const incremental_wire::ArchiveIncrementalStats& o)
         -> utils::compression::ArchiveIncrementalStats
@@ -429,6 +450,12 @@ namespace netdisk::service::grpc
         utils::compression::ArchiveIncrementalStats s{counts(o.selected()),    counts(o.reused()),
                                                       counts(o.transferred()), o.source_read(),
                                                       o.destination_read(),    o.plan_sha256()};
+        if (o.has_delta())
+            s.delta_ = utils::compression::ArchiveDeltaStats{
+                o.delta().patched_files(),   o.delta().reused_blocks(),
+                o.delta().reused_bytes(),    o.delta().literal_bytes(),
+                o.delta().signature_bytes(), o.delta().instruction_bytes(),
+                o.delta().fallback_files()};
         if (!o.has_selected() || !o.has_reused() || !o.has_transferred() || !s.valid())
             throw std::invalid_argument("Invalid incremental counts");
         return s;

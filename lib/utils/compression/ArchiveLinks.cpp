@@ -171,14 +171,21 @@ namespace netdisk::utils::compression
             throw ContentChanged();
         return file.version_;
     }
+    auto openContent(const fs::path& path, const std::string& version, std::uint64_t size)
+        -> detail::InputFile
+    {
+        auto file = inspect(path, true, true);
+        if (file.version_ != version || file.size_ != size || filesystem::reservedUploadPath(path))
+            throw ContentChanged();
+        return std::move(file.file_);
+    }
     auto digestStep(const fs::path& path, const std::string& version, std::uint64_t size,
                     std::uint64_t& offset, Sha256& hash, std::stop_token stop) -> bool
     {
-        auto file = inspect(path, true, true);
-        if (file.version_ != version || file.size_ != size || offset >= size ||
-            filesystem::reservedUploadPath(path))
+        if (offset >= size)
             throw ContentChanged();
-        auto* in = file.file_.get();
+        auto file = openContent(path, version, size);
+        auto* in = file.get();
 #ifdef _WIN32
         if (_fseeki64(in, static_cast<std::int64_t>(offset), SEEK_SET))
 #else

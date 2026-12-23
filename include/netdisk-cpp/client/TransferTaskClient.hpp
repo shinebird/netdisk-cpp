@@ -56,7 +56,7 @@ namespace netdisk::client
             std::string display_name_;
             std::optional<std::string> base_path_;
             utils::compression::ArchiveLinks links_{};
-            bool incremental_{};
+            bool incremental_{}, delta_{};
     };
     using BatchUploadOptions = PeerArchiveOptions;
     struct UnconfirmedTask : std::runtime_error

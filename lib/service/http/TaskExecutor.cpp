@@ -70,6 +70,8 @@ namespace netdisk::service::http
         }
         if (item.restored_)
             out["restored"] = true;
+        if (!item.delta_phase_.empty())
+            out["deltaPhase"] = item.delta_phase_;
         if (item.hello_bytes_)
         {
             out["tlsHelloRecordBytes"] = *item.hello_bytes_;

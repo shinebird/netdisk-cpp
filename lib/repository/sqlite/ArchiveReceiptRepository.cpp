@@ -104,6 +104,17 @@ namespace netdisk::repository::sqlite
 owner INTEGER NOT NULL,receipt_id BLOB NOT NULL, selected_files INTEGER NOT NULL CHECK(selected_files>=0), selected_bytes INTEGER NOT NULL CHECK(selected_bytes>=0),
 hashed_bytes INTEGER NOT NULL CHECK(hashed_bytes>=0),plan_digest BLOB NOT NULL CHECK(length(plan_digest)=32),
 PRIMARY KEY(owner,receipt_id),FOREIGN KEY(owner,receipt_id) REFERENCES archive_receipts(owner,receipt_id) ON DELETE CASCADE))sql");
+        db.exec(R"sql(CREATE TABLE IF NOT EXISTS archive_receipt_delta(
+owner INTEGER NOT NULL,receipt_id BLOB NOT NULL,
+destination_read INTEGER NOT NULL CHECK(destination_read>=0),
+patched_files INTEGER NOT NULL CHECK(patched_files>=0),
+reused_blocks INTEGER NOT NULL CHECK(reused_blocks>=0),
+reused_bytes INTEGER NOT NULL CHECK(reused_bytes>=0),
+literal_bytes INTEGER NOT NULL CHECK(literal_bytes>=0),
+signature_bytes INTEGER NOT NULL CHECK(signature_bytes>=0),
+instruction_bytes INTEGER NOT NULL CHECK(instruction_bytes>=0),
+fallback_files INTEGER NOT NULL CHECK(fallback_files>=0),
+PRIMARY KEY(owner,receipt_id),FOREIGN KEY(owner,receipt_id) REFERENCES archive_receipt_incremental(owner,receipt_id) ON DELETE CASCADE))sql");
         db.exec(R"sql(CREATE TABLE IF NOT EXISTS archive_receipt_links(
              owner INTEGER NOT NULL,receipt_id BLOB NOT NULL,
              symbolic INTEGER NOT NULL,hard INTEGER NOT NULL,copied_symbolic INTEGER NOT NULL,copied_hard INTEGER NOT NULL,copied_bytes INTEGER NOT NULL,
@@ -121,9 +132,12 @@ PRIMARY KEY(owner,receipt_id),FOREIGN KEY(owner,receipt_id) REFERENCES archive_r
             "state,created,finished,archive_size,extracted_size,file_count,directory_count,sha256,"
             "published_files,error_code,symbolic,hard,copied_symbolic,copied_hard,copied_bytes,"
             "skipped_files,skipped_bytes,policy,created_files,created_bytes,replaced_files,"
-            "replaced_bytes,selected_files,selected_bytes,hashed_bytes,plan_digest "
+            "replaced_bytes,selected_files,selected_bytes,hashed_bytes,plan_digest,d.destination_"
+            "read,d.patched_files,d.reused_blocks,d.reused_bytes,d.literal_bytes,d.signature_bytes,"
+            "d.instruction_bytes,d.fallback_files "
             "FROM archive_receipts LEFT JOIN archive_receipt_links USING(owner,receipt_id) "
             "LEFT JOIN archive_receipt_incremental USING(owner,receipt_id) "
+            "LEFT JOIN archive_receipt_delta d USING(owner,receipt_id) "
             "LEFT JOIN archive_receipt_comparisons USING(owner,receipt_id) "
             "LEFT JOIN archive_receipt_skips USING(owner,receipt_id) "
             "WHERE owner=? AND receipt_id=? AND (expires IS NULL OR expires>?)");
@@ -167,7 +181,7 @@ PRIMARY KEY(owner,receipt_id),FOREIGN KEY(owner,receipt_id) REFERENCES archive_r
             }
         }
         if (!q.isColumnNull(22))
-            r.incremental_ = readIncremental(q, 22, r.files_, r.extracted_);
+            r.incremental_ = readIncremental(q, 22, r.files_, r.extracted_, 26);
         r.published_ = q.getColumn(8).getInt64();
         if (!q.isColumnNull(9))
             r.error_ = q.getColumn(9).getString();
@@ -264,6 +278,15 @@ PRIMARY KEY(owner,receipt_id),FOREIGN KEY(owner,receipt_id) REFERENCES archive_r
             blob(stats, 2, r.id_);
             bindIncremental(stats, 3, *r.incremental_);
             stats.exec();
+            if (r.incremental_->delta_)
+            {
+                SQLite::Statement d(
+                    db, "INSERT INTO archive_receipt_delta VALUES(?,?,?,?,?,?,?,?,?,?)");
+                d.bind(1, r.owner_);
+                blob(d, 2, r.id_);
+                bindDelta(d, 3, *r.incremental_);
+                d.exec();
+            }
         }
         if (r.state_ == "COMMITTED" && r.links_)
         {

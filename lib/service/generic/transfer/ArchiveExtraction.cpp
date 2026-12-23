@@ -166,6 +166,8 @@ namespace netdisk::service::transfer
                     }
                     if (target_.plan_)
                         target_.plan_->bind(progress);
+                    if (target_.task_ && target_.plan_ && target_.plan_->stats_.delta_)
+                        target_.task_->deltaProgress("rebuilding");
                     compression::extractArchive(read, target_.root_, target_.method_, {}, progress);
                     // A tar reader can stop before the last padding or even before the
                     // transport commit. Digest every byte and wait for clean EOF.
@@ -174,6 +176,8 @@ namespace netdisk::service::transfer
                     {
                     }
                     check();
+                    if (target_.task_ && target_.plan_ && target_.plan_->stats_.delta_)
+                        target_.task_->deltaProgress("verifying");
                     report("verifying", bytes, stage, true);
                     auto digest = hash.digest();
                     if (!expected_ || !bytes)
@@ -200,6 +204,8 @@ namespace netdisk::service::transfer
                         target_.claim_->publishing(result);
                     try
                     {
+                        if (target_.task_ && target_.plan_ && target_.plan_->stats_.delta_)
+                            target_.task_->deltaProgress("publishing");
                         report("publishing", bytes, stage, true);
                         // A sealed all-reuse plan can legitimately carry just the tar terminator.
                         // Keep rejecting unplanned empty archives in StagedExtraction.

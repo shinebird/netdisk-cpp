@@ -161,6 +161,7 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
         "work-mode", po::value(&mode), "auto, compact, dedicated or shared");
     desc.add_options()("receipt-id", po::value(&receipt_id),
                        "Archive receipt ID for receipt query")(
+        "delta", "Reuse unchanged blocks in overwrite-if-different incremental archives")(
         "incremental", "Omit identical files during verified tar transfers")(
         "compare-content", "Preflight only: hash same-size regular files on both sides")(
         "preflight", "Inspect an archive without transferring file data")(
@@ -209,7 +210,12 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
         throw std::invalid_argument("--preflight requires upload --archive");
     archive.links_ = archiveLinks(vm, archive.method_, batch && command == "upload");
     archive.conflict_ = archiveConflictPolicy(vm, batch && command == "upload", archive.links_);
-    archive.incremental_ = vm.count("incremental") != 0;
+    archive.delta_ = vm.count("delta") != 0;
+    if (archive.delta_ &&
+        archive.conflict_ !=
+            netdisk::utils::compression::ArchiveConflictPolicy::overwrite_if_different)
+        throw std::invalid_argument("--delta requires --on-conflict overwrite-if-different");
+    archive.incremental_ = vm.count("incremental") != 0 || vm.count("delta") != 0;
     if (archive.incremental_ &&
         (vm.count("preflight") || vm.count("compare-content") || !batch ||
          !comparesExisting(archive.conflict_) ||

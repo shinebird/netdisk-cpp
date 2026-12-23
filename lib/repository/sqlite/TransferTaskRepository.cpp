@@ -139,6 +139,14 @@ namespace netdisk::repository::sqlite
                 stats.bind(1, row.sequence_);
                 bindIncremental(stats, 2, *result->incremental_);
                 stats.exec();
+                if (result->incremental_->delta_)
+                {
+                    SQLite::Statement d(
+                        db, "INSERT OR REPLACE INTO transfer_task_delta VALUES(?,?,?,?,?,?,?,?,?)");
+                    d.bind(1, row.sequence_);
+                    bindDelta(d, 2, *result->incremental_);
+                    d.exec();
+                }
             }
             else
             {
@@ -222,7 +230,8 @@ namespace netdisk::repository::sqlite
                 digest_verified,receipt_id,receipt_recovered,t.archive_size,t.extracted_size,t.file_count,
                 t.directory_count,t.sha256,incomplete,c.peer_port,c.peer_fingerprint,c.archive_size,
                 c.extracted_size,c.file_count,c.directory_count,c.sha256,h.sequence,n.display_name,n.name_version,
-l.symbolic,l.hard,l.copied_symbolic,l.copied_hard,l.copied_bytes,l.allow_copy,s.sequence,s.skipped_files,s.skipped_bytes,b.policy,b.created_files,b.created_bytes,b.replaced_files,b.replaced_bytes,i.selected_files,i.selected_bytes,i.hashed_bytes,i.plan_digest,r.proxy_type,r.hello_bytes FROM transfer_tasks t
+l.symbolic,l.hard,l.copied_symbolic,l.copied_hard,l.copied_bytes,l.allow_copy,s.sequence,s.skipped_files,s.skipped_bytes,b.policy,b.created_files,b.created_bytes,b.replaced_files,b.replaced_bytes,i.selected_files,i.selected_bytes,i.hashed_bytes,i.plan_digest,r.proxy_type,r.hello_bytes,d.destination_read,d.patched_files,d.reused_blocks,d.reused_bytes,d.literal_bytes,d.signature_bytes,d.instruction_bytes,d.fallback_files FROM transfer_tasks t
+LEFT JOIN transfer_task_delta d ON d.sequence=t.sequence
 LEFT JOIN transfer_task_network r ON r.sequence=t.sequence
 LEFT JOIN transfer_task_incremental i ON i.sequence=t.sequence
 LEFT JOIN transfer_task_comparisons b ON b.sequence=t.sequence
@@ -295,7 +304,7 @@ LEFT JOIN transfer_task_links l ON l.sequence=t.sequence
                     if (!result || !comparesExisting(info.conflict_))
                         throw std::runtime_error("Unexpected incremental task");
                     result->incremental_ =
-                        readIncremental(q, 55, result->files_, result->extracted_size_);
+                        readIncremental(q, 55, result->files_, result->extracted_size_, 61);
                 }
                 if (!q.isColumnNull(41))
                 {
@@ -434,6 +443,17 @@ CREATE TABLE IF NOT EXISTS transfer_task_names(
 sequence INTEGER NOT NULL, selected_files INTEGER NOT NULL CHECK(selected_files>=0), selected_bytes INTEGER NOT NULL CHECK(selected_bytes>=0),
 hashed_bytes INTEGER NOT NULL CHECK(hashed_bytes>=0),plan_digest BLOB NOT NULL CHECK(length(plan_digest)=32),
 PRIMARY KEY(sequence),FOREIGN KEY(sequence) REFERENCES transfer_tasks(sequence) ON DELETE CASCADE))sql");
+        db.exec(R"sql(CREATE TABLE IF NOT EXISTS transfer_task_delta(
+sequence INTEGER NOT NULL,
+destination_read INTEGER NOT NULL CHECK(destination_read>=0),
+patched_files INTEGER NOT NULL CHECK(patched_files>=0),
+reused_blocks INTEGER NOT NULL CHECK(reused_blocks>=0),
+reused_bytes INTEGER NOT NULL CHECK(reused_bytes>=0),
+literal_bytes INTEGER NOT NULL CHECK(literal_bytes>=0),
+signature_bytes INTEGER NOT NULL CHECK(signature_bytes>=0),
+instruction_bytes INTEGER NOT NULL CHECK(instruction_bytes>=0),
+fallback_files INTEGER NOT NULL CHECK(fallback_files>=0),
+PRIMARY KEY(sequence),FOREIGN KEY(sequence) REFERENCES transfer_task_incremental(sequence) ON DELETE CASCADE))sql");
         db.exec(R"sql(CREATE TABLE IF NOT EXISTS transfer_task_links(
              sequence INTEGER PRIMARY KEY REFERENCES transfer_tasks(sequence) ON DELETE CASCADE,
              symbolic INTEGER NOT NULL,hard INTEGER NOT NULL,copied_symbolic INTEGER NOT NULL,copied_hard INTEGER NOT NULL,copied_bytes INTEGER NOT NULL,

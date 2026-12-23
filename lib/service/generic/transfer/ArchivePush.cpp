@@ -46,6 +46,7 @@ namespace netdisk::service::transfer
             client::ArchiveUploadRequest input;
             input.links_ = request.links_;
             input.incremental_ = request.incremental_;
+            input.delta_ = request.delta_;
             if (request.base_path_)
                 input.base_path_ = absolutePath(*request.base_path_);
             for (const auto& source : request.paths_)
@@ -75,8 +76,16 @@ namespace netdisk::service::transfer
                        core::work::WorkPermit& permit) mutable -> boost::cobalt::task<void>
             {
                 options.stop_ = session->stop_.get_token();
+                if (input.delta_)
+                    options.progress_ = [ptr = session.get()](const client::Progress& p)
+                    { ptr->deltaProgress(p.phase_); };
                 if (input.incremental_)
                     co_await plan(options, workers, token, input);
+                if (input.delta_)
+                {
+                    options.progress_ = {};
+                    session->deltaProgress("sending");
+                }
                 co_await send(options, input, token, permit, std::move(session));
             };
         };

@@ -91,6 +91,20 @@ message GetCapabilitiesResponse {
   ArchiveConflictCapabilities archive_conflicts = 31;
   ArchiveIncrementalCapabilities archive_incremental = 32;
   uint32 outbound_version = 33;
+  ArchiveDeltaCapabilities archive_delta = 34;
+}
+
+message ArchiveDeltaCapabilities {
+  uint32 version = 1;
+  uint32 incremental_version = 2;
+  string weak_algorithm = 3;
+  string strong_algorithm = 4;
+  bool upload = 5;
+  bool download = 6;
+  bool background_push = 7;
+  bool background_pull = 8;
+  uint64 min_file_bytes = 9;
+  uint32 max_blocks = 10;
 }
 
 enum ArchiveLinkFallback {
@@ -160,6 +174,10 @@ message ArchiveIncrementalFrame {
   bytes plan_sha256 = 16;
   bytes ticket = 17;
   string error = 18;
+  uint32 entry_index = 19;
+  uint64 base_bytes = 20;
+  bytes page = 21;
+  bool last_page = 22;
 }
 message ArchiveIncrementalTicket {
   bytes plan_id = 1;
@@ -173,6 +191,16 @@ message ArchiveIncrementalStats {
   uint64 source_read = 4;
   uint64 destination_read = 5;
   bytes plan_sha256 = 6;
+  ArchiveDeltaStats delta = 7;
+}
+message ArchiveDeltaStats {
+  uint64 patched_files = 1;
+  uint64 reused_blocks = 2;
+  uint64 reused_bytes = 3;
+  uint64 literal_bytes = 4;
+  uint64 signature_bytes = 5;
+  uint64 instruction_bytes = 6;
+  uint64 fallback_files = 7;
 }
 message IncrementalDestination {
   string directory = 1;
@@ -279,6 +307,7 @@ message StartDownloadAndExtractRequest {
   bool compare_content = 10; // Preflight only.
   IncrementalDestination incremental = 11;
   OutboundOptions outbound = 12;
+  IncrementalDestination delta = 13;
 }
 
 message GrpcBatchUploadTarget {
@@ -321,6 +350,7 @@ message StartBatchUploadRequest {
   bool compare_content = 20; // Preflight only.
   IncrementalDestination incremental = 21;
   OutboundOptions outbound = 22;
+  IncrementalDestination delta = 23;
 }
 
 message TaskNamingCapabilities {
@@ -472,6 +502,7 @@ message TransferTask {
   optional uint64 compared_bytes = 27;
   string proxy_type = 28;
   optional uint32 tls_hello_record_bytes = 29;
+  string delta_phase = 30;
 }
 
 enum LogoutScope {

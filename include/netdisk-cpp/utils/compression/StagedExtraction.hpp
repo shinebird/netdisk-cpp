@@ -3,6 +3,8 @@
 #include "netdisk-cpp/utils/compression/ArchiveConflict.hpp"
 #include "netdisk-cpp/utils/compression/ArchiveLinks.hpp"
 
+#include "netdisk-cpp/utils/compression/CompressUtil.hpp"
+
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
@@ -62,6 +64,8 @@ namespace netdisk::utils::compression
             };
             auto open(const std::filesystem::path& relative, std::optional<std::uint64_t> size = {})
                 -> ExtractionFile;
+            auto reconstruct(const std::filesystem::path&, const delta::DeltaPlan&,
+                             const ArchiveSource&, const ExtractionProgress&) -> ExtractionFile;
             void consume(ExtractionFile& entry, std::span<const char> block, std::stop_token stop);
             void complete(ExtractionFile& entry, std::stop_token stop);
             auto compared() const -> std::uint64_t;

@@ -4,6 +4,8 @@
 #include "netdisk-cpp/utils/compression/ArchiveEnumeration.hpp"
 #include "netdisk-cpp/utils/compression/ArchiveLinks.hpp"
 #include "netdisk-cpp/utils/compression/StagedExtraction.hpp"
+#include "netdisk-cpp/utils/delta/BlockSignature.hpp"
+#include "netdisk-cpp/utils/delta/DeltaPlan.hpp"
 #include "netdisk-cpp/utils/filesystem/TemporaryUpload.hpp"
 
 #include <algorithm>
@@ -310,7 +312,8 @@ namespace netdisk::utils::compression
 
         void addEntry(archive* writer, const fs::path& path, const fs::path& relative,
                       const ArchiveProfile& profile, const ExtractionProgress& progress,
-                      bool tree = false, std::FILE* verified = nullptr)
+                      bool tree = false, std::FILE* verified = nullptr,
+                      const delta::DeltaPlan* patch = nullptr)
         {
             if (tree)
                 checkEntryName(relative);
@@ -346,7 +349,10 @@ namespace netdisk::utils::compression
                                         : archive_write_zip_set_compression_store(writer),
                       writer);
             }
-            archive_entry_set_size(entry.get(), static_cast<la_int64_t>(remaining));
+            if (patch && (!verified || directory || patch->size_ != size_before))
+                throw std::runtime_error("SOURCE_CHANGED");
+            archive_entry_set_size(entry.get(),
+                                   static_cast<la_int64_t>(patch ? patch->literal_ : remaining));
             const auto modified = fs::file_time_type::clock::to_sys(fs::last_write_time(path));
             archive_entry_set_mtime(
                 entry.get(),
@@ -360,9 +366,25 @@ namespace netdisk::utils::compression
                 if (!verified)
                     input.open(path, std::ios::binary);
                 std::array<char, block_size> buffer;
+                std::size_t cursor{};
+                std::uint64_t available = patch ? 0 : remaining;
                 while (remaining != 0u)
                 {
-                    auto size = std::min<std::uintmax_t>(remaining, buffer.size());
+                    if (patch && !available)
+                    {
+                        const auto& op = patch->ops_.at(cursor++);
+                        if (op.copy_)
+                        {
+                            remaining -= op.length_;
+                            if (progress.update_)
+                                progress.update_(relative, size_before, size_before - remaining);
+                            continue;
+                        }
+                        delta::seek(verified, op.offset_);
+                        available = op.length_;
+                    }
+                    auto size = std::min<std::uintmax_t>(available, buffer.size());
+                    available -= size;
                     if (verified ? std::fread(buffer.data(), 1, size, verified) != size
                                  : !input.read(buffer.data(), static_cast<std::streamsize>(size)))
                     {
@@ -398,7 +420,8 @@ namespace netdisk::utils::compression
             auto file = detail::verifySource(in, in.member_ == ArchiveMember::regular);
             if (in.member_ == ArchiveMember::regular || in.member_ == ArchiveMember::directory)
             {
-                addEntry(writer, in.source_, in.entry_name_, profile, progress, true, file.get());
+                addEntry(writer, in.source_, in.entry_name_, profile, progress, true, file.get(),
+                         in.delta_.get());
                 detail::verifySource(in, false);
                 return;
             }
@@ -601,19 +624,31 @@ namespace netdisk::utils::compression
                     report();
                 else if (progress.stop_.stop_requested())
                     throw std::runtime_error("Extraction stopped");
+                const auto* patch = progress.delta_ ? progress.delta_() : nullptr;
+                auto readLiteral = [&](std::span<char> b) -> std::size_t
+                {
+                    auto n = archive_read_data(reader, b.data(), b.size());
+                    if (n < 0)
+                        throw InvalidArchive("Invalid delta payload");
+                    return static_cast<std::size_t>(n);
+                };
+                if (patch && !progress.stage_)
+                    throw InvalidArchive("Delta requires staged extraction");
                 auto entry_file =
-                    progress.stage_
+                    patch ? progress.stage_->reconstruct(output, *patch, readLiteral, progress)
+                    : progress.stage_
                         ? progress.stage_->open(
                               output,
                               archive_entry_size_is_set(entry) && archive_entry_size(entry) >= 0
                                   ? std::optional<std::uint64_t>(archive_entry_size(entry))
                                   : std::nullopt)
                         : StagedExtraction::ExtractionFile{parent->replaceFile(output.filename())};
-                if (progress.stage_)
+                if (progress.stage_ && !patch)
                     report();
                 auto& file = entry_file.file_;
                 la_ssize_t size{};
-                while ((size = archive_read_data(reader, buffer.data(), buffer.size())) > 0)
+                while (!patch &&
+                       (size = archive_read_data(reader, buffer.data(), buffer.size())) > 0)
                 {
                     if (progress.stop_.stop_requested())
                         throw std::runtime_error("Extraction stopped");

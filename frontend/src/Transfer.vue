@@ -148,10 +148,13 @@ function sources(){
 const compareContent=ref(false),contentSupported=ref(false)
 const canCompare=computed(()=>contentSupported.value&&preflight.value&&background.value&&comparing.value&&
   checkedTransfer.value&&!preserveLinks.value&&(outboundSupported.value||!proxy.useProxy))
-const incremental=ref(false),incrementalMethods=ref<string[]>([])
+const deltaSupported=ref(false),incremental=ref<'off'|'file'|'block'>('off'),incrementalMethods=ref<string[]>([])
 const canIncrement=computed(()=>background.value&&checkedTransfer.value&&comparing.value&&!preserveLinks.value&&
   (!pull.value||!digest.value)&&(outboundSupported.value||!proxy.useProxy)&&incrementalMethods.value.includes(archive.value.method))
-watch(canIncrement,enabled=>{if(!enabled)incremental.value=false})
+const canDelta=computed(()=>canIncrement.value&&deltaSupported.value&&conflict.value==='overwrite-if-different')
+watch([canIncrement,canDelta],([enabled,blocks])=>{
+  if(!enabled||(!blocks&&incremental.value==='block'))incremental.value='off'
+})
 watch(canCompare,enabled=>{if(!enabled)compareContent.value=false})
 watch([fields,archive,keepTree,paths,basePath,peerProtocol,grpcPort,pull,conflict,preserveLinks,copyLinks,digest,proxy,proxyType,hello,customHello,proxyUsername,proxyPassword,compareContent,incremental],check.reset,{deep:true})
 async function submitBackground(inspect=false){
@@ -159,9 +162,11 @@ async function submitBackground(inspect=false){
     const skip=conflict.value==='skip'
     const key=conflict.value==='skip-identical'?'skipIdenticalDestination':
       conflict.value==='overwrite-if-different'?'overwriteIfDifferentDestination':skip?'skipExistingDestination':'destination'
-    const reduce=!inspect&&incremental.value&&canIncrement.value
+    const reduce=!inspect&&incremental.value!=='off'&&canIncrement.value
+    const delta=reduce&&incremental.value==='block'
+    if(delta&&!canDelta.value)throw new Error('当前设置不支持块级增量传输。')
     const input:Record<string,unknown>=reduce
-      ?{incrementalDestination:{directory:fields.dest,policy:conflict.value}}:{[key]:fields.dest}
+      ?{[delta?'deltaDestination':'incrementalDestination']:{directory:fields.dest,policy:conflict.value}}:{[key]:fields.dest}
     if(naming.value){
       const label=taskName(name.value)
       if(label===undefined)throw new Error('请使用不超过 64 个字符的单行任务名称。')
@@ -190,6 +195,9 @@ async function submitBackground(inspect=false){
         const {method,codec,level}=archive.value
         const policy=remote?.archiveConflicts
         const plan=remote?.archiveIncremental
+        const blocks=remote?.archiveDelta
+        if(delta&&(blocks?.version!==1||blocks.incrementalVersion!==2||!blocks.upload))
+          throw new Error('目标网盘不支持块级增量传输。')
         if(reduce&&(plan?.version!==1||!plan.upload||plan.algorithm!=='sha256'||!plan.methods?.includes(method)))
           throw new Error('目标网盘不支持所选格式的文件级增量传输。')
         if(comparing.value&&(policy?.version!==1||
@@ -330,6 +338,9 @@ onMounted(async()=>{
   verifiedSupported.value=props.upload&&info?.transferTasks===true&&info.backgroundBatchUpload===true&&info.backgroundVerifiedHttpsUpload===true
   if(info&&(canPull.value||props.upload&&(info.batchUploadArchive||grpcSupported.value||verifiedSupported.value)))local.value=info.download
   if(verifiedSupported.value)peerProtocol.value='verified'
+  const blocks=info?.archiveDelta
+  deltaSupported.value=blocks?.version===1&&blocks.incrementalVersion===2&&blocks.strongAlgorithm==='sha256'&&
+    blocks.weakAlgorithm==='rollsum32'&&(props.upload?blocks.backgroundPush:blocks.backgroundPull)===true
   const plan=info?.archiveIncremental
   incrementalMethods.value=plan?.version===1&&plan.algorithm==='sha256'&&Array.isArray(plan.methods)&&
     (props.upload?plan.backgroundPush:plan.backgroundPull)===true?plan.methods:[]
@@ -396,8 +407,14 @@ onBeforeUnmount(()=>{page.abort();generation++;probeVersion++;busy.value=false;d
     <label v-if="skipSupported"><input v-model="conflict" type="radio" value="skip" :disabled="preserveLinks"> 跳过已有的同名普通文件</label>
     <label v-if="identicalSupported"><input v-model="conflict" type="radio" value="skip-identical" :disabled="preserveLinks"> 内容相同则跳过，不同则停止</label>
     <label v-if="differentSupported"><input v-model="conflict" type="radio" value="overwrite-if-different" :disabled="preserveLinks"> 内容相同则跳过，不同则覆盖</label>
-    <label v-if="canIncrement"><input v-model="incremental" type="checkbox" :disabled="busy||check.running.value">文件级增量传输（跳过内容相同的文件）</label>
-    <small v-if="incremental">正式传输会重新比对同名文件的大小和 SHA-256。只发送新增或需要覆盖的完整文件，保留空目录和目标端额外文件。对端不支持时停止。</small>
+    <fieldset v-if="canIncrement" :disabled="busy||check.running.value">
+      <legend>增量传输</legend>
+      <label><input v-model="incremental" type="radio" value="off">关闭增量传输</label>
+      <label><input v-model="incremental" type="radio" value="file">文件级增量传输（跳过内容相同的文件）</label>
+      <label v-if="canDelta"><input v-model="incremental" type="radio" value="block">块级增量传输（适合大型文件局部修改）</label>
+    </fieldset>
+    <small v-if="incremental==='block'">读取两端文件，复用目标端的相同数据块。目标端需有空间重建完整文件。收益不足时发送整个文件，对端不支持时停止。</small>
+    <small v-else-if="incremental==='file'">正式传输会重新比对同名文件的大小和 SHA-256。只发送新增或需要覆盖的完整文件，保留空目录和目标端额外文件。对端不支持时停止。</small>
     <small v-else-if="comparing">目标端逐字节比较同名普通文件。内容相同时保留原文件，仍需传输完整归档。</small>
     <template v-if="canCompare">
       <label><input type="checkbox" v-model="compareContent" :disabled="busy||check.running.value">预检时比较文件内容（SHA-256）</label>

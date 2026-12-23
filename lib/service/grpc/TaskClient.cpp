@@ -77,6 +77,7 @@ namespace netdisk::service::grpc
             out.display_name_ = item.display_name();
             out.name_version_ = item.name_version();
             out.proxy_type_ = item.proxy_type();
+            out.delta_phase_ = item.delta_phase();
             if (item.has_tls_hello_record_bytes())
                 out.hello_bytes_ = item.tls_hello_record_bytes();
             if (item.kind() == pb::BATCH_UPLOAD)
@@ -354,7 +355,7 @@ namespace netdisk::service::grpc
                     linkwire::writeSelection(in, req);
                     if (in.incremental_)
                     {
-                        auto* d = req.mutable_incremental();
+                        auto* d = in.delta_ ? req.mutable_delta() : req.mutable_incremental();
                         d->set_directory(in.destination_);
                         d->set_policy(std::string(comparisonName(in.conflict_)));
                     }
@@ -412,7 +413,7 @@ namespace netdisk::service::grpc
                         req.set_source(in.source_);
                     if (in.incremental_)
                     {
-                        auto* d = req.mutable_incremental();
+                        auto* d = in.delta_ ? req.mutable_delta() : req.mutable_incremental();
                         d->set_directory(in.destination_);
                         d->set_policy(std::string(comparisonName(in.conflict_)));
                     }

@@ -736,6 +736,7 @@ namespace netdisk::controller::grpc
             out.set_display_name(in.display_name_);
             out.set_name_version(in.name_version_);
             out.set_proxy_type(in.proxy_type_);
+            out.set_delta_phase(in.delta_phase_);
             if (in.hello_bytes_)
                 out.set_tls_hello_record_bytes(*in.hello_bytes_);
             if (in.peer_protocol_)
@@ -1036,6 +1037,8 @@ namespace netdisk::controller::grpc
                     response->set_transfer_tasks(tasks);
                     response->mutable_archive_preflight()->set_peer(tasks);
                     response->mutable_archive_preflight()->set_content_peer(tasks);
+                    response->mutable_archive_delta()->set_background_push(tasks);
+                    response->mutable_archive_delta()->set_background_pull(tasks);
                     response->mutable_archive_incremental()->set_background_push(tasks);
                     response->mutable_archive_incremental()->set_background_pull(tasks);
                     if (tasks)
@@ -1167,7 +1170,10 @@ namespace netdisk::controller::grpc
                                   "Content comparison requires preflight");
         in.compare_content_ = request->compare_content();
 
-        if (request->has_incremental())
+        in.delta_ = request->has_delta();
+        if (in.delta_ && request->has_incremental())
+            return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Mixed delta destination");
+        if (request->has_incremental() || in.delta_)
         {
             if (!start || !request->destination().empty() ||
                 request->has_skip_existing_destination() ||
@@ -1175,8 +1181,9 @@ namespace netdisk::controller::grpc
                 request->has_overwrite_if_different_destination())
                 return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Mixed incremental destination");
             in.incremental_ = true;
-            in.destination_ = request->incremental().directory();
-            in.conflict_ = utils::compression::comparisonPolicy(request->incremental().policy());
+            const auto& dest = in.delta_ ? request->delta() : request->incremental();
+            in.destination_ = dest.directory();
+            in.conflict_ = utils::compression::comparisonPolicy(dest.policy());
         }
         else if (!service::grpc::skipwire::readDestination(*request, in.conflict_, in.destination_))
             return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Invalid archive destination");
@@ -1253,7 +1260,10 @@ namespace netdisk::controller::grpc
                                   "Content comparison requires preflight");
         in.compare_content_ = request->compare_content();
 
-        if (request->has_incremental())
+        in.delta_ = request->has_delta();
+        if (in.delta_ && request->has_incremental())
+            return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Mixed delta destination");
+        if (request->has_incremental() || in.delta_)
         {
             if (!start || !request->destination().empty() ||
                 request->has_skip_existing_destination() ||
@@ -1261,8 +1271,9 @@ namespace netdisk::controller::grpc
                 request->has_overwrite_if_different_destination())
                 return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Mixed incremental destination");
             in.incremental_ = true;
-            in.destination_ = request->incremental().directory();
-            in.conflict_ = utils::compression::comparisonPolicy(request->incremental().policy());
+            const auto& dest = in.delta_ ? request->delta() : request->incremental();
+            in.destination_ = dest.directory();
+            in.conflict_ = utils::compression::comparisonPolicy(dest.policy());
         }
         else if (!service::grpc::skipwire::readDestination(*request, in.conflict_, in.destination_))
             return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Invalid archive destination");

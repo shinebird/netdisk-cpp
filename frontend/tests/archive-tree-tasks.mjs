@@ -107,7 +107,8 @@ try{
     await page.getByLabel(push?'源服务器基目录':'远端网盘基目录').fill(base)
     const input=page.getByLabel(push?'源文件及目录':'远端文件及目录')
     const links=mode==='links'||checking
-    const incremental=mode==='incremental'
+    const delta=mode==='delta'
+    const incremental=mode==='incremental'||delta
     const comparing=mode==='compare'||incremental
     const skipping=mode==='skip'||comparing
     const paths=links||skipping?[first]:[first,second,empty]
@@ -160,13 +161,15 @@ try{
       await page.getByRole('button',{name:'归档预检'}).tap()
       await page.getByText(/SHA-256 内容比较已完成/).waitFor()
       await page.getByText(/源端读取 2 字节 · 目标端读取 2 字节/).waitFor()
-      if(incremental)await page.getByLabel('文件级增量传输',{exact:false}).check()
+      if(delta)await writeFile(join(target,'1'),(await readFile(join(first,'1'))).subarray(1))
+      if(incremental)await page.getByLabel(delta?'块级增量传输':'文件级增量传输',{exact:false}).check()
       const started=[]
       page.on('request',r=>{if(r.url().endsWith('/service/transfer/'+op))started.push(r)})
       page.once('dialog',d=>d.dismiss())
       await start.tap()
       assert.equal(started.length,0)
-      assert.equal(await readFile(join(target,'1'),'utf8'),'keep')
+      if(delta)assert.deepEqual(await readFile(join(target,'1')),(await readFile(join(first,'1'))).subarray(1))
+      else assert.equal(await readFile(join(target,'1'),'utf8'),'keep')
       page.once('dialog',async d=>{
         assert.match(d.message(),/仅在内容不同时覆盖/)
         await d.accept()
@@ -256,7 +259,7 @@ try{
     if(skipping){
       assert(!('destination' in request))
       if(incremental){
-        assert.deepEqual(request.incrementalDestination,{directory:join(root,'web-'+op),policy:'overwrite-if-different'})
+        assert.deepEqual(delta?request.deltaDestination:request.incrementalDestination,{directory:join(root,'web-'+op),policy:'overwrite-if-different'})
         assert(!('overwriteIfDifferentDestination' in request))
       }else assert.equal(comparing?request.overwriteIfDifferentDestination:request.skipExistingDestination,join(root,'web-'+op))
     }
@@ -272,11 +275,12 @@ try{
       if(incremental){
         await row.getByText('复用原文件',{exact:true}).waitFor()
         await row.getByText(/2 个文件，省去 2 字节/).waitFor()
-        await row.getByText('实际打包',{exact:true}).waitFor()
+        await row.getByText(delta?'块级重建':'实际打包',{exact:true}).waitFor()
       }
       await row.getByText('实际新建',{exact:true}).waitFor()
       await row.getByText('实际覆盖',{exact:true}).waitFor()
-      await row.getByText(/1 个文件，1048953 字节/).waitFor()
+      if(delta)await row.getByText(/1 个文件，复用 64 个块/).waitFor()
+      else await row.getByText(/1 个文件，1048953 字节/).waitFor()
       assert.deepEqual(await readFile(join(root,'web-'+op,basename(first),'1')),await readFile(join(first,'1')))
       console.log('PASS browser',op,'comparison, dismiss and accept conditional overwrite')
     }else if(skipping){

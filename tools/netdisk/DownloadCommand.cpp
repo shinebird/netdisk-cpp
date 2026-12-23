@@ -165,6 +165,7 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
         "resume-mode", po::value(&resume), "auto (default), required or off")(
         "task", po::value(&task), "Local task ID")("sha256", po::value(&digest),
                                                    "Expected SHA-256 hex for one file or archive")(
+        "delta", "Reuse unchanged blocks in overwrite-if-different incremental archives")(
         "incremental", "Omit identical files during verified tar transfers")(
         "compare-content", "Preflight only: hash same-size regular files on both sides")(
         "preflight", "Inspect an archive without transferring file data")(
@@ -212,7 +213,11 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
     using Policy = netdisk::utils::compression::ArchiveConflictPolicy;
     const auto conflict = archiveConflictPolicy(vm, batch && extract && command == "download",
                                                 archive.request_.links_);
-    const bool incremental = vm.count("incremental") != 0;
+    const bool delta = vm.count("delta") != 0;
+    if (delta &&
+        conflict != netdisk::utils::compression::ArchiveConflictPolicy::overwrite_if_different)
+        throw std::invalid_argument("--delta requires --on-conflict overwrite-if-different");
+    const bool incremental = vm.count("incremental") != 0 || vm.count("delta") != 0;
     if (incremental &&
         (vm.count("preflight") || vm.count("compare-content") || vm.count("sha256") || !batch ||
          !extract || direct || !comparesExisting(conflict) ||
@@ -283,6 +288,7 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
                              std::move(archive),
                              conflict == Policy::overwrite ? Policy::error : conflict});
             queue.back().incremental_ = incremental;
+            queue.back().delta_ = delta;
         }
         else
             for (const auto& source : sources)

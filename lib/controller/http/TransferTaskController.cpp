@@ -124,7 +124,15 @@ namespace netdisk::controller::http::response
                 in.compare_content_ = obj.at("compareContent").as_bool();
             }
 
-            if (auto* entry = obj.if_contains("incrementalDestination"))
+            in.delta_ = obj.contains("deltaDestination");
+            if (in.delta_ &&
+                (obj.contains("incrementalDestination") || obj.contains("destination") ||
+                 obj.contains("skipExistingDestination") ||
+                 obj.contains("skipIdenticalDestination") ||
+                 obj.contains("overwriteIfDifferentDestination")))
+                throw std::invalid_argument("Mixed delta destination");
+            if (auto* entry =
+                    obj.if_contains(in.delta_ ? "deltaDestination" : "incrementalDestination"))
             {
                 auto& d = entry->as_object();
                 if (inspect || d.size() != 2)

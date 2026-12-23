@@ -19,6 +19,15 @@ namespace netdisk::service::grpc
         file_links.set_version(1);
         file_links.set_inspect(true);
         file_links.set_compare(true);
+        auto& blocks = *response.mutable_archive_delta();
+        blocks.set_version(1);
+        blocks.set_incremental_version(2);
+        blocks.set_weak_algorithm("rollsum32");
+        blocks.set_strong_algorithm("sha256");
+        blocks.set_upload(true);
+        blocks.set_download(true);
+        blocks.set_min_file_bytes(4194304);
+        blocks.set_max_blocks(65536);
         auto& delta = *response.mutable_archive_incremental();
         delta.set_version(1);
         delta.set_algorithm("sha256");

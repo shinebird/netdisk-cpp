@@ -390,7 +390,7 @@ namespace netdisk::client
         using Frame = tx::IncrementalFrame;
         using Plan = tx::IncrementalPlan;
         auto maintain(boost::asio::executor_arg_t, cobalt::executor ex, ClientOptions options,
-                      const std::string& token, const std::string& id,
+                      const std::string& token, const std::string& id, unsigned version,
                       boost::asio::steady_timer& timer) -> cobalt::promise<void>
         {
             try
@@ -403,6 +403,7 @@ namespace netdisk::client
                         co_return;
                     Frame ping;
                     ping.id_ = id;
+                    ping.version_ = version;
                     auto peer = remote(options, token);
                     co_await peer->exchange("status", ping);
                 }
@@ -415,35 +416,44 @@ namespace netdisk::client
                        const std::string& token, Frame& source, Frame& target, bool upload)
             -> cobalt::task<std::shared_ptr<Plan>>
         {
+            auto notify = [&](const char* phase)
+            {
+                if (source.version_ == 2 && options.progress_)
+                    options.progress_(Progress{phase, {}, {}, 0, 0, 0, true, upload});
+            };
+            notify("scanning");
             auto plan = std::make_shared<Plan>(upload ? source : target);
             auto peer = remote(options, token);
             auto& open = upload ? target : source;
             auto start = co_await peer->exchange("open", open);
-            if (start.id_.size() != 16 || start.phase_ != open.phase_ || start.sequence_ ||
-                !start.error_.empty())
+            if (start.version_ != open.version_ || start.id_.size() != 16 ||
+                start.phase_ != open.phase_ || start.sequence_ || !start.error_.empty())
                 throw std::runtime_error("PEER_UNSUPPORTED");
             auto ex = co_await cobalt::this_coro::executor;
             boost::asio::steady_timer timer(ex);
             std::stop_source watcher;
             auto control = options;
             control.stop_ = watcher.get_token();
-            auto heartbeat =
-                maintain(boost::asio::executor_arg, ex, control, token, start.id_, timer);
+            auto heartbeat = maintain(boost::asio::executor_arg, ex, control, token, start.id_,
+                                      open.version_, timer);
             std::uint64_t seq{};
             auto send = [&](std::string_view action, Frame& frame) -> cobalt::task<Frame>
             {
                 frame.id_ = start.id_;
+                frame.version_ = open.version_;
                 frame.sequence_ = ++seq;
                 auto r = co_await peer->exchange(action, frame);
                 if (r.id_ == start.id_ && r.sequence_ == seq &&
                     utils::compression::comparisonError(r.error_))
                     throw std::runtime_error(r.error_);
-                if (r.id_ != start.id_ || r.sequence_ != seq || !r.error_.empty())
+                if (r.version_ != open.version_ || r.id_ != start.id_ || r.sequence_ != seq ||
+                    !r.error_.empty())
                     throw std::runtime_error("Invalid incremental response");
                 co_return r;
             };
             auto step = [&](bool onSource, Frame& frame) -> cobalt::task<Frame>
             {
+                frame.version_ = open.version_;
                 if (upload == onSource)
                     co_return co_await plan->advance(workers, frame, options.stop_);
                 co_return co_await send("step", frame);
@@ -464,6 +474,7 @@ namespace netdisk::client
                     probe.phase_ = "probe";
                     probe.entries_ = std::move(manifest.entries_);
                     auto candidates = co_await step(false, probe);
+                    notify("comparing");
                     Frame hash;
                     hash.phase_ = "hash";
                     hash.indexes_ = std::move(candidates.indexes_);
@@ -477,6 +488,50 @@ namespace netdisk::client
                     decide.decisions_ = std::move(compared.decisions_);
                     co_await step(true, decide);
                 }
+                if (open.version_ == 2)
+                {
+                    for (;;)
+                    {
+                        Frame probe;
+                        probe.phase_ = "delta-probe";
+                        notify("signing");
+                        auto page = co_await step(false, probe);
+                        page.id_.clear();
+                        page.sequence_ = 0;
+                        if (page.phase_ == "delta-confirm")
+                        {
+                            auto finished = co_await step(true, page);
+                            if (finished.phase_ != "confirmed")
+                                throw std::runtime_error("Delta confirmation failed");
+                            break;
+                        }
+                        if (page.phase_ != "signature")
+                            throw std::runtime_error("Invalid signature phase");
+                        if (page.last_)
+                            notify("matching");
+                        auto instructions = co_await step(true, page);
+                        if (!page.last_)
+                        {
+                            if (instructions.phase_ != "signature")
+                                throw std::runtime_error("Invalid signature acknowledgement");
+                            continue;
+                        }
+                        for (;;)
+                        {
+                            if (instructions.phase_ != "delta-plan")
+                                throw std::runtime_error("Invalid delta phase");
+                            auto ack = co_await step(false, instructions);
+                            if (ack.phase_ != (instructions.last_ ? "delta-confirm" : "delta-plan"))
+                                throw std::runtime_error("Invalid delta acknowledgement");
+                            if (instructions.last_)
+                                break;
+                            Frame more;
+                            more.phase_ = "delta-plan";
+                            instructions = co_await step(true, more);
+                        }
+                    }
+                }
+                notify("sealing");
                 auto seal = [&] { plan->seal(); };
                 co_await work::run(workers, work::WorkKind::file, seal, options.stop_);
                 Frame end;
@@ -512,6 +567,7 @@ namespace netdisk::client
                     auto cleanup = remote(recovery, token);
                     Frame request;
                     request.id_ = start.id_;
+                    request.version_ = open.version_;
                     co_await cleanup->exchange("cancel", request);
                 }
                 catch (const std::exception&)
@@ -550,6 +606,8 @@ namespace netdisk::client
             input.base_path_ = absoluteText(*request.base_path_);
         Frame source, target;
         configure(input, request.conflict_, request.directory_, source, target);
+        if (request.delta_)
+            source.version_ = target.version_ = 2;
         request.plan_ = co_await negotiate(options, workers, token, source, target, true);
     }
     auto planDownload(const ClientOptions& options, work::WorkManager& workers,
@@ -558,6 +616,8 @@ namespace netdisk::client
         Frame source, target;
         configure(request.archive_.value().request_, request.conflict(),
                   absoluteText(request.destination_), source, target);
+        if (request.delta_)
+            source.version_ = target.version_ = 2;
         request.plan_ = co_await negotiate(options, workers, token, source, target, false);
     }
 

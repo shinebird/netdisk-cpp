@@ -126,6 +126,8 @@ namespace netdisk::service::transfer
             return;
         auto& in = *record.session_;
         auto& out = record.info_;
+        if (auto phase = in.delta_phase_.load())
+            out.delta_phase_ = phase;
         std::shared_ptr<TransferFile> file;
         in.file_.read(file);
         if (file)
@@ -177,6 +179,10 @@ namespace netdisk::service::transfer
         const auto hello = request.hello_bytes_.value_or(hello_bytes_);
         const bool routed = !proxy_type.empty() || request.hello_bytes_ || hello;
         const bool verified = request.verified_https_port_.has_value();
+        if (request.delta_ &&
+            (!request.incremental_ ||
+             conflict != utils::compression::ArchiveConflictPolicy::overwrite_if_different))
+            co_return std::unexpected(TaskError::invalid);
         if (request.incremental_ && (!comparesExisting(conflict) ||
                                      request.links_ != utils::compression::ArchiveLinks::off ||
                                      !utils::compression::supportsIncremental(request.method_) ||
@@ -420,6 +426,7 @@ namespace netdisk::service::transfer
                 info.recovered_ = session->recovered_;
             }
             info.published_ = session->published_;
+            info.delta_phase_.clear();
             info.finished_ = timestamp();
             info.skipping_.reset();
             info.compared_.reset();

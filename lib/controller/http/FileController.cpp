@@ -480,6 +480,18 @@ namespace netdisk::controller::http
                     {                "uploadArchive",                                                 true},
                     {           "batchUploadArchive",                                                 true},
                 };
+                result["archiveDelta"] = boost::json::object{
+                    {           "version",                        1},
+                    {"incrementalVersion",                        2},
+                    {     "weakAlgorithm",              "rollsum32"},
+                    {   "strongAlgorithm",                 "sha256"},
+                    {            "upload",                     true},
+                    {          "download",                     true},
+                    {    "backgroundPush", config.tasks_ != nullptr},
+                    {    "backgroundPull", config.tasks_ != nullptr},
+                    {      "minFileBytes",                  4194304},
+                    {         "maxBlocks",                    65536}
+                };
                 result["archiveIncremental"] = boost::json::object{
                     {        "version",                                                         1},
                     {      "algorithm",                                                  "sha256"},

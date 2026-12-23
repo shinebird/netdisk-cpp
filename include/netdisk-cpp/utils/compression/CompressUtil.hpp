@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <span>
 #include <stdexcept>
 #include <stop_token>
@@ -10,6 +11,10 @@
 #include <string_view>
 #include <vector>
 
+namespace netdisk::utils::delta
+{
+    struct DeltaPlan;
+}
 namespace netdisk::utils::compression
 {
     struct ArchiveProfile
@@ -50,6 +55,7 @@ namespace netdisk::utils::compression
             std::function<void(bool)> link_;
             std::function<void(const std::filesystem::path&, bool, std::int64_t)> entry_;
             std::function<void(std::string_view)> payload_;
+            std::function<const delta::DeltaPlan*()> delta_;
     };
 
     enum class ArchiveLayout : std::uint8_t
@@ -77,6 +83,7 @@ namespace netdisk::utils::compression
             std::filesystem::path target_;
             std::uint64_t linked_size_{};
             bool incremental_{}, omit_{};
+            std::shared_ptr<const delta::DeltaPlan> delta_;
     };
 
     using ArchivePlanningObserver = std::function<void(bool, std::size_t)>;

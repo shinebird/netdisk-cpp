@@ -3,6 +3,7 @@
 #include "netdisk-cpp/utils/compression/ArchiveLinks.hpp"
 
 #include <cstdint>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -84,11 +85,24 @@ namespace netdisk::utils::compression
     {
         return supportsLinks(method);
     }
+    struct ArchiveDeltaStats
+    {
+            std::uint64_t patched_files_{};
+            std::uint64_t reused_blocks_{};
+            std::uint64_t reused_bytes_{};
+            std::uint64_t literal_bytes_{};
+            std::uint64_t signature_bytes_{};
+            std::uint64_t instruction_bytes_{};
+            std::uint64_t fallback_files_{};
+
+            auto operator==(const ArchiveDeltaStats&) const -> bool = default;
+    };
     struct ArchiveIncrementalStats
     {
             ArchiveCounts selected_, reused_, transferred_;
             std::uint64_t source_read_{}, destination_read_{};
             std::string plan_digest_;
+            std::optional<ArchiveDeltaStats> delta_;
             auto operator==(const ArchiveIncrementalStats&) const -> bool = default;
             auto valid() const -> bool
             {
@@ -98,8 +112,27 @@ namespace netdisk::utils::compression
                        transferred_.fits(selected_.files_, selected_.bytes_) &&
                        transferred_.files_ == selected_.files_ - reused_.files_ &&
                        transferred_.bytes_ == selected_.bytes_ - reused_.bytes_ &&
-                       source_read_ == destination_read_ && source_read_ <= selected_.bytes_ &&
-                       source_read_ >= reused_.bytes_;
+                       source_read_ >= reused_.bytes_ && destination_read_ >= reused_.bytes_ &&
+                       (delta_ ? validDelta()
+                               : source_read_ == destination_read_ &&
+                                     source_read_ <= selected_.bytes_);
+            }
+            auto validDelta() const -> bool
+            {
+                const auto& d = *delta_;
+                return d.patched_files_ <= transferred_.files_ &&
+                       d.fallback_files_ <= transferred_.files_ - d.patched_files_ &&
+                       d.reused_bytes_ <= transferred_.bytes_ &&
+                       d.literal_bytes_ <= transferred_.bytes_ - d.reused_bytes_ &&
+                       d.reused_blocks_ <= d.reused_bytes_ &&
+                       d.reused_blocks_ >= d.patched_files_ &&
+                       (d.patched_files_ != 0 || (!d.literal_bytes_ && !d.reused_bytes_)) &&
+                       d.signature_bytes_ % 36 == 0 &&
+                       d.signature_bytes_ <= transferred_.files_ * 65536 * 36 &&
+                       d.instruction_bytes_ % 16 == 0 &&
+                       d.instruction_bytes_ <= d.patched_files_ * (32 + 131072 * 16) &&
+                       source_read_ <= 2 * selected_.bytes_ &&
+                       destination_read_ <= selected_.bytes_ + transferred_.files_ * (64ULL << 30);
             }
     };
     struct ArchiveSkipStats

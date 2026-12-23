@@ -33,8 +33,16 @@ namespace netdisk::service::transfer
                                 core::work::WorkPermit& permit) -> cobalt::task<void>
                 {
                     options_.stop_ = session->stop_.get_token();
+                    if (request_.delta_)
+                        options_.progress_ = [ptr = session.get()](const client::Progress& p)
+                        { ptr->deltaProgress(p.phase_); };
                     if (request_.incremental_)
                         co_await plan_(options_, workers_, token_, request_);
+                    if (request_.delta_)
+                    {
+                        options_.progress_ = {};
+                        session->deltaProgress("sending");
+                    }
                     ArchiveTransfer x(options_, workers_, request_);
                     struct Body
                     {
@@ -97,6 +105,7 @@ namespace netdisk::service::transfer
             auto& input = job.request_;
             input.destination_ = localPath(in.destination_);
             input.incremental_ = in.incremental_;
+            input.delta_ = in.delta_;
             input.expected_ = std::move(in.expected_);
             input.archive_conflict_ = in.conflict_;
             auto& selection = input.archive_.emplace().request_;

@@ -49,6 +49,9 @@ target_link_libraries(netdisk-repository-test PRIVATE Netdisk::Repository Netdis
 add_executable(netdisk-task-repository-test EXCLUDE_FROM_ALL tests/TransferTaskRepository.cpp)
 target_link_libraries(netdisk-task-repository-test PRIVATE Netdisk::Repository::Memory Netdisk::Repository::SQLite)
 
+add_executable(netdisk-delta-test EXCLUDE_FROM_ALL tests/ArchiveDelta.cpp)
+target_link_libraries(netdisk-delta-test PRIVATE Netdisk::Utils)
+
 add_executable(netdisk-archive-test EXCLUDE_FROM_ALL tests/Archive.cpp)
 target_link_libraries(netdisk-archive-test PRIVATE Netdisk::Utils)
 add_executable(netdisk-preflight-test EXCLUDE_FROM_ALL tests/Preflight.cpp)

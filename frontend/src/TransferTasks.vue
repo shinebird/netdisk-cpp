@@ -10,6 +10,7 @@ import {states,kinds,active,matchesSearch,explanation,type Kind,type State,type 
 
 const props=defineProps<{kind?:Kind}>()
 const {naming,saveName,batchSize,managing,notice,manageTasks,rows,multi,expired,persistent,selected,focused,loading,live,error,refresh,requestStop,follow}=useTasks(props.kind)
+const deltaPhases:Record<string,string>={scanning:'扫描文件',comparing:'比较文件内容',signing:'生成旧文件块签名',matching:'计算文件内部差异',sealing:'确认差异计划',sending:'传输新增数据',rebuilding:'重建目标文件',verifying:'校验归档',publishing:'发布文件'}
 const filter=ref<State|''>(''),direction=ref<Kind|''>('')
 const controls=computed(()=>!props.kind&&!!batchSize.value&&!expired.value)
 const search=ref('')
@@ -102,6 +103,7 @@ defineExpose({follow})
       <span>传输 {{ bytes(Number(t.progress.transferredBytes)) }}</span>
       <span v-if="t.rate!==undefined&&t.state==='RUNNING'">{{ bytes(t.rate) }}/s</span>
     </div>
+    <p v-if="t.deltaPhase&&t.state==='RUNNING'" class="hint">{{ deltaPhases[t.deltaPhase] }}</p>
     <p v-if="t.verifiedHttpsUpload&&t.state==='RUNNING'&&t.progress.totalFiles!==undefined" class="hint">正在等待接收端确认</p>
     <p v-if="explanation(t)" class="reason">{{ explanation(t) }}</p>
     <details><summary>任务详情</summary>
@@ -126,8 +128,16 @@ defineExpose({follow})
           <template v-if="t.result?.incremental">
             <dt>选择总量</dt><dd>{{ t.result.incremental.selected.files }} 个文件，{{ t.result.incremental.selected.bytes }} 字节</dd>
             <dt>复用原文件</dt><dd>{{ t.result.incremental.reused.files }} 个文件，省去 {{ t.result.incremental.reused.bytes }} 字节原始内容</dd>
-            <dt>实际打包</dt><dd>{{ t.result.incremental.transferred.files }} 个文件，{{ t.result.incremental.transferred.bytes }} 字节</dd>
-            <dt>两端比对读取</dt><dd>各 {{ t.result.incremental.sourceRead }} 字节</dd>
+            <template v-if="t.result.incremental.delta">
+              <dt>块级重建</dt><dd>{{ t.result.incremental.delta.patchedFiles }} 个文件，复用 {{ t.result.incremental.delta.reusedBlocks }} 个块</dd>
+              <dt>复用旧块</dt><dd>{{ t.result.incremental.delta.reusedBytes }} 字节</dd>
+              <dt>差异文件新增内容</dt><dd>{{ t.result.incremental.delta.literalBytes }} 字节</dd>
+              <dt>整文件发送</dt><dd>{{ Number(t.result.incremental.transferred.files)-Number(t.result.incremental.delta.patchedFiles) }} 个文件</dd>
+              <dt>原始内容节省</dt><dd>{{ ((Number(t.result.incremental.reused.bytes)+Number(t.result.incremental.delta.reusedBytes))*100/Math.max(1,Number(t.result.incremental.selected.bytes))).toFixed(2) }}%</dd>
+              <dt>计划读取</dt><dd>源端 {{ t.result.incremental.sourceRead }} 字节，目标端 {{ t.result.incremental.destinationRead }} 字节</dd>
+            </template>
+            <dt>{{ t.result.incremental.delta?'重建及整文件逻辑总量':'实际打包' }}</dt><dd>{{ t.result.incremental.transferred.files }} 个文件，{{ t.result.incremental.transferred.bytes }} 字节</dd>
+            <template v-if="!t.result.incremental.delta"><dt>两端比对读取</dt><dd>各 {{ t.result.incremental.sourceRead }} 字节</dd></template>
           </template>
           <template v-else-if="t.skipped">
             <dt>实际跳过</dt><dd>{{ t.skipped.files }} 个文件，{{ t.skipped.bytes }} 字节（计入归档总量）</dd>

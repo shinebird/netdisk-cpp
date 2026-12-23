@@ -3,6 +3,7 @@
 #include "netdisk-cpp/core/work/WorkManager.hpp"
 #include "netdisk-cpp/service/generic/transfer/PreflightSession.hpp"
 #include "netdisk-cpp/utils/Sha256.hpp"
+#include "netdisk-cpp/utils/delta/DeltaPlan.hpp"
 
 #include <map>
 
@@ -25,6 +26,12 @@ namespace netdisk::service::transfer
             Indexes indexes_;
             Digests digests_;
             std::string decisions_, digest_, ticket_, error_;
+            unsigned version_{1};
+            std::uint32_t index_{};
+            std::uint64_t base_size_{};
+            std::string page_;
+            bool last_{};
+            auto hasPage() const -> bool { return index_ || base_size_ || !page_.empty() || last_; }
     };
     class IncrementalPlan
     {
@@ -43,6 +50,12 @@ namespace netdisk::service::transfer
             void append(std::string_view actions);
             void verifyFile();
             void skipReused();
+            std::map<std::size_t, std::shared_ptr<const utils::delta::DeltaPlan>> patches_;
+            std::size_t index_{}, offset_{}, patch_bytes_{};
+            std::string buffer_;
+            void charge(std::size_t);
+            auto advanceDelta(const IncrementalFrame&, std::stop_token) -> IncrementalFrame;
+            void finishDelta(std::string_view);
 
         public:
             IncrementalTicket key_;

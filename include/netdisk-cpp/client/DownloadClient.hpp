@@ -32,7 +32,7 @@ namespace netdisk::client
             bool confirmed_{};
             std::optional<ArchiveSelection> archive_;
             utils::compression::ArchiveConflictPolicy archive_conflict_{};
-            bool incremental_{};
+            bool incremental_{}, delta_{};
             std::shared_ptr<service::transfer::IncrementalPlan> plan_;
             auto conflict() const -> utils::compression::ArchiveConflictPolicy
             {

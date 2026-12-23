@@ -394,7 +394,9 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
             "peer-username", po::value(&peer.username_), "Original peer account");
     if (create)
     {
-        desc.add_options()("incremental", "Omit identical files during verified tar transfers")(
+        desc.add_options()("delta",
+                           "Reuse unchanged blocks in overwrite-if-different incremental archives")(
+            "incremental", "Omit identical files during verified tar transfers")(
             "compare-content", "Preflight only: hash same-size regular files on both sides")(
             "preflight", "Inspect an archive without starting a task")(
             "directory", po::value(upload ? &peer.directory_ : &cmd.extraction_.directory_),
@@ -611,7 +613,12 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
                          pull || (upload && (peer.verified_https_ || peer_protocol == "grpc")));
         peer.conflict_ = archiveConflictPolicy(
             vm, pull || (upload && (peer.verified_https_ || peer_protocol == "grpc")), peer.links_);
-        peer.incremental_ = vm.count("incremental") != 0;
+        peer.delta_ = vm.count("delta") != 0;
+        if (peer.delta_ &&
+            peer.conflict_ !=
+                netdisk::utils::compression::ArchiveConflictPolicy::overwrite_if_different)
+            throw std::invalid_argument("--delta requires --on-conflict overwrite-if-different");
+        peer.incremental_ = vm.count("incremental") != 0 || vm.count("delta") != 0;
         if (peer.incremental_ &&
             (vm.count("preflight") || vm.count("compare-content") || vm.count("sha256") ||
 

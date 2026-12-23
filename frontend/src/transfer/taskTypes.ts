@@ -9,6 +9,7 @@ interface LinkStats {symbolic:string;hard:string;copiedSymbolic:string;copiedHar
 interface SkipStats {files:string;bytes:string}
 export type Comparison='skip-identical'|'overwrite-if-different'
 export function requestedComparison(input:object):Comparison|undefined{
+  if('deltaDestination' in input)return 'overwrite-if-different'
   if('incrementalDestination' in input){
     const policy=(input.incrementalDestination as {policy?:unknown})?.policy
     return policy==='skip-identical'||policy==='overwrite-if-different'?policy:undefined
@@ -17,6 +18,7 @@ export function requestedComparison(input:object):Comparison|undefined{
     'overwriteIfDifferentDestination' in input?'overwrite-if-different':undefined
 }
 interface IncrementalStats {
+  delta?:{patchedFiles:string;reusedBlocks:string;reusedBytes:string;literalBytes:string;signatureBytes:string;instructionBytes:string;fallbackFiles:string}
   selected:SkipStats;reused:SkipStats;transferred:SkipStats;sourceRead:string;destinationRead:string;planSha256:string
 }
 interface Receipt {incremental?:IncrementalStats;conflictPolicy?:Comparison;created?:SkipStats;replaced?:SkipStats;skipped?:SkipStats;links?:LinkStats;archiveSize:string;extractedSize:string;fileCount:string;directoryCount:string;sha256:string}
@@ -25,6 +27,7 @@ export interface Task {
   instanceId?:string
   displayName?:string
   nameVersion?:number
+  deltaPhase?:string
   proxyType?:"http"|"socks5"
   tlsHelloRecordBytes?:number
   hidden?:boolean
@@ -115,7 +118,11 @@ export function checkTask(value:any,id?:string):Task{
     const s=r.incremental
     if(!s||!policy||r.links||r.skipped?.files!=='0'||!validSkips(s.selected)||!validSkips(s.reused)||!validSkips(s.transferred)||
         s.transferred.files!==r.fileCount||s.transferred.bytes!==r.extractedSize||!decimal(s.sourceRead)||
-        s.sourceRead!==s.destinationRead||BigInt(s.sourceRead)>BigInt(s.selected.bytes)||BigInt(s.sourceRead)<BigInt(s.reused.bytes)||
+        !decimal(s.destinationRead)||BigInt(s.sourceRead)<BigInt(s.reused.bytes)||BigInt(s.destinationRead)<BigInt(s.reused.bytes)||
+        (s.delta===undefined?s.sourceRead!==s.destinationRead||BigInt(s.sourceRead)>BigInt(s.selected.bytes):
+          !s.delta||policy!=='overwrite-if-different'||![s.delta.patchedFiles,s.delta.reusedBlocks,s.delta.reusedBytes,s.delta.literalBytes,s.delta.signatureBytes,s.delta.instructionBytes,s.delta.fallbackFiles].every(decimal)||
+          BigInt(s.delta.patchedFiles)+BigInt(s.delta.fallbackFiles)>BigInt(r.fileCount)||
+          BigInt(s.delta.reusedBytes)+BigInt(s.delta.literalBytes)>BigInt(r.extractedSize))||
         BigInt(s.reused.files)+BigInt(r.fileCount)!==BigInt(s.selected.files)||BigInt(s.selected.files)>100000n||
         BigInt(s.reused.bytes)+BigInt(r.extractedSize)!==BigInt(s.selected.bytes)||!(/^[a-f0-9]{64}$/.test(s.planSha256)))
       throw new Error('增量传输统计与回执不一致，请核对目标文件。')

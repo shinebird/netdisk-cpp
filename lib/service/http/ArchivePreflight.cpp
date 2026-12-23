@@ -4,6 +4,8 @@
 #include <charconv>
 #include <stdexcept>
 
+#include <openssl/evp.h>
+
 namespace netdisk::service::http
 {
     namespace tx = transfer;
@@ -417,12 +419,30 @@ namespace netdisk::service::http
                 tx::binary(o.at("ticket").as_string(), 16),
                 tx::binary(o.at("planSha256").as_string(), 32)};
     }
+    static auto base64Page(std::string_view page) -> std::string
+    {
+        std::string out(4 * ((page.size() + 2) / 3) + 1, 0);
+        int n = EVP_EncodeBlock(reinterpret_cast<unsigned char*>(out.data()),
+                                reinterpret_cast<const unsigned char*>(page.data()),
+                                static_cast<int>(page.size()));
+        if (n < 0)
+            throw std::invalid_argument("Invalid delta encoding");
+        out.resize(n);
+        return out;
+    }
     auto encodeFrame(const tx::IncrementalFrame& f) -> json::object
     {
         json::object o{
-            { "version",           1},
+            { "version",  f.version_},
             {"sequence", f.sequence_}
         };
+        if (f.hasPage())
+        {
+            o["entryIndex"] = f.index_;
+            o["baseBytes"] = std::to_string(f.base_size_);
+            o["page"] = base64Page(f.page_);
+            o["lastPage"] = f.last_;
+        }
         if (!f.phase_.empty())
             o["phase"] = f.phase_;
         if (!f.policy_.empty())
@@ -460,9 +480,32 @@ namespace netdisk::service::http
     }
     auto decodeFrame(const json::object& o) -> tx::IncrementalFrame
     {
-        if (o.at("version").to_number<int>() != 1)
-            throw std::invalid_argument("Unsupported incremental version");
         tx::IncrementalFrame f;
+        f.version_ = o.at("version").to_number<unsigned>();
+        if (f.version_ != 1 && f.version_ != 2)
+            throw std::invalid_argument("Unsupported incremental version");
+        if (o.contains("page") || o.contains("entryIndex") || o.contains("baseBytes") ||
+            o.contains("lastPage"))
+        {
+            f.index_ = o.at("entryIndex").to_number<std::uint32_t>();
+            f.base_size_ = number(o.at("baseBytes"));
+            f.last_ = o.at("lastPage").as_bool();
+            std::string_view encoded = o.at("page").as_string();
+            if (f.version_ != 2 || encoded.size() > 196608 || encoded.size() % 4)
+                throw std::invalid_argument("Invalid delta page");
+            if (!encoded.empty())
+            {
+                f.page_.resize(encoded.size() / 4 * 3);
+                int n = EVP_DecodeBlock(reinterpret_cast<unsigned char*>(f.page_.data()),
+                                        reinterpret_cast<const unsigned char*>(encoded.data()),
+                                        static_cast<int>(encoded.size()));
+                if (n < 3)
+                    throw std::invalid_argument("Invalid delta page");
+                f.page_.resize(n - encoded.ends_with("=") - encoded.ends_with("=="));
+                if (base64Page(f.page_) != encoded)
+                    throw std::invalid_argument("Invalid delta page");
+            }
+        }
         f.sequence_ = o.at("sequence").to_number<std::uint64_t>();
         if (o.contains("phase"))
             f.phase_ = o.at("phase").as_string();
@@ -508,7 +551,7 @@ namespace netdisk::service::http
                 {"bytes", std::to_string(g.bytes_)}
             };
         };
-        return {
+        json::object result{
             {       "selected",                 counts(s.selected_)},
             {         "reused",                   counts(s.reused_)},
             {    "transferred",              counts(s.transferred_)},
@@ -516,6 +559,19 @@ namespace netdisk::service::http
             {"destinationRead", std::to_string(s.destination_read_)},
             {     "planSha256",             tx::hex(s.plan_digest_)}
         };
+        if (s.delta_)
+        {
+            json::object d;
+            d["patchedFiles"] = std::to_string(s.delta_->patched_files_);
+            d["reusedBlocks"] = std::to_string(s.delta_->reused_blocks_);
+            d["reusedBytes"] = std::to_string(s.delta_->reused_bytes_);
+            d["literalBytes"] = std::to_string(s.delta_->literal_bytes_);
+            d["signatureBytes"] = std::to_string(s.delta_->signature_bytes_);
+            d["instructionBytes"] = std::to_string(s.delta_->instruction_bytes_);
+            d["fallbackFiles"] = std::to_string(s.delta_->fallback_files_);
+            result["delta"] = std::move(d);
+        }
+        return result;
     }
     auto decodeIncremental(const json::object& o) -> utils::compression::ArchiveIncrementalStats
     {
@@ -531,6 +587,15 @@ namespace netdisk::service::http
             number(o.at("sourceRead")),
             number(o.at("destinationRead")),
             tx::binary(o.at("planSha256").as_string(), 32)};
+        if (auto* v = o.if_contains("delta"))
+        {
+            const auto& d = v->as_object();
+            s.delta_ = utils::compression::ArchiveDeltaStats{
+                number(d.at("patchedFiles")),   number(d.at("reusedBlocks")),
+                number(d.at("reusedBytes")),    number(d.at("literalBytes")),
+                number(d.at("signatureBytes")), number(d.at("instructionBytes")),
+                number(d.at("fallbackFiles"))};
+        }
         if (!s.valid())
             throw std::invalid_argument("Invalid incremental counts");
         return s;

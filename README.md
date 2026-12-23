@@ -86,6 +86,8 @@ HTTPS `POST /service/session/logout` 和 gRPC `Transfer.Logout` 共用会话。�
 
 要减少重复传输，可在 tar 或其压缩变体上使用 [`--incremental` 文件级增量传输](docs/archive-incremental.md)。正式传输会重新比对同名普通文件，只打包新增和需要覆盖的文件。网页也可在服务器间校验上传和拉取时启用。
 
+若同名大文件只有局部变动，可在 `--on-conflict overwrite-if-different` 下改用 [`--delta` 块级增量传输](docs/archive-delta.md)。支持原生归档上传、下载并解包和网页发起的服务器间任务。两端都需支持，接收端需为新文件留足暂存空间。
+
 要把不同目录的同名文件传到一起，在「批量上传」的 HTTPS 校验或 gRPC 模式，或在「下载并解压」的远端网盘模式勾选「保留目录结构」。填写源网盘上的基目录，每行输入一个源路径。命令行使用 [`--relative-to`](docs/transfer-tasks.md#保留目录结构)。
 
 登录后在「批量上传」或「下载并解压」发起任务。服务器受理后可以关闭页面。在首页或工作区打开「后台任务」，可查看当前账号的进度和近期结果，或停止任务。刷新、断线和退出登录都不会主动停止已受理的后台任务。换设备后用同一账号登录即可重新查看。
@@ -299,6 +301,7 @@ python -B tests/archive_preflight.py build/grpc-functional/tools/netdisk/netdisk
 python -B tests/native_archive_upload.py build/grpc-functional/tools/netdisk/netdisk --grpc --signals --lifecycle build/grpc-functional/netdisk-server-test
 python -B tests/archive_content.py build/grpc-functional/tools/netdisk/netdisk --grpc
 python -B tests/archive_incremental.py build/grpc-functional/tools/netdisk/netdisk --grpc --browser
+python -B tests/archive_delta.py build/grpc-functional/tools/netdisk/netdisk --grpc --browser
 python -B tests/archive_conflicts.py build/grpc-functional/tools/netdisk/netdisk --grpc --browser
 python -B tests/archive_receipts.py build/grpc-functional/tools/netdisk/netdisk --grpc --history
 python -B tests/archive_receipts.py build/grpc-functional/tools/netdisk/netdisk --grpc --sqlite --history

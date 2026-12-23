@@ -76,7 +76,7 @@ namespace netdisk::client
             utils::compression::ArchiveConflictPolicy conflict_{};
             std::optional<std::filesystem::path> base_path_;
             utils::compression::ArchiveLinks links_{};
-            bool incremental_{};
+            bool incremental_{}, delta_{};
             std::shared_ptr<service::transfer::IncrementalPlan> plan_;
     };
     struct ArchiveUploadResult

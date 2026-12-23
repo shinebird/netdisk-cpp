@@ -87,13 +87,30 @@ namespace netdisk::service::transfer
                     selectArchive({{"entry"}, f.method_, f.codec_, f.level_}).has_value());
             next_ = "probe";
         }
-        feed("netdisk-archive-incremental-v1");
+        require(!f.hasPage() && (f.version_ == 1 || f.version_ == 2));
+        if (f.version_ == 2)
+        {
+            require(target_.conflict_ == archive::ArchiveConflictPolicy::overwrite_if_different);
+            stats_.delta_.emplace();
+        }
+        feed(f.version_ == 2 ? "netdisk-archive-incremental-v2:rollsum32:sha256"
+                             : "netdisk-archive-incremental-v1");
         feed(f.method_);
         feed(f.codec_);
         feed(f.level_ ? std::to_string(*f.level_) : "");
         feed(f.policy_);
     }
     IncrementalPlan::~IncrementalPlan() { retained -= budget_; }
+    void IncrementalPlan::charge(std::size_t cost)
+    {
+        // Reserve scratch space once per v2 plan for signatures, the lookup index and paged
+        // instructions.
+        if (!budget_ && stats_.delta_)
+            cost += 16UZ * 1024 * 1024;
+        budget_ += cost;
+        if (retained.fetch_add(cost) + cost > 256UZ * 1024 * 1024 || budget_ > 64UZ * 1024 * 1024)
+            throw archive::ArchiveLimit("Incremental plan limit");
+    }
     void IncrementalPlan::append(std::string_view actions)
     {
         require(actions.size() == batch_.entries_.size() &&
@@ -108,10 +125,7 @@ namespace netdisk::service::transfer
                 (e.local_ ? e.local_->path_.native().size() * sizeof(fs::path::value_type) +
                                 e.local_->version_.size()
                           : 0);
-            budget_ += cost;
-            if (retained.fetch_add(cost) + cost > 256UZ * 1024 * 1024 ||
-                budget_ > 64UZ * 1024 * 1024)
-                throw archive::ArchiveLimit("Incremental plan limit");
+            charge(cost);
             const bool directory = e.kind_ == "DIRECTORY";
             require(names_.emplace(path, directory).second);
             if (directory)
@@ -148,7 +162,16 @@ namespace netdisk::service::transfer
     auto IncrementalPlan::advance(work::WorkManager& workers, const IncrementalFrame& f,
                                   std::stop_token stop) -> cobalt::task<IncrementalFrame>
     {
-        require(next_ == f.phase_ && !next_.empty());
+        require(f.version_ == (stats_.delta_ ? 2U : 1U));
+        if (stats_.delta_ && (f.phase_ == "delta-probe" || f.phase_ == "signature" ||
+                              f.phase_ == "delta-plan" || f.phase_ == "delta-confirm"))
+        {
+            require(f.entries_.empty() && f.indexes_.empty() && f.digests_.empty() &&
+                    f.decisions_.empty());
+            auto job = [&] { return advanceDelta(f, stop); };
+            co_return co_await work::run(workers, work::WorkKind::file, job, stop);
+        }
+        require(!f.hasPage() && next_ == f.phase_ && !next_.empty());
         require((f.phase_ == "probe" || f.entries_.empty()) &&
                 (f.phase_ == "hash" || f.indexes_.empty()) &&
                 (f.phase_ == "compare" || f.digests_.empty()) &&
@@ -223,7 +246,10 @@ namespace netdisk::service::transfer
     }
     void IncrementalPlan::seal()
     {
-        require(next_ == (source() ? "done" : "probe") && !entries_.empty());
+        require(next_ == (stats_.delta_ ? "confirmed"
+                          : source()    ? "done"
+                                        : "probe") &&
+                !entries_.empty());
         for (auto& [name, dir] : names_)
         {
             for (auto parent = name.parent_path(); !parent.empty(); parent = parent.parent_path())
@@ -257,6 +283,8 @@ namespace netdisk::service::transfer
                                      e.size_,
                                      true,
                                      e.action_ == 'S'});
+            if (e.action_ == 'P')
+                plan->inputs_.back().delta_ = patches_.at(plan->inputs_.size() - 1);
         }
         return plan;
     }
@@ -285,14 +313,27 @@ namespace netdisk::service::transfer
             // still match the exact normalized name.
             const auto& name = directory && !path.has_filename() ? path.parent_path() : path;
             if (localPath(e.name_) != name || (e.action_ == 'D') != directory || size < 0 ||
-                std::uint64_t(size) != e.size_)
+                std::uint64_t(size) !=
+                    (e.action_ == 'P' ? patches_.at(cursor_ - 1)->literal_ : e.size_))
                 throw archive::InvalidArchive("Incremental member mismatch");
-            if (!e.digest_.empty())
+            if (e.action_ == 'P')
+            {
+                const auto& local = e.local_.value();
+                if (archive::contentVersion(local.path_, e.existing_size_) != local.version_)
+                    throw archive::ComparisonFailure("DESTINATION_CHANGED");
+            }
+            else if (!e.digest_.empty())
             {
                 expected_ = e.digest_;
                 file_.emplace();
             }
         };
+        if (!patches_.empty())
+            progress.delta_ = [this]() -> const utils::delta::DeltaPlan*
+            {
+                auto it = patches_.find(cursor_ - 1);
+                return it == patches_.end() ? nullptr : it->second.get();
+            };
         progress.payload_ = [this](std::string_view b)
         {
             if (file_)
@@ -333,6 +374,7 @@ namespace netdisk::service::transfer
     struct IncrementalRegistry::State
     {
             std::int64_t owner_;
+            unsigned version_;
             PreflightPermit permit_;
             std::shared_ptr<IncrementalPlan> plan_;
             std::stop_source stop_;
@@ -341,7 +383,7 @@ namespace netdisk::service::transfer
             std::uint64_t sequence_{};
             bool busy_{}, sealed_{};
             State(PreflightBudget& budget, std::int64_t owner, const IncrementalFrame& f)
-                : owner_(owner),
+                : owner_(owner), version_(f.version_),
                   permit_(budget, f.phase_ == "pull" ? std::optional(owner) : std::nullopt),
                   plan_(std::make_shared<IncrementalPlan>(f))
             {
@@ -366,6 +408,8 @@ namespace netdisk::service::transfer
                                        std::stop_token parent) -> cobalt::task<IncrementalFrame>
     {
         IncrementalFrame reply;
+        reply.version_ = f.version_;
+        require(action == "step" || !f.hasPage());
         std::shared_ptr<State> s;
         {
             std::lock_guard lock(mutex_);
@@ -385,6 +429,7 @@ namespace netdisk::service::transfer
             auto it = plans_.find(f.id_);
             require(it != plans_.end() && it->second->owner_ == owner);
             s = it->second;
+            require(f.version_ == s->version_);
             reply.id_ = f.id_;
             reply.sequence_ = s->sequence_;
             if (action == "cancel")
@@ -431,6 +476,7 @@ namespace netdisk::service::transfer
             s->expires_ = std::chrono::steady_clock::now() + lease;
             s->busy_ = false;
             s->sealed_ = action == "seal";
+            reply.version_ = f.version_;
             reply.id_ = f.id_;
             reply.sequence_ = ++s->sequence_;
         }

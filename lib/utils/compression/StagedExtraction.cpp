@@ -2,6 +2,8 @@
 #include "ExtractionDirectory.hpp"
 #include "netdisk-cpp/utils/Sha256.hpp"
 #include "netdisk-cpp/utils/compression/CompressUtil.hpp"
+#include "netdisk-cpp/utils/delta/BlockSignature.hpp"
+#include "netdisk-cpp/utils/delta/DeltaPlan.hpp"
 #include "netdisk-cpp/utils/filesystem/TemporaryUpload.hpp"
 
 #include <algorithm>
@@ -387,6 +389,74 @@ namespace netdisk::utils::compression
         return {createStage(parent, entry)};
     }
 
+    auto StagedExtraction::reconstruct(const Path& relative, const delta::DeltaPlan& plan,
+                                       const ArchiveSource& read,
+                                       const ExtractionProgress& progress) -> ExtractionFile
+    {
+        if (state_->conflict_ != ArchiveConflictPolicy::overwrite_if_different ||
+            state_->mode_ != ArchiveLinks::off)
+            throw InvalidArchive("Invalid delta policy");
+        state_->remember(relative);
+        Directory parent(state_->root_, relative.parent_path(), false);
+        const auto name = relative.filename();
+        auto target = identify(parent, name);
+        if (!target)
+            throw ComparisonFailure("DESTINATION_CHANGED");
+        auto input = readRegular(parent, name, *target, true);
+        auto& entry = state_->pending_.emplace_back(relative, Path{}, target, std::nullopt);
+        entry.version_ = version(input.get());
+        if (entry.version_->size_ != plan.base_size_)
+            throw ComparisonFailure("DESTINATION_CHANGED");
+        ++state_->files_;
+        ExtractionFile result{createStage(parent, entry)};
+        Sha256 hash;
+        std::uint64_t written{}, literal{};
+        auto report = [&]
+        {
+            if (progress.update_)
+                progress.update_(relative, static_cast<std::int64_t>(plan.size_), written);
+        };
+        report();
+        std::vector<char> buffer(256 * 1024);
+        for (auto& op : plan.ops_)
+        {
+            checkStop(progress.stop_);
+            if (op.copy_)
+                delta::seek(input.get(), op.offset_);
+            for (auto left = op.length_; left;)
+            {
+                checkStop(progress.stop_);
+                auto n = std::min<std::uint64_t>(left, buffer.size());
+                if (op.copy_)
+                {
+                    if (std::fread(buffer.data(), 1, n, input.get()) != n)
+                        throw ComparisonFailure("DESTINATION_CHANGED");
+                }
+                else
+                {
+                    auto got = read(std::span(buffer).first(n));
+                    if (!got || got > n)
+                        throw InvalidArchive("Truncated delta member");
+                    n = got;
+                    literal += n;
+                }
+                if (n > plan.size_ - written)
+                    throw InvalidArchive("Excess delta data");
+                account(n);
+                writeBlock(result.file_.get(), std::span(buffer).first(n));
+                hash.add({buffer.data(), n});
+                written += n;
+                left -= n;
+                report();
+            }
+        }
+        if (read(buffer) || written != plan.size_ || literal != plan.literal_ ||
+            hash.digest() != plan.digest_)
+            throw InvalidArchive("DELTA_INTEGRITY_MISMATCH");
+        if (version(input.get()) != entry.version_)
+            throw ComparisonFailure("DESTINATION_CHANGED");
+        return result;
+    }
     void StagedExtraction::consume(ExtractionFile& entry, std::span<const char> block,
                                    std::stop_token stop)
     {

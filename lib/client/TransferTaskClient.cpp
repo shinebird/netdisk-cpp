@@ -789,6 +789,7 @@ namespace netdisk::client
         tx::TaskRequest in;
         in.kind_ = pull ? tx::TaskKind::download_and_extract : tx::TaskKind::batch_upload;
         in.incremental_ = request.incremental_;
+        in.delta_ = request.delta_;
         if (in.incremental_ &&
             (inspect || !comparesExisting(request.conflict_) || request.java_compatible_ ||
              (!pull && !request.verified_https_ &&

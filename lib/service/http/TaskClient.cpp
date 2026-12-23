@@ -61,6 +61,8 @@ namespace netdisk::service::http
                 out.hidden_ = hidden->as_bool();
             if (auto* proxy = doc.if_contains("proxyType"))
                 out.proxy_type_ = proxy->as_string();
+            if (auto* phase = doc.if_contains("deltaPhase"))
+                out.delta_phase_ = phase->as_string();
             if (auto* n = doc.if_contains("tlsHelloRecordBytes"))
                 out.hello_bytes_ = n->to_number<unsigned>();
             if (doc.contains("displayName") || doc.contains("nameVersion"))
@@ -254,7 +256,7 @@ namespace netdisk::service::http
             if (in.incremental_)
             {
                 doc.erase(destination);
-                doc["incrementalDestination"] = json::object{
+                doc[in.delta_ ? "deltaDestination" : "incrementalDestination"] = json::object{
                     {"directory",              in.destination_},
                     {   "policy", comparisonName(in.conflict_)}
                 };
