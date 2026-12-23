@@ -17,10 +17,36 @@ namespace netdisk::service::transfer
 {
     constexpr std::size_t manifest_batch = 256, manifest_bytes = 256 * 1024, issue_limit = 100,
                           issue_group_limit = 64, issue_path_limit = 256;
+    enum class PreflightMode : std::uint8_t
+    {
+        metadata,
+        content
+    };
+    using Indexes = std::vector<std::uint32_t>;
+    struct ContentDigest
+    {
+            std::uint32_t index_{};
+            std::string hash_, error_;
+            std::uint64_t read_{};
+    };
+    using Digests = std::vector<ContentDigest>;
+    struct ContentEstimate
+    {
+            utils::compression::ArchiveCounts created_, identical_, different_, unresolved_;
+            std::uint64_t source_read_{}, destination_read_{};
+            bool complete_{true};
+    };
+    struct ContentFile
+    {
+            std::filesystem::path path_;
+            std::string version_;
+    };
     struct ManifestEntry
     {
             std::string name_, kind_, target_;
             std::uint64_t size_{};
+            // Local metadata stays on the scanning side. Never encode it in a manifest.
+            std::optional<ContentFile> local_;
     };
     using Manifest = std::vector<ManifestEntry>;
     enum class IssueOrigin : std::uint8_t
@@ -68,6 +94,10 @@ namespace netdisk::service::transfer
             std::optional<utils::compression::ArchiveSkipStats> estimated_skipped_;
             std::optional<std::uint64_t> estimated_write_;
             std::optional<ComparisonEstimate> comparison_;
+            std::optional<ContentEstimate> content_;
+            std::string batch_token_;
+            Indexes candidates_;
+            void validateContent(std::uint64_t files, std::uint64_t bytes) const;
             std::optional<std::uint64_t> minimum_write_, maximum_write_, matched_write_,
                 created_files_;
             void validateEstimate() const;
@@ -93,17 +123,25 @@ namespace netdisk::service::transfer
             utils::compression::ArchiveLinks links_{};
             utils::compression::ArchiveConflictPolicy conflict_{};
             bool save_{};
+            PreflightMode mode_{};
     };
     struct PreflightBatch
     {
             Manifest entries_;
             std::optional<PreflightReport> summary_;
             std::uint64_t scanned_{};
+            std::string token_;
+            std::optional<Digests> digests_;
     };
     using ManifestSink = std::function<boost::cobalt::task<void>(const Manifest&)>;
     struct RemotePreflight
     {
             std::string session_id_;
+            bool content_{};
+            Indexes selected_;
+            std::function<boost::cobalt::task<void>(const Digests&)> receive_digests_;
+            std::string batch_token_;
+            Digests reply_;
             virtual ~RemotePreflight() = default;
             virtual auto scan(const ArchiveRequest&, const ManifestSink&)
                 -> boost::cobalt::task<PreflightReport> = 0;
@@ -117,6 +155,7 @@ namespace netdisk::service::transfer
     class PreflightScan
     {
             ArchiveRequest selection_;
+            bool content_{};
             PreflightSession* progress_;
             std::optional<ArchivePlan> plan_;
             std::optional<utils::compression::ArchiveEnumeration> cursor_;
@@ -130,16 +169,22 @@ namespace netdisk::service::transfer
                 -> std::optional<ManifestEntry>;
 
         public:
-            explicit PreflightScan(ArchiveRequest selection, PreflightSession* progress = nullptr)
-                : selection_(std::move(selection)), progress_(progress)
+            explicit PreflightScan(ArchiveRequest selection, PreflightSession* progress = nullptr,
+                                   bool content = false)
+                : selection_(std::move(selection)), content_(content), progress_(progress)
             {
             }
             PreflightScan(const PreflightScan&) = delete;
             PreflightScan& operator=(const PreflightScan&) = delete;
             auto next(std::stop_token stop) -> PreflightBatch;
     };
+    struct ContentProbe
+    {
+            PreflightReport report_;
+            Manifest entries_;
+    };
     auto inspectDestination(const DestinationCheck& request, const Manifest& entries, bool restore,
-                            std::stop_token stop) -> PreflightReport;
+                            std::stop_token stop, Manifest* targets = nullptr) -> PreflightReport;
 
     struct PreflightBudget
     {

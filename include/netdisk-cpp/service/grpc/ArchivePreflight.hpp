@@ -6,6 +6,11 @@
 
 namespace netdisk::service::grpc
 {
+
+    using WireDigests =
+        google::protobuf::RepeatedPtrField<netdisk::transfer::v1::ArchiveContentDigest>;
+    void encodeDigests(const transfer::Digests&, WireDigests&);
+    auto decodeDigests(const WireDigests&) -> transfer::Digests;
     void encodeProgress(const transfer::PreflightProgress& r,
                         netdisk::transfer::v1::ArchivePreflightStatus& o);
     auto decodeProgress(const netdisk::transfer::v1::ArchivePreflightStatus& o)

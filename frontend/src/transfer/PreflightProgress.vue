@@ -14,7 +14,8 @@ const entries=computed(()=>Math.max(count.value,Number(p.value?.enumerated??0)))
     <span>已用 {{elapsed}} 秒<span v-if="elapsed&&entries"> · 平均 {{Math.round(entries/elapsed).toLocaleString()}} 项/秒</span></span>
     <p>已枚举 {{entries}} 项 · 已扫描 {{count}} 项<span v-if="p"> · 目标已核对 {{p.checked}} 项</span></p>
     <template v-if="p">
-      <p>普通文件 {{p.files}} · 目录 {{p.directories}} · 硬链接 {{p.hardLinks}} · 软链接 {{p.symbolicLinks}}</p>
+  <p v-if="p.candidateFiles&&p.candidateFiles!=='0'">已比较 {{p.comparedFiles}} / {{p.candidateFiles}} 个 · 候选 {{p.candidateBytes}} 字节 · 源端读取 {{p.sourceHashedBytes}} 字节 · 目标读取 {{p.destinationHashedBytes}} 字节</p>
+          <p>普通文件 {{p.files}} · 目录 {{p.directories}} · 硬链接 {{p.hardLinks}} · 软链接 {{p.symbolicLinks}}</p>
       <p>逻辑大小 {{bytes(+p.logicalBytes)}} · 打包前数据 {{bytes(+p.payloadBytes)}} · {{p.errors}} 个错误，{{p.warnings}} 个提醒</p>
     </template>
     <small v-if="offline">实时通知不可用，正在定期查询进度。</small>

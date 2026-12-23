@@ -72,7 +72,7 @@ netdisk download --server https://localhost:8443 --username user --archive --rel
 netdisk download --archive --extract --source "https://example.org/data.tar.zst" --destination "D:\资料" --on-conflict skip
 ```
 
-选择 `--on-conflict skip-identical` 可在本地发现内容不同时停止。使用 `--on-conflict overwrite-if-different` 只替换不同的普通文件。两种模式均保留相同的文件并新建缺失项，成功时返回 `skipped`、`created` 和 `replaced`。比较进度中的 `comparedBytes` 是目标正文参与比较的字节数，不含前缀复制时的重读。直链预检不会访问远端，无法提前估算比较量。
+选择 `--on-conflict skip-identical` 可在本地发现内容不同时停止。使用 `--on-conflict overwrite-if-different` 只替换不同的普通文件。两种模式均保留相同的文件并新建缺失项，成功时返回 `skipped`、`created` 和 `replaced`。比较进度中的 `comparedBytes` 是目标正文参与比较的字节数，不含前缀复制时的重读。从网盘下载并解包时，可用 [`--preflight --compare-content`](archive-preflight.md#内容预检) 核对远端文件与本地目标。去掉两个开关才会下载。直链和保存归档不支持内容预检。
 
 即使全部跳过也要读完整个响应。有可信的归档摘要时建议加 `--sha256`。未提供预期摘要时，计算出的摘要仅供事后核对。成功结果中 `skipped.files` 和 `skipped.bytes` 是本地保留的文件数和对应的源正文大小。
 

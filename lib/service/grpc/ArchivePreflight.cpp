@@ -6,6 +6,27 @@
 namespace netdisk::service::grpc
 {
     namespace tx = transfer;
+
+    void encodeDigests(const tx::Digests& in, WireDigests& out)
+    {
+        for (auto& d : in)
+        {
+            auto& v = *out.Add();
+            v.set_index(d.index_);
+            v.set_bytes_read(d.read_);
+            v.set_error(d.error_);
+            v.set_sha256(d.hash_);
+        }
+    }
+    auto decodeDigests(const WireDigests& in) -> tx::Digests
+    {
+        if (in.size() > static_cast<int>(tx::manifest_batch))
+            throw std::invalid_argument("Too many digests");
+        tx::Digests result;
+        for (auto& d : in)
+            result.emplace_back(d.index(), d.sha256(), d.error(), d.bytes_read());
+        return result;
+    }
     void encodeProgress(const transfer::PreflightProgress& r,
                         netdisk::transfer::v1::ArchivePreflightStatus& o)
     {
@@ -25,6 +46,12 @@ namespace netdisk::service::grpc
         o.set_payload(r.payload_);
         o.set_errors(r.errors_);
         o.set_warnings(r.warnings_);
+        o.set_candidate_files(r.candidate_files_);
+        o.set_candidate_bytes(r.candidate_bytes_);
+        o.set_compared_files(r.compared_files_);
+        o.set_source_hashed_bytes(r.source_hashed_bytes_);
+        o.set_destination_hashed_bytes(r.destination_hashed_bytes_);
+        o.set_content_version(r.content_version_);
         o.set_remote_unconfirmed(r.remote_unconfirmed_);
     }
     auto decodeProgress(const netdisk::transfer::v1::ArchivePreflightStatus& o)
@@ -47,6 +74,12 @@ namespace netdisk::service::grpc
         r.payload_ = o.payload();
         r.errors_ = o.errors();
         r.warnings_ = o.warnings();
+        r.candidate_files_ = o.candidate_files();
+        r.candidate_bytes_ = o.candidate_bytes();
+        r.compared_files_ = o.compared_files();
+        r.source_hashed_bytes_ = o.source_hashed_bytes();
+        r.destination_hashed_bytes_ = o.destination_hashed_bytes();
+        r.content_version_ = o.content_version();
         r.remote_unconfirmed_ = o.remote_unconfirmed();
         return r;
     }
@@ -54,6 +87,32 @@ namespace netdisk::service::grpc
                       netdisk::transfer::v1::ArchivePreflightReport& o)
     {
         o.Clear();
+
+        if (r.content_)
+        {
+            auto& x = *r.content_;
+            auto& y = *o.mutable_content_comparison();
+            y.set_version(1);
+            y.set_algorithm("sha256");
+            y.set_complete(x.complete_);
+            y.set_source_read(x.source_read_);
+            y.set_destination_read(x.destination_read_);
+            y.mutable_created()->set_files(x.created_.files_);
+            y.mutable_created()->set_bytes(x.created_.bytes_);
+            y.mutable_identical()->set_files(x.identical_.files_);
+            y.mutable_identical()->set_bytes(x.identical_.bytes_);
+            y.mutable_different()->set_files(x.different_.files_);
+            y.mutable_different()->set_bytes(x.different_.bytes_);
+            y.mutable_unresolved()->set_files(x.unresolved_.files_);
+            y.mutable_unresolved()->set_bytes(x.unresolved_.bytes_);
+
+            if (!r.batch_token_.empty())
+            {
+                o.set_batch_token(tx::binary(r.batch_token_, 16));
+                for (auto i : r.candidates_)
+                    o.add_candidates(i);
+            }
+        }
         if (r.comparison_)
         {
             const auto& c = *r.comparison_;
@@ -75,9 +134,9 @@ namespace netdisk::service::grpc
             o.set_skip_existing(true);
             o.mutable_estimated_skipped()->set_files(r.estimated_skipped_->files_);
             o.mutable_estimated_skipped()->set_bytes(r.estimated_skipped_->bytes_);
-            if (r.estimated_write_)
-                o.set_estimated_write_bytes(*r.estimated_write_);
         }
+        if (r.estimated_write_)
+            o.set_estimated_write_bytes(*r.estimated_write_);
         o.set_issue_groups_complete(r.groups_complete_);
         o.set_omitted_issues(r.omittedIssues());
         o.set_omitted_paths(r.omitted_paths_);
@@ -192,6 +251,38 @@ namespace netdisk::service::grpc
         if (o.skip_existing())
             r.estimated_skipped_ = utils::compression::ArchiveSkipStats{
                 o.estimated_skipped().files(), o.estimated_skipped().bytes()};
+
+        if (o.has_content_comparison())
+        {
+            auto& y = o.content_comparison();
+            auto& x = r.content_.emplace();
+            if (y.version() != 1 || y.algorithm() != "sha256")
+                throw std::invalid_argument("Unknown comparison");
+            x.complete_ = y.complete();
+            x.source_read_ = y.source_read();
+            x.destination_read_ = y.destination_read();
+            if (!y.has_created())
+                throw std::invalid_argument("Missing counts");
+            x.created_ = {y.created().files(), y.created().bytes()};
+            if (!y.has_identical())
+                throw std::invalid_argument("Missing counts");
+            x.identical_ = {y.identical().files(), y.identical().bytes()};
+            if (!y.has_different())
+                throw std::invalid_argument("Missing counts");
+            x.different_ = {y.different().files(), y.different().bytes()};
+            if (!y.has_unresolved())
+                throw std::invalid_argument("Missing counts");
+            x.unresolved_ = {y.unresolved().files(), y.unresolved().bytes()};
+
+            if (!o.batch_token().empty() || o.candidates_size())
+            {
+                if (o.batch_token().size() != 16 ||
+                    o.candidates_size() > static_cast<int>(tx::manifest_batch))
+                    throw std::invalid_argument("Invalid batch token");
+                r.batch_token_ = tx::hex(o.batch_token());
+                r.candidates_.assign(o.candidates().begin(), o.candidates().end());
+            }
+        }
         if (o.has_estimated_write_bytes())
             r.estimated_write_ = o.estimated_write_bytes();
         if (!o.conflict_policy().empty())

@@ -102,6 +102,8 @@ export function usePreflight(){
         if(active===a&&!controller.signal.aborted)scanned.value=n
       })
       const expected=body&&typeof body==='object'?requestedComparison(body):undefined
+      const requested=!!body&&typeof body==='object'&&'compareContent' in body&&body.compareContent===true
+      if(requested!==!!result.contentComparison)throw new Error()
       if((result.conflictPolicy==='skip'?undefined:result.conflictPolicy)!==expected)throw new Error()
       if((result.conflictPolicy==='skip')!==Boolean(body&&typeof body==='object'&&'skipExistingDestination' in body))throw new Error()
       if(active===a&&!controller.signal.aborted)report.value=result

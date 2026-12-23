@@ -6,9 +6,11 @@ export interface Snapshot {
   state:'RESERVED'|'RUNNING'|'CANCELLING'|'CANCELLED'|'COMPLETED'|'FAILED'
   enumerated:string; scanned:string; checked:string; files:string; directories:string
   symbolicLinks:string; hardLinks:string; logicalBytes:string; payloadBytes:string
+  candidateFiles?:string;candidateBytes?:string;comparedFiles?:string;sourceHashedBytes?:string;destinationHashedBytes?:string
   errors:string; warnings:string; remoteUnconfirmed:boolean
 }
 export const phases:Record<string,string>={
+  selecting_candidates:'筛选同名文件',hashing_source:'读取源文件',hashing_destination:'读取目标文件',comparing_content:'比较内容',
   preparing:'准备预检',indexing_links:'建立链接索引',resolving_links:'解析链接',
   enumerating:'扫描源目录',checking_destination:'核对目标',finalizing:'汇总结果'
 }
@@ -18,7 +20,7 @@ function validate(p:Snapshot,kind:Kind,id?:string){
     !Object.hasOwn(phases,p.phase)||typeof p.remoteUnconfirmed!=='boolean'||
     !['RESERVED','RUNNING','CANCELLING','CANCELLED','COMPLETED','FAILED'].includes(p.state)||
     ![p.sequence,p.enumerated,p.scanned,p.checked,p.files,p.directories,p.symbolicLinks,p.hardLinks,
-      p.logicalBytes,p.payloadBytes,p.errors,p.warnings].every(n=>typeof n==='string'&&/^\d{1,20}$/.test(n)))throw new Error()
+      p.logicalBytes,p.payloadBytes,p.errors,p.warnings,...(p.candidateFiles===undefined?[]:[p.candidateFiles,p.candidateBytes,p.comparedFiles,p.sourceHashedBytes,p.destinationHashedBytes])].every(n=>typeof n==='string'&&/^\d{1,20}$/.test(n)))throw new Error()
   return p
 }
 async function control(action:'open'|'status'|'cancel',kind:Kind,id?:string,signal?:AbortSignal){

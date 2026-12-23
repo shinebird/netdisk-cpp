@@ -3,6 +3,7 @@
 #include "ExtractionDirectory.hpp"
 #include "LinkedSource.hpp"
 #include "netdisk-cpp/utils/compression/ArchiveEnumeration.hpp"
+#include "netdisk-cpp/utils/compression/ContentDigest.hpp"
 #include "netdisk-cpp/utils/compression/StagedExtraction.hpp"
 #include "netdisk-cpp/utils/filesystem/TemporaryUpload.hpp"
 
@@ -47,10 +48,11 @@ namespace netdisk::utils::compression
         };
 
         // Inspect the same no-follow handle that supplies the archive body.
-        auto inspect(const Path& path, bool read) -> FileInfo
+        auto inspect(const Path& path, bool read, bool content = false) -> FileInfo
         {
             detail::ExtractionDirectory parent(path.parent_path(), false);
             FileInfo info;
+            (void)content;
 #ifdef _WIN32
             auto h = CreateFileW(path.c_str(), read ? GENERIC_READ : FILE_READ_ATTRIBUTES,
                                  FILE_SHARE_READ, nullptr, OPEN_EXISTING,
@@ -85,6 +87,13 @@ namespace netdisk::utils::compression
                                        s.ftCreationTime.dwLowDateTime, s.nFileSizeHigh,
                                        s.nFileSizeLow, s.ftLastWriteTime.dwHighDateTime,
                                        s.ftLastWriteTime.dwLowDateTime);
+            if (content)
+            {
+                FILE_BASIC_INFO basic{};
+                if (!GetFileInformationByHandleEx(h, FileBasicInfo, &basic, sizeof(basic)))
+                    throw std::system_error(GetLastError(), std::system_category());
+                info.version_ += std::format(":{}", basic.ChangeTime.QuadPart);
+            }
             if (read)
             {
                 int fd = _open_osfhandle(reinterpret_cast<intptr_t>(h), _O_RDONLY | _O_BINARY);
@@ -155,6 +164,49 @@ namespace netdisk::utils::compression
         }
     } // namespace
 
+    auto contentVersion(const fs::path& path, std::uint64_t size) -> std::string
+    {
+        auto file = inspect(path, false, true);
+        if (file.size_ != size || filesystem::reservedUploadPath(path))
+            throw ContentChanged();
+        return file.version_;
+    }
+    auto digestStep(const fs::path& path, const std::string& version, std::uint64_t size,
+                    std::uint64_t& offset, Sha256& hash, std::stop_token stop) -> bool
+    {
+        auto file = inspect(path, true, true);
+        if (file.version_ != version || file.size_ != size || offset >= size ||
+            filesystem::reservedUploadPath(path))
+            throw ContentChanged();
+        auto* in = file.file_.get();
+#ifdef _WIN32
+        if (_fseeki64(in, static_cast<std::int64_t>(offset), SEEK_SET))
+#else
+        if (fseeko(in, static_cast<off_t>(offset), SEEK_SET))
+#endif
+            throw std::system_error(errno, std::generic_category());
+        std::string block(256 * 1024, '\0');
+        for (unsigned i = 0; i < 32 && offset < size; ++i)
+        {
+            if (stop.stop_requested())
+                return false;
+            const auto n = std::min<std::uint64_t>(block.size(), size - offset);
+            auto got = std::fread(block.data(), 1, n, in);
+            offset += got;
+            if (std::ferror(in))
+                throw std::system_error(errno, std::generic_category());
+            if (got != n)
+                throw ContentChanged();
+            hash.add(std::string_view(block.data(), got));
+        }
+        if (offset < size)
+            return false;
+        if (std::fgetc(in) != EOF || contentVersion(path, size) != version)
+            throw ContentChanged();
+        if (std::ferror(in))
+            throw std::system_error(errno, std::generic_category());
+        return true;
+    }
     auto inspectArchiveFile(const ArchiveInput& input) -> ArchiveFileInfo
     {
         auto file = inspect(input.source_, true);

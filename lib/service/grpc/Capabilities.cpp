@@ -29,6 +29,10 @@ namespace netdisk::service::grpc
         check.set_max_issues(transfer::issue_limit);
         check.set_issue_summary_version(1);
         check.set_issue_context(true);
+        check.set_content_version(1);
+        check.set_content_source(true);
+        check.set_content_destination(true);
+        check.set_content_algorithm("sha256");
         check.set_max_issue_groups(transfer::issue_group_limit);
         check.set_max_batch_entries(256);
         check.set_max_batch_bytes(262144);

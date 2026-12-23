@@ -16,6 +16,7 @@ service Transfer {
   rpc OpenArchivePreflight(OpenArchivePreflightRequest) returns (ArchivePreflightStatus);
   rpc GetArchivePreflightStatus(ArchivePreflightReference) returns (ArchivePreflightStatus);
   rpc CancelArchivePreflight(ArchivePreflightReference) returns (ArchivePreflightStatus);
+  rpc SelectArchivePreflightEntries(SelectArchivePreflightEntriesRequest) returns (ArchivePreflightStatus);
   rpc PreflightArchiveSource(PreflightArchiveSourceRequest) returns (stream ArchivePreflightEvent);
   rpc PreflightArchiveDestination(PreflightArchiveDestinationRequest) returns (ArchivePreflightReport);
   rpc PreflightBatchUpload(StartBatchUploadRequest) returns (ArchivePreflightReport);
@@ -211,6 +212,7 @@ message StartDownloadAndExtractRequest {
   optional string skip_existing_destination = 7;
   optional string skip_identical_destination = 8;
   optional string overwrite_if_different_destination = 9;
+  bool compare_content = 10; // Preflight only.
 }
 
 message GrpcBatchUploadTarget {
@@ -250,6 +252,7 @@ message StartBatchUploadRequest {
   optional string skip_existing_destination = 17;
   optional string skip_identical_destination = 18;
   optional string overwrite_if_different_destination = 19;
+  bool compare_content = 20; // Preflight only.
 }
 
 message TaskNamingCapabilities {
@@ -805,6 +808,11 @@ message ArchivePreflightCapabilities {
   uint32 issue_summary_version = 11;
   bool issue_context = 12;
   uint32 max_issue_groups = 13;
+  uint32 content_version = 14;
+  bool content_source = 15;
+  bool content_destination = 16;
+  bool content_peer = 17;
+  string content_algorithm = 18;
 }
 
 message OpenArchivePreflightRequest { string kind = 1; }
@@ -828,11 +836,43 @@ message ArchivePreflightStatus {
   uint64 errors = 15;
   uint64 warnings = 16;
   bool remote_unconfirmed = 17;
+  uint32 content_version = 18;
+  uint64 candidate_files = 19;
+  uint64 candidate_bytes = 20;
+  uint64 compared_files = 21;
+  uint64 source_hashed_bytes = 22;
+  uint64 destination_hashed_bytes = 23;
 }
 
 message PreflightArchiveSourceRequest {
   DownloadArchiveRequest selection = 1;
   bool include_manifest = 2;
+  bool compare_content = 3;
+}
+
+message SelectArchivePreflightEntriesRequest {
+  bytes preflight_id = 1;
+  bytes batch_token = 2;
+  repeated uint32 indexes = 3;
+}
+
+message ArchiveContentDigest {
+  uint32 index = 1;
+  bytes sha256 = 2;
+  string error = 3;
+  uint64 bytes_read = 4;
+}
+
+message ArchiveContentEstimate {
+  uint32 version = 1;
+  string algorithm = 2;
+  bool complete = 3;
+  ArchiveSkipStats created = 4;
+  ArchiveSkipStats identical = 5;
+  ArchiveSkipStats different = 6;
+  ArchiveSkipStats unresolved = 7;
+  uint64 source_read = 8;
+  uint64 destination_read = 9;
 }
 
 message ArchiveManifestEntry {
@@ -901,12 +941,19 @@ message ArchivePreflightReport {
   optional uint64 minimum_write_bytes = 36;
   optional uint64 maximum_write_bytes = 37;
   optional uint64 write_bytes_if_matched = 38;
+  ArchiveContentEstimate content_comparison = 39;
+  bytes batch_token = 40;
+  repeated uint32 candidates = 41;
 }
 
 message ArchivePreflightEvent {
   uint64 scanned = 1;
   repeated ArchiveManifestEntry entries = 2;
   ArchivePreflightReport summary = 3;
+  bytes batch_token = 4;
+  repeated ArchiveContentDigest digests = 5;
+  bool digest_batch = 6;
+  uint32 content_version = 7;
 }
 
 message PreflightArchiveDestinationRequest {
@@ -922,4 +969,7 @@ message PreflightArchiveDestinationRequest {
   // Comparison modes omit all other directory fields and never set confirmed.
   optional string skip_identical_directory = 9;
   optional string overwrite_if_different_directory = 10;
+  string content_mode = 11;
+  bytes batch_token = 12;
+  repeated ArchiveContentDigest digests = 13;
 }

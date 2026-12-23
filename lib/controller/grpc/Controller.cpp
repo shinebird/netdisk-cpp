@@ -4,6 +4,7 @@
 #include "netdisk-cpp/service/generic/transfer/ArchiveReader.hpp"
 #include "netdisk-cpp/service/generic/transfer/ArchiveUpload.hpp"
 #include "netdisk-cpp/service/generic/transfer/BatchDownloadService.hpp"
+#include "netdisk-cpp/service/generic/transfer/ContentPreflight.hpp"
 #include "netdisk-cpp/service/generic/transfer/TransferTaskService.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/grpc/ArchiveConflict.hpp"
@@ -996,6 +997,7 @@ namespace netdisk::controller::grpc
                     response->set_batch_download_links(batches);
                     response->set_transfer_tasks(tasks);
                     response->mutable_archive_preflight()->set_peer(tasks);
+                    response->mutable_archive_preflight()->set_content_peer(tasks);
                     if (tasks)
                     {
                         response->mutable_archive_conflicts()->set_background_push(true);
@@ -1106,6 +1108,10 @@ namespace netdisk::controller::grpc
             return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Invalid task request");
 
         in.id_ = tx::hex(request->task_id());
+        if (start && request->compare_content())
+            return ::grpc::Status(::grpc::INVALID_ARGUMENT,
+                                  "Content comparison requires preflight");
+        in.compare_content_ = request->compare_content();
         if (!service::grpc::skipwire::readDestination(*request, in.conflict_, in.destination_))
             return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Invalid archive destination");
         in.display_name_ = request->display_name();
@@ -1174,6 +1180,10 @@ namespace netdisk::controller::grpc
             return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Invalid task request");
 
         in.id_ = tx::hex(request->task_id());
+        if (start && request->compare_content())
+            return ::grpc::Status(::grpc::INVALID_ARGUMENT,
+                                  "Content comparison requires preflight");
+        in.compare_content_ = request->compare_content();
         if (!service::grpc::skipwire::readDestination(*request, in.conflict_, in.destination_))
             return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Invalid archive destination");
         in.display_name_ = request->display_name();
@@ -1505,6 +1515,36 @@ namespace netdisk::controller::grpc
                     co_return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Invalid preflight ID");
                 auto session = tasks->sessions_.find(call.owner_, tx::hex(request->preflight_id()));
 
+                session->touch();
+                service::grpc::encodeProgress(session->snapshot(), *response);
+                co_return ::grpc::Status::OK;
+            });
+    }
+    auto TransferController::SelectArchivePreflightEntries(
+        ::grpc::CallbackServerContext* context,
+        const transfer::v1::SelectArchivePreflightEntriesRequest* request,
+        transfer::v1::ArchivePreflightStatus* response) -> ::grpc::ServerUnaryReactor*
+    {
+        return startCall<agrpc::ServerUnaryReactor>(
+            executor_,
+            {*context, authentication_, workers_, ready_.load(), bearer(*context),
+             Permission::query_files},
+            [tasks = tasks_, request,
+             response](agrpc::ServerUnaryReactor&, Request& call,
+                       std::stop_token stop) -> cobalt::task<::grpc::Status>
+            {
+                if (!tasks)
+                    co_return ::grpc::Status(::grpc::UNAVAILABLE, "Preflight unavailable");
+                call.check(stop);
+
+                if (request->preflight_id().size() != 16)
+                    co_return ::grpc::Status(::grpc::INVALID_ARGUMENT, "Invalid preflight ID");
+                auto session = tasks->sessions_.find(call.owner_, tx::hex(request->preflight_id()));
+                if (request->batch_token().size() != 16 ||
+                    request->indexes_size() > static_cast<int>(tx::manifest_batch))
+                    throw std::invalid_argument("Invalid selection");
+                session->select(tx::hex(request->batch_token()),
+                                tx::Indexes(request->indexes().begin(), request->indexes().end()));
                 service::grpc::encodeProgress(session->snapshot(), *response);
                 co_return ::grpc::Status::OK;
             });
@@ -1624,16 +1664,30 @@ namespace netdisk::controller::grpc
                 options.codec_ = input.codec();
                 if (input.has_level())
                     options.level_ = input.level();
-                tx::PreflightScan scan(std::move(options), &session.progress());
+                auto content = request->compare_content();
+                if (content &&
+                    (!request->include_manifest() || session.progress().snapshot().id_.empty() ||
+                     options.links_ != utils::compression::ArchiveLinks::off))
+                    throw std::invalid_argument("Invalid content source");
+                tx::PreflightScan scan(std::move(options), &session.progress(), content);
+                tx::ContentStream stream{content};
                 std::stop_callback interrupt(stop, [&] { call.context_.TryCancel(); });
                 for (;;)
                 {
                     call.check(stop);
-                    auto run = [&] { return scan.next(stop); };
-                    auto batch = co_await work::run(call.workers_, work::WorkKind::file, run, stop);
+                    auto batch = co_await stream.next(call.workers_, scan, session);
                     v1::ArchivePreflightEvent message;
                     message.set_scanned(batch.scanned_);
-                    if (batch.summary_)
+                    if (content)
+                        message.set_content_version(1);
+                    if (!batch.token_.empty())
+                        message.set_batch_token(tx::binary(batch.token_, 16));
+                    if (batch.digests_)
+                    {
+                        message.set_digest_batch(true);
+                        service::grpc::encodeDigests(*batch.digests_, *message.mutable_digests());
+                    }
+                    else if (batch.summary_)
                     {
                         session.complete(*batch.summary_);
                         service::grpc::encodeReport(*batch.summary_, *message.mutable_summary());
@@ -1663,11 +1717,21 @@ namespace netdisk::controller::grpc
             {
                 if (!tasks)
                     co_return ::grpc::Status(::grpc::UNAVAILABLE, "Preflight unavailable");
+
+                auto id = preflightId(call.context_);
+                auto& mode = request->content_mode();
+                if ((!mode.empty() && (id.empty() || (mode != "probe" && mode != "compare"))) ||
+                    (mode == "compare") != !request->batch_token().empty() ||
+                    (!request->batch_token().empty() && request->batch_token().size() != 16) ||
+                    request->ByteSizeLong() > 1024U * 1024U)
+                    throw std::invalid_argument("Invalid content mode");
                 tx::PreflightRun session(tasks->sessions_, tasks->preflight_, call.owner_,
-                                         "destination", preflightId(call.context_), stop);
-                stop = session.token();
-                auto run = [&]
+                                         "destination", id, stop, tx::hex(request->batch_token()));
+                tx::DestinationCheck check;
+                tx::Manifest manifest;
+                if (mode != "compare")
                 {
+
                     if (request->ByteSizeLong() > 1024U * 1024U ||
                         request->ByteSizeLong() - request->directory().size() -
                                 request->skip_existing_directory().size() -
@@ -1675,21 +1739,28 @@ namespace netdisk::controller::grpc
                                 request->overwrite_if_different_directory().size() >
                             tx::manifest_bytes)
                         throw std::invalid_argument("Manifest too large");
-                    tx::DestinationCheck check{request->directory(), request->method(),
-                                               request->codec()};
+                    check = {request->directory(), request->method(), request->codec()};
                     if (request->has_level())
                         check.level_ = request->level();
                     check.links_ = tx::linkMode(request->links());
                     if (!service::grpc::skipwire::readDirectory(*request, check.conflict_,
                                                                 check.directory_))
                         throw std::invalid_argument("Mixed archive destinations");
-                    return tx::inspectDestination(check,
-                                                  service::grpc::decodeEntries(request->entries()),
-                                                  tasks->allow_archive_links_, stop);
-                };
-                auto result = co_await work::run(call.workers_, work::WorkKind::file, run, stop);
-                session.progress().checking(request->entries_size(), result);
-                session.complete(result);
+
+                    if (mode == "probe")
+                        check.mode_ = tx::PreflightMode::content;
+                    manifest = service::grpc::decodeEntries(request->entries());
+                }
+                else if (request->entries_size() || !request->directory().empty() ||
+                         !request->skip_existing_directory().empty() ||
+                         !request->skip_identical_directory().empty() ||
+                         !request->overwrite_if_different_directory().empty() ||
+                         !request->method().empty() || !request->codec().empty() ||
+                         !request->links().empty() || request->has_level())
+                    throw std::invalid_argument("Unexpected comparison fields");
+                auto digests = service::grpc::decodeDigests(request->digests());
+                auto result = co_await tx::destinationBatch(call.workers_, session, check, manifest,
+                                                            tasks->allow_archive_links_, digests);
                 service::grpc::encodeReport(result, *response);
                 co_return ::grpc::Status::OK;
             });

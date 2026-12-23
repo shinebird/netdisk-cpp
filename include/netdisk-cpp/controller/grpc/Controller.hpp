@@ -107,6 +107,11 @@ namespace netdisk::controller::grpc
                                       const transfer::v1::StartBatchUploadRequest* request,
                                       transfer::v1::ArchivePreflightReport* response)
                 -> ::grpc::ServerUnaryReactor* override;
+            auto SelectArchivePreflightEntries(
+                ::grpc::CallbackServerContext* context,
+                const transfer::v1::SelectArchivePreflightEntriesRequest* request,
+                transfer::v1::ArchivePreflightStatus* response)
+                -> ::grpc::ServerUnaryReactor* override;
             auto PreflightArchiveSource(::grpc::CallbackServerContext* context,
                                         const transfer::v1::PreflightArchiveSourceRequest* request)
                 -> ::grpc::ServerWriteReactor<transfer::v1::ArchivePreflightEvent>* override;

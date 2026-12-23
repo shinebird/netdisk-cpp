@@ -8,6 +8,10 @@
 namespace netdisk::service::http
 {
     auto preflightId(std::string_view id, std::size_t count) -> std::string;
+
+    auto encodeDigests(const transfer::Digests&) -> boost::json::array;
+    auto decodeDigests(const boost::json::array&) -> transfer::Digests;
+    auto decodeIndexes(const boost::json::array&) -> transfer::Indexes;
     auto encodeProgress(const transfer::PreflightProgress& r) -> boost::json::object;
     auto decodeProgress(const boost::json::object& o) -> transfer::PreflightProgress;
     auto preflightControl(const client::ClientOptions& options, const std::string& token,

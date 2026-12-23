@@ -50,6 +50,52 @@ namespace
         rejected([&] { netdisk::service::grpc::decodeReport(message); });
 #endif
     }
+
+    void content()
+    {
+        tx::PreflightReport r;
+        r.source_ = r.destination_ = true;
+        r.files_ = 4;
+        r.payload_ = r.logical_ = 18;
+        r.comparison_ = tx::ComparisonEstimate{
+            netdisk::utils::compression::ArchiveConflictPolicy::overwrite_if_different, 2, 7, 1};
+        auto& x = r.content_.emplace();
+        x.created_ = {1, 5};
+        x.identical_ = {1, 4};
+        x.different_ = {2, 9};
+        x.source_read_ = x.destination_read_ = 7;
+        r.finish(false);
+        check(r.estimated_write_ == 14);
+        roundTrip(r);
+        auto bad = http::encodeReport(r);
+        auto& c = bad.at("contentComparison").as_object();
+        c["algorithm"] = "unknown";
+        rejected([&] { http::decodeReport(bad); });
+        c["algorithm"] = "sha256";
+        c["destinationRead"] = "6";
+        rejected([&] { http::decodeReport(bad); });
+        c["destinationRead"] = "7";
+        c["different"].as_object()["files"] = "0";
+        rejected([&] { http::decodeReport(bad); });
+        c["different"].as_object()["files"] = "2";
+        bad["estimatedWriteBytes"] = "0";
+        rejected([&] { http::decodeReport(bad); });
+        tx::PreflightSession s;
+        s.content("selecting_candidates", 2, 7);
+        s.destinationProgress(0, 5);
+        s.destinationProgress(0, 4);
+        tx::PreflightProgress remote;
+        remote.phase_ = "hashing_source";
+        remote.source_hashed_bytes_ = 7;
+        s.remote(remote);
+        s.remote(remote);
+        check(s.snapshot().destination_hashed_bytes_ == 5 &&
+              s.snapshot().source_hashed_bytes_ == 7);
+        s.content("comparing_content", 0, 0, 7, 7, 2);
+        auto final = s.snapshot();
+        check(final.destination_hashed_bytes_ == 7 && final.source_hashed_bytes_ == 7 &&
+              final.compared_files_ == 2);
+    }
     void repeated()
     {
         tx::PreflightReport report;
@@ -144,8 +190,10 @@ namespace
 } // namespace
 int main()
 {
+    content();
     repeated();
     batches();
     legacy();
-    std::cout << "PASS bounded report, priority, merge, progress, codecs and legacy\n";
+    std::cout
+        << "PASS content totals, bounded report, priority, merge, progress, codecs and legacy\n";
 }

@@ -6,6 +6,10 @@ const props=defineProps<{report:Report}>()
 const severity=ref(''),origin=ref(''),code=ref(''),search=ref(''),message=ref('')
 const issues:Record<string,string>={
   DESTINATION_COMPARE_REQUIRED:'同名且大小相同，传输时比较内容',
+  DESTINATION_CONTENT_MISMATCH:'同名文件内容不同',
+  SOURCE_CHANGED:'比较期间源文件已变化',DESTINATION_CHANGED:'比较期间目标文件已变化',
+  SOURCE_HASH_FAILED:'无法读取源文件摘要',DESTINATION_COMPARE_FAILED:'无法比较目标文件',
+  CONTENT_CHECK_INCOMPLETE:'内容比较未完成',CONTENT_CHECK_UNSUPPORTED:'对端不支持内容预检',
   DESTINATION_SIZE_MISMATCH:'同名文件大小不同',
   DESTINATION_SIZE_UNKNOWN:'目标文件大小未知，传输时比较内容',
   POSSIBLE_INSUFFICIENT_SPACE:'若有文件需要覆盖，空间可能不足',

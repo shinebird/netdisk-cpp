@@ -135,7 +135,11 @@ function finish(){busy.value=false;stopping.value=false;disconnect()}
 function sources(){
   return fields.source.replace(/"\s*"/g,'";"').split(/[;\r\n]+/).map(v=>v.trim().replace(/^"(.*)"$/,'$1')).filter(Boolean)
 }
-watch([fields,archive,keepTree,paths,basePath,peerProtocol,grpcPort,pull,conflict,preserveLinks,copyLinks,digest,proxy,proxyType],check.reset,{deep:true})
+const compareContent=ref(false),contentSupported=ref(false)
+const canCompare=computed(()=>contentSupported.value&&preflight.value&&background.value&&comparing.value&&
+  checkedTransfer.value&&!preserveLinks.value&&(pull.value||!proxy.useProxy))
+watch(canCompare,enabled=>{if(!enabled)compareContent.value=false})
+watch([fields,archive,keepTree,paths,basePath,peerProtocol,grpcPort,pull,conflict,preserveLinks,copyLinks,digest,proxy,proxyType,compareContent],check.reset,{deep:true})
 async function submitBackground(inspect=false){
   try{
     const skip=conflict.value==='skip'
@@ -188,6 +192,7 @@ async function submitBackground(inspect=false){
     }else input.source=fields.source.trim()
     if(inspect){
       busy.value=false
+      if(canCompare.value&&compareContent.value)input.compareContent=true
       await check.inspect(props.upload?'upload':'extract',input)
       return
     }
@@ -305,6 +310,8 @@ onMounted(async()=>{
     (props.upload?policy.backgroundPush:policy.backgroundPull)===true
   identicalSupported.value=skipSupported.value&&policy?.skipIdentical===true
   differentSupported.value=skipSupported.value&&policy?.overwriteIfDifferent===true
+  const caps=info?.archivePreflight
+  contentSupported.value=caps?.contentVersion===1&&caps.contentPeer===true&&caps.contentAlgorithm==='sha256'
   check.configure(info?.archivePreflight)
   preflight.value=info?.archivePreflight?.version===1&&info.archivePreflight.peer
   background.value=info?.transferTasks===true&&
@@ -362,6 +369,10 @@ onBeforeUnmount(()=>{page.abort();generation++;probeVersion++;busy.value=false;d
     <label v-if="identicalSupported"><input v-model="conflict" type="radio" value="skip-identical" :disabled="preserveLinks"> 内容相同则跳过，不同则停止</label>
     <label v-if="differentSupported"><input v-model="conflict" type="radio" value="overwrite-if-different" :disabled="preserveLinks"> 内容相同则跳过，不同则覆盖</label>
     <small v-if="comparing">目标端逐字节比较同名普通文件。内容相同时保留原文件，仍需传输完整归档。</small>
+    <template v-if="canCompare">
+      <label><input type="checkbox" v-model="compareContent" :disabled="busy||check.running.value">预检时比较文件内容（SHA-256）</label>
+      <small>两端会读取同大小的非空同名文件并交换摘要。大文件可能耗时较长，预检不会写入目标。</small>
+    </template>
     <small v-if="skipSupported&&preserveLinks">保留链接时无法跳过同名文件。</small>
     <small v-if="conflict==='skip'">仅按路径判断，不比较文件内容。仍会传输和校验完整归档。</small>
   </div>

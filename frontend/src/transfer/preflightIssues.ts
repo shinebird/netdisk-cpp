@@ -12,6 +12,7 @@ const counters=['files','directories','symbolicLinks','hardLinks','skipped','log
 const flags=['potentialKnown','sourceChecked','destinationChecked','capabilitiesChecked','spaceChecked','incomplete','truncated'] as const
 export type Report=Record<typeof counters[number],string>&Record<typeof flags[number],boolean>&{
   status:'READY'|'WARNING'|'BLOCKED'|'INCOMPLETE'
+  contentComparison?:ReturnType<typeof readComparison>
   conflictPolicy?:'skip'|'skip-identical'|'overwrite-if-different'
   comparisonCandidates?:string; comparisonCandidateBytes?:string; estimatedCreatedFiles?:string; estimatedReplacedFiles?:string
   minimumWriteBytes?:string; maximumWriteBytes?:string; writeBytesIfMatched?:string
@@ -58,12 +59,39 @@ function issue(row:unknown,old:boolean):Issue{
   return item
 }
 const same=(a:Key,b:Key)=>a.origin===b.origin&&a.severity===b.severity&&a.code===b.code
+function readComparison(value:unknown,r:Report){
+  object(value)
+  expect(value.version===1&&value.algorithm==='sha256')
+  const bucket=(v:unknown)=>{
+    object(v)
+    const files=count(v.files),bytes=count(v.bytes)
+    expect(files!=='0'||bytes==='0')
+    return {files,bytes}
+  }
+  const created=bucket(value.created),identical=bucket(value.identical)
+  const different=bucket(value.different),unresolved=bucket(value.unresolved)
+  const sourceRead=count(value.sourceRead),destinationRead=count(value.destinationRead)
+  const complete=flag(value.complete)
+  const max=BigInt(r.comparisonCandidateBytes!)
+  expect(BigInt(sourceRead)<=max&&BigInt(destinationRead)<=max&&BigInt(r.estimatedReplacedFiles!)<=BigInt(different.files))
+  expect(r.conflictPolicy!=='skip-identical'||different.files==='0'||r.errors!=='0')
+  if(complete)expect(unresolved.files==='0'&&BigInt(sourceRead)===max&&BigInt(destinationRead)===max&&
+    r.sourceChecked&&r.destinationChecked&&!r.incomplete)
+  else expect(r.errors!=='0'||r.incomplete)
+  if(r.sourceChecked&&r.destinationChecked){
+    const parts=[created,identical,different,unresolved]
+    const sum=(key:'files'|'bytes')=>parts.reduce((n,b)=>n+BigInt(b[key]),0n)
+    expect(sum('files')===BigInt(r.files)&&sum('bytes')===BigInt(r.payloadBytes)&&max<=BigInt(r.payloadBytes))
+  }
+  return {version:1,algorithm:'sha256',complete,created,identical,different,unresolved,sourceRead,destinationRead}
+}
 // Only these fields can be shown or exported. Do not retain the request or response extensions.
 export function parseReport(raw:unknown):Report{
   object(raw)
   const r={} as Report
   for(const k of counters)r[k]=count(raw[k])
   for(const k of flags)r[k]=flag(raw[k])
+  if(raw.contentComparison!==undefined)expect(raw.conflictPolicy==='skip-identical'||raw.conflictPolicy==='overwrite-if-different')
   if(raw.conflictPolicy==='skip'){
     r.conflictPolicy='skip'
     r.estimatedSkippedFiles=count(raw.estimatedSkippedFiles)
@@ -75,7 +103,7 @@ export function parseReport(raw:unknown):Report{
       expect(r.sourceChecked&&r.destinationChecked&&!r.incomplete&&
         BigInt(r.estimatedWriteBytes)+BigInt(r.estimatedSkippedBytes)===BigInt(r.payloadBytes))
     }
-  }else expect(raw.estimatedSkippedFiles===undefined&&raw.estimatedSkippedBytes===undefined&&raw.estimatedWriteBytes===undefined)
+  }else expect(raw.estimatedSkippedFiles===undefined&&raw.estimatedSkippedBytes===undefined&&(raw.contentComparison!==undefined||raw.estimatedWriteBytes===undefined))
   const estimates=['estimatedCreatedFiles','minimumWriteBytes','maximumWriteBytes','writeBytesIfMatched'] as const
   if(raw.conflictPolicy==='skip-identical'||raw.conflictPolicy==='overwrite-if-different'){
     r.conflictPolicy=raw.conflictPolicy
@@ -85,7 +113,14 @@ export function parseReport(raw:unknown):Report{
     const existing=BigInt(r.comparisonCandidates)+BigInt(r.estimatedReplacedFiles)
     const write=BigInt(r.payloadBytes)-BigInt(r.comparisonCandidateBytes)
     expect(existing<=1000000n&&(r.comparisonCandidates!=='0'||r.comparisonCandidateBytes==='0'))
-    if(r.sourceChecked&&r.destinationChecked&&!r.incomplete&&r.errors==='0'){
+    if(raw.contentComparison!==undefined){
+      expect(estimates.every(k=>raw[k]===undefined)&&raw.batchToken===undefined&&raw.candidates===undefined)
+      const c=r.contentComparison=readComparison(raw.contentComparison,r)
+      if(c.complete&&r.errors==='0'){
+        r.estimatedWriteBytes=count(raw.estimatedWriteBytes)
+        expect(BigInt(r.estimatedWriteBytes)===BigInt(c.created.bytes)+BigInt(c.different.bytes))
+      }else expect(raw.estimatedWriteBytes===undefined)
+    }else if(r.sourceChecked&&r.destinationChecked&&!r.incomplete&&r.errors==='0'){
       r.estimatedCreatedFiles=count(raw.estimatedCreatedFiles)
       expect(existing+BigInt(r.estimatedCreatedFiles)===BigInt(r.files)&&write>=0n)
       if(r.conflictPolicy==='skip-identical'){

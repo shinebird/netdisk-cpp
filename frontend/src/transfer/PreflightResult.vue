@@ -18,7 +18,15 @@ const labels={READY:'预检通过',WARNING:'预检有提醒',BLOCKED:'发现阻�
     <strong role="status">{{labels[report.status]}} · {{report.errors}} 个错误，{{report.warnings}} 个提醒</strong>
     <p>源端{{report.sourceChecked?'已检查':'未完整检查'}} · 目标端{{report.destinationChecked?'已检查':'未完整检查'}}</p>
     <p v-if="report.sourceChecked">普通文件 {{report.files}} · 目录 {{report.directories}} · 硬链接 {{report.hardLinks}} · 软链接 {{report.symbolicLinks}} · 源端跳过 {{report.skipped}}</p>
-    <template v-if="report.comparisonCandidates!==undefined">
+    <template v-if="report.contentComparison">
+      <p>SHA-256 内容比较{{report.contentComparison.complete?'已完成':'未完成'}} · 非空候选 {{report.comparisonCandidates}} 个</p>
+      <p>新建 {{report.contentComparison.created.files}} 个（{{report.contentComparison.created.bytes}} 字节） · 相同 {{report.contentComparison.identical.files}} 个（{{report.contentComparison.identical.bytes}} 字节）</p>
+      <p>不同 {{report.contentComparison.different.files}} 个（{{report.contentComparison.different.bytes}} 字节） · 未判定 {{report.contentComparison.unresolved.files}} 个（{{report.contentComparison.unresolved.bytes}} 字节）</p>
+      <p>源端读取 {{report.contentComparison.sourceRead}} 字节 · 目标端读取 {{report.contentComparison.destinationRead}} 字节</p>
+      <p v-if="report.estimatedWriteBytes!==undefined">预计写入 {{report.estimatedWriteBytes}} 字节</p>
+      <small>仅交换摘要。正式传输仍发送完整归档并重新核对内容。</small>
+    </template>
+    <template v-else-if="report.comparisonCandidates!==undefined">
       <p>待比较 {{report.comparisonCandidates}} 个文件，{{report.comparisonCandidateBytes}} 字节。预检未读取正文。</p>
       <p v-if="report.estimatedCreatedFiles">预计新建 {{report.estimatedCreatedFiles}} 个文件
         <template v-if="report.minimumWriteBytes">，至少覆盖 {{report.estimatedReplacedFiles}} 个文件，预计写入 {{report.minimumWriteBytes}}～{{report.maximumWriteBytes}} 字节</template>

@@ -1,4 +1,5 @@
 #include "netdisk-cpp/service/http/ArchivePreflight.hpp"
+#include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 
 #include <charconv>
 #include <stdexcept>
@@ -22,6 +23,53 @@ namespace netdisk::service::http
             throw std::invalid_argument("Invalid preflight header");
         return std::string(id);
     }
+
+    auto encodeDigests(const tx::Digests& in) -> json::array
+    {
+        json::array out;
+        for (auto& d : in)
+        {
+            json::object o{
+                {    "index",                d.index_},
+                {"bytesRead", std::to_string(d.read_)}
+            };
+            if (!d.error_.empty())
+                o["error"] = d.error_;
+            else
+                o["sha256"] = tx::hex(d.hash_);
+            out.emplace_back(std::move(o));
+        }
+        return out;
+    }
+    auto decodeDigests(const json::array& in) -> tx::Digests
+    {
+        if (in.size() > tx::manifest_batch)
+            throw std::invalid_argument("Too many digests");
+        tx::Digests out;
+        for (auto& v : in)
+        {
+            auto& o = v.as_object();
+            if (o.size() != 3 || o.contains("sha256") == o.contains("error"))
+                throw std::invalid_argument("Invalid digest");
+            auto& d = out.emplace_back();
+            d.index_ = o.at("index").to_number<std::uint32_t>();
+            d.read_ = number(o.at("bytesRead"));
+            if (o.contains("error"))
+                d.error_ = o.at("error").as_string();
+            else
+                d.hash_ = tx::binary(o.at("sha256").as_string(), 32);
+        }
+        return out;
+    }
+    auto decodeIndexes(const json::array& in) -> tx::Indexes
+    {
+        if (in.size() > tx::manifest_batch)
+            throw std::invalid_argument("Too many indexes");
+        tx::Indexes out;
+        for (auto& v : in)
+            out.push_back(v.to_number<std::uint32_t>());
+        return out;
+    }
     auto encodeProgress(const transfer::PreflightProgress& r) -> boost::json::object
     {
         json::object o;
@@ -41,6 +89,12 @@ namespace netdisk::service::http
         o["payloadBytes"] = std::to_string(r.payload_);
         o["errors"] = std::to_string(r.errors_);
         o["warnings"] = std::to_string(r.warnings_);
+        o["contentVersion"] = r.content_version_;
+        o["candidateFiles"] = std::to_string(r.candidate_files_);
+        o["candidateBytes"] = std::to_string(r.candidate_bytes_);
+        o["comparedFiles"] = std::to_string(r.compared_files_);
+        o["sourceHashedBytes"] = std::to_string(r.source_hashed_bytes_);
+        o["destinationHashedBytes"] = std::to_string(r.destination_hashed_bytes_);
         o["remoteUnconfirmed"] = r.remote_unconfirmed_;
         return o;
     }
@@ -63,6 +117,16 @@ namespace netdisk::service::http
         r.payload_ = number(o.at("payloadBytes"));
         r.errors_ = number(o.at("errors"));
         r.warnings_ = number(o.at("warnings"));
+        r.content_version_ =
+            o.contains("contentVersion") ? o.at("contentVersion").to_number<unsigned>() : 0;
+        if (r.content_version_)
+        {
+            r.candidate_files_ = number(o.at("candidateFiles"));
+            r.candidate_bytes_ = number(o.at("candidateBytes"));
+            r.compared_files_ = number(o.at("comparedFiles"));
+            r.source_hashed_bytes_ = number(o.at("sourceHashedBytes"));
+            r.destination_hashed_bytes_ = number(o.at("destinationHashedBytes"));
+        }
         r.remote_unconfirmed_ = o.at("remoteUnconfirmed").as_bool();
         return r;
     }
@@ -92,6 +156,38 @@ namespace netdisk::service::http
         o["status"] = r.status();
         if (r.available_)
             o["availableBytes"] = std::to_string(*r.available_);
+
+        if (r.content_)
+        {
+            auto& x = *r.content_;
+            json::object y{
+                {        "version",                                   1},
+                {      "algorithm",                            "sha256"},
+                {       "complete",                         x.complete_},
+                {     "sourceRead",      std::to_string(x.source_read_)},
+                {"destinationRead", std::to_string(x.destination_read_)}
+            };
+            auto counts = [](auto& b)
+            {
+                return json::object{
+                    {"files", std::to_string(b.files_)},
+                    {"bytes", std::to_string(b.bytes_)}
+                };
+            };
+            y["created"] = counts(x.created_);
+            y["identical"] = counts(x.identical_);
+            y["different"] = counts(x.different_);
+            y["unresolved"] = counts(x.unresolved_);
+
+            o["contentComparison"] = std::move(y);
+            if (r.estimated_write_)
+                o["estimatedWriteBytes"] = std::to_string(*r.estimated_write_);
+            if (!r.batch_token_.empty())
+            {
+                o["batchToken"] = r.batch_token_;
+                o["candidates"] = json::value_from(r.candidates_);
+            }
+        }
         if (r.comparison_)
         {
             const auto& c = *r.comparison_;
@@ -213,6 +309,35 @@ namespace netdisk::service::http
                                        number(group.at("count")), number(group.at("retained")));
             }
         }
+
+        if (auto* v = o.if_contains("contentComparison"))
+        {
+            auto& y = v->as_object();
+            auto& x = r.content_.emplace();
+            if (y.at("version") != 1 || y.at("algorithm") != "sha256")
+                throw std::invalid_argument("Unknown comparison");
+            x.complete_ = y.at("complete").as_bool();
+            x.source_read_ = number(y.at("sourceRead"));
+            x.destination_read_ = number(y.at("destinationRead"));
+            auto counts = [](auto& b)
+            {
+                return utils::compression::ArchiveCounts{number(b.at("files")),
+                                                         number(b.at("bytes"))};
+            };
+            x.created_ = counts(y.at("created"));
+            x.identical_ = counts(y.at("identical"));
+            x.different_ = counts(y.at("different"));
+            x.unresolved_ = counts(y.at("unresolved"));
+
+            if (auto* n = o.if_contains("estimatedWriteBytes"))
+                r.estimated_write_ = number(*n);
+            if (o.contains("batchToken") || o.contains("candidates"))
+            {
+                r.batch_token_ = o.at("batchToken").as_string();
+                (void)tx::binary(r.batch_token_, 16);
+                r.candidates_ = decodeIndexes(o.at("candidates").as_array());
+            }
+        }
         if (o.contains("conflictPolicy") && o.at("conflictPolicy") == "skip")
         {
             r.estimated_skipped_ = utils::compression::ArchiveSkipStats{
@@ -221,7 +346,7 @@ namespace netdisk::service::http
                 r.estimated_write_ = number(*v);
         }
         else if (o.contains("estimatedSkippedFiles") || o.contains("estimatedSkippedBytes") ||
-                 o.contains("estimatedWriteBytes"))
+                 (o.contains("estimatedWriteBytes") && !r.content_))
             throw std::invalid_argument("Unexpected estimate");
         if (o.contains("conflictPolicy") && !r.estimated_skipped_)
         {

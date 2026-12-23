@@ -2,6 +2,7 @@
 #include "ClientValidation.hpp"
 #include "PreflightControl.hpp"
 #include "netdisk-cpp/core/work/Worker.hpp"
+#include "netdisk-cpp/service/generic/transfer/ContentPreflight.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadSource.hpp"
 #include "netdisk-cpp/service/http/ArchivePreflight.hpp"
 #include "netdisk-cpp/service/http/UploadClient.hpp"
@@ -42,11 +43,74 @@ namespace netdisk::client
                 tx::DestinationCheck target_;
                 tx::PreflightSession* progress_{};
                 std::uint64_t checked_{};
+
+                const ClientOptions* options_{};
+                const std::string* token_{};
+                void configure(const ClientOptions& options, const std::string& token,
+                               tx::RemotePreflight& peer)
+                {
+                    if (!options.compare_content_)
+                        return;
+                    if (target_.save_ || target_.links_ != Mode::off ||
+                        !comparesExisting(target_.conflict_))
+                        throw std::invalid_argument(
+                            "Content comparison requires a comparison policy");
+                    target_.mode_ = tx::PreflightMode::content;
+                    options_ = &options;
+                    token_ = &token;
+                    peer.content_ = true;
+                }
+                auto compare(tx::RemotePreflight& peer, const tx::Manifest& entries)
+                    -> cobalt::task<tx::PreflightReport>
+                {
+                    auto observed = *options_;
+                    const auto base = progress_->snapshot().destination_hashed_bytes_;
+                    observed.preflight_progress_ = [&, base](const tx::PreflightProgress& p)
+                    {
+                        if (p.kind_ == "destination")
+                            progress_->destinationProgress(base, p.destination_hashed_bytes_);
+                    };
+                    auto action = [&](const std::string& id) -> cobalt::task<tx::PreflightReport>
+                    {
+                        peer.session_id_ = id;
+                        peer.batch_token_.clear();
+                        peer.reply_.clear();
+                        auto r = co_await peer.inspect(target_, entries);
+                        tx::checkBatch(entries, r, true);
+                        if (r.comparison_->policy_ != target_.conflict_)
+                            throw std::runtime_error("Unexpected comparison policy");
+                        if (!r.candidates_.empty())
+                        {
+                            peer.batch_token_ = r.batch_token_;
+                            peer.reply_ = co_await tx::hashCandidates(
+                                workers_, entries, r.candidates_, *progress_, stop_);
+                            auto result = co_await peer.inspect(target_, entries);
+                            tx::checkBatch(entries, result, false);
+                            auto& x = *result.content_;
+                            if (result.comparison_->policy_ != target_.conflict_ ||
+                                result.comparison_->candidates_ != r.candidates_.size() ||
+                                result.comparison_->bytes_ != r.comparison_->bytes_ ||
+                                x.unresolved_.files_ > r.content_->unresolved_.files_ ||
+                                x.created_ != r.content_->created_)
+                                throw std::runtime_error("Invalid comparison reply");
+                            progress_->content("comparing_content", 0, 0, 0, x.destination_read_,
+                                               r.content_->unresolved_.files_ -
+                                                   x.unresolved_.files_);
+                            co_return result;
+                        }
+                        tx::checkBatch(entries, r, false);
+                        co_return r;
+                    };
+                    co_return co_await controlledPreflight(observed, *token_, "destination", action,
+                                                           nullptr);
+                }
                 auto inspect(tx::RemotePreflight& peer, const tx::Manifest& entries)
                     -> cobalt::task<tx::PreflightReport>
                 {
                     try
                     {
+                        if (peer.content_)
+                            co_return co_await compare(peer, entries);
                         auto result = co_await peer.inspect(target_, entries);
                         if (result.comparison_.has_value() != comparesExisting(target_.conflict_) ||
                             (result.comparison_ &&
@@ -71,11 +135,15 @@ namespace netdisk::client
                 }
                 auto upload(tx::RemotePreflight* peer) -> cobalt::task<tx::PreflightReport>
                 {
-                    tx::PreflightScan scan(std::move(source_), progress_);
+                    tx::PreflightScan scan(std::move(source_), progress_, peer && peer->content_);
                     tx::PreflightReport dest;
                     tx::Manifest empty;
                     if (peer)
+                    {
                         dest = co_await inspect(*peer, empty);
+                        if (peer->content_ && !dest.content_)
+                            co_return dest;
+                    }
                     else
                         dest = tx::unavailablePreflight("DESTINATION_UNCHECKED");
                     if (progress_)
@@ -107,13 +175,38 @@ namespace netdisk::client
                 {
                     tx::PreflightReport dest;
 
+                    tx::ContentProbe probe;
+                    const bool content = peer && peer->content_;
+                    if (content)
+                    {
+                        peer->receive_digests_ = [&](const tx::Digests& input) -> cobalt::task<void>
+                        {
+                            co_await tx::compareContent(workers_, probe, input, *progress_, stop_);
+                            dest.merge(probe.report_);
+                            progress_->checking(probe.entries_.size(), dest);
+                            probe = {};
+                        };
+                    }
                     auto local = [&](const tx::Manifest& entries) -> cobalt::task<void>
                     {
                         auto run = [&]
-                        { return tx::inspectDestination(target_, entries, allow, stop_); };
+                        {
+                            return tx::inspectDestination(target_, entries, allow, stop_,
+                                                          content ? &probe.entries_ : nullptr);
+                        };
                         auto r = co_await work::run(workers_, work::WorkKind::file, run, stop_);
-                        dest.merge(r);
                         checked_ += entries.size();
+                        if (content && !entries.empty())
+                        {
+                            peer->selected_ = r.candidates_;
+                            progress_->content("selecting_candidates", r.candidates_.size(),
+                                               r.comparison_->bytes_);
+                            probe.report_ = std::move(r);
+                            if (checked_ > 1000000)
+                                throw std::runtime_error("Manifest entry limit exceeded");
+                            co_return;
+                        }
+                        dest.merge(r);
                         if (progress_)
                             progress_->checking(entries.size(), dest);
                         if (checked_ > 1000000)
@@ -181,6 +274,7 @@ namespace netdisk::client
         check.target_ = {in.directory_, in.method_, in.codec_, in.level_, in.links_, in.conflict_};
         auto token = co_await service::http::login(options, secret);
         auto peer = remote(options, token);
+        check.configure(options, token, *peer);
         co_return co_await check.upload(peer.get());
     }
     auto inspectDownload(const ClientOptions& options, work::WorkManager& workers,
@@ -190,6 +284,8 @@ namespace netdisk::client
         Check check{workers, options.stop_};
         check.target_.directory_ = absoluteText(in.destination_);
         check.target_.conflict_ = in.conflict();
+        if (!in.archive_ && options.compare_content_)
+            throw std::invalid_argument("Content comparison requires peer");
         if (!in.archive_)
             co_return co_await check.download(nullptr, false);
         validateOptions(options);
@@ -203,6 +299,7 @@ namespace netdisk::client
                          !extract};
         auto token = co_await service::http::login(options, secret);
         auto peer = remote(options, token);
+        check.configure(options, token, *peer);
         tx::PreflightSession local(options.preflight_progress_);
         check.progress_ = &local;
         auto observed = options;
@@ -223,6 +320,12 @@ namespace netdisk::client
         if (!in.validArchiveTree() || !tx::localPath(in.destination_).is_absolute())
             throw std::invalid_argument("Invalid peer request");
         const bool pull = in.kind_ != tx::TaskKind::batch_upload;
+        if (in.compare_content_ && (!comparesExisting(in.conflict_) || in.links_ != Mode::off ||
+                                    in.java_compatible_ || !in.proxy_type_.empty() ||
+                                    (pull ? !in.pull_port_
+                                          : (in.peer_protocol_ != tx::PeerProtocol::grpc &&
+                                             (!verify || !in.verified_https_port_)))))
+            throw std::invalid_argument("Content comparison requires verified peer");
         Check check{workers, stop};
         check.progress_ = &progress;
         check.target_ = {in.destination_, in.method_, in.codec_,
@@ -261,7 +364,9 @@ namespace netdisk::client
             options.protocol_ = Protocol::grpc;
             options.grpc_port_ = static_cast<std::uint16_t>(port);
         }
+        options.compare_content_ = in.compare_content_;
         auto peer = remote(options, in.token_);
+        check.configure(options, in.token_, *peer);
         if (pull)
             co_return co_await controlledPreflight(
                 options, in.token_, "source",

@@ -162,7 +162,8 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
         "resume-mode", po::value(&resume), "auto (default), required or off")(
         "task", po::value(&task), "Local task ID")("sha256", po::value(&digest),
                                                    "Expected SHA-256 hex for one file or archive")(
-        "preflight", "Inspect archive metadata only, without transferring data")(
+        "compare-content", "Preflight only: hash same-size regular files on both sides")(
+        "preflight", "Inspect an archive without transferring file data")(
         "archive", "Stream files and directories into one archive (no resume)")(
         "preserve-links", "Preserve file links in tar archives (default zstd)")(
         "link-fallback", po::value<std::string>(),
@@ -335,6 +336,11 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
     options.progress_ = std::ref(display);
     if (vm.count("tls-ca-file"))
         options.trust_ = netdisk::utils::ssl::TrustStore(vm.at("tls-ca-file").as<std::string>());
+    options.compare_content_ = vm.count("compare-content") != 0;
+    if (options.compare_content_ &&
+        (!vm.count("preflight") || !comparesExisting(conflict) || !extract || direct))
+        throw std::invalid_argument("--compare-content requires --preflight with skip-identical or "
+                                    "overwrite-if-different and verified archive extraction");
     netdisk::tools::PreflightDisplay preflight_display;
     if (vm.count("preflight"))
         options.preflight_progress_ = std::ref(preflight_display);

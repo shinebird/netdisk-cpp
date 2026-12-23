@@ -721,9 +721,18 @@ namespace netdisk::client
         x.begin();
         boost::scope::scope_exit release([&] { x.busy_ = false; });
         auto in = co_await x.preparePeer(std::move(request), pull, std::move(expected), true);
+        in.compare_content_ = x.options_.compare_content_;
+        if (in.compare_content_ &&
+            (!comparesExisting(in.conflict_) || in.java_compatible_ || !in.proxy_type_.empty() ||
+             (!pull && in.peer_protocol_ != tx::PeerProtocol::grpc && !in.verified_https_port_)))
+            throw std::invalid_argument("Content comparison requires verified peer");
         auto report = co_await controlledPreflight(
             x.options_, x.token_, in.kind_ == tx::TaskKind::batch_upload ? "upload" : "extract",
             [&](const std::string& id) { return x.channel_->preflight(in, id); });
+        if (in.compare_content_ && !report.content_ && report.incomplete_)
+            co_return report;
+        if (report.content_.has_value() != in.compare_content_ || !report.batch_token_.empty())
+            throw std::runtime_error("Unconfirmed content comparison");
         if (report.comparison_.has_value() != comparesExisting(in.conflict_) ||
             (report.comparison_ && report.comparison_->policy_ != in.conflict_))
             throw std::runtime_error("Unconfirmed conflict policy");

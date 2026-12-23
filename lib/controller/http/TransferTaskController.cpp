@@ -80,6 +80,12 @@ namespace netdisk::controller::http::response
             tx::TaskRequest in;
             if (!inspect)
                 in.id_ = obj.at("taskId").as_string();
+            if (obj.contains("compareContent"))
+            {
+                if (!inspect)
+                    throw std::invalid_argument("Content comparison requires preflight");
+                in.compare_content_ = obj.at("compareContent").as_bool();
+            }
             in.conflict_ = service::http::skipwire::policyOf(obj, true);
             in.destination_ =
                 obj.at(service::http::skipwire::destination(in.conflict_)).as_string();
@@ -186,7 +192,7 @@ namespace netdisk::controller::http::response
                 ++fields;
                 in.display_name_ = name->as_string();
             }
-            if (obj.size() != fields - (inspect ? 1 : 0))
+            if (obj.size() != fields + obj.contains("compareContent") - (inspect ? 1 : 0))
                 throw std::invalid_argument("Unexpected field");
             return in;
         }

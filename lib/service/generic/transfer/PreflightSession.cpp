@@ -6,6 +6,11 @@
 #include <limits>
 #include <stdexcept>
 
+#include <boost/asio/as_tuple.hpp>
+#include <boost/asio/post.hpp>
+#include <boost/asio/steady_timer.hpp>
+#include <boost/cobalt.hpp>
+
 #include <openssl/rand.h>
 
 namespace netdisk::service::transfer
@@ -18,7 +23,12 @@ namespace netdisk::service::transfer
     auto PreflightSession::snapshot() const -> PreflightProgress
     {
         std::lock_guard guard(mutex_);
-        return data_;
+        auto snapshot = data_;
+        // Peer snapshots are cumulative. Count each byte exactly once when the batch arrives.
+        snapshot.source_hashed_bytes_ = std::max(snapshot.source_hashed_bytes_, live_source_);
+        snapshot.destination_hashed_bytes_ =
+            std::max(snapshot.destination_hashed_bytes_, live_destination_);
+        return snapshot;
     }
     void PreflightSession::update(std::string_view phase, const PreflightReport* r)
     {
@@ -104,6 +114,8 @@ namespace netdisk::service::transfer
                 d.id_ = p.id_;
                 d.kind_ = p.kind_;
             }
+            if (p.source_hashed_bytes_ <= d.candidate_bytes_)
+                live_source_ = std::max(live_source_, p.source_hashed_bytes_);
             d.enumerated_ = p.enumerated_;
             d.scanned_ = p.scanned_;
             d.files_ = p.files_;
@@ -120,6 +132,20 @@ namespace netdisk::service::transfer
         if (sink_)
             sink_(snapshot());
     }
+    void PreflightSession::destinationProgress(std::uint64_t base, std::uint64_t bytes)
+    {
+        {
+            std::lock_guard guard(mutex_);
+            if (data_.terminal() || base > data_.candidate_bytes_ ||
+                bytes > data_.candidate_bytes_ - base ||
+                base + bytes <= std::max(data_.destination_hashed_bytes_, live_destination_))
+                return;
+            live_destination_ = base + bytes;
+            update("hashing_destination");
+        }
+        if (sink_)
+            sink_(snapshot());
+    }
     void PreflightSession::unconfirmed()
     {
         {
@@ -132,14 +158,129 @@ namespace netdisk::service::transfer
         if (sink_)
             sink_(snapshot());
     }
+
+    namespace
+    {
+        auto batchKey() -> std::string
+        {
+            std::string b(16, '\0');
+            if (RAND_bytes(reinterpret_cast<unsigned char*>(b.data()), 16) != 1)
+                throw std::runtime_error("Cannot create batch token");
+            return hex(b);
+        }
+    } // namespace
+    void PreflightSession::content(std::string_view phase, std::uint64_t files, std::uint64_t bytes,
+                                   std::uint64_t source, std::uint64_t destination,
+                                   std::uint64_t compared)
+    {
+        {
+            std::lock_guard guard(mutex_);
+            if (data_.terminal())
+                return;
+            update(phase);
+            data_.candidate_files_ += files;
+            data_.candidate_bytes_ += bytes;
+            data_.source_hashed_bytes_ += source;
+            data_.destination_hashed_bytes_ += destination;
+            data_.compared_files_ += compared;
+        }
+        if (sink_)
+            sink_(snapshot());
+    }
+    auto PreflightSession::offer(const Manifest& entries) -> std::string
+    {
+        std::lock_guard guard(mutex_);
+        if (data_.id_.empty() || !offer_.empty())
+            throw SessionError(false);
+        allowed_.clear();
+        for (std::uint32_t i = 0; i < entries.size(); ++i)
+            if (entries[i].local_)
+                allowed_.push_back(i);
+        update("selecting_candidates");
+        return offer_ = batchKey();
+    }
+    void PreflightSession::select(const std::string& token, Indexes indexes)
+    {
+        std::lock_guard guard(mutex_);
+        if (token.empty() || token != offer_ || data_.kind_ != "source" ||
+            data_.state_ != "RUNNING" || selected_)
+            throw SessionError(false);
+        if (indexes.size() > manifest_batch || !std::ranges::is_sorted(indexes) ||
+            !std::ranges::includes(allowed_, indexes))
+            throw std::invalid_argument("Invalid selection");
+        selected_ = std::move(indexes);
+        if (wake_)
+            wake_();
+    }
+    auto PreflightSession::selection() -> boost::cobalt::task<Indexes>
+    {
+
+        auto ex = co_await boost::cobalt::this_coro::executor;
+        auto timer = std::make_shared<boost::asio::steady_timer>(ex, std::chrono::seconds(120));
+        auto signal = [ex, weak = std::weak_ptr(timer)]
+        {
+            boost::asio::post(ex,
+                              [weak]
+                              {
+                                  if (auto t = weak.lock())
+                                      t->expires_at(Clock::now());
+                              });
+        };
+        bool wait{};
+        {
+            std::lock_guard guard(mutex_);
+            wait = !selected_;
+            if (wait)
+                wake_ = signal;
+        }
+        if (wait)
+        {
+            std::stop_callback cancel(stop_.get_token(), signal);
+            auto [ec] = co_await timer->async_wait(boost::asio::as_tuple(boost::cobalt::use_op));
+            if (ec && ec != boost::asio::error::operation_aborted)
+                throw boost::system::system_error(ec);
+        }
+        Indexes result;
+        {
+            std::lock_guard guard(mutex_);
+            wake_ = {};
+            if (stop_.stop_requested() || !selected_)
+                throw work::WorkException(work::WorkError::cancelled);
+            result = std::move(*selected_);
+            selected_.reset();
+            offer_.clear();
+        }
+        co_return result;
+    }
+    void PreflightSession::touch()
+    {
+        std::lock_guard guard(mutex_);
+        if (pending_)
+            expires_ = Clock::now() + std::chrono::seconds(120);
+    }
+    auto PreflightRun::park(std::unique_ptr<ContentProbe> probe) -> PreflightReport
+    {
+        auto& s = *session_;
+        std::lock_guard guard(s.mutex_);
+        if (s.data_.state_ != "RUNNING" || s.data_.id_.empty() || s.pending_)
+            throw SessionError(false);
+        probe->report_.batch_token_ = batchKey();
+        auto result = probe->report_;
+        s.pending_ = std::move(probe);
+        s.expires_ = PreflightSession::Clock::now() + std::chrono::seconds(120);
+        parked_ = true;
+        return result;
+    }
     void PreflightSession::cancel()
     {
         {
             std::lock_guard guard(mutex_);
             if (data_.terminal() || data_.state_ == "CANCELLING")
                 return;
-            if (data_.state_ == "RESERVED")
+            if (data_.state_ == "RESERVED" || pending_)
             {
+                pending_.reset();
+                permit_.reset();
                 data_.state_ = "CANCELLED";
                 expires_ = Clock::now() + std::chrono::seconds(30);
             }
@@ -172,7 +313,17 @@ namespace netdisk::service::transfer
                           auto& s = *pair.second.session_;
                           std::lock_guard guard(s.mutex_);
                           if (s.expires_ <= now)
+                          {
+                              // A WSS subscriber can still own the expired session.
+                              if (s.pending_)
+                              {
+                                  s.pending_.reset();
+                                  s.permit_.reset();
+                                  s.data_.state_ = "FAILED";
+                                  s.update("finalizing");
+                              }
                               return true;
+                          }
                           if (s.data_.terminal())
                               finished.emplace_back(s.expires_, pair.first);
                           return false;
@@ -251,26 +402,41 @@ namespace netdisk::service::transfer
     }
     PreflightRun::PreflightRun(PreflightRegistry& registry, PreflightBudget& budget,
                                std::int64_t owner, std::string_view kind, const std::string& id,
-                               std::stop_token parent)
+                               std::stop_token parent, const std::string& resume)
         : session_(id.empty() ? std::make_shared<PreflightSession>() : registry.find(owner, id))
     {
         auto& s = *session_;
         {
             std::lock_guard guard(s.mutex_);
-            if (s.data_.state_ != "RESERVED" || (!id.empty() && s.data_.kind_ != kind) ||
-                s.expires_ <= PreflightSession::Clock::now())
-                throw SessionError(false);
-            if (kind == "destination")
-                s.permit_.emplace(budget);
+            if (!resume.empty())
+            {
+                if (!s.pending_ || s.data_.state_ != "RUNNING" || s.data_.kind_ != kind ||
+                    s.pending_->report_.batch_token_ != resume ||
+                    s.expires_ <= PreflightSession::Clock::now())
+                    throw SessionError(false);
+                probe_ = std::move(s.pending_);
+            }
             else
-                s.permit_.emplace(budget, owner);
+            {
+                if (s.data_.state_ != "RESERVED" || (!id.empty() && s.data_.kind_ != kind) ||
+                    s.expires_ <= PreflightSession::Clock::now())
+                    throw SessionError(false);
+                if (kind == "destination")
+                    s.permit_.emplace(budget);
+                else
+                    s.permit_.emplace(budget, owner);
+            }
             s.expires_ = PreflightSession::Clock::time_point::max();
             s.data_.state_ = "RUNNING";
             ++s.data_.sequence_;
         }
         cancel_.emplace(parent, [&s] { s.cancel(); });
     }
-    PreflightRun::~PreflightRun() { session_->finish("FAILED"); }
+    PreflightRun::~PreflightRun()
+    {
+        if (!parked_)
+            session_->finish("FAILED");
+    }
     void PreflightRun::complete(const PreflightReport& report)
     {
         if (!session_->finish("COMPLETED", &report))

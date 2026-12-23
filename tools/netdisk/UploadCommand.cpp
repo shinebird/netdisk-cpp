@@ -156,7 +156,8 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
         "work-mode", po::value(&mode), "auto, compact, dedicated or shared");
     desc.add_options()("receipt-id", po::value(&receipt_id),
                        "Archive receipt ID for receipt query")(
-        "preflight", "Inspect archive metadata only, without transferring data")(
+        "compare-content", "Preflight only: hash same-size regular files on both sides")(
+        "preflight", "Inspect an archive without transferring file data")(
         "archive", "Send files and directories as one archive for remote extraction")(
         "preserve-links", "Preserve file links in tar archives (default zstd)")(
         "link-fallback", po::value<std::string>(),
@@ -316,6 +317,11 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
     options.progress_ = std::ref(display);
     if (vm.count("tls-ca-file"))
         options.trust_ = netdisk::utils::ssl::TrustStore(vm.at("tls-ca-file").as<std::string>());
+    options.compare_content_ = vm.count("compare-content") != 0;
+    if (options.compare_content_ &&
+        (!vm.count("preflight") || !comparesExisting(archive.conflict_)))
+        throw std::invalid_argument("--compare-content requires --preflight with skip-identical or "
+                                    "overwrite-if-different and verified archive extraction");
     netdisk::tools::PreflightDisplay preflight_display;
     if (vm.count("preflight"))
         options.preflight_progress_ = std::ref(preflight_display);

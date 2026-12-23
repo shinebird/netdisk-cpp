@@ -64,6 +64,7 @@ namespace netdisk::service::transfer
             auto validArchiveTree() const -> bool;
             void setPullLevel(std::optional<int> level);
             utils::compression::ArchiveConflictPolicy conflict_{};
+            bool compare_content_{};
             std::string proxy_type_, proxy_host_, proxy_username_, proxy_password_;
             std::uint32_t proxy_port_{};
     };

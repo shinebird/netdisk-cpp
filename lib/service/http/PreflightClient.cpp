@@ -1,5 +1,6 @@
 #include "TransferConnection.hpp"
 #include "netdisk-cpp/core/http/StreamSource.hpp"
+#include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/http/ArchiveConflict.hpp"
 #include "netdisk-cpp/service/http/ArchivePreflight.hpp"
 
@@ -34,7 +35,8 @@ namespace netdisk::service::http
                 {
                 }
                 auto send(bool source, const json::object& body,
-                          wire::response_parser<wire::buffer_body>& parser) -> cobalt::task<bool>
+                          wire::response_parser<wire::buffer_body>& parser, bool select = false)
+                    -> cobalt::task<bool>
                 {
                     if (!connection_)
                     {
@@ -45,14 +47,15 @@ namespace netdisk::service::http
                     }
                     wire::request<wire::string_body> req(
                         wire::verb::post,
-                        source ? "/service/file/archive/preflight/source"
-                               : "/service/file/archive/preflight/destination",
+                        select   ? "/service/file/archive/preflight/select"
+                        : source ? "/service/file/archive/preflight/source"
+                                 : "/service/file/archive/preflight/destination",
                         11);
                     req.set(wire::field::host, origin_.buffer());
                     req.set(wire::field::content_type, "application/json");
                     req.set("username", options_.username_);
                     req.set("Token", token_);
-                    if (source && !session_id_.empty())
+                    if (!session_id_.empty())
                         req.set("Netdisk-Preflight-Id", session_id_);
                     req.body() = json::serialize(body);
                     req.prepare_payload();
@@ -102,6 +105,8 @@ namespace netdisk::service::http
                         {"includeManifest", static_cast<bool>(sink)}
                     };
                     wire::response_parser<wire::buffer_body> parser;
+                    if (content_)
+                        body["compareContent"] = true;
                     if (!(co_await send(true, body, parser)))
                         co_return tx::unavailablePreflight("PEER_UNSUPPORTED");
                     auto source = core::http::fromHttpBody(connection_->stream(), input_, parser);
@@ -123,7 +128,22 @@ namespace netdisk::service::http
                             auto line = json::parse(std::string_view(text).substr(0, pos));
                             text.erase(0, pos + 1);
                             auto& obj = line.as_object();
-                            if (auto* summary = obj.if_contains("summary"))
+
+                            if (content_ && obj.at("contentVersion") != 1)
+                                throw std::runtime_error("Unsupported content comparison");
+                            if (!batch_token_.empty())
+                            {
+                                if (!obj.at("digestBatch").as_bool() ||
+                                    std::string(obj.at("batchToken").as_string()) != batch_token_ ||
+                                    obj.contains("summary") || obj.contains("entries"))
+                                    throw std::runtime_error("Invalid digest batch");
+                                auto values = decodeDigests(obj.at("digests").as_array());
+                                co_await receive_digests_(values);
+                                batch_token_.clear();
+                            }
+                            else if (obj.contains("digestBatch") || obj.contains("digests"))
+                                throw std::runtime_error("Unexpected digest batch");
+                            else if (auto* summary = obj.if_contains("summary"))
                             {
                                 if (obj.contains("entries"))
                                     throw std::runtime_error("Invalid summary");
@@ -133,7 +153,32 @@ namespace netdisk::service::http
                             {
                                 auto entries = decodeEntries(obj.at("entries").as_array());
                                 if (!entries.empty())
+                                {
                                     co_await sink(entries);
+                                    if (content_)
+                                    {
+                                        batch_token_ = obj.at("batchToken").as_string();
+                                        (void)tx::binary(batch_token_, 16);
+                                        Peer control(options_, token_);
+                                        json::object select{
+                                            {"preflightId",                 session_id_},
+                                            { "batchToken",                batch_token_},
+                                            {    "indexes", json::value_from(selected_)}
+                                        };
+                                        wire::response_parser<wire::buffer_body> ack;
+                                        if (!(co_await control.send(false, select, ack, true)))
+                                            throw std::runtime_error("Selection rejected");
+                                        auto response = core::http::fromHttpBody(
+                                            control.connection_->stream(), control.input_, ack);
+                                        std::string data;
+                                        while (auto m = co_await response(block))
+                                            data.append(block.data(), m);
+                                        auto status = decodeProgress(json::parse(data).as_object());
+                                        if (status.id_ != session_id_ ||
+                                            status.content_version_ != 1)
+                                            throw std::runtime_error("Invalid selection response");
+                                    }
+                                }
                             }
                         }
                     }
@@ -158,6 +203,17 @@ namespace netdisk::service::http
                     if (check.level_)
                         body["level"] = *check.level_;
                     wire::response_parser<wire::buffer_body> parser;
+                    if (content_)
+                    {
+                        if (batch_token_.empty())
+                            body["contentMode"] = "probe";
+                        else
+                            body = json::object{
+                                {"contentMode",             "compare"},
+                                { "batchToken",          batch_token_},
+                                {    "digests", encodeDigests(reply_)}
+                            };
+                    }
                     if (!(co_await send(false, body, parser)))
                         co_return tx::unavailablePreflight("PEER_UNSUPPORTED");
                     std::string text;

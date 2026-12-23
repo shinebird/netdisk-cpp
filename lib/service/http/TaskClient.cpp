@@ -488,6 +488,8 @@ namespace netdisk::service::http
                                           ? "/service/transfer/preflight/upload"
                                           : "/service/transfer/preflight/extract";
                     auto body = encode(in);
+                    if (in.compare_content_)
+                        body["compareContent"] = true;
                     body.erase("taskId");
                     auto doc = co_await request(path, body, 200, false, id);
                     co_return decodeReport(doc.as_object());

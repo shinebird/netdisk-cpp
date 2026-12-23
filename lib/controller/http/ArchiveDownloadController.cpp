@@ -3,6 +3,7 @@
 #include "netdisk-cpp/core/http/StreamSource.hpp"
 #include "netdisk-cpp/core/work/Worker.hpp"
 #include "netdisk-cpp/service/generic/transfer/ArchiveDownload.hpp"
+#include "netdisk-cpp/service/generic/transfer/ContentPreflight.hpp"
 #include "netdisk-cpp/service/generic/transfer/TransferTaskService.hpp"
 #include "netdisk-cpp/service/http/ArchiveConflict.hpp"
 #include "netdisk-cpp/service/http/ArchivePreflight.hpp"
@@ -188,9 +189,9 @@ namespace netdisk::controller::http::response
             const auto id = service::http::preflightId(header->operator[]("Netdisk-Preflight-Id"),
                                                        header->count("Netdisk-Preflight-Id"));
             if (target.ends_with("/open") || target.ends_with("/status") ||
-                target.ends_with("/cancel"))
+                target.ends_with("/cancel") || target.ends_with("/select"))
             {
-                if (!id.empty() || obj.size() != 1)
+                if (!id.empty() || obj.size() != (target.ends_with("/select") ? 3 : 1))
                     throw std::invalid_argument("Invalid preflight request");
                 tx::PreflightProgress snapshot;
                 if (target.ends_with("/open"))
@@ -202,6 +203,11 @@ namespace netdisk::controller::http::response
                         connection.user_id_, std::string(obj.at("preflightId").as_string()));
                     if (target.ends_with("/cancel"))
                         session->cancel();
+                    else if (target.ends_with("/select"))
+                        session->select(std::string(obj.at("batchToken").as_string()),
+                                        service::http::decodeIndexes(obj.at("indexes").as_array()));
+                    else
+                        session->touch();
                     snapshot = session->snapshot();
                 }
                 auto body = json::serialize(service::http::encodeProgress(snapshot));
@@ -219,7 +225,14 @@ namespace netdisk::controller::http::response
                 tx::PreflightRun session(tasks->sessions_, tasks->preflight_, connection.user_id_,
                                          "source", id, stop);
                 stop = session.token();
-                tx::PreflightScan scan(std::move(*request), &session.progress());
+
+                const bool content =
+                    obj.contains("compareContent") && obj.at("compareContent").as_bool();
+                if (content && (!manifest || id.empty() ||
+                                request->links_ != utils::compression::ArchiveLinks::off))
+                    throw std::invalid_argument("Invalid content source");
+                tx::PreflightScan scan(std::move(*request), &session.progress(), content);
+                tx::ContentStream stream{content};
                 // Keep the interruption scoped to this reply, even if a late post runs on a reused
                 // connection.
                 auto lifetime = std::make_shared<int>(0);
@@ -240,13 +253,22 @@ namespace netdisk::controller::http::response
                 {
                     if (done)
                         co_return std::nullopt;
+                    auto batch = co_await stream.next(config.workers(), scan, session);
                     auto run = [&]
                     {
-                        auto batch = scan.next(stop);
                         json::object line{
                             {"scanned", std::to_string(batch.scanned_)}
                         };
-                        if (batch.summary_)
+                        if (content)
+                            line["contentVersion"] = 1;
+                        if (!batch.token_.empty())
+                            line["batchToken"] = batch.token_;
+                        if (batch.digests_)
+                        {
+                            line["digestBatch"] = true;
+                            line["digests"] = service::http::encodeDigests(*batch.digests_);
+                        }
+                        else if (batch.summary_)
                         {
                             session.complete(*batch.summary_);
                             line["summary"] = service::http::encodeReport(*batch.summary_);
@@ -265,12 +287,32 @@ namespace netdisk::controller::http::response
             }
             if (target == "/service/file/archive/preflight/destination")
             {
+
+                auto mode = obj.contains("contentMode")
+                                ? std::string(obj.at("contentMode").as_string())
+                                : std::string{};
+                auto token = obj.contains("batchToken")
+                                 ? std::string(obj.at("batchToken").as_string())
+                                 : std::string{};
+                if ((!mode.empty() && (id.empty() || (mode != "probe" && mode != "compare"))) ||
+                    (mode == "compare") != !token.empty() ||
+                    (mode == "compare") != obj.contains("digests"))
+                    throw std::invalid_argument("Invalid content mode");
                 tx::PreflightRun session(tasks->sessions_, tasks->preflight_, connection.user_id_,
-                                         "destination", id, stop);
-                stop = session.token();
-                auto run = [&]
+                                         "destination", id, stop, token);
+                tx::Manifest manifest;
+                tx::Digests digests;
+                tx::DestinationCheck check;
+                if (mode == "compare")
                 {
-                    tx::DestinationCheck check;
+                    if (obj.size() != 3)
+                        throw std::invalid_argument("Unexpected comparison fields");
+                    digests = service::http::decodeDigests(obj.at("digests").as_array());
+                }
+                else
+                {
+                    if (mode == "probe")
+                        check.mode_ = tx::PreflightMode::content;
                     check.conflict_ = service::http::skipwire::policyOf(obj, false);
                     check.directory_ =
                         obj.at(service::http::skipwire::directory(check.conflict_)).as_string();
@@ -288,12 +330,12 @@ namespace netdisk::controller::http::response
                     auto& entries = obj.at("entries").as_array();
                     if (json::serialize(entries).size() > tx::manifest_bytes)
                         throw std::invalid_argument("Manifest too large");
-                    return tx::inspectDestination(check, service::http::decodeEntries(entries),
-                                                  tasks->allow_archive_links_, stop);
-                };
-                auto report = co_await work::run(config.workers(), work::WorkKind::file, run, stop);
-                session.progress().checking(obj.at("entries").as_array().size(), report);
-                session.complete(report);
+
+                    manifest = service::http::decodeEntries(entries);
+                }
+                auto report =
+                    co_await tx::destinationBatch(config.workers(), session, check, manifest,
+                                                  tasks->allow_archive_links_, digests);
                 auto body = json::serialize(service::http::encodeReport(report));
                 streaming = true;
                 co_return co_await connection.staticBodyReply(wire::status::ok, body, body.size(),

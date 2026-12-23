@@ -11,7 +11,7 @@ netdisk task upload --server https://a:8443 --username user --peer https://b:844
 netdisk task extract --server https://a:8443 --username user --peer https://b:8443 --peer-username user --peer-protocol grpc --peer-grpc-port 8444 --directory "D:\restore" --source "E:\incoming\bin" --preflight
 ```
 
-正常登录和 TLS 验证仍然生效。命令行的 `--protocol` 选择控制端连接，`--peer-protocol` 选择网盘之间的连接。服务器间推送和拉取复用既有的登录参数。预检不支持 `--wait`。预检后去掉 `--preflight` 才会执行正式命令。路径、选择、覆盖或链接策略变化后，请重新检查。
+正常登录和 TLS 验证仍然生效。命令行的 `--protocol` 选择控制端连接，`--peer-protocol` 选择网盘之间的连接。服务器间推送和拉取复用既有的登录参数。预检不支持 `--wait`。正式执行时去掉 `--preflight` 以及可选的 `--compare-content`。路径、选择、覆盖或链接策略变化后，请重新检查。
 
 | 入口 | 源端检查 | 目标端检查 |
 | --- | --- | --- |
@@ -58,13 +58,48 @@ HTTP JSON 及原生命令行使用十进制字符串表示计数和字节数。`
 
 ### 按内容处理同名文件
 
-`skip-identical` 和 `overwrite-if-different` 的预检只读元数据，不打开正文做比较。同大小的普通文件会提示 `DESTINATION_COMPARE_REQUIRED`，目标大小未知时提示 `DESTINATION_SIZE_UNKNOWN`。二者都计入 `comparisonCandidates` 和 `comparisonCandidateBytes`。若已知大小不同，`DESTINATION_SIZE_MISMATCH` 在严格模式阻止传输，在条件覆盖模式提示将替换。
+`skip-identical` 和 `overwrite-if-different` 的默认预检只读元数据，不打开正文做比较。同大小的普通文件会提示 `DESTINATION_COMPARE_REQUIRED`，目标大小未知时提示 `DESTINATION_SIZE_UNKNOWN`。二者都计入 `comparisonCandidates` 和 `comparisonCandidateBytes`。若已知大小不同，`DESTINATION_SIZE_MISMATCH` 在严格模式阻止传输，在条件覆盖模式提示将替换。
 
 检查完整且无阻塞项时，`estimatedCreatedFiles` 为预计新建数。严格模式的 `writeBytesIfMatched` 仅在所有待比较文件均相同时成立。条件覆盖模式的 `estimatedReplacedFiles` 为已知需要替换的数量，实际可能更多。`minimumWriteBytes` 为 `payloadBytes` 减待比较正文量，`maximumWriteBytes` 为全部正文量。可用空间低于下限时提示 `INSUFFICIENT_SPACE`，达到下限但低于上限时提示 `POSSIBLE_INSUFFICIENT_SPACE`。范围不含元数据和临时归档开销。缺失估算不代表零。实际跳过量以回执为准。
 
 例如归档包含一个新增的 20 字节文件、一个同名同大小的 100 字节文件和一个大小已变化的 30 字节文件。条件覆盖预检报告待比较 1 个、预计新建 1 个、至少覆盖 1 个，写入范围为 50～150 字节。严格模式会因第三个文件阻塞。
 
 HTTPS 目标预检以 `skipIdenticalDirectory` 或 `overwriteIfDifferentDirectory` 替代 `directory`，gRPC 使用 `skip_identical_directory` 或 `overwrite_if_different_directory`。后台预检与[任务提交](transfer-tasks.md#同名文件处理)使用相同的目标字段。目标端须明确返回所请求的比较策略。
+
+## 内容预检
+
+要在正式传输前区分内容相同与不同的文件，可在两种比较策略上显式增加 `--compare-content`。下面的命令仅预检。确认后，去掉 `--preflight` 和 `--compare-content` 两项再执行。
+
+```powershell
+netdisk upload --server https://localhost:8443 --username user --archive --method tar --source "D:\LLVM\bin" --destination "E:\incoming" --on-conflict overwrite-if-different --preflight --compare-content
+netdisk download --server https://localhost:8443 --username user --protocol grpc --grpc-port 8444 --archive --extract --source "E:\incoming\bin" --destination "D:\restore" --on-conflict skip-identical --preflight --compare-content
+```
+
+原生上传、下载并解包、`task upload` 的校验 HTTPS 或 gRPC、`task extract --peer` 均支持。网页在网盘间传输页选择内容冲突策略后，可勾选「预检时比较文件内容（SHA-256）」再单击「归档预检」。旧端不支持时需明确改用普通预检。保存归档、任意 URL、代理、Java 或旧上传、保留链接以及其他冲突策略不接受此开关。
+
+| 源端普通文件对应的目标 | 判定 | 额外读取正文 |
+|---|---|---|
+| 目标或父目录缺失 | 新建 | 无 |
+| 文件大小不同 | 不同 | 无 |
+| 两个文件都为空 | 相同 | 无 |
+| 同大小、非空的普通文件 | 双端 SHA-256 比较 | 正常时双方各读取一次 |
+| 类型冲突、比较时文件变化或读取失败 | 未判定，阻塞 | 按实际进度计 |
+
+双方使用 256 KiB 块增量计算摘要，每处理至多 8 MiB 交回一次文件工作许可。重新打开文件时核对身份、大小和版本，读取结束后再次检查。扫描不锁住整棵目录，也不持久化摘要。双方交换摘要会揭示内容相等关系，只在可信网盘之间使用。预检不保证正式传输时文件仍未变化，也不减少正式传输的归档正文。
+
+最终报告中，`contentComparison` 的 `version` 为 1，`algorithm` 为 `sha256`。`created`、`identical`、`different`、`unresolved` 均含十进制字符串 `files` 和 `bytes`，按源文件大小汇总。`sourceRead` 和 `destinationRead` 分别为两端实际读取的正文字节。`comparisonCandidates` 和 `comparisonCandidateBytes` 在此模式仅统计需要读取的非空文件。`estimatedReplacedFiles` 仍只计大小不同的文件，全部不同项以 `different` 为准。
+
+例如一个 5 字节新文件、同大小但内容不同的 3 字节文件及一个 4 字节相同文件，双方各读取 7 字节。条件覆盖时预计写入 8 字节。严格模式下即使比较已完成，也会阻塞。只有 `complete=true` 且无阻塞项时才返回 `estimatedWriteBytes`，值为新建与不同项之和。文件变化、读取失败和检查不完整均不能视作相同。`DESTINATION_CONTENT_MISMATCH` 和 `DESTINATION_SIZE_MISMATCH` 按冲突策略分别给出错误或提醒。`SOURCE_CHANGED`、`DESTINATION_CHANGED`、`SOURCE_HASH_FAILED`、`DESTINATION_COMPARE_FAILED` 表示无法可靠判断该项。
+
+### 双端协作
+
+能力 `archivePreflight` 增加 `contentVersion=1`、`contentAlgorithm=sha256`、`contentSource`、`contentDestination` 和 `contentPeer`。先预约临时预检会话并核对响应中的 `contentVersion`。HTTP 使用下表中的原接口，gRPC 用对应的下划线字段，16 字节批次令牌与 32 字节摘要在 HTTP 中以十六进制表示。
+
+- 推送时，每一批预约一个 `destination` 会话，附上预检 ID 调用目标检查，`contentMode` 为 `probe`。无候选就直接完成。有候选时，目标返回 `batchToken` 和从零开始的有序 `candidates`。源端只计算这些项，向相同接口提交 `contentMode=compare`、`batchToken` 和 `digests`。每项含 `index`、`bytesRead` 及 `sha256` 或 `error`。目标在读文件前核对完整的序号列表。
+- 拉取时，源扫描请求同时指定 `compareContent=true` 和 `includeManifest=true`。对每个非空清单批次，接收端在另一连接向 `/service/file/archive/preflight/select` 提交 `preflightId`、`batchToken` 和升序 `indexes`，gRPC 使用 `SelectArchivePreflightEntries`。没有候选也提交空列表。原流下一条 `digestBatch=true` 事件携带同一令牌与摘要。未收到对应批次就不能接受最终汇总。
+- 批次绑定会话与用户，选择或比较只可消费一次，不能通过选择请求追加路径。等待选择最多 120 秒。推送等待源端摘要时，客户端轮询状态可续期 120 秒的等待窗口。取消会丢弃未完成批次。状态与 WSS 只展示进度，不发布逐文件摘要或批次令牌。
+- 进度新增 `selecting_candidates`、`hashing_source`、`hashing_destination`、`comparing_content`。`candidateFiles`、`candidateBytes`、`comparedFiles`、`sourceHashedBytes` 和 `destinationHashedBytes` 是累计计数。快照可以跳过短阶段，最终分类以报告为准。
+
 
 ## 定位冲突与导出报告
 
@@ -124,7 +159,7 @@ netdisk upload --server https://localhost:8443 --username user --archive --prefl
 
 每次至多选择 10,000 项，最多枚举 1,000,000 项。清单每批上限 256 项、256 KiB，HTTP 请求上限 1 MiB。每个服务实例同时最多有 4 个源扫描或服务器间检查，每个账号 1 个，另有 8 个目标检查名额。文件操作交给有界工作池，等待网络时不占文件工作许可。保留链接需要沿用完整的有界链接索引，生成首批前可能需要遍历整个选择范围。
 
-预检只查元数据并尝试打开普通文件，不读文件正文，不计算内容摘要，不执行压缩或解包，不创建目标目录、暂存文件、归档票据、任务历史或上传回执。登录和常规服务运行仍可能访问账户库。取消或断开可停止等待，已经开始的文件操作可能继续到下一次取消检查。正式传输按当时的权限、文件身份、链接关系和目标状态重新检查。磁盘余量变化、链接创建权限、文件中途变化和内容损坏均可能导致正式传输失败。
+默认预检只查元数据并尝试打开普通文件，不读文件正文，不计算内容摘要。所有预检都不执行压缩或解包，不创建目标目录、暂存文件、归档票据、任务历史或上传回执。登录和常规服务运行仍可能访问账户库。取消或断开可停止等待，已经开始的文件操作可能继续到下一次取消检查。正式传输按当时的权限、文件身份、链接关系和目标状态重新检查。磁盘余量变化、链接创建权限、文件中途变化和内容损坏均可能导致正式传输失败。
 
 ## 查看进度和取消
 
@@ -132,7 +167,7 @@ netdisk upload --server https://localhost:8443 --username user --archive --prefl
 
 选择「取消预检」后，网页会停止读取原响应，另发取消请求并核对终态。即使还在等待预约响应，网页拿到 ID 后也只会取消这一次预约。更改选择或传输设置会清空旧结果，尽力取消上一次检查。网络断开、令牌过期、远端无法确认或对端只支持旧接口时，请留意页面提示。重新预检前可能需要等待原操作退出。断开 WSS 不会取消预检。
 
-原生 `--preflight` 的最终报告和退出码保持不变。进度行写入标准错误，`type` 为 `preflight`，附有 `elapsedMs`，可计算时还会提供 `entriesPerSecond`。按 Ctrl+C 退出码为 130。原生上传在本机枚举源文件，只向目标发送受限的清单批次。本机进度没有远端会话 ID。服务器间拉取由发起端转发源端进度，在取消时使用独立的短控制请求联系对端。目标批次中断、旧端不支持确认或收不到终态时，`remoteUnconfirmed` 为真表示无法确认远端已经停止。
+原生 `--preflight` 的最终报告和退出码保持不变。进度行写入标准错误，`type` 为 `preflight`，附有 `elapsedMs`，可计算时还会提供 `entriesPerSecond`。按 Ctrl+C 退出码为 130。原生上传在本机枚举源文件，向目标发送受限的清单批次，内容模式另发送入选项的摘要。本机进度没有远端会话 ID。服务器间拉取由发起端转发源端进度，在取消时使用独立的短控制请求联系对端。目标批次中断、旧端不支持确认或收不到终态时，`remoteUnconfirmed` 为真表示无法确认远端已经停止。
 
 ### 临时会话协议
 
@@ -145,7 +180,7 @@ netdisk upload --server https://localhost:8443 --username user --archive --prefl
 | `/service/file/archive/preflight/cancel` | `CancelArchivePreflight` | 同一 ID 可重复取消，终态保持不变 |
 
 1. 用 `source`、`destination`、`upload` 或 `extract` 预约源扫描、单批目标检查、服务器间推送或拉取检查。预约只接收操作种类。HTTP ID 为 32 位小写十六进制，gRPC 引用和快照的 `preflight_id` 为 16 字节。
-2. 在对应的原预检请求中加入 `Netdisk-Preflight-Id` 头或 gRPC `netdisk-preflight-id` 元数据，两者都使用十六进制文本。ID 只能由同一账号在同一实例上绑定一次。所有接口仍需正常鉴权。格式错误、找不到或不属于当前账号、种类不匹配或已被使用分别返回 HTTP 400、404、409，对应 gRPC INVALID_ARGUMENT、NOT_FOUND、FAILED_PRECONDITION。名额耗尽返回 HTTP 503 或 gRPC RESOURCE_EXHAUSTED。
+2. 在对应的原预检请求中加入 `Netdisk-Preflight-Id` 头或 gRPC `netdisk-preflight-id` 元数据，两者都使用十六进制文本。ID 只能由同一账号在同一实例上绑定一次。内容比较在这次绑定内使用一次性批次令牌继续，不能换用其他清单。所有接口仍需正常鉴权。格式错误、找不到或不属于当前账号、种类不匹配或已被使用分别返回 HTTP 400、404、409，对应 gRPC INVALID_ARGUMENT、NOT_FOUND、FAILED_PRECONDITION。名额耗尽返回 HTTP 503 或 gRPC RESOURCE_EXHAUSTED。
 3. 需要通知时，使用现有任务列表 WSS `/webSocket/transferTasks/websocket`，第一条消息为 `{"action":"subscribePreflight","version":1,"preflightId":"…"}`。浏览器沿用票据认证并加上 `username`。每个连接只订阅一次。首帧为当前快照，后续每约 500 ms 检查变化，空闲约 10 秒发心跳。单账号最多 4 个预检订阅，实例上限 64 个。重连只取最新状态。WSS 不可用时可低频查询状态。网盘间仅给出 gRPC 端口时直接查询 gRPC 状态。
 4. `type=preflight` 的通知和状态响应具有相同的进度字段。按 ID 和递增的 `sequence` 忽略旧帧，允许中间序号跳过。`phase` 依次可能出现 `preparing`、`indexing_links`、`resolving_links`、`enumerating`、`checking_destination`、`finalizing`，源扫描与目标检查可能交替。`enumerated`、`scanned`、`checked`、文件与链接计数、字节数和问题数使用十进制字符串，gRPC 为 uint64。快照不包含路径、登录凭据、清单或具体问题。
 5. `RESERVED` 在 30 秒内可启动，每账号最多 2 个，实例最多 64 个，不占扫描名额。启动后为 `RUNNING`，不设扫描总时限。取消中的 `CANCELLING` 仍可能等待正在执行的文件系统调用。收到 `CANCELLED`、`FAILED` 或 `COMPLETED` 时，该实例的预检名额已释放。正常检查发现冲突也会进入 `COMPLETED`，业务结论仍为 `BLOCKED`。终态快照保留约 30 秒，按访问清理，超过 256 条优先淘汰最早结束的记录。服务重启后失效。
@@ -157,6 +192,9 @@ netdisk upload --server https://localhost:8443 --username user --archive --prefl
 使用独立临时账户、测试证书和本机回环。测试目录所在卷需要支持硬链接和文件软链接。
 
 ```powershell
+python -B tests/archive_content.py build/p40/ON/tools/netdisk/netdisk.exe --grpc --previous build/p39/ON/tools/netdisk/netdisk.exe
+python -B tests/archive_content.py build/p40/OFF/tools/netdisk/netdisk.exe
+python -B tests/archive_conflicts.py build/p40/ON/tools/netdisk/netdisk.exe --grpc --browser
 python -B tests/archive_preflight.py build/p36/ON/tools/netdisk/netdisk.exe --grpc --browser
 python -B tests/archive_preflight.py build/p36/OFF/tools/netdisk/netdisk.exe --browser
 python -B tests/preflight_sessions.py build/p36/ON/tools/netdisk/netdisk.exe --grpc --signals --expiry --lifecycle build/p36/ON/netdisk-server-test.exe --p35 build/p35/ON/tools/netdisk/netdisk.exe

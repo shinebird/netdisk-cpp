@@ -45,6 +45,7 @@ namespace netdisk::service::grpc
                     -> cobalt::task<tx::PreflightReport> override
                 {
                     pb::PreflightArchiveSourceRequest request;
+                    request.set_compare_content(content_);
                     request.set_include_manifest(static_cast<bool>(sink));
                     auto& input = *request.mutable_selection();
                     linkwire::writeSelection(selection, input);
@@ -77,12 +78,54 @@ namespace netdisk::service::grpc
                             if (result || msg.ByteSizeLong() > tx::manifest_bytes ||
                                 (msg.has_summary() && msg.entries_size()))
                                 throw std::runtime_error("Invalid manifest");
-                            if (msg.has_summary())
+
+                            if (content_ && msg.content_version() != 1)
+                                throw std::runtime_error("Unsupported content comparison");
+                            if (!batch_token_.empty())
+                            {
+                                if (!msg.digest_batch() || msg.batch_token() != batch_token_ ||
+                                    msg.entries_size() || msg.has_summary())
+                                    throw std::runtime_error("Invalid digest batch");
+                                auto values = decodeDigests(msg.digests());
+                                co_await receive_digests_(values);
+                                batch_token_.clear();
+                            }
+                            else if (msg.digest_batch() || msg.digests_size())
+                                throw std::runtime_error("Unexpected digest batch");
+                            else if (msg.has_summary())
                                 result = decodeReport(msg.summary());
                             else if (sink && msg.entries_size())
                             {
                                 auto entries = decodeEntries(msg.entries());
                                 co_await sink(entries);
+                                if (content_)
+                                {
+                                    batch_token_ = msg.batch_token();
+                                    if (batch_token_.size() != 16)
+                                        throw std::runtime_error("Invalid batch token");
+                                    pb::SelectArchivePreflightEntriesRequest select;
+                                    pb::ArchivePreflightStatus response;
+                                    select.set_preflight_id(tx::binary(session_id_, 16));
+                                    select.set_batch_token(batch_token_);
+                                    for (auto i : selected_)
+                                        select.add_indexes(i);
+                                    auto control =
+                                        agrpc::make_reactor<agrpc::ClientUnaryReactor>(ex);
+                                    control->context().AddMetadata("authorization",
+                                                                   "Bearer " + token_);
+                                    control->context().set_deadline(
+                                        std::chrono::system_clock::now() +
+                                        std::chrono::seconds(60));
+                                    control->start(&Stub::async::SelectArchivePreflightEntries,
+                                                   stub_->async(), select, response);
+                                    std::stop_callback interrupt(
+                                        options_.stop_, [&] { control->context().TryCancel(); });
+                                    auto ack = co_await control->wait_for_finish(cobalt::use_op);
+                                    if (!ack.ok() ||
+                                        response.preflight_id() != select.preflight_id() ||
+                                        response.content_version() != 1)
+                                        throw std::runtime_error("Selection rejected");
+                                }
                             }
                         }
                     }
@@ -117,8 +160,22 @@ namespace netdisk::service::grpc
                     auto ex = boost::asio::make_strand(co_await cobalt::this_coro::executor);
                     auto op = agrpc::make_reactor<agrpc::ClientUnaryReactor>(ex);
                     op->context().AddMetadata("authorization", "Bearer " + token_);
-                    op->context().set_deadline(std::chrono::system_clock::now() +
-                                               std::chrono::seconds(60));
+                    if (content_)
+                    {
+                        op->context().AddMetadata("netdisk-preflight-id", session_id_);
+                        if (batch_token_.empty())
+                            request.set_content_mode("probe");
+                        else
+                        {
+                            request.Clear();
+                            request.set_content_mode("compare");
+                            request.set_batch_token(tx::binary(batch_token_, 16));
+                            encodeDigests(reply_, *request.mutable_digests());
+                        }
+                    }
+                    else
+                        op->context().set_deadline(std::chrono::system_clock::now() +
+                                                   std::chrono::seconds(60));
                     op->start(&Stub::async::PreflightArchiveDestination, stub_->async(), request,
                               report);
                     std::stop_callback cancel(options_.stop_, [&] { op->context().TryCancel(); });

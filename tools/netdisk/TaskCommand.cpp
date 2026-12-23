@@ -385,7 +385,9 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
             "peer-username", po::value(&peer.username_), "Original peer account");
     if (create)
     {
-        desc.add_options()("preflight", "Check archive metadata only, without starting a task")(
+        desc.add_options()("compare-content",
+                           "Preflight only: hash same-size regular files on both sides")(
+            "preflight", "Inspect an archive without starting a task")(
             "directory", po::value(upload ? &peer.directory_ : &cmd.extraction_.directory_),
             "Destination directory on receiving server")(
             "wait", "Wait for completion. Interrupting detaches without stopping the task")(
@@ -626,6 +628,11 @@ auto netdisk::tools::runTaskCommand(std::vector<std::string> args) -> int
     };
     if (vm.count("tls-ca-file"))
         options.trust_ = netdisk::utils::ssl::TrustStore(vm.at("tls-ca-file").as<std::string>());
+    options.compare_content_ = vm.count("compare-content") != 0;
+    if (options.compare_content_ && (!vm.count("preflight") || !comparesExisting(peer.conflict_) ||
+                                     !proxy.type_.empty() || (!upload && !vm.count("peer"))))
+        throw std::invalid_argument("--compare-content requires --preflight with skip-identical or "
+                                    "overwrite-if-different and verified archive extraction");
     netdisk::tools::PreflightDisplay preflight_display;
     if (vm.count("preflight"))
         options.preflight_progress_ = std::ref(preflight_display);

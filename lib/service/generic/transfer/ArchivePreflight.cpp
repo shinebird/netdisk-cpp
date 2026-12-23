@@ -2,6 +2,7 @@
 #include "netdisk-cpp/core/work/WorkManager.hpp"
 #include "netdisk-cpp/service/generic/transfer/PreflightSession.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadSource.hpp"
+#include "netdisk-cpp/utils/compression/ContentDigest.hpp"
 #include "netdisk-cpp/utils/compression/StagedExtraction.hpp"
 #include "netdisk-cpp/utils/filesystem/FileLinks.hpp"
 #include "netdisk-cpp/utils/filesystem/TemporaryUpload.hpp"
@@ -102,7 +103,18 @@ namespace netdisk::service::transfer
                 throw std::invalid_argument("Invalid skip estimate");
             estimated_write_ = payload_ - estimated_skipped_->bytes_;
         }
-        if (comparison_ && source_ && destination_ && !incomplete_ && !errors_)
+        if (content_)
+        {
+            auto& x = *content_;
+            x.complete_ =
+                x.complete_ && source_ && destination_ && !incomplete_ && !x.unresolved_.files_;
+            if (x.complete_ && !errors_)
+                estimated_write_ = payload_ - x.identical_.bytes_;
+            if (!x.complete_ && !errors_)
+                issue(IssueOrigin::transfer, "CONTENT_CHECK_INCOMPLETE");
+            validateEstimate();
+        }
+        else if (comparison_ && source_ && destination_ && !incomplete_ && !errors_)
         {
             const auto& c = *comparison_;
             if (c.candidates_ > files_ || c.replaced_ > files_ - c.candidates_ ||
@@ -120,7 +132,7 @@ namespace netdisk::service::transfer
         }
         if (!available_)
             return;
-        if (comparison_ && !created_files_)
+        if (comparison_ && !created_files_ && !estimated_write_)
             return;
         if (estimated_write_.value_or(minimum_write_.value_or(matched_write_.value_or(payload_))) >
             *available_)
@@ -266,6 +278,9 @@ namespace netdisk::service::transfer
             auto file = archive::inspectArchiveFile(input);
             e.kind_ = "REGULAR";
             e.size_ = file.size_;
+            if (content_ && e.size_)
+                e.local_ =
+                    ContentFile{input.source_, archive::contentVersion(input.source_, e.size_)};
             ++r.files_;
             add(r.logical_, e.size_);
             add(r.payload_, e.size_);
@@ -371,7 +386,7 @@ namespace netdisk::service::transfer
     }
 
     auto inspectDestination(const DestinationCheck& request, const Manifest& entries, bool restore,
-                            std::stop_token stop) -> PreflightReport
+                            std::stop_token stop, Manifest* targets) -> PreflightReport
     {
         using Kind = disk::EntryKind;
         PreflightReport report;
@@ -384,6 +399,24 @@ namespace netdisk::service::transfer
             report.comparison_.emplace().policy_ = request.conflict_;
         if (entries.size() > manifest_batch)
             throw std::invalid_argument("Manifest too large");
+        if (request.mode_ == PreflightMode::content)
+        {
+            if (!targets || !report.comparison_ || request.save_ ||
+                request.links_ != archive::ArchiveLinks::off)
+                throw std::invalid_argument("Invalid comparison request");
+            auto& content = report.content_.emplace();
+            content.complete_ = false;
+            *targets = entries;
+            for (auto& entry : *targets)
+            {
+                entry.local_.reset();
+                if (entry.kind_ == "REGULAR")
+                {
+                    ++content.unresolved_.files_;
+                    add(content.unresolved_.bytes_, entry.size_);
+                }
+            }
+        }
         const auto directory = localPath(request.directory_);
         if (request.directory_.contains('\0') || !directory.is_absolute())
             throw std::invalid_argument("Absolute destination required");
@@ -490,8 +523,22 @@ namespace netdisk::service::transfer
                     !clean(resolved))
                     throw std::invalid_argument("Invalid link target");
             }
+            auto resolve = [&](archive::ArchiveCounts ContentEstimate::* field)
+            {
+                if (!report.content_ || e.kind_ != "REGULAR")
+                    return;
+                auto& x = *report.content_;
+                --x.unresolved_.files_;
+                x.unresolved_.bytes_ -= e.size_;
+                auto& bucket = x.*field;
+                ++bucket.files_;
+                add(bucket.bytes_, e.size_);
+            };
             if (missing)
+            {
+                resolve(&ContentEstimate::created_);
                 continue;
+            }
             auto current = directory;
             try
             {
@@ -503,7 +550,10 @@ namespace netdisk::service::transfer
                     std::optional<std::uint64_t> size;
                     const auto kind = probe(current, &size);
                     if (!kind)
+                    {
+                        resolve(&ContentEstimate::created_);
                         break;
+                    }
                     if (std::next(it) != name.end() || e.kind_ == "DIRECTORY")
                     {
                         if (*kind == Kind::directory)
@@ -519,7 +569,28 @@ namespace netdisk::service::transfer
                         auto& estimate = *report.comparison_;
                         const bool different = size && *size != e.size_;
                         if (different)
+                        {
                             ++estimate.replaced_;
+                            resolve(&ContentEstimate::different_);
+                        }
+                        else if (report.content_)
+                        {
+                            if (!size)
+                                report.issue(IssueOrigin::destination, "DESTINATION_COMPARE_FAILED",
+                                             e.name_);
+                            else if (!e.size_)
+                                resolve(&ContentEstimate::identical_);
+                            else
+                            {
+                                auto index = static_cast<std::uint32_t>(&e - entries.data());
+                                targets->at(index).local_ =
+                                    ContentFile{current, archive::contentVersion(current, e.size_)};
+                                report.candidates_.push_back(index);
+                                ++estimate.candidates_;
+                                add(estimate.bytes_, e.size_);
+                            }
+                            break;
+                        }
                         else
                         {
                             ++estimate.candidates_;
@@ -556,11 +627,17 @@ namespace netdisk::service::transfer
                          e.name_, IssueOrigin::destination, expected, *kind, segment});
                 }
             }
+            catch (const archive::ContentChanged&)
+            {
+                report.issue(IssueOrigin::destination, "DESTINATION_CHANGED", e.name_);
+            }
             catch (const std::system_error&)
             {
                 report.issue(IssueOrigin::destination, "DESTINATION_UNAVAILABLE", e.name_);
             }
         }
+        if (report.content_)
+            report.content_->complete_ = !report.content_->unresolved_.files_;
         report.destination_ = true;
         return report;
     }

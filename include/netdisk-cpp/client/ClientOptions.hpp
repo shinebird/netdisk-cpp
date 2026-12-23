@@ -60,6 +60,7 @@ namespace netdisk::client
             std::function<void(const Progress&)> progress_;
             utils::ssl::TrustStore trust_;
             std::function<void(const service::transfer::PreflightProgress&)> preflight_progress_;
+            bool compare_content_{};
     };
     struct ArchiveUploadRequest
     {

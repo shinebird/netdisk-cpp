@@ -82,7 +82,7 @@ HTTPS `POST /service/session/logout` 和 gRPC `Transfer.Logout` 共用会话。�
 
 需要补齐目标目录缺少的文件时，在校验上传或远端网盘拉取中选择「跳过已有的同名普通文件」，或在原生命令后加 [`--on-conflict skip`](docs/native-archive-upload.md#同名文件处理)。它只按归档内相对路径判断，**不会比较或更新已有文件内容**。建议先加 `--preflight` 核对预计跳过的数量。归档仍会完整传输。
 
-需要按内容更新时，使用 `--on-conflict overwrite-if-different`。已有普通文件内容相同就保留，不同才替换，缺少的文件会新建。若希望遇到差异就停止，使用 `--on-conflict skip-identical`。两者均可用于原生归档上传、下载并解包和[网盘间校验传输](docs/transfer-tasks.md#同名文件处理)。[预检](docs/archive-preflight.md)只读元数据，实际比较在解包时进行。
+需要按内容更新时，使用 `--on-conflict overwrite-if-different`。已有普通文件内容相同就保留，不同才替换，缺少的文件会新建。若希望遇到差异就停止，使用 `--on-conflict skip-identical`。两者均可用于原生归档上传、下载并解包和[网盘间校验传输](docs/transfer-tasks.md#同名文件处理)。[预检](docs/archive-preflight.md)默认只读元数据。需要提前判断哪些同名文件会被保留时，加 `--preflight --compare-content`。正式解包仍会重新比较。
 
 要把不同目录的同名文件传到一起，在「批量上传」的 HTTPS 校验或 gRPC 模式，或在「下载并解压」的远端网盘模式勾选「保留目录结构」。填写源网盘上的基目录，每行输入一个源路径。命令行使用 [`--relative-to`](docs/transfer-tasks.md#保留目录结构)。
 
@@ -209,7 +209,7 @@ netdisk download resume --task TASK --protocol grpc --grpc-port 8444
 
 ### 归档传输预检
 
-执行 `upload --archive`、`download --archive`、`task upload` 或 `task extract` 前，可加 `--preflight` 查看源文件、链接节省量、目标冲突与可用空间。网页在文件列表或批量传输页点击「归档预检」，查看扫描阶段和计数，或点击「取消预检」。网页可按来源、严重程度和问题类型筛选，查看冲突发生在哪一级目录，复制相对路径，或导出 JSON 报告。报告包含分类计数和最多 100 条样例。原生命令把进度写入标准错误，标准输出保留最终 JSON，可按 Ctrl+C 中断。预检只查元数据，不发送文件正文，也不创建后台任务。直链和 Java 兼容模式只能检查部分内容。详见[预检结果和检查范围](docs/archive-preflight.md)。
+执行 `upload --archive`、`download --archive`、`task upload` 或 `task extract` 前，可加 `--preflight` 查看源文件、链接节省量、目标冲突与可用空间。网页在文件列表或批量传输页点击「归档预检」，查看扫描阶段和计数，或点击「取消预检」。网页可按来源、严重程度和问题类型筛选，查看冲突发生在哪一级目录，复制相对路径，或导出 JSON 报告。报告包含分类计数和最多 100 条样例。原生命令把进度写入标准错误，标准输出保留最终 JSON，可按 Ctrl+C 中断。默认预检只查元数据。显式选择内容比较时，两端读取同名且同大小的非空普通文件并交换 SHA-256 摘要。两种预检都不发送文件正文，也不创建后台任务。直链和 Java 兼容模式只能检查部分内容。详见[预检结果和检查范围](docs/archive-preflight.md)。
 
 ### 批量压缩上传
 
@@ -295,6 +295,7 @@ cmake --build build/grpc-functional --target netdisk-preflight-test
 build/grpc-functional/netdisk-preflight-test
 python -B tests/archive_preflight.py build/grpc-functional/tools/netdisk/netdisk --grpc --browser
 python -B tests/native_archive_upload.py build/grpc-functional/tools/netdisk/netdisk --grpc --signals --lifecycle build/grpc-functional/netdisk-server-test
+python -B tests/archive_content.py build/grpc-functional/tools/netdisk/netdisk --grpc
 python -B tests/archive_conflicts.py build/grpc-functional/tools/netdisk/netdisk --grpc --browser
 python -B tests/archive_receipts.py build/grpc-functional/tools/netdisk/netdisk --grpc --history
 python -B tests/archive_receipts.py build/grpc-functional/tools/netdisk/netdisk --grpc --sqlite --history

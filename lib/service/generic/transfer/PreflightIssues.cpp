@@ -149,9 +149,55 @@ namespace netdisk::service::transfer
             retain(item, *group);
         }
     }
+
+    void PreflightReport::validateContent(std::uint64_t files, std::uint64_t bytes) const
+    {
+        if (!content_ || !comparison_ || !comparesExisting(comparison_->policy_))
+            throw std::invalid_argument("Missing content comparison");
+        const auto& x = *content_;
+        const auto& c = *comparison_;
+        if (files > 1000000 || c.candidates_ > files || c.replaced_ > files - c.candidates_ ||
+            c.bytes_ > bytes || c.bytes_ < c.candidates_ || (!c.candidates_ && c.bytes_) ||
+            x.source_read_ > c.bytes_ || x.destination_read_ > x.source_read_ ||
+            c.replaced_ > x.different_.files_ || x.identical_.bytes_ > x.destination_read_ ||
+            x.created_.files_ > files - c.candidates_ - c.replaced_ ||
+            x.created_.bytes_ > bytes - c.bytes_ ||
+            (x.complete_ &&
+             (x.different_.files_ - c.replaced_ > c.candidates_ ||
+              (x.different_.files_ == c.replaced_ && x.identical_.bytes_ != c.bytes_))) ||
+            (x.complete_ && (x.unresolved_.files_ || x.source_read_ != c.bytes_ ||
+                             x.destination_read_ != c.bytes_)) ||
+            (x.different_.files_ && !errors_ &&
+             c.policy_ == utils::compression::ArchiveConflictPolicy::skip_identical))
+            throw std::invalid_argument("Invalid content comparison");
+        for (auto b : {x.created_, x.identical_, x.different_, x.unresolved_})
+        {
+            if (!b.fits(files, bytes))
+                throw std::invalid_argument("Invalid content totals");
+            files -= b.files_;
+            bytes -= b.bytes_;
+        }
+        if (files || bytes)
+            throw std::invalid_argument("Incomplete content totals");
+    }
     void PreflightReport::validateEstimate() const
     {
         const bool estimates = minimum_write_ || maximum_write_ || matched_write_ || created_files_;
+
+        if (content_)
+        {
+            if (!comparison_ || estimated_skipped_ || estimates ||
+                (source_ && (!batch_token_.empty() || !candidates_.empty() ||
+                             (content_->complete_ && (!destination_ || incomplete_)))) ||
+                (!content_->complete_ && source_ && !errors_) ||
+                (estimated_write_.has_value() !=
+                 (source_ && destination_ && !incomplete_ && !errors_ && content_->complete_)) ||
+                (estimated_write_ && *estimated_write_ != payload_ - content_->identical_.bytes_))
+                throw std::invalid_argument("Invalid content estimate");
+            if (source_ && destination_)
+                validateContent(files_, payload_);
+            return;
+        }
         if (estimates &&
             (!comparison_ || !source_ || !destination_ || incomplete_ || !created_files_))
             throw std::invalid_argument("Unexpected comparison estimate");
@@ -183,6 +229,23 @@ namespace netdisk::service::transfer
     }
     void PreflightReport::merge(const PreflightReport& r)
     {
+
+        if (r.content_)
+        {
+            if (!content_)
+                content_.emplace();
+            auto& x = *content_;
+            const auto& y = *r.content_;
+            for (auto field : {&ContentEstimate::created_, &ContentEstimate::identical_,
+                               &ContentEstimate::different_, &ContentEstimate::unresolved_})
+            {
+                add((x.*field).files_, (y.*field).files_);
+                add((x.*field).bytes_, (y.*field).bytes_);
+            }
+            add(x.source_read_, y.source_read_);
+            add(x.destination_read_, y.destination_read_);
+            x.complete_ &= y.complete_;
+        }
         if (r.comparison_)
         {
             const auto& c = *r.comparison_;

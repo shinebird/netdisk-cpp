@@ -29,7 +29,9 @@ namespace netdisk::client
                     p.terminal()) &&
                    (phase == "preparing" || phase == "indexing_links" ||
                     phase == "resolving_links" || phase == "enumerating" ||
-                    phase == "checking_destination" || phase == "finalizing");
+                    phase == "checking_destination" || phase == "selecting_candidates" ||
+                    phase == "hashing_source" || phase == "hashing_destination" ||
+                    phase == "comparing_content" || phase == "finalizing");
         }
         auto control(const ClientOptions& options, const std::string& token,
                      std::string_view action, const std::string& value)
@@ -117,6 +119,15 @@ namespace netdisk::client
                              tx::PreflightSession* parent) -> cobalt::task<tx::PreflightReport>
     {
         auto reservation = co_await control(options, token, "open", kind);
+        if (options.compare_content_ && (!reservation || reservation->content_version_ != 1))
+        {
+            if (reservation)
+            {
+                auto discarded = co_await control(options, token, "cancel", reservation->id_);
+                (void)discarded;
+            }
+            co_return tx::unavailablePreflight("CONTENT_CHECK_UNSUPPORTED");
+        }
         if (!reservation)
         {
             const std::string empty;
@@ -163,8 +174,9 @@ namespace netdisk::client
         std::stop_source finished;
         ClientOptions watch = options;
         watch.stop_ = finished.get_token();
-        auto observer = observe(asio::executor_arg, ex, watch, token, id, publish,
-                                !parent || options.protocol_ == Protocol::http);
+        auto observer =
+            observe(asio::executor_arg, ex, watch, token, id, publish,
+                    kind != "destination" && (!parent || options.protocol_ == Protocol::http));
         std::exception_ptr failure;
         tx::PreflightReport result;
         try

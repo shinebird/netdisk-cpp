@@ -390,11 +390,13 @@ namespace netdisk::service::grpc
                     if (in.kind_ == tx::TaskKind::batch_upload)
                     {
                         auto req = uploadRequest(in, {});
+                        req.set_compare_content(in.compare_content_);
                         co_await unary(&Stub::async::PreflightBatchUpload, req, res, id);
                     }
                     else
                     {
                         auto req = extractionRequest(in, {});
+                        req.set_compare_content(in.compare_content_);
                         co_await unary(&Stub::async::PreflightDownloadAndExtract, req, res, id);
                     }
                     co_return decodeReport(res);

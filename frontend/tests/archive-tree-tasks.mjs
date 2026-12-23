@@ -148,6 +148,11 @@ try{
       await page.getByLabel('内容相同则跳过，不同则覆盖').check()
       await page.getByRole('button',{name:'归档预检'}).tap()
       await page.getByText(/至少覆盖 1 个文件/).waitFor()
+      await writeFile(join(target,'2'),await readFile(join(first,'2')))
+      await page.getByLabel('预检时比较文件内容',{exact:false}).check()
+      await page.getByRole('button',{name:'归档预检'}).tap()
+      await page.getByText(/SHA-256 内容比较已完成/).waitFor()
+      await page.getByText(/源端读取 2 字节 · 目标端读取 2 字节/).waitFor()
       const started=[]
       page.on('request',r=>{if(r.url().endsWith('/service/transfer/'+op))started.push(r)})
       page.once('dialog',d=>d.dismiss())
@@ -239,6 +244,7 @@ try{
     const sent=page.waitForRequest('**/service/transfer/'+op)
     await start.tap()
     const request=(await sent).postDataJSON()
+    assert(!("compareContent" in request))
     if(skipping){
       assert(!('destination' in request))
       assert.equal(comparing?request.overwriteIfDifferentDestination:request.skipExistingDestination,join(root,'web-'+op))

@@ -89,7 +89,7 @@ netdisk upload --archive --server https://localhost:8443 --username user --sourc
 
 ### 按内容比较
 
-两种比较模式都新建缺少的文件，不删除归档外的文件。原生客户端显式指定条件覆盖即授权替换，网页还会要求确认。预检不读取文件正文。建议先检查目标和预计写入范围，再用同一组选项移去 `--preflight` 执行。
+两种比较模式都新建缺少的文件，不删除归档外的文件。原生客户端显式指定条件覆盖即授权替换，网页还会要求确认。默认预检不读取文件正文。可加 [`--preflight --compare-content`](archive-preflight.md#内容预检) 让双方比较同大小文件的 SHA-256。检查结果后同时去掉这两个开关再执行。
 
 ```powershell
 netdisk upload --archive --server https://localhost:8443 --username user --source "D:\资料\项目" --destination "E:\收件" --on-conflict overwrite-if-different --preflight
