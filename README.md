@@ -6,6 +6,14 @@
 
 [数据库访问层](docs/repository.md) 介绍通用存取接口、内存和 SQLite 实现、协程调度及兼容性验证。
 
+## 构建时更新网页
+
+在已配置好的构建目录中执行 `cmake --build build --config Release --target netdisk`。生成嵌入资源之前，`NetdiskFrontend` 检查网页源码、构建配置、依赖锁文件、发布脚本和已发布的页面及资源。与 `frontend/published.sha256` 一致时直接使用仓库内的 `data/user`，无需安装 Node.js。每个构建目录独立记录上次嵌入的网页内容。
+
+网页变动、摘要缺失或资源被删改时，CMake 在 `frontend` 中自动运行 `npm run publish`，依次检查 TypeScript、构建 Vite 页面并更新 `data/user`，然后打包进本次可执行文件。首次修改网页或依赖锁文件变更后，请先在仓库根目录执行 `npm --prefix frontend ci`。构建过程不会自动安装依赖，发布失败时会停止。多个 CMake 构建目录会串行检查和发布网页，请勿在编译期间手工替换资源。
+
+只想检查并更新网页时可运行 `cmake --build build --target NetdiskFrontend`。提交前将源码、`data/user` 中更新或移除的资源和 `frontend/published.sha256` 一起纳入版本控制。单独执行 `npm run build` 只更新 `frontend/dist`。
+
 ## 服务启动与停止
 
 [Server](include/netdisk-cpp/server/Server.hpp) 统一管理 HTTPS、WSS 和可选的 gRPC 监听。HTTPS 和 WSS 共用端口。gRPC 使用单独的 TLS 端口，提供能力查询、退出登录、文件列表、文件属性、普通文件上传和下载、批量压缩上传和下载及批量下载链接管理以及服务器后台任务管理。批量链接中的文件由 HTTPS 提供。

@@ -1,8 +1,21 @@
+include(Frontend.cmake)
+set(web_stamp "${CMAKE_BINARY_DIR}/netdisk-cpp/embed_data/frontend.sha256")
+add_custom_target(NetdiskFrontend
+    COMMAND "${CMAKE_COMMAND}" "-Dstamp=${web_stamp}" -P "${CMAKE_CURRENT_SOURCE_DIR}/Frontend.cmake"
+    BYPRODUCTS "${web_stamp}"
+    COMMENT "Checking embedded web resources"
+    VERBATIM)
+
 file(GLOB_RECURSE embed_inputs CONFIGURE_DEPENDS LIST_DIRECTORIES false "${CMAKE_SOURCE_DIR}/data/*")
+# Vite can replace hashed assets in this build. Depend on the checked snapshot, not old names.
+list(FILTER embed_inputs EXCLUDE REGEX "/data/user/desk-assets/")
+foreach(page IN LISTS netdisk_web_pages)
+    list(REMOVE_ITEM embed_inputs "${CMAKE_SOURCE_DIR}/data/user/${page}.html")
+endforeach()
 add_custom_command(
     OUTPUT "${CMAKE_BINARY_DIR}/netdisk-cpp/embed_data/EmbedData.cpp" "${CMAKE_BINARY_DIR}/netdisk-cpp/embed_data/EmbedData.hpp"
     COMMAND $<TARGET_FILE:gen-embed> "--base-path" "${CMAKE_SOURCE_DIR}/data" "-o" "${CMAKE_BINARY_DIR}/netdisk-cpp/embed_data/EmbedData.cpp"
-    DEPENDS gen-embed ${embed_inputs}
+    DEPENDS gen-embed NetdiskFrontend "${web_stamp}" ${embed_inputs}
     WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
     COMMENT "Generating cpp embed file")
 add_library(NetdiskEmbedData STATIC "${CMAKE_BINARY_DIR}/netdisk-cpp/embed_data/EmbedData.cpp")
