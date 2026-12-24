@@ -18,7 +18,8 @@ namespace netdisk::core::work
             using Clock = std::chrono::steady_clock;
             static auto parseCpuLine(std::string_view line) -> std::optional<CpuTimes>;
             static auto systemTimes() -> std::optional<CpuTimes>;
-            auto sample(Clock::time_point now, std::optional<CpuTimes> times)
+            auto sample(Clock::time_point now, std::optional<CpuTimes> times,
+                        std::chrono::milliseconds max_gap = std::chrono::milliseconds(1500))
                 -> std::optional<unsigned>;
 
         private:

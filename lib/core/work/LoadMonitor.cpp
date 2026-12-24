@@ -68,13 +68,13 @@ namespace netdisk::core::work
 #endif
     }
 
-    auto LoadMonitor::sample(Clock::time_point now, std::optional<CpuTimes> times)
-        -> std::optional<unsigned>
+    auto LoadMonitor::sample(Clock::time_point now, std::optional<CpuTimes> times,
+                             std::chrono::milliseconds max_gap) -> std::optional<unsigned>
     {
         const auto last = std::exchange(last_, now);
         const auto old = std::exchange(previous_, times);
-        if (!old || !times || now <= last || now - last >= 1500ms || times->total_ <= old->total_ ||
-            times->idle_ < old->idle_)
+        if (!old || !times || now <= last || now - last >= max_gap ||
+            times->total_ <= old->total_ || times->idle_ < old->idle_)
             return std::nullopt;
         const auto total = times->total_ - old->total_;
         const auto idle = times->idle_ - old->idle_;

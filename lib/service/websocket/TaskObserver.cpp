@@ -81,7 +81,7 @@ namespace netdisk::service::websocket
         x.arm(std::chrono::seconds(15));
         try
         {
-            co_await x.peer_.connect(true, {});
+            co_await x.peer_.connect(true, x.options_.outbound_);
         }
         catch (const std::runtime_error&)
         {

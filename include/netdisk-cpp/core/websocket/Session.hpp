@@ -19,6 +19,7 @@ namespace netdisk::core::websocket
             std::string browser_user_;
             std::chrono::system_clock::time_point expires_{};
             std::stop_token logout_;
+            bool administrator_{};
     };
     using Handler = std::function<boost::cobalt::task<void>(Socket&, const Identity&)>;
     auto accept(Socket& socket,

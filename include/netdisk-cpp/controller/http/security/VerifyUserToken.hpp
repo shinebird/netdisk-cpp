@@ -39,6 +39,7 @@ namespace netdisk::controller::http::security
                        std::string_view id, bool clear) -> std::string;
     auto issueWebsocketTicket(core::http::Config& config, core::http::Connection& connection)
         -> std::string;
+    auto isAdministrator(core::http::Connection& connection, core::http::Config& config) -> bool;
     auto verifyUserToken(core::http::RequestView& request, core::http::Config& config,
                          std::int64_t& owner, core::websocket::Identity* session = nullptr) -> bool;
 } // namespace netdisk::controller::http::security

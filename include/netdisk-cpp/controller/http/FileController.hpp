@@ -64,5 +64,6 @@ namespace netdisk::controller::http
         NETDISK_CONTROLLER_RESPONSE(transferTask);
         NETDISK_CONTROLLER_RESPONSE(fileIcon);
         NETDISK_CONTROLLER_RESPONSE(capabilities);
+        NETDISK_CONTROLLER_RESPONSE(serverStatus);
     } // namespace response
 } // namespace netdisk::controller::http

@@ -13,16 +13,18 @@ namespace
 {
     void printUsage()
     {
-        std::cout << "Usage: netdisk [serve] --http-port PORT --database-path PATH [options]\n"
-                     "       netdisk verify --mode MODE --source PATH (--destination PATH | "
-                     "--sha256 HEX)\n"
-                     "       netdisk ls [--path PATH] [options]\n"
-                     "       netdisk find --path PATH --name TEXT [options]\n"
-                     "       netdisk stat --path PATH [options]\n"
-                     "       netdisk upload [resume|status|abort|list] [options]\n"
-                     "       netdisk download [resume|status|abort|list] [options]\n"
-                     "       netdisk task upload|extract|list|status|watch|stop [options]\n"
-                     "Run netdisk COMMAND --help for details.\n";
+        std::cout
+            << "Usage: netdisk [serve] --http-port PORT --database-path PATH [options]\n"
+               "       netdisk status --server HTTPS_ORIGIN --username ADMIN [--watch] [--json]\n"
+               "       netdisk verify --mode MODE --source PATH (--destination PATH | "
+               "--sha256 HEX)\n"
+               "       netdisk ls [--path PATH] [options]\n"
+               "       netdisk find --path PATH --name TEXT [options]\n"
+               "       netdisk stat --path PATH [options]\n"
+               "       netdisk upload [resume|status|abort|list] [options]\n"
+               "       netdisk download [resume|status|abort|list] [options]\n"
+               "       netdisk task upload|extract|list|status|watch|stop [options]\n"
+               "Run netdisk COMMAND --help for details.\n";
     }
 } // namespace
 #ifdef _WIN32
@@ -50,6 +52,11 @@ int main(int argc, char** argv)
         }
         if (args.front() == "ls" || args.front() == "stat" || args.front() == "find")
             return netdisk::tools::runFileCommand(std::move(args));
+        if (args.front() == "status")
+        {
+            args.erase(args.begin());
+            return netdisk::tools::runStatus(std::move(args));
+        }
         if (args.front() == "verify")
         {
             args.erase(args.begin());

@@ -21,6 +21,11 @@
 
 #include <boost/asio/strand.hpp>
 
+namespace netdisk::service::runtime
+{
+    class ServerMonitor;
+}
+
 namespace netdisk::service::transfer
 {
     enum class TaskError : std::uint8_t
@@ -48,6 +53,7 @@ namespace netdisk::service::transfer
             PreflightBudget preflight_;
             PreflightRegistry sessions_;
             integrity::Registry integrity_;
+            std::shared_ptr<runtime::ServerMonitor> monitor_;
             IncrementalRegistry incremental_;
             std::function<boost::cobalt::task<PreflightReport>(TaskRequest, std::stop_token,
                                                                PreflightSession&)>

@@ -1,13 +1,16 @@
 #include "netdisk-cpp/controller/http/FileController.hpp"
 #include "netdisk-cpp/controller/http/Common.hpp"
+#include "netdisk-cpp/controller/http/security/VerifyUserToken.hpp"
 #include "netdisk-cpp/core/work/Worker.hpp"
 #include "netdisk-cpp/mime_types/MimeTypes.hpp"
 #include "netdisk-cpp/service/generic/files/FileSearch.hpp"
+#include "netdisk-cpp/service/generic/runtime/ServerMonitor.hpp" // IWYU pragma: keep
 #include "netdisk-cpp/service/generic/transfer/ArchivePreflight.hpp"
 #include "netdisk-cpp/service/generic/transfer/TransferTaskService.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/http/ArchiveLinks.hpp"
 #include "netdisk-cpp/service/http/FileService.hpp"
+#include "netdisk-cpp/service/http/ServerStatus.hpp"
 #include "netdisk-cpp/utils/Config.h"
 #include "netdisk-cpp/utils/filesystem/FileQuery.hpp"
 #include "netdisk-cpp/utils/string/StringUtils.hpp"
@@ -436,6 +439,23 @@ namespace netdisk::controller::http
             co_await service::http::downloadFile(*options, connection, config);
         }
 
+        NETDISK_CONTROLLER_RESPONSE(serverStatus)
+        {
+            namespace wire = boost::beast::http;
+            if (!security::isAdministrator(connection, config))
+                co_return co_await connection.errorReply(wire::status::forbidden,
+                                                         "Administrator required", config);
+            if (!config.tasks_ || !config.tasks_->monitor_)
+                co_return co_await connection.errorReply(wire::status::service_unavailable,
+                                                         "Status unavailable", config);
+            auto body = boost::json::serialize(
+                service::http::status_wire::encode(config.tasks_->monitor_->snapshot()));
+            wire::fields fields;
+            fields.set(wire::field::cache_control, "private, no-store");
+            co_await connection.staticBodyReply(wire::status::ok, body, body.size(),
+                                                "application/json", config, fields);
+        }
+
         NETDISK_CONTROLLER_RESPONSE(capabilities)
         {
             const std::string body = [&] -> std::string
@@ -570,6 +590,8 @@ namespace netdisk::controller::http
                         {       "maxEntries",  1000000},
                         {        "maxIssues",     1000}
                     };
+                result["serverStatus"] = config.tasks_ && config.tasks_->monitor_ &&
+                                         security::isAdministrator(connection, config);
                 result["archivePreflight"] = boost::json::object{
                     {            "version",                                    1},
                     {             "source",                                 true},
@@ -654,8 +676,10 @@ namespace netdisk::controller::http
                 }
                 return boost::json::serialize(result);
             }();
+            boost::beast::http::fields fields;
+            fields.set(boost::beast::http::field::cache_control, "private, no-store");
             co_await connection.staticBodyReply(boost::beast::http::status::ok, body, body.size(),
-                                                "application/json", config);
+                                                "application/json", config, fields);
         }
     } // namespace response
 } // namespace netdisk::controller::http

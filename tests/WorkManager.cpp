@@ -112,6 +112,8 @@ namespace
         require(!monitor.sample(now += 1s, CpuTimes{50, 409}), "counter rollback");
         require(!monitor.sample(now += 1s, std::nullopt), "missing");
         require(!monitor.sample(now += 1s, CpuTimes{75, 550}), "rebaseline");
+        require(monitor.sample(now += 2s, CpuTimes{125, 750}, 5s) == 7500, "display sample");
+        require(!monitor.sample(now += 6s, CpuTimes{135, 850}, 5s), "display gap");
         AutoController controller;
         auto tick = [&](std::optional<unsigned> value, unsigned pending = 1)
         { return controller.update(now += 1s, value, pending); };
@@ -173,6 +175,8 @@ namespace
         cobalt::spawn(io, task(), finish);
         io.run_for(2300ms);
         const auto s = manager.statistics();
+        require(s.last_adjustment_ == "manual" && other.statistics().last_adjustment_ == "startup",
+                "adjustment scope");
         require(s.mode_changes_ == 3 && other.statistics().mode_changes_ == 0, "separate managers");
 #if defined(_WIN32) || defined(__linux__)
         require(s.cpu_busy_ && *s.cpu_busy_ <= 10000, "real load");
@@ -323,6 +327,8 @@ namespace
         require(s.target_changes_ == 2 && s.reason_ == "low-load" && active.size() == 2 &&
                     s.general_.threads_ == 2,
                 "restore on demand");
+        WorkManagerTest::tick(manager, now += 1s, 6000);
+        require(manager.statistics().last_adjustment_ == "low-load", "retain adjustment reason");
         active.clear();
         io.run();
         require(s.general_.averageWait() <= s.general_.max_wait_ && s.general_.dispatched_ == 4,

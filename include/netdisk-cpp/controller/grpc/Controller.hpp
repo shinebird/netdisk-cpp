@@ -41,6 +41,10 @@ namespace netdisk::controller::grpc
                                std::shared_ptr<service::files::SearchBudget> searches = {});
             void setReady(bool ready) noexcept { ready_ = ready; }
 
+            auto GetServerStatus(::grpc::CallbackServerContext*,
+                                 const transfer::v1::GetServerStatusRequest*,
+                                 transfer::v1::GetServerStatusResponse*)
+                -> ::grpc::ServerUnaryReactor* override;
             auto GetCapabilities(::grpc::CallbackServerContext* context,
                                  const transfer::v1::GetCapabilitiesRequest* request,
                                  transfer::v1::GetCapabilitiesResponse* response)

@@ -1,8 +1,14 @@
 <script setup lang="ts">
-import {onBeforeUnmount,onMounted,ref} from 'vue'
+import {defineAsyncComponent,nextTick,onBeforeUnmount,onMounted,ref} from 'vue'
 import {clearLogin,logout,matches,storedLogin} from './session'
 import {parseCapabilities} from './toolApi'
 
+const ServerStatus=defineAsyncComponent(()=>import('./status/ServerStatus.vue'))
+const available=ref(false),monitor=ref(false)
+function dismissMonitor(){
+  monitor.value=false
+  void nextTick(()=>trigger.value?.focus())
+}
 const props=defineProps<{active?:boolean}>()
 const login=storedLogin()
 const root=ref<HTMLElement>(),trigger=ref<HTMLButtonElement>(),dialog=ref<HTMLDialogElement>()
@@ -26,7 +32,7 @@ onBeforeUnmount(()=>{closeMenu();document.removeEventListener('pointerdown',outs
 async function toggle(){
   if(opened.value){closeMenu();return}
   opened.value=checking.value=true
-  current.value=all.value=failed.value=false
+  available.value=current.value=all.value=failed.value=false
   message.value=''
   const controller=probe=new AbortController()
   try{
@@ -39,6 +45,7 @@ async function toggle(){
     controller.signal.throwIfAborted()
     if(!caps||[caps.sessionLogout,caps.logoutAllSessions].some(v=>v!==undefined&&typeof v!=='boolean'))
       throw new Error()
+    available.value=caps.serverStatus===true
     current.value=caps.sessionLogout===true
     all.value=current.value&&caps.logoutAllSessions===true
     if(!current.value)message.value='此版本只支持清除本机登录信息。'
@@ -89,6 +96,7 @@ async function submit(){
     <template v-else>
       <p v-if="message">{{ message }}</p>
       <button v-if="failed" @click="closeMenu();toggle()">重试</button>
+      <button v-if="available" @click="closeMenu();monitor=true">服务器状态</button>
       <button v-if="current" @click="choose('CURRENT')">退出登录</button>
       <button v-if="all" @click="choose('ALL')">退出全部设备</button>
       <button v-if="!current" @click="choose('LOCAL')">清除本机登录信息</button>
@@ -115,6 +123,7 @@ async function submit(){
     </form>
   </dialog>
 </div>
+<ServerStatus v-if="monitor" @close="dismissMonitor"/>
 </template>
 
 <style scoped>

@@ -1,6 +1,7 @@
 #include "netdisk-cpp/server/Server.hpp"
 #include "netdisk-cpp/client/ArchivePreflight.hpp"
 #include "netdisk-cpp/client/IntegrityClient.hpp"
+#include "netdisk-cpp/service/generic/runtime/ServerMonitor.hpp"
 #include "netdisk-cpp/service/generic/transfer/TransferResourceManager.hpp"
 #include "netdisk-cpp/utils/ssl/HelloRecord.hpp"
 
@@ -306,6 +307,7 @@ namespace netdisk::server
 #ifdef NETDISK_ENABLE_GRPC
         lookups.grpc_ = service::grpc::lookupArchive;
 #endif
+        tasks.monitor_ = std::make_shared<service::runtime::ServerMonitor>(workers);
         tasks.hello_bytes_ = options_.hello_bytes_;
         tasks.allow_archive_links_ = options_.allow_archive_links_;
         tasks.integrity_.peer_ = [this](service::integrity::Context& c,

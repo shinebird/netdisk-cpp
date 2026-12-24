@@ -120,6 +120,7 @@ namespace netdisk::core::work
             unsigned transfers_{};
             std::string_view reason_ = "startup";
             std::uint64_t provision_failures_{};
+            std::string_view last_adjustment_ = "startup";
             [[nodiscard]] auto outstanding() const noexcept -> std::uint64_t
             {
                 std::uint64_t count{};

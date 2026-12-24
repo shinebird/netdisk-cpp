@@ -1,5 +1,5 @@
 find_package(Boost CONFIG REQUIRED COMPONENTS cobalt json url)
-add_library(NetdiskServiceGeneric STATIC integrity/IntegrityScan.cpp integrity/Integrity.cpp integrity/IntegritySession.cpp
+add_library(NetdiskServiceGeneric STATIC runtime/ServerMonitor.cpp integrity/IntegrityScan.cpp integrity/Integrity.cpp integrity/IntegritySession.cpp
     network/tcp/OutboundConnection.cpp ../http/HttpProxy.cpp files/FileQuery.cpp files/FileSearch.cpp session/SessionService.cpp
     transfer/TransferAdmission.cpp transfer/TransferLimits.cpp transfer/TransferLimiter.cpp transfer/TransferResourceManager.cpp
     transfer/ArchiveReceiptService.cpp transfer/TransferTask.cpp transfer/TransferTaskService.cpp transfer/TaskListObserver.cpp transfer/TaskManagement.cpp transfer/TaskNaming.cpp

@@ -56,7 +56,15 @@ int main(int argc, char** argv)
     check(a && !manager.open(1, tx::Direction::receive));
     auto b = manager.open(2, tx::Direction::send);
     check(b && !manager.open(3, tx::Direction::send));
+    auto receiver = manager.open(4, tx::Direction::receive);
+    check(receiver && !manager.open(5, tx::Direction::receive));
+    const auto snapshot = manager.statistics();
+    check(snapshot.sending_ == 2 && snapshot.receiving_ == 1 && snapshot.rejected_send_ == 1 &&
+          snapshot.rejected_receive_ == 1 && snapshot.rejected_user_ == 1 &&
+          snapshot.limits_.per_user_ == 1 && snapshot.limits_.send_ == 1);
+    receiver.reset();
     b.reset();
+    check(manager.statistics().receiving_ == 0 && manager.statistics().sending_ == 1);
     check(manager.open(3, tx::Direction::send).has_value());
     std::stop_source stop;
     bool cancelled = false;

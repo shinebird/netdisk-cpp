@@ -137,6 +137,8 @@ namespace netdisk::controller::http::security
                 {
                     if (session)
                     {
+                        session->administrator_ =
+                            principal->auth_ == data::User::Auth::administrator;
                         session->browser_user_ = ticket.username_;
                         if (target == "/webSocket/transferTasks/websocket")
                             session->expires_ = ::jwt::decode(token).get_expires_at();
@@ -201,6 +203,20 @@ namespace netdisk::controller::http::security
             .set_payload_claim("username", ::jwt::claim(identity.username_))
             .set_expires_in(std::chrono::minutes(1))
             .sign(::jwt::algorithm::hs256{config.getAuthorizationManager()->ticketKey()});
+    }
+
+    auto isAdministrator(core::http::Connection& connection, core::http::Config& config) -> bool
+    {
+        // Bind the privilege to this request, including on a reused HTTP connection.
+        auto& request = connection.getRequestProxy();
+        auto name = request->operator[]("username");
+        auto token = request->operator[]("Token");
+        if (name.empty() || token.empty())
+            return false;
+        auto principal =
+            config.getUserAuthenticator()->authenticate(std::string(token), std::string_view(name));
+        return principal && principal->id_ == connection.user_id_ &&
+               principal->auth_ == data::User::Auth::administrator;
     }
 
     auto verifyUserToken(core::http::RequestView& request, core::http::Config& config,
@@ -311,6 +327,7 @@ namespace netdisk::controller::http::security
         {
             if (target == "/webSocket/transferTasks/websocket")
                 session->expires_ = ::jwt::decode(std::string(token)).get_expires_at();
+            session->administrator_ = authenticated->auth_ == data::User::Auth::administrator;
             session->logout_ = config.getUserAuthenticator()->logoutSignal(authenticated->username_,
                                                                            std::string(token));
             if (!session->logout_.stop_possible() || session->logout_.stop_requested())

@@ -57,6 +57,7 @@ export interface Capabilities {
   backgroundArchivePull?:boolean
   backgroundGrpcPull?:boolean
   downloadArchive?:boolean
+  serverStatus?:boolean
   sessionLogout?:boolean
   logoutAllSessions?:boolean
   listFiles?:boolean

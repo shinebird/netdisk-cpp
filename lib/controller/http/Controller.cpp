@@ -111,6 +111,8 @@ namespace netdisk::controller::http
         server.addRequestHandler(post, "/service/preview/fileIcon", request::transferJson,
                                  256U * 1024U);
         server.addResponseHandler(post, "/service/preview/fileIcon", response::fileIcon);
+        server.addRequestHandler(get, "/service/server/status", request::capabilities);
+        server.addResponseHandler(get, "/service/server/status", response::serverStatus);
         server.addRequestHandler(get, "/service/capabilities", request::capabilities);
         server.addResponseHandler(get, "/service/capabilities", response::capabilities);
         server.addRequestHandler(get, "/service/file/download", request::download);

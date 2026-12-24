@@ -1,5 +1,6 @@
 #include "netdisk-cpp/controller/grpc/Controller.hpp"
 #include "netdisk-cpp/core/work/Worker.hpp"
+#include "netdisk-cpp/service/generic/runtime/ServerMonitor.hpp" // IWYU pragma: keep
 #include "netdisk-cpp/service/generic/session/SessionService.hpp"
 #include "netdisk-cpp/service/generic/transfer/ArchiveReader.hpp"
 #include "netdisk-cpp/service/generic/transfer/ArchiveUpload.hpp"
@@ -16,6 +17,7 @@
 #include "netdisk-cpp/service/grpc/Download.hpp"
 #include "netdisk-cpp/service/grpc/FileService.hpp"
 #include "netdisk-cpp/service/grpc/Integrity.hpp"
+#include "netdisk-cpp/service/grpc/ServerStatus.hpp"
 #include "netdisk-cpp/service/grpc/Upload.hpp"
 
 #include <chrono>
@@ -80,12 +82,16 @@ namespace netdisk::controller::grpc
         {
             logout,
             query_capabilities,
+            query_server_status,
             query_files,
             download_file,
             upload_file,
         };
         auto allowed(const security::Principal& principal, Permission permission) -> bool
         {
+            if (permission == Permission::query_server_status)
+                return principal.id_ != data::User::invalid_id_ &&
+                       principal.auth_ == data::User::Auth::administrator;
             if (principal.id_ == data::User::invalid_id_ ||
                 (permission != Permission::logout && permission != Permission::query_capabilities &&
                  permission != Permission::query_files && permission != Permission::download_file &&
@@ -98,8 +104,8 @@ namespace netdisk::controller::grpc
         }
 
         auto authorize(security::Authentication& authentication, const std::string& token,
-                       bool ready, Permission permission, std::int64_t* owner = nullptr)
-            -> ::grpc::Status
+                       bool ready, Permission permission, std::int64_t* owner = nullptr,
+                       bool* administrator = nullptr) -> ::grpc::Status
         {
             using enum ::grpc::StatusCode;
             if (!ready)
@@ -109,6 +115,8 @@ namespace netdisk::controller::grpc
                 return {UNAUTHENTICATED, "Authentication required"};
             if (!allowed(*principal, permission))
                 return {PERMISSION_DENIED, "Permission denied"};
+            if (administrator)
+                *administrator = allowed(*principal, Permission::query_server_status);
             if (owner)
                 *owner = principal->id_;
             return ::grpc::Status::OK;
@@ -1157,16 +1165,19 @@ namespace netdisk::controller::grpc
                      security::Authentication& authentication, std::string token, bool ready,
                      tx::UploadService* uploads, bool batches, bool sessions, bool tasks,
                      bool persistent, bool persistent_tasks, bool grpc_upload, bool pull,
-                     bool grpc_pull, bool verified_upload, bool restore_links, bool resume)
-            -> cobalt::task<void>
+                     bool grpc_pull, bool verified_upload, bool restore_links, bool resume,
+                     bool monitor) -> cobalt::task<void>
         {
             ::grpc::Status status;
             try
             {
-                status = authorize(authentication, token, ready, Permission::query_capabilities);
+                bool administrator{};
+                status = authorize(authentication, token, ready, Permission::query_capabilities,
+                                   nullptr, &administrator);
                 if (status.ok())
                 {
                     service::grpc::getCapabilities(*response);
+                    response->set_server_status(monitor && administrator);
                     response->set_batch_download_links(batches);
                     response->set_transfer_tasks(tasks);
                     response->mutable_archive_preflight()->set_peer(tasks);
@@ -1298,7 +1309,7 @@ namespace netdisk::controller::grpc
              persistent_tasks = tasks_ && tasks_->persistent(),
              grpc_upload = tasks_ && tasks_->supportsGrpcUpload(),
              pull = tasks_ && tasks_->supportsPull(),
-             grpc_pull = tasks_ && tasks_->supportsGrpcPull(),
+             grpc_pull = tasks_ && tasks_->supportsGrpcPull(), monitor = tasks_ && tasks_->monitor_,
              resume = tasks_ && tasks_->incremental_.resume_enabled_,
              restore_links = tasks_ && tasks_->allow_archive_links_,
              verified_upload = tasks_ && tasks_->supportsVerifiedHttpsUpload()]() mutable -> void
@@ -1307,7 +1318,7 @@ namespace netdisk::controller::grpc
                               respond(std::move(operation), response, *auth, std::move(token),
                                       ready, uploads, batches, sessions, tasks, persistent,
                                       persistent_tasks, grpc_upload, pull, grpc_pull,
-                                      verified_upload, restore_links, resume),
+                                      verified_upload, restore_links, resume, monitor),
                               asio::detached);
             });
         return result;
@@ -1950,6 +1961,27 @@ namespace netdisk::controller::grpc
     {
         return incrementalCall(context, request, response, "cancel");
     }
+    auto TransferController::GetServerStatus(::grpc::CallbackServerContext* context,
+                                             const transfer::v1::GetServerStatusRequest*,
+                                             transfer::v1::GetServerStatusResponse* response)
+        -> ::grpc::ServerUnaryReactor*
+    {
+        using Reactor = agrpc::ServerUnaryReactor;
+        return startCall<Reactor>(
+            executor_,
+            {*context, authentication_, workers_, ready_.load(), bearer(*context),
+             Permission::query_server_status},
+            [tasks = tasks_, response](Reactor&, Request& call,
+                                       std::stop_token stop) -> cobalt::task<::grpc::Status>
+            {
+                call.check(stop);
+                if (!tasks || !tasks->monitor_)
+                    co_return ::grpc::Status(::grpc::UNAVAILABLE, "Status unavailable");
+                service::grpc::status_wire::encode(tasks->monitor_->snapshot(), *response);
+                co_return ::grpc::Status::OK;
+            });
+    }
+
     auto TransferController::OpenIntegrityVerification(
         ::grpc::CallbackServerContext* context, const transfer::v1::OpenIntegrityRequest* request,
         transfer::v1::IntegrityProgress* response) -> ::grpc::ServerUnaryReactor*

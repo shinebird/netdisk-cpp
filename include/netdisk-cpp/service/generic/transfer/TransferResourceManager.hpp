@@ -15,6 +15,7 @@ namespace netdisk::service::transfer
         public:
             TransferResourceManager(boost::asio::any_io_executor ex, TransferLimits limits,
                                     std::stop_token stop = {});
+            auto statistics() const -> AdmissionStatistics { return admission_.statistics(); }
             void update(TransferLimits limits);
             auto charge(std::int64_t owner, Direction direction, std::size_t bytes,
                         std::stop_token stop) -> boost::cobalt::task<void>;

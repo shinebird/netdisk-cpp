@@ -4,6 +4,7 @@ package netdisk.transfer.v1;
 
 service Transfer {
   rpc GetCapabilities(GetCapabilitiesRequest) returns (GetCapabilitiesResponse);
+  rpc GetServerStatus(GetServerStatusRequest) returns (GetServerStatusResponse);
   // CURRENT is the default. ALL also requires the account password.
   rpc Logout(LogoutRequest) returns (LogoutResponse);
   // A listing is complete only if the stream ends with OK.
@@ -121,6 +122,7 @@ message GetCapabilitiesResponse {
   ArchiveResumeCapabilities archive_resume = 37;
   bool task_rate_limit = 38;
   IntegrityCapabilities integrity_verification = 39;
+  bool server_status = 40;
 }
 
 message ArchiveDeltaCapabilities {
@@ -1402,4 +1404,67 @@ message IntegrityReport {
   uint64 content_mismatches = 25;
   uint64 link_mismatches = 26;
   uint64 warnings = 27;
+}
+
+message GetServerStatusRequest {}
+
+message PoolStatus {
+  uint32 threads = 1;
+  uint32 target = 2;
+  uint32 running = 3;
+  uint32 queued = 4;
+  uint32 waiting = 5;
+  uint32 peak_running = 6;
+  uint32 peak_queued = 7;
+  uint32 peak_waiting = 8;
+  uint64 dispatched = 9;
+  uint64 submitted = 10;
+  uint64 completed = 11;
+  uint64 cancelled = 12;
+  uint64 failed = 13;
+  uint64 rejected = 14;
+  uint64 total_wait_ns = 15;
+  uint64 average_wait_ns = 16;
+  uint64 max_wait_ns = 17;
+}
+
+message WorkStatus {
+  string mode = 1;
+  optional uint32 cpu_busy = 2;
+  uint32 cooldown_seconds = 3;
+  uint64 mode_changes = 4;
+  uint64 target_changes = 5;
+  uint64 shared_tasks = 6;
+  uint32 transfers = 7;
+  string reason = 8;
+  uint64 provision_failures = 9;
+  PoolStatus general = 10;
+  PoolStatus archive = 11;
+  PoolStatus upload = 12;
+  PoolStatus extraction = 13;
+  PoolStatus login = 14;
+}
+
+message TransferStatus {
+  uint32 sending = 1;
+  uint32 receiving = 2;
+  uint32 max_sending = 3;
+  uint32 max_receiving = 4;
+  uint32 max_user_transfers = 5;
+  uint64 max_send_rate = 6;
+  uint64 max_receive_rate = 7;
+  uint64 max_user_send_rate = 8;
+  uint64 max_user_receive_rate = 9;
+  uint64 rejected_send = 10;
+  uint64 rejected_receive = 11;
+  uint64 rejected_user = 12;
+}
+
+message GetServerStatusResponse {
+  uint32 version = 1;
+  string instance = 2;
+  uint64 sequence = 3;
+  uint64 uptime_ms = 4;
+  WorkStatus work = 5;
+  TransferStatus transfer = 6;
 }

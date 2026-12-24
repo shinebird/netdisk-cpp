@@ -1,5 +1,7 @@
 # netdisk-cpp
 
+[服务器状态](docs/server-status.md) 说明管理员如何用网页账号菜单或 `netdisk status` 查看整机 CPU、五个工作池的积压及传输配额，支持 HTTPS、gRPC 查询和 WSS 实时观察。
+
 [独立文件及目录完整性核验](docs/integrity-verification.md) 提供只读的 `netdisk verify` 和网页核验入口，可比较 SHA-256、目录结构及软硬链接，支持本机、HTTPS、gRPC 和两台网盘之间的核验。
 
 [传输限速与并发控制](docs/transfer-limits.md) 说明 HTTPS 与 gRPC 共用的服务端上限、原生命令 `--limit-rate` 和 `--jobs`、网页并发及后台任务调速。默认不限速，普通文件客户端默认串行。

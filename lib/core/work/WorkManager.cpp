@@ -224,7 +224,7 @@ namespace netdisk::core::work
                 std::optional<unsigned> cpu_;
                 std::uint64_t generation_{}, mode_changes_{}, target_changes_{},
                     provision_failures_{};
-                std::string_view reason_ = "startup";
+                std::string_view reason_ = "startup", last_adjustment_ = "startup";
                 std::function<void(const WorkStatistics&)> observer_;
 
                 Scheduler(asio::any_io_executor executor, const WorkOptions& options)
@@ -258,7 +258,8 @@ namespace netdisk::core::work
                             general_.shared_tasks_,
                             transfers_,
                             reason_,
-                            provision_failures_};
+                            provision_failures_,
+                            last_adjustment_};
                 }
 
                 void resize(unsigned target)
@@ -579,7 +580,7 @@ namespace netdisk::core::work
         if (changed)
         {
             ++scheduler.target_changes_;
-            scheduler.reason_ = target == 1 ? "high-load" : "low-load";
+            scheduler.last_adjustment_ = scheduler.reason_ = target == 1 ? "high-load" : "low-load";
         }
         scheduler.resize(target);
         return changed;
@@ -621,7 +622,7 @@ namespace netdisk::core::work
         for (auto* lane : s.lanes())
             if (lane->stats_.running_ || !lane->queue_.empty())
                 return ModeChangeResult::busy;
-        s.reason_ = "manual";
+        s.last_adjustment_ = s.reason_ = "manual";
         s.mode_ = mode;
         ++s.mode_changes_;
         s.general_.shared_ = mode == WorkMode::shared ? s.executor_ : asio::any_io_executor{};
