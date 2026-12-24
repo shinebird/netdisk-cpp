@@ -5,7 +5,11 @@
 
 #include <algorithm>
 #include <chrono>
+#include <deque>
 #include <exception>
+#include <mutex>
+#include <utility>
+#include <vector>
 
 #include <boost/asio/steady_timer.hpp>
 #include <boost/cobalt.hpp>
@@ -63,6 +67,135 @@ namespace netdisk::service::transfer
         auto append = [&] { sink_.append(offset, bytes); };
         co_await work::run(workers_, work::WorkKind::file, append, options_.stop_);
         progress("receiving");
+    }
+
+    struct DownloadPipe::State
+    {
+            static constexpr std::size_t max_slots = 16;
+            std::mutex mutex_;
+            std::deque<std::pair<std::uint64_t, std::string>> queue_;
+            std::vector<std::string> pool_;
+            std::exception_ptr error_;
+    };
+
+    DownloadPipe::DownloadPipe(DownloadTransfer& transfer)
+        : transfer_(transfer), state_(std::make_shared<State>())
+    {
+    }
+    DownloadPipe::~DownloadPipe() = default;
+
+    auto DownloadPipe::takeBuffer(std::size_t capacity) -> std::string
+    {
+        std::string buffer;
+        {
+            std::lock_guard lock(state_->mutex_);
+            if (state_->error_)
+                std::rethrow_exception(state_->error_);
+            if (!state_->pool_.empty())
+            {
+                buffer = std::move(state_->pool_.back());
+                state_->pool_.pop_back();
+            }
+        }
+        buffer.resize(capacity);
+        return buffer;
+    }
+
+    auto DownloadPipe::drain() -> cobalt::promise<void>
+    {
+        auto state = state_;
+        auto& sink = transfer_.sink_;
+        auto job = [state, &sink]()
+        {
+            while (true)
+            {
+                std::pair<std::uint64_t, std::string> item;
+                {
+                    std::lock_guard lock(state->mutex_);
+                    if (state->queue_.empty())
+                        return;
+                    item = std::move(state->queue_.front());
+                    state->queue_.pop_front();
+                }
+                sink.append(item.first, item.second);
+                std::lock_guard lock(state->mutex_);
+                item.second.clear();
+                if (state->pool_.size() < State::max_slots)
+                    state->pool_.push_back(std::move(item.second));
+            }
+        };
+        try
+        {
+            co_await work::run(transfer_.workers_, work::WorkKind::file, job,
+                               transfer_.options_.stop_);
+        }
+        catch (...)
+        {
+            std::lock_guard lock(state->mutex_);
+            if (!state->error_)
+                state->error_ = std::current_exception();
+        }
+        transfer_.progress("receiving");
+    }
+
+    auto DownloadPipe::push(std::uint64_t offset, std::string bytes) -> cobalt::task<void>
+    {
+        if (!transfer_.header_ ||
+            (transfer_.range_end_ &&
+             (offset > transfer_.range_end_ || bytes.size() > transfer_.range_end_ - offset)))
+            throw std::runtime_error("Missing download header");
+        if (transfer_.options_.flow_.limited())
+            co_await transfer_.options_.flow_.consume(bytes.size(), transfer_.options_.stop_);
+        std::size_t queued{};
+        {
+            std::lock_guard lock(state_->mutex_);
+            if (state_->error_)
+                std::rethrow_exception(state_->error_);
+            queued = state_->queue_.size();
+        }
+        if (queued >= State::max_slots && active_)
+        {
+            co_await *active_;
+            active_.reset();
+            std::lock_guard lock(state_->mutex_);
+            if (state_->error_)
+                std::rethrow_exception(state_->error_);
+        }
+        bool need_spawn = false;
+        {
+            std::lock_guard lock(state_->mutex_);
+            state_->queue_.emplace_back(offset, std::move(bytes));
+            need_spawn = !active_.has_value();
+        }
+        if (active_ && active_->ready())
+        {
+            co_await *active_;
+            active_.reset();
+            std::lock_guard lock(state_->mutex_);
+            if (state_->error_)
+                std::rethrow_exception(state_->error_);
+            need_spawn = !state_->queue_.empty();
+        }
+        if (need_spawn)
+            active_.emplace(drain());
+    }
+
+    auto DownloadPipe::flush() -> cobalt::task<void>
+    {
+        while (true)
+        {
+            if (active_)
+            {
+                co_await *active_;
+                active_.reset();
+            }
+            std::lock_guard lock(state_->mutex_);
+            if (state_->error_)
+                std::rethrow_exception(state_->error_);
+            if (state_->queue_.empty())
+                break;
+            active_.emplace(drain());
+        }
     }
 
     static auto receiveDelta(pro::proxy_view<DownloadTransport> transport, DownloadTransfer& x)

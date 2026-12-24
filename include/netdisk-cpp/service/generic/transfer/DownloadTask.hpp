@@ -2,6 +2,11 @@
 
 #include "netdisk-cpp/service/generic/transfer/DownloadSink.hpp"
 
+#include <memory>
+#include <optional>
+
+#include <boost/cobalt/promise.hpp>
+
 #include <proxy/proxy.h>
 
 namespace netdisk::service::transfer
@@ -22,6 +27,26 @@ namespace netdisk::service::transfer
                        const std::string& version) -> boost::cobalt::task<void>;
             auto write(std::uint64_t offset, std::string_view bytes) -> boost::cobalt::task<void>;
             void progress(const char* phase) const;
+    };
+    // Bounded ring buffer (up to 16 x 256 KiB = 4 MiB) that overlaps network reads with batched
+    // file writes, SHA-256 hashing, and checkpoint fsync/SQLite commits on the file worker pool.
+    class DownloadPipe
+    {
+            struct State;
+            DownloadTransfer& transfer_;
+            std::shared_ptr<State> state_;
+            std::optional<boost::cobalt::promise<void>> active_;
+            auto drain() -> boost::cobalt::promise<void>;
+
+        public:
+            explicit DownloadPipe(DownloadTransfer& transfer);
+            ~DownloadPipe();
+            DownloadPipe(const DownloadPipe&) = delete;
+            auto operator=(const DownloadPipe&) -> DownloadPipe& = delete;
+
+            auto takeBuffer(std::size_t capacity) -> std::string;
+            auto push(std::uint64_t offset, std::string bytes) -> boost::cobalt::task<void>;
+            auto flush() -> boost::cobalt::task<void>;
     };
     PRO_DEF_MEM_DISPATCH(PlanFileDownload, plan);
     PRO_DEF_MEM_DISPATCH(CallDownload, receive);

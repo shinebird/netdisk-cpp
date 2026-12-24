@@ -189,21 +189,44 @@ namespace netdisk::service::http
                             const std::string version(response["Netdisk-File-Version"]);
                             co_await x.begin(first || x.range_end_ ? record.size_ : length, first,
                                              length, version);
-                            std::vector<char> block(tx::chunk_bytes);
+                            tx::DownloadPipe pipe(x);
+                            std::uint64_t next_offset = x.sink_.received();
                             auto& body = response.body();
-                            while (!parser.is_done())
+                            std::exception_ptr loop_error;
+                            try
                             {
-                                body.data = block.data();
-                                body.size = block.size();
-                                auto [error, used] = co_await wire::async_read(
-                                    socket, input, parser, asio::as_tuple(cobalt::use_op));
-                                if (error && error != wire::error::need_buffer)
-                                    throw boost::system::system_error(error);
-                                if (body.size == block.size())
-                                    throw std::runtime_error("Empty download read");
-                                co_await x.write(
-                                    x.sink_.received(),
-                                    std::string_view(block.data(), block.size() - body.size));
+                                while (!parser.is_done())
+                                {
+                                    auto block = pipe.takeBuffer(tx::chunk_bytes);
+                                    body.data = block.data();
+                                    body.size = block.size();
+                                    auto [error, used] = co_await wire::async_read(
+                                        socket, input, parser, asio::as_tuple(cobalt::use_op));
+                                    if (error && error != wire::error::need_buffer)
+                                        throw boost::system::system_error(error);
+                                    if (body.size == block.size())
+                                        throw std::runtime_error("Empty download read");
+                                    const auto got = block.size() - body.size;
+                                    block.resize(got);
+                                    co_await pipe.push(next_offset, std::move(block));
+                                    next_offset += got;
+                                }
+                                co_await pipe.flush();
+                            }
+                            catch (...)
+                            {
+                                loop_error = std::current_exception();
+                            }
+                            if (loop_error)
+                            {
+                                try
+                                {
+                                    co_await pipe.flush();
+                                }
+                                catch (...)
+                                {
+                                }
+                                std::rethrow_exception(loop_error);
                             }
                             if (!reuse_ || !response.keep_alive() || input.size() ||
                                 x.sink_.received() != first + length)

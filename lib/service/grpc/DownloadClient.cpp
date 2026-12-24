@@ -130,6 +130,7 @@ namespace netdisk::service::grpc
                 op->start(&Stub::async::DownloadFile, stub_->async(), request);
                 std::stop_callback cancel(x.options_.stop_, [&] { op->context().TryCancel(); });
                 std::exception_ptr failure;
+                tx::DownloadPipe pipe(x);
                 try
                 {
                     for (;;)
@@ -147,17 +148,28 @@ namespace netdisk::service::grpc
                         }
                         else if (message.has_chunk())
                         {
-                            const auto& chunk = message.chunk();
-                            co_await x.write(chunk.offset(), chunk.data());
+                            auto& chunk = *message.mutable_chunk();
+                            co_await pipe.push(chunk.offset(), std::move(*chunk.mutable_data()));
                         }
                         else
                             throw std::runtime_error("Invalid download message");
                     }
+                    co_await pipe.flush();
                 }
                 catch (...)
                 {
                     failure = std::current_exception();
                     op->context().TryCancel();
+                }
+                if (failure)
+                {
+                    try
+                    {
+                        co_await pipe.flush();
+                    }
+                    catch (...)
+                    {
+                    }
                 }
                 const auto status = co_await op->wait_for_finish(cobalt::use_op);
                 if (failure)

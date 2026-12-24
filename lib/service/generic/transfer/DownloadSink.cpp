@@ -474,7 +474,7 @@ namespace netdisk::service::transfer
         if (final)
         {
             next.digest_ = next.prefix_;
-            next.state_ = "READY";
+            next.state_ = options_.stop_.stop_requested() ? "READY" : "PUBLISHING";
         }
         if (journal_)
             journal_->save(next);
@@ -522,7 +522,8 @@ namespace netdisk::service::transfer
             ioFailure();
         auto path = stage(record_);
         const auto dest = target(record_);
-        state("PUBLISHING");
+        if (record_.state_ != "PUBLISHING")
+            state("PUBLISHING");
         {
             std::lock_guard lock(files::publicationMutex());
             const auto info = inspect(openFile(path, Access::inspect));
