@@ -26,7 +26,7 @@ netdisk task upload --server https://sender.example.org:8443 --username user --p
 - `--proxy-type socks5` 支持无认证或用户名密码认证。指定 `--proxy-username` 后另读密码。控制连接对应 `--control-proxy-username`。只向可信代理提供凭据。
 - 使用 `--password-stdin` 时，一行一项。顺序为网盘密码、对端密码、数据连接 SOCKS5 密码、控制连接 SOCKS5 密码、`--source-stdin` 内容。跳过无关项。普通下载直链不要求网盘账号。
 - 代理失败不重试直连。检查代理主机、端口、认证及是否允许连接目标的 HTTPS 和 gRPC 端口。自签证书见[本地信任配置](local-tls.md)。证书名称使用实际目标。
-- gRPC 的显式代理或分段使用进程内、仅回环、固定目标的 CONNECT 适配器。单个 Channel 临时生成认证凭据，最多接受八条并发连接。转发双向加密字节，gRPC 自己完成 TLS。普通路径不启动适配器。若环境中的 `no_grpc_proxy` 或 `no_proxy` 排除了适配器的回环占位地址，显式连接可能失败，不会改为向远端直拨。
+- gRPC 的显式代理或握手分段通过每 Channel 独立的 `GRPC_ARG_EVENT_ENGINE`（`RoutingEventEngine`）实现：代理模式下禁用 gRPC 内置代理（`GRPC_ARG_ENABLE_HTTP_PROXY=0`），始终解析并连接所配置的代理主机与端口，在真实 `EventEngine::Endpoint` 上完成 HTTP CONNECT 或 SOCKS5 握手（不受 `no_grpc_proxy` / `no_proxy` 绕过，失败也不回退直连），不再使用回环 CONNECT 转发适配器，也没有每 Channel 八条并发连接的硬上限。需要分段时仅在首个 ClientHello 写入阶段分段，之后读写直接透传底层连接。普通路径不挂载包装器。
 - 历史只附加代理类型和有效的 ClientHello 正文上限，不保存代理地址、用户名和密码。启用 SQLite 后，使用原任务事务保存这些字段。手动执行 `task verify` 时为曾使用代理的任务重新提供代理。分段值默认沿用原值。旧任务没有这组字段。
 
 ## 服务接口
