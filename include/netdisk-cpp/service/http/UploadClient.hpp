@@ -4,6 +4,7 @@
 
 namespace netdisk::service::http
 {
+    struct UploadSession;
     auto login(const client::ClientOptions& options, const std::string& password)
         -> boost::cobalt::task<std::string>;
     auto lookupArchive(const client::ClientOptions& options, const std::string& token,
@@ -16,5 +17,6 @@ namespace netdisk::service::http
                        const client::ArchiveUploadRequest& request, const std::string& token)
         -> boost::cobalt::task<client::ArchiveUploadResult>;
     auto upload(transfer::Transfer& transfer, const client::Request& request,
-                const std::string& token) -> boost::cobalt::task<client::Result>;
+                const std::string& token, std::shared_ptr<UploadSession>& session)
+        -> boost::cobalt::task<client::Result>;
 } // namespace netdisk::service::http

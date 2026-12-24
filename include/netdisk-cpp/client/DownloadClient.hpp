@@ -1,5 +1,6 @@
 #pragma once
 #include "netdisk-cpp/client/ClientOptions.hpp"
+#include "netdisk-cpp/client/FileReuse.hpp"
 #include "netdisk-cpp/core/work/WorkManager.hpp"
 #include "netdisk-cpp/repository/generic/DownloadRepository.hpp"
 #include "netdisk-cpp/service/generic/transfer/ArchiveDownload.hpp"
@@ -9,6 +10,10 @@
 #include <optional>
 #include <vector>
 
+namespace netdisk::service::http
+{
+    struct DownloadSession;
+}
 namespace netdisk::service::grpc
 {
     struct DownloadSession;
@@ -70,10 +75,13 @@ namespace netdisk::client
             core::work::WorkManager& workers_;
             std::string token_;
             std::shared_ptr<service::grpc::DownloadSession> grpc_;
+            std::shared_ptr<service::http::DownloadSession> http_;
+            FileReuse reuse_;
             bool busy_{};
 
         public:
-            DownloadClient(ClientOptions options, core::work::WorkManager& workers);
+            DownloadClient(ClientOptions options, core::work::WorkManager& workers,
+                           FileReuse reuse = {});
             DownloadClient(const DownloadClient&) = delete;
             DownloadClient& operator=(const DownloadClient&) = delete;
             auto fork(std::function<void(const Progress&)> progress) const

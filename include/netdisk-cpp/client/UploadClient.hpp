@@ -1,10 +1,15 @@
 #pragma once
 #include "netdisk-cpp/client/ClientOptions.hpp"
+#include "netdisk-cpp/client/FileReuse.hpp"
 #include "netdisk-cpp/core/work/WorkManager.hpp"
 #include "netdisk-cpp/service/generic/transfer/ArchiveReceipt.hpp"
 
 #include <memory>
 
+namespace netdisk::service::http
+{
+    struct UploadSession;
+}
 namespace netdisk::service::grpc
 {
     struct UploadSession;
@@ -19,10 +24,13 @@ namespace netdisk::client
             core::work::WorkManager& workers_;
             std::string token_;
             std::shared_ptr<service::grpc::UploadSession> grpc_;
+            std::shared_ptr<service::http::UploadSession> http_;
+            FileReuse reuse_;
             bool busy_{};
 
         public:
-            UploadClient(ClientOptions options, core::work::WorkManager& workers);
+            UploadClient(ClientOptions options, core::work::WorkManager& workers,
+                         FileReuse reuse = {});
             UploadClient(const UploadClient&) = delete;
             auto operator=(const UploadClient&) -> UploadClient& = delete;
             auto fork(std::function<void(const Progress&)> progress) const

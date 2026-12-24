@@ -431,15 +431,20 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
     netdisk::tools::readProxyPassword(options, vm.count("password-stdin") != 0);
     auto run = [&]() -> cobalt::task<void>
     {
-        client::DownloadClient api(options, runtime.workers_);
+        const auto reuse = !batch && !fileDelta && queue.size() > 1
+                               ? fileReuse(options, jobs, tx::Direction::receive)
+                               : client::FileReuse{};
+        client::DownloadClient api(options, runtime.workers_, reuse);
         if (jobs > 1)
         {
             co_await api.login(std::move(secret));
-            auto job = [&](std::size_t i) -> cobalt::task<void>
+            std::vector<TransferLane<client::DownloadClient>> lanes(jobs);
+            auto job = [&](unsigned laneId, std::size_t i) -> cobalt::task<void>
             {
-                Display progress;
-                auto child = api.fork(std::ref(progress));
-                output(co_await child->execute(queue[i]));
+                auto& lane = lanes[laneId];
+                output(co_await lane.start(api).execute(queue[i]));
+                if (!reuse.enabled())
+                    lane.child_.reset();
             };
             co_await runtime.runJobs(jobs, queue.size(), job);
         }

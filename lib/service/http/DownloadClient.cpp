@@ -66,6 +66,9 @@ namespace netdisk::service::http
         {
                 const std::string& token_;
                 utils::ssl::ClientTLS tls_;
+                bool reuse_{};
+                std::unique_ptr<TransferConnection> connection_{};
+
                 auto calculate(const client::ClientOptions& options, bool preview,
                                const tx::FileDeltaQuery& query) -> cobalt::task<tx::FileDeltaReply>
                 {
@@ -144,7 +147,6 @@ namespace netdisk::service::http
                     const auto& record = x.sink_.record();
                     const auto ex = co_await cobalt::this_coro::executor;
                     const auto origin = boost::urls::parse_uri(x.options_.server_).value();
-                    TransferConnection connection(ex, tls_, origin.authority(), x.options_.stop_);
                     boost::urls::url target("/service/file/download");
                     const auto path = utils::url::encodeBase64(record.remote_).value();
                     target.params().append({"path", path});
@@ -154,7 +156,7 @@ namespace netdisk::service::http
                     request.set("username", x.options_.username_);
                     request.set("Token", token_);
                     request.set("Netdisk-Download", "file-v1");
-                    request.keep_alive(false);
+                    request.keep_alive(reuse_);
                     if (!record.version_.empty())
                         request.set("Netdisk-If-Version", record.version_);
                     if (x.range_end_)
@@ -164,49 +166,67 @@ namespace netdisk::service::http
                         request.set(wire::field::range,
                                     "bytes=" + std::to_string(record.confirmed_) + "-");
 
-                    try
+                    for (bool retry = connection_ != nullptr;; retry = false)
                     {
-                        co_await connection.connect(true, x.options_.outbound_);
-                        auto& socket = connection.stream();
-                        co_await wire::async_write(socket, request, cobalt::use_op);
                         boost::beast::flat_buffer input;
                         wire::response_parser<wire::buffer_body> parser;
                         parser.body_limit(std::numeric_limits<std::int64_t>::max());
-                        co_await wire::async_read_header(socket, input, parser, cobalt::use_op);
-                        auto& response = parser.get();
-                        const auto first = validate(response, record, x.range_start_, x.range_end_);
-                        const auto length = parser.content_length().value();
-                        const std::string version(response["Netdisk-File-Version"]);
-                        co_await x.begin(first || x.range_end_ ? record.size_ : length, first,
-                                         length, version);
-                        std::vector<char> block(tx::chunk_bytes);
-                        auto& body = response.body();
-                        while (!parser.is_done())
+                        try
                         {
-                            body.data = block.data();
-                            body.size = block.size();
-                            auto [error, used] = co_await wire::async_read(
-                                socket, input, parser, asio::as_tuple(cobalt::use_op));
-                            if (error && error != wire::error::need_buffer)
-                                throw boost::system::system_error(error);
-                            if (body.size == block.size())
-                                throw std::runtime_error("Empty download read");
-                            co_await x.write(
-                                x.sink_.received(),
-                                std::string_view(block.data(), block.size() - body.size));
+                            if (!connection_)
+                            {
+                                connection_ = std::make_unique<TransferConnection>(
+                                    ex, tls_, origin.authority(), x.options_.stop_);
+                                co_await connection_->connect(true, x.options_.outbound_);
+                            }
+                            auto& socket = connection_->stream();
+                            co_await wire::async_write(socket, request, cobalt::use_op);
+                            co_await wire::async_read_header(socket, input, parser, cobalt::use_op);
+                            auto& response = parser.get();
+                            const auto first =
+                                validate(response, record, x.range_start_, x.range_end_);
+                            const auto length = parser.content_length().value();
+                            const std::string version(response["Netdisk-File-Version"]);
+                            co_await x.begin(first || x.range_end_ ? record.size_ : length, first,
+                                             length, version);
+                            std::vector<char> block(tx::chunk_bytes);
+                            auto& body = response.body();
+                            while (!parser.is_done())
+                            {
+                                body.data = block.data();
+                                body.size = block.size();
+                                auto [error, used] = co_await wire::async_read(
+                                    socket, input, parser, asio::as_tuple(cobalt::use_op));
+                                if (error && error != wire::error::need_buffer)
+                                    throw boost::system::system_error(error);
+                                if (body.size == block.size())
+                                    throw std::runtime_error("Empty download read");
+                                co_await x.write(
+                                    x.sink_.received(),
+                                    std::string_view(block.data(), block.size() - body.size));
+                            }
+                            if (!reuse_ || !response.keep_alive() || input.size() ||
+                                x.sink_.received() != first + length)
+                                connection_.reset();
+                            co_return;
                         }
-                    }
-                    catch (const boost::system::system_error& e)
-                    {
-                        const auto ec = e.code();
-                        if (ec == asio::error::connection_reset || ec == asio::error::eof ||
-                            ec == asio::error::connection_aborted ||
-                            ec == asio::error::connection_refused ||
-                            ec == asio::error::broken_pipe || ec == asio::error::timed_out ||
-                            ec == asio::ssl::error::stream_truncated ||
-                            ec == wire::error::partial_message || ec == wire::error::end_of_stream)
-                            throw tx::DownloadRetryable("Interrupted HTTPS download");
-                        throw;
+                        catch (const boost::system::system_error& e)
+                        {
+                            connection_.reset();
+                            const auto ec = e.code();
+                            if (retry && !parser.got_some() && !input.size() &&
+                                idleDisconnect(ec) && !x.options_.stop_.stop_requested())
+                                continue;
+                            if (idleDisconnect(ec) || ec == asio::error::connection_refused ||
+                                ec == asio::error::timed_out || ec == wire::error::partial_message)
+                                throw tx::DownloadRetryable("Interrupted HTTPS download");
+                            throw;
+                        }
+                        catch (...)
+                        {
+                            connection_.reset();
+                            throw;
+                        }
                     }
                 }
         };
@@ -218,10 +238,25 @@ namespace netdisk::service::http
         DownloadPeer peer{token, utils::ssl::ClientTLS(true, options.trust_)};
         co_return co_await peer.calculate(options, true, query);
     }
-    auto download(tx::DownloadTransfer& x, const std::string& token)
+    struct DownloadSession : DownloadPeer
+    {
+            DownloadSession(const client::ClientOptions& options, const std::string& token,
+                            bool reuse)
+                : DownloadPeer{token, utils::ssl::ClientTLS(true, options.trust_), reuse}
+            {
+            }
+    };
+
+    auto download(tx::DownloadTransfer& x, const std::string& token,
+                  std::shared_ptr<DownloadSession>& session, bool reuse)
         -> cobalt::task<client::DownloadResult>
     {
-        DownloadPeer peer{token, utils::ssl::ClientTLS(true, x.options_.trust_)};
-        co_return co_await tx::runDownload(pro::make_proxy_view<tx::DownloadTransport>(peer), x);
+        if (!session)
+            session = std::make_shared<DownloadSession>(x.options_, token, reuse);
+        auto result =
+            co_await tx::runDownload(pro::make_proxy_view<tx::DownloadTransport>(*session), x);
+        if (!session->connection_)
+            session.reset();
+        co_return result;
     }
 } // namespace netdisk::service::http

@@ -1,9 +1,13 @@
 #pragma once
 
 #include "netdisk-cpp/client/ClientOptions.hpp"
+#include "netdisk-cpp/client/FileReuse.hpp"
 #include "netdisk-cpp/core/work/WorkManager.hpp"
+#include "netdisk-cpp/service/generic/transfer/TransferLimits.hpp"
 
 #include <chrono>
+#include <memory>
+#include <vector>
 
 #include <boost/asio/io_context.hpp>
 #include <boost/json/object.hpp>
@@ -30,6 +34,23 @@ namespace netdisk::tools
         public:
             void operator()(const client::Progress& p);
     };
+    auto fileReuse(const client::ClientOptions& options, unsigned jobs,
+                   service::transfer::Direction direction) -> client::FileReuse;
+
+    // Each strand uses one slot. A child never outlives its progress display.
+    template <typename Client> struct TransferLane
+    {
+            Display progress_;
+            std::unique_ptr<Client> child_;
+
+            auto start(const Client& parent) -> Client&
+            {
+                progress_ = {};
+                if (!child_)
+                    child_ = parent.fork(std::ref(progress_));
+                return *child_;
+            }
+    };
     class TransferRuntime
     {
             boost::asio::io_context io_{1};
@@ -43,7 +64,7 @@ namespace netdisk::tools
             ~TransferRuntime();
             auto run(boost::cobalt::task<void> task) -> int;
             auto runJobs(unsigned count, std::size_t size,
-                         std::function<boost::cobalt::task<void>(std::size_t)> job)
+                         std::function<boost::cobalt::task<void>(unsigned, std::size_t)> job)
                 -> boost::cobalt::task<void>;
     };
 } // namespace netdisk::tools

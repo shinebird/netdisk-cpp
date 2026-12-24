@@ -7,11 +7,22 @@
 #include <memory>
 #include <stop_token>
 
+#include <boost/beast/http/error.hpp>
 #include <boost/cobalt/task.hpp>
 #include <boost/url/authority_view.hpp>
 
 namespace netdisk::service::http
 {
+    // Only for a read-only GET on an idle connection, before any response bytes.
+    inline auto idleDisconnect(boost::system::error_code ec) -> bool
+    {
+        namespace asio = boost::asio;
+        return ec == asio::error::connection_reset || ec == asio::error::eof ||
+               ec == asio::error::connection_aborted || ec == asio::error::broken_pipe ||
+               ec == asio::ssl::error::stream_truncated ||
+               ec == boost::beast::http::error::end_of_stream;
+    }
+
     class TransferConnection
     {
             using TLS = utils::ssl::ClientTLS;

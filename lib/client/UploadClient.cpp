@@ -14,8 +14,9 @@
 
 namespace netdisk::client
 {
-    UploadClient::UploadClient(ClientOptions options, core::work::WorkManager& workers)
-        : options_(std::move(options)), workers_(workers)
+    UploadClient::UploadClient(ClientOptions options, core::work::WorkManager& workers,
+                               FileReuse reuse)
+        : options_(std::move(options)), workers_(workers), reuse_(reuse)
     {
         validateOptions(options_);
     }
@@ -34,7 +35,7 @@ namespace netdisk::client
                 throw std::runtime_error("Transfer busy");
             options.flow_ = std::move(*flow);
         }
-        auto result = std::make_unique<UploadClient>(std::move(options), workers_);
+        auto result = std::make_unique<UploadClient>(std::move(options), workers_, reuse_);
         result->token_ = token_;
         return result;
     }
@@ -44,6 +45,7 @@ namespace netdisk::client
             throw std::logic_error("Upload client busy");
         boost::scope::scope_exit release([&] { busy_ = false; });
         grpc_.reset();
+        http_.reset();
         token_.clear();
         token_ = co_await service::http::login(options_, password);
     }
@@ -86,10 +88,30 @@ namespace netdisk::client
         if (token_.empty())
             throw std::logic_error("Login required");
         service::transfer::Transfer transfer{options_, workers_, {}, {}};
+        const bool files = request.action_ == Action::upload && !request.delta_;
 #ifdef NETDISK_ENABLE_GRPC
         if (options_.protocol_ == Protocol::grpc)
-            co_return co_await service::grpc::upload(transfer, request, token_, grpc_);
+        {
+            if (!reuse_.enabled())
+                co_return co_await service::grpc::upload(transfer, request, token_, grpc_);
+            auto current = std::move(grpc_);
+            if (!files)
+                current.reset();
+            auto result = co_await service::grpc::upload(transfer, request, token_, current);
+            if (files && reuse_.resumable_ && result.state_ == "COMMITTED" &&
+                !options_.stop_.stop_requested())
+                grpc_ = std::move(current);
+            co_return result;
+        }
 #endif
-        co_return co_await service::http::upload(transfer, request, token_);
+        auto current = std::move(http_);
+        if (!files)
+            current.reset();
+        auto result = co_await service::http::upload(transfer, request, token_, current);
+        if (files && !options_.stop_.stop_requested() &&
+            ((reuse_.ordinary_ && result.state_ == "UPLOADED") ||
+             (reuse_.resumable_ && result.state_ == "COMMITTED")))
+            http_ = std::move(current);
+        co_return result;
     }
 } // namespace netdisk::client

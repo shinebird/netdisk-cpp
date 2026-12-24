@@ -17,8 +17,9 @@
 
 namespace netdisk::client
 {
-    DownloadClient::DownloadClient(ClientOptions options, core::work::WorkManager& workers)
-        : options_(std::move(options)), workers_(workers)
+    DownloadClient::DownloadClient(ClientOptions options, core::work::WorkManager& workers,
+                                   FileReuse reuse)
+        : options_(std::move(options)), workers_(workers), reuse_(reuse)
     {
         validateOptions(options_);
     }
@@ -37,7 +38,7 @@ namespace netdisk::client
                 throw std::runtime_error("Transfer busy");
             options.flow_ = std::move(*flow);
         }
-        auto result = std::make_unique<DownloadClient>(std::move(options), workers_);
+        auto result = std::make_unique<DownloadClient>(std::move(options), workers_, reuse_);
         result->token_ = token_;
         return result;
     }
@@ -47,6 +48,7 @@ namespace netdisk::client
             throw std::logic_error("Download client busy");
         boost::scope::scope_exit release([&] { busy_ = false; });
         grpc_.reset();
+        http_.reset();
         token_.clear();
         token_ = co_await service::http::login(options_, password);
     }
@@ -113,6 +115,15 @@ namespace netdisk::client
         if (options_.protocol_ == Protocol::grpc)
             co_return co_await service::grpc::download(transfer, token_, grpc_);
 #endif
-        co_return co_await service::http::download(transfer, token_);
+        const bool reuse = reuse_.enabled() && request.task_.empty() && !request.delta_;
+        auto current = std::move(http_);
+        if (!reuse)
+            current.reset();
+        auto result = co_await service::http::download(transfer, token_, current, reuse);
+        const bool resumed = options_.mode_ != ResumeMode::off && !result.version_.empty();
+        if (reuse && (resumed ? reuse_.resumable_ : reuse_.ordinary_) &&
+            !options_.stop_.stop_requested())
+            http_ = std::move(current);
+        co_return result;
     }
 } // namespace netdisk::client

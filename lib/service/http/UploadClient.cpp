@@ -161,11 +161,50 @@ namespace netdisk::service::http
                         throw std::invalid_argument("Expected https://host[:port]");
                     authority_ = url.encoded_authority();
                 }
+                auto connected() const -> bool { return connection_ != nullptr; }
+
+                void disconnect()
+                {
+                    connection_.reset();
+                    input_.consume(input_.size());
+                }
+
                 auto request(Header& header, std::string_view body, Transfer* x = nullptr)
                     -> cobalt::task<wire::response<wire::string_body>>
                 {
                     if (user_stop_.stop_requested())
                         throw std::runtime_error("Transfer stopped");
+                    // Only the first capability GET of the next file can use an idle socket.
+                    const bool probe = header.method() == wire::verb::get &&
+                                       header.target() == "/service/capabilities";
+                    for (bool retry = probe && connected();; retry = false)
+                    {
+                        wire::response_parser<wire::string_body> response;
+                        response.body_limit(512 * 1024);
+                        try
+                        {
+                            co_await send(header, body, x, response);
+                            if (!response.keep_alive() || input_.size())
+                                disconnect();
+                            co_return response.release();
+                        }
+                        catch (const boost::system::system_error& e)
+                        {
+                            const bool stale = retry && !response.got_some() && !input_.size() &&
+                                               idleDisconnect(e.code());
+                            disconnect();
+                            if (user_stop_.stop_requested())
+                                throw std::runtime_error("Transfer stopped");
+                            if (!stale)
+                                throw tx::Retryable("HTTPS exchange failed");
+                        }
+                    }
+                }
+
+            private:
+                auto send(Header& header, std::string_view body, Transfer* x,
+                          wire::response_parser<wire::string_body>& response) -> cobalt::task<void>
+                {
                     if (!connection_)
                     {
                         stop_ = std::stop_source{};
@@ -187,66 +226,50 @@ namespace netdisk::service::http
                                     source.request_stop();
                             });
                     }
-                    try
+                    auto& socket = connection_->stream();
+                    if (!socket.next_layer().is_open())
+                        co_await connection_->connect(true, options_.outbound_);
+                    header.set(wire::field::host, authority_);
+                    wire::request_serializer<wire::empty_body> writer(header);
+                    co_await wire::async_write_header(socket, writer, cobalt::use_op);
+                    const bool ordinary = x && body.empty();
+                    std::uint64_t sent = 0;
+                    while (ordinary ? sent < x->task_.size_ : sent < body.size())
                     {
-                        auto& socket = connection_->stream();
-                        if (!socket.next_layer().is_open())
-                            co_await connection_->connect(true, options_.outbound_);
-                        header.set(wire::field::host, authority_);
-                        wire::request_serializer<wire::empty_body> writer(header);
-                        co_await wire::async_write_header(socket, writer, cobalt::use_op);
-                        const bool ordinary = x && body.empty();
-                        std::uint64_t sent = 0;
-                        while (ordinary ? sent < x->task_.size_ : sent < body.size())
+                        if (x)
+                            x->check();
+                        std::size_t block = 1024 * 1024;
+                        std::optional<tx::RateGrant> grant;
+                        if (x && options_.flow_.limited())
                         {
-                            if (x)
-                                x->check();
-                            std::size_t block = 1024 * 1024;
-                            std::optional<tx::RateGrant> grant;
-                            if (x && options_.flow_.limited())
-                            {
-                                grant.emplace(co_await options_.flow_.acquire(
-                                    std::min<std::uint64_t>(
-                                        block, (ordinary ? x->task_.size_ : body.size()) - sent),
-                                    options_.stop_));
-                                block = grant->size();
-                            }
-                            std::string_view bytes;
-                            if (ordinary)
-                                bytes = co_await x->read(block);
-                            else
-                                bytes = body.substr(static_cast<std::size_t>(sent), block);
-                            if (grant)
-                                grant->commit(bytes.size());
-                            sent += co_await asio::async_write(
-                                socket, asio::buffer(bytes),
-                                core::http::detail::WriteRemaining(bytes.size()), cobalt::use_op);
-                            if (x && !x->task_.delta_)
-                            {
-                                const auto start = ordinary ? 0 : x->source_->offset();
-                                x->progress("sending", start + sent, start);
-                            }
+                            grant.emplace(co_await options_.flow_.acquire(
+                                std::min<std::uint64_t>(
+                                    block, (ordinary ? x->task_.size_ : body.size()) - sent),
+                                options_.stop_));
+                            block = grant->size();
                         }
-                        wire::response_parser<wire::string_body> response;
-                        response.body_limit(512 * 1024);
-                        co_await wire::async_read(socket, input_, response, cobalt::use_op);
-                        if (!response.keep_alive())
-                            connection_.reset();
-                        co_return response.release();
+                        std::string_view bytes;
+                        if (ordinary)
+                            bytes = co_await x->read(block);
+                        else
+                            bytes = body.substr(static_cast<std::size_t>(sent), block);
+                        if (grant)
+                            grant->commit(bytes.size());
+                        sent += co_await asio::async_write(
+                            socket, asio::buffer(bytes),
+                            core::http::detail::WriteRemaining(bytes.size()), cobalt::use_op);
+                        if (x && !x->task_.delta_)
+                        {
+                            const auto start = ordinary ? 0 : x->source_->offset();
+                            x->progress("sending", start + sent, start);
+                        }
                     }
-                    catch (const boost::system::system_error&)
-                    {
-                        connection_.reset();
-                        input_.consume(input_.size());
-                        if (user_stop_.stop_requested())
-                            throw std::runtime_error("Transfer stopped");
-                        throw tx::Retryable("HTTPS exchange failed");
-                    }
+                    co_await wire::async_read(socket, input_, response, cobalt::use_op);
                 }
         };
         struct Client
         {
-                Peer peer_;
+                Peer& peer_;
                 const std::string& token_;
                 auto exchange(Operation op, Transfer& x) -> cobalt::task<Reply>
                 {
@@ -540,11 +563,22 @@ namespace netdisk::service::http
             throw std::runtime_error("Invalid login response");
         co_return token;
     }
-    auto upload(Transfer& transfer, const client::Request& request, const std::string& token)
-        -> cobalt::task<client::Result>
+    struct UploadSession : Peer
     {
-        Client peer{Peer(co_await cobalt::this_coro::executor, transfer.options_), token};
-        co_return co_await tx::runUpload(pro::make_proxy_view<tx::UploadTransport>(peer), transfer,
-                                         request);
+            using Peer::Peer;
+    };
+
+    auto upload(Transfer& transfer, const client::Request& request, const std::string& token,
+                std::shared_ptr<UploadSession>& session) -> cobalt::task<client::Result>
+    {
+        if (!session)
+            session = std::make_shared<UploadSession>(co_await cobalt::this_coro::executor,
+                                                      transfer.options_);
+        Client peer{*session, token};
+        auto result = co_await tx::runUpload(pro::make_proxy_view<tx::UploadTransport>(peer),
+                                             transfer, request);
+        if (!session->connected())
+            session.reset();
+        co_return result;
     }
 } // namespace netdisk::service::http

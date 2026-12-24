@@ -262,8 +262,19 @@ namespace netdisk::tools
         return static_cast<unsigned>(count);
     }
 
+    auto fileReuse(const client::ClientOptions& options, unsigned jobs,
+                   service::transfer::Direction direction) -> client::FileReuse
+    {
+        const bool upload = direction == service::transfer::Direction::send;
+        const bool ordinary = options.mode_ != client::ResumeMode::required;
+        const bool resumable = options.mode_ != client::ResumeMode::off;
+        if (options.protocol_ == client::Protocol::grpc)
+            return {false, upload && jobs > 1 && resumable};
+        return {ordinary && (upload || jobs == 1), resumable && (!upload || jobs == 1)};
+    }
+
     auto TransferRuntime::runJobs(unsigned count, std::size_t size,
-                                  std::function<cobalt::task<void>(std::size_t)> job)
+                                  std::function<cobalt::task<void>(unsigned, std::size_t)> job)
         -> cobalt::task<void>
     {
         // All lanes execute on this runtime's single application thread.
@@ -271,18 +282,18 @@ namespace netdisk::tools
             io_, count);
         std::size_t next = 0;
         std::exception_ptr failed;
-        auto lane = [&]() -> cobalt::task<void>
+        auto lane = [&](unsigned laneId) -> cobalt::task<void>
         {
             while (!failed && !stop_.stop_requested() && next < size)
             {
                 auto index = next++;
-                co_await job(index);
+                co_await job(laneId, index);
             }
         };
         for (unsigned i = 0; i < count; ++i)
         {
             auto ex = asio::make_strand(io_);
-            cobalt::spawn(ex, lane(),
+            cobalt::spawn(ex, lane(i),
                           asio::bind_executor(ex,
                                               [&, i](std::exception_ptr error)
                                               {
