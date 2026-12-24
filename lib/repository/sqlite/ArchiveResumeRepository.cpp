@@ -35,7 +35,8 @@ namespace netdisk::repository::sqlite
               SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE)),
           mutex_(guard_), db_(*local_)
     {
-        db_.exec("PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;");
+        db_.exec("PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; "
+                 "PRAGMA synchronous=FULL;");
         initialize();
     }
     void ArchiveResumeRepository::initialize()

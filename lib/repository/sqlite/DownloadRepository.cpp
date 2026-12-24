@@ -129,6 +129,7 @@ namespace netdisk::repository::sqlite
             return;
         }
         db_.exec("PRAGMA foreign_keys=ON");
+        db_.exec("PRAGMA journal_mode=WAL");
         db_.exec("PRAGMA synchronous=FULL");
         db_.exec(
             "CREATE TABLE IF NOT EXISTS download_task("

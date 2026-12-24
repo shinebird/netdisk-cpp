@@ -18,6 +18,7 @@ namespace netdisk::repository::sqlite
     {
         db_.exec("PRAGMA locking_mode=EXCLUSIVE");
         db_.exec("PRAGMA foreign_keys=ON");
+        db_.exec("PRAGMA journal_mode=WAL");
         db_.exec("PRAGMA synchronous=FULL");
         SQLite::Transaction tx(db_);
         if (db_.execAndGet("SELECT count(*) FROM sqlite_master WHERE type='table'").getInt() == 0)
