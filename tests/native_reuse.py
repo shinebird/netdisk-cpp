@@ -65,21 +65,22 @@ def counts(f, grpc):
             for action in ("upload", "download"):
                 for mode in ("off", "required"):
                     check(action, "http", mode, 1, 1)
-                    selected = (action == "upload") == (mode == "off")
-                    check(action, "http", mode, 2, 2 if selected else len(files))
+                    check(action, "http", mode, 2, 2)
                     if grpc:
-                        check(action, "grpc", mode, 2,
-                              2 if action == "upload" and mode == "required" else len(files))
-            check("upload", "http", "auto", 2, len(files), "COMMITTED")
+                        check(action, "grpc", mode, 1, 1)
+                        check(action, "grpc", mode, 2, 2)
+            check("upload", "http", "auto", 2, 2, "COMMITTED")
             check("download", "http", "auto", 2, 2)
             if grpc:
                 check("upload", "grpc", "auto", 2, 2, "COMMITTED")
-                check("upload", "grpc", "off", 1, 1)
+                check("download", "grpc", "auto", 2, 2)
         with process(f.base, f.root):
             f.login()
             check("upload", "http", "auto", 2, 2, "UPLOADED")
+            check("download", "http", "auto", 2, 2)
             if grpc:
-                check("upload", "grpc", "auto", 2, len(files), "UPLOADED")
+                check("upload", "grpc", "auto", 2, 2, "UPLOADED")
+                check("download", "grpc", "auto", 2, 2)
     print("PASS login, lane counts, auto fallback, proxy, TLS records, empty files and hashes")
 
 

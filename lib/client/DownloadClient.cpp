@@ -113,7 +113,18 @@ namespace netdisk::client
         };
 #ifdef NETDISK_ENABLE_GRPC
         if (options_.protocol_ == Protocol::grpc)
-            co_return co_await service::grpc::download(transfer, token_, grpc_);
+        {
+            const bool reuse = reuse_.enabled() && request.task_.empty() && !request.delta_;
+            auto current = std::move(grpc_);
+            if (!reuse)
+                current.reset();
+            auto result = co_await service::grpc::download(transfer, token_, current);
+            const bool resumed = options_.mode_ != ResumeMode::off && !result.version_.empty();
+            if (reuse && (resumed ? reuse_.resumable_ : reuse_.ordinary_) &&
+                !options_.stop_.stop_requested())
+                grpc_ = std::move(current);
+            co_return result;
+        }
 #endif
         const bool reuse = reuse_.enabled() && request.task_.empty() && !request.delta_;
         auto current = std::move(http_);

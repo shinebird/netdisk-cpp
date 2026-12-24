@@ -98,8 +98,9 @@ namespace netdisk::client
             if (!files)
                 current.reset();
             auto result = co_await service::grpc::upload(transfer, request, token_, current);
-            if (files && reuse_.resumable_ && result.state_ == "COMMITTED" &&
-                !options_.stop_.stop_requested())
+            if (files && !options_.stop_.stop_requested() &&
+                ((reuse_.ordinary_ && result.state_ == "UPLOADED") ||
+                 (reuse_.resumable_ && result.state_ == "COMMITTED")))
                 grpc_ = std::move(current);
             co_return result;
         }

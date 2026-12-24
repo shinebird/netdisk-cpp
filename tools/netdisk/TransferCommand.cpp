@@ -262,15 +262,11 @@ namespace netdisk::tools
         return static_cast<unsigned>(count);
     }
 
-    auto fileReuse(const client::ClientOptions& options, unsigned jobs,
-                   service::transfer::Direction direction) -> client::FileReuse
+    auto fileReuse(const client::ClientOptions& options, unsigned /*jobs*/,
+                   service::transfer::Direction /*direction*/) -> client::FileReuse
     {
-        const bool upload = direction == service::transfer::Direction::send;
-        const bool ordinary = options.mode_ != client::ResumeMode::required;
-        const bool resumable = options.mode_ != client::ResumeMode::off;
-        if (options.protocol_ == client::Protocol::grpc)
-            return {false, upload && jobs > 1 && resumable};
-        return {ordinary && (upload || jobs == 1), resumable && (!upload || jobs == 1)};
+        return {options.mode_ != client::ResumeMode::required,
+                options.mode_ != client::ResumeMode::off};
     }
 
     auto TransferRuntime::runJobs(unsigned count, std::size_t size,
