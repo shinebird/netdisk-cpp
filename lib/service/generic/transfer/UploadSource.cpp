@@ -232,6 +232,18 @@ namespace netdisk::service::transfer
             total, {std::move(base), std::move(part)}
         };
     }
+    auto UploadSource::readRaw(std::span<char> dst) -> std::size_t
+    {
+        const auto n =
+            static_cast<std::size_t>(std::min<std::uint64_t>(size_ - offset_, dst.size()));
+        if (!n)
+            return 0;
+        check();
+        if (std::fread(dst.data(), 1, n, file_.get()) != n)
+            throw std::runtime_error("Short source read");
+        offset_ += n;
+        return n;
+    }
     auto UploadSource::ordinary(std::size_t limit) -> std::string_view
     {
         read(static_cast<std::size_t>(std::min<std::uint64_t>(size_ - offset_, limit)));

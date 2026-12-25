@@ -1,6 +1,7 @@
 #include "netdisk-cpp/service/grpc/Capabilities.hpp"
 #include "netdisk-cpp/service/generic/files/FileSearch.hpp"
 #include "netdisk-cpp/service/generic/transfer/ArchivePreflight.hpp"
+#include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/utils/compression/CompressUtil.hpp"
 
 namespace netdisk::service::grpc
@@ -86,6 +87,7 @@ namespace netdisk::service::grpc
         for (auto method : utils::compression::link_methods)
             links.add_methods(method);
         response.set_upload_file(true);
+        response.set_upload_chunk_bytes(transfer::stream_chunk_bytes);
         response.set_upload_archive(true);
         for (const auto& profile : utils::compression::archiveProfiles())
         {

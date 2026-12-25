@@ -21,7 +21,8 @@ namespace netdisk::service::grpc
         public:
             auto open(const ::netdisk::transfer::v1::UploadHeader& header,
                       const boost::asio::any_io_executor& executor) -> ::grpc::Status;
-            auto accept(const ::netdisk::transfer::v1::UploadFileRequest& message)
+            auto accept(const ::netdisk::transfer::v1::UploadFileRequest& message,
+                        std::size_t max_chunk = 256U * 1024U)
                 -> boost::cobalt::task<::grpc::Status>;
             auto close() -> ::grpc::Status;
             auto publish(::netdisk::transfer::v1::UploadFileResponse& response) -> ::grpc::Status;

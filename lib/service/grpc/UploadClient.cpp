@@ -167,6 +167,7 @@ namespace netdisk::service::grpc
                 std::unique_ptr<Stub> stub_;
                 std::string token_;
                 std::stop_token stop_;
+                std::size_t upload_chunk_{tx::chunk_bytes};
                 static constexpr std::size_t kStreamChunkCap = 1024U * 1024U;
                 static constexpr std::size_t kStreamSlots = 8;
                 struct PooledPart
@@ -630,12 +631,114 @@ namespace netdisk::service::grpc
                                 }
                             }
                         }
+                        else if constexpr (plain)
+                        {
+                            if (!x.options_.flow_.limited() && length > 0)
+                            {
+                                const std::size_t cap = static_cast<std::size_t>(
+                                    std::min<std::uint64_t>(upload_chunk_, length));
+                                std::array<std::shared_ptr<std::string>, 2> slots{
+                                    std::make_shared<std::string>(),
+                                    std::make_shared<std::string>()};
+                                for (auto& sl : slots)
+                                    sl->resize(cap);
+                                auto* source = x.source_.get();
+                                auto* workers = &x.workers_;
+                                auto stop = stop_;
+                                auto read_slot = [workers, source,
+                                                  stop](std::shared_ptr<std::string> sl,
+                                                        std::size_t cap_sz, std::size_t& out_len,
+                                                        asio::executor_arg_t,
+                                                        cobalt::executor) -> cobalt::promise<bool>
+                                {
+                                    auto job = [source, sl, cap_sz, &out_len]()
+                                    {
+                                        sl->resize(cap_sz);
+                                        out_len = source->readRaw(*sl);
+                                    };
+                                    try
+                                    {
+                                        co_await core::work::run(
+                                            *workers, core::work::WorkKind::file, job, stop);
+                                        co_return true;
+                                    }
+                                    catch (...)
+                                    {
+                                        co_return false;
+                                    }
+                                };
+                                std::array<std::size_t, 2> lens{};
+                                int cur = 0;
+                                {
+                                    auto job = [source, sl = slots[cur], &n = lens[cur]]()
+                                    { n = source->readRaw(*sl); };
+                                    co_await core::work::run(x.workers_, core::work::WorkKind::file,
+                                                             job, stop_);
+                                }
+                                while (ok && sent < length)
+                                {
+                                    x.check();
+                                    const std::size_t cur_len = lens[cur];
+                                    const int next = 1 - cur;
+                                    const bool has_next = sent + cur_len < length;
+                                    std::optional<cobalt::promise<bool>> pf;
+                                    if (has_next)
+                                        pf.emplace(read_slot(slots[next], cap, lens[next],
+                                                             asio::executor_arg, ex));
+                                    auto* chunk = msg.mutable_chunk();
+                                    slots[cur]->resize(cur_len);
+                                    chunk->set_offset(start + sent);
+                                    chunk->mutable_data()->swap(*slots[cur]);
+                                    ok = co_await send();
+                                    chunk->mutable_data()->swap(*slots[cur]);
+                                    if (pf)
+                                    {
+                                        const bool pf_ok = co_await *pf;
+                                        pf.reset();
+                                        if (!pf_ok && ok)
+                                            throw std::runtime_error("Prefetch read failed");
+                                    }
+                                    if (ok)
+                                    {
+                                        sent += cur_len;
+                                        x.progress("sending", start + sent, start);
+                                    }
+                                    cur = next;
+                                }
+                            }
+                            else
+                                while (ok && sent < length)
+                                {
+                                    x.check();
+                                    std::size_t capacity = upload_chunk_;
+                                    std::optional<tx::RateGrant> grant;
+                                    if (x.options_.flow_.limited())
+                                    {
+                                        grant.emplace(co_await x.options_.flow_.acquire(
+                                            std::min<std::uint64_t>(length - sent, capacity),
+                                            x.options_.stop_));
+                                        capacity = grant->size();
+                                    }
+                                    auto bytes = co_await x.read(capacity);
+                                    if (grant)
+                                        grant->commit(bytes.size());
+                                    auto* chunk = msg.mutable_chunk();
+                                    chunk->set_offset(start + sent);
+                                    chunk->set_data(bytes.data(), bytes.size());
+                                    ok = co_await send();
+                                    if (ok)
+                                    {
+                                        sent += bytes.size();
+                                        x.progress("sending", start + sent, start);
+                                    }
+                                }
+                        }
                         else
                             while (ok && sent < length)
                             {
                                 x.check();
                                 std::string_view bytes;
-                                auto capacity = plain ? tx::chunk_bytes : x.chunk_;
+                                auto capacity = x.chunk_;
                                 std::optional<tx::RateGrant> grant;
                                 if (x.options_.flow_.limited())
                                 {
@@ -939,6 +1042,10 @@ namespace netdisk::service::grpc
                             throw std::runtime_error("Unsupported gRPC version");
                         Reply r;
                         r.ordinary_ = caps.upload_file();
+                        upload_chunk_ = caps.upload_chunk_bytes()
+                                            ? std::min<std::size_t>(tx::stream_chunk_bytes,
+                                                                    caps.upload_chunk_bytes())
+                                            : tx::chunk_bytes;
                         const auto& d = caps.file_delta();
                         r.supports_delta_ = d.version() == 1 && d.upload() &&
                                             d.weak_algorithm() == "rollsum32" &&

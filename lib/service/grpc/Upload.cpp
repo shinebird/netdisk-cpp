@@ -47,7 +47,8 @@ namespace netdisk::service::grpc
         return ::grpc::Status::OK;
     }
 
-    auto Upload::accept(const v1::UploadFileRequest& message) -> cobalt::task<::grpc::Status>
+    auto Upload::accept(const v1::UploadFileRequest& message, std::size_t max_chunk)
+        -> cobalt::task<::grpc::Status>
     {
         if (committed_)
             co_return ::grpc::Status(INVALID_ARGUMENT, "Message after commit");
@@ -63,7 +64,7 @@ namespace netdisk::service::grpc
 
         const auto& chunk = message.chunk();
         const auto& data = chunk.data();
-        if (data.size() > 256U * 1024U)
+        if (data.size() > max_chunk)
             co_return ::grpc::Status(RESOURCE_EXHAUSTED, "Upload chunk too large");
         if (data.empty() || chunk.offset() != received_ || data.size() > expected_ - received_)
             co_return ::grpc::Status(INVALID_ARGUMENT, "Invalid upload offset or length");

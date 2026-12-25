@@ -124,6 +124,8 @@ message GetCapabilitiesResponse {
   bool task_rate_limit = 38;
   IntegrityCapabilities integrity_verification = 39;
   bool server_status = 40;
+  // 0 (legacy servers) keeps 256 KiB UploadFile chunks.
+  uint32 upload_chunk_bytes = 41;
 }
 
 message ArchiveDeltaCapabilities {

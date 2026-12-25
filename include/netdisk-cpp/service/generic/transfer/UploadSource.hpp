@@ -45,6 +45,7 @@ namespace netdisk::service::transfer
             auto readInto(std::uint64_t start, std::span<const std::span<char>> destinations,
                           utils::Sha256 base, bool prefix_only)
                 -> std::pair<std::uint64_t, std::pair<utils::Sha256, std::string>>;
+            auto readRaw(std::span<char> dst) -> std::size_t;
             auto ordinary(std::size_t limit) -> std::string_view;
             auto offset() const { return offset_; }
             auto size() const { return size_; }

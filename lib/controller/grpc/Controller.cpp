@@ -676,9 +676,9 @@ namespace netdisk::controller::grpc
                     if (!read)
                         break;
                     if (flow->limited() && message.has_chunk() &&
-                        message.chunk().data().size() <= tx::chunk_bytes)
+                        message.chunk().data().size() <= tx::stream_chunk_bytes)
                         co_await flow->consume(message.chunk().data().size(), stop);
-                    status = co_await upload->accept(message);
+                    status = co_await upload->accept(message, tx::stream_chunk_bytes);
                 }
             }
             catch (...)
