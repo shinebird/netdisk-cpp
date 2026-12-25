@@ -218,6 +218,7 @@ namespace netdisk::service::transfer
                 "Cross-protocol resume not enabled");
         x.chunk_ = std::min(chunk_bytes, caps.chunk_);
         x.prefix_digest_ = caps.prefix_digest_;
+        x.stream_upload_ = caps.stream_upload_;
         const auto step = std::min(checkpoint_bytes, caps.checkpoint_);
         auto persist = [&] { journal.save(t); };
         auto erase = [&]
@@ -355,8 +356,9 @@ namespace netdisk::service::transfer
                 if (t.delta_)
                     co_await prepareDelta(transport, x, s);
                 const std::uint64_t cur_end = x.source_->offset() + x.source_->data().size();
-                const bool can_prefetch =
-                    !t.delta_ && cur_end < t.size_ && (t.size_ - cur_end) >= 64U * 1024U;
+                const bool streaming = !t.delta_ && x.prefix_digest_ && x.stream_upload_;
+                const bool can_prefetch = !streaming && !t.delta_ && cur_end < t.size_ &&
+                                          (t.size_ - cur_end) >= 64U * 1024U;
                 struct PrefetchResult
                 {
                         utils::Sha256 base_;
@@ -411,7 +413,18 @@ namespace netdisk::service::transfer
                     std::rethrow_exception(ex_err);
                 validate(t, next);
                 x.progress_delta_ = next.delta_;
-                x.source_->accept(next.offset_, next.prefix_);
+                if (next.offset_ == cur_end && !streaming)
+                    x.source_->accept(next.offset_, next.prefix_);
+                else if (streaming)
+                {
+                    if (next.offset_ == cur_end && !x.source_->part().empty())
+                        x.source_->accept(next.offset_, next.prefix_);
+                    else
+                        require(next.offset_ == t.size_ && x.source_->offset() == next.offset_,
+                                "Unexpected stream offset");
+                }
+                else
+                    x.source_->accept(next.offset_, next.prefix_);
                 if (pre_res->ok_ && next.offset_ == cur_end)
                 {
                     x.source_->installPrefetched(std::move(std::get<0>(pre_res->data_)),

@@ -77,6 +77,7 @@ service Transfer {
   rpc WriteUpload(stream WriteUploadRequest) returns (UploadStatus);
   rpc CommitUpload(CommitUploadRequest) returns (UploadReceipt);
   rpc AbortUpload(UploadReference) returns (UploadStatus);
+  rpc StreamUpload(stream WriteUploadRequest) returns (stream UploadStatus);
 }
 
 message GetCapabilitiesRequest {}
@@ -939,6 +940,7 @@ message ResumableUploadCapabilities {
   bool persistent = 5;
   bool cross_protocol = 6;
   bool prefix_digest = 7;
+  bool stream_upload = 8;
 }
 
 enum DigestMode {

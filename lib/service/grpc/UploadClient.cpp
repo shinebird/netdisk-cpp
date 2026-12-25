@@ -1,6 +1,7 @@
 #include "netdisk-cpp/service/grpc/UploadClient.hpp"
 #include "netdisk-cpp/service/generic/transfer/ArchiveUploadTask.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
+#include "netdisk-cpp/service/generic/transfer/UploadStream.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadTask.hpp"
 #include "netdisk-cpp/service/grpc/ArchiveConflict.hpp"
 #include "netdisk-cpp/service/grpc/ArchiveLinks.hpp"
@@ -17,7 +18,10 @@
 #include <agrpc/client_callback.hpp>
 #include <agrpc/reactor_ptr.hpp>
 
+#include <boost/asio/redirect_error.hpp>
+#include <boost/asio/steady_timer.hpp>
 #include <boost/asio/strand.hpp>
+#include <boost/asio/uses_executor.hpp>
 #include <boost/cobalt.hpp>
 #include <boost/url.hpp>
 
@@ -184,6 +188,128 @@ namespace netdisk::service::grpc
                     checkStatus(status);
                 }
 
+                auto streamBidi(Transfer& x, pb::UploadStatus& last_out) -> cobalt::task<void>
+                {
+                    const auto conn_ex = co_await cobalt::this_coro::executor;
+                    auto ex = asio::make_strand(conn_ex);
+                    auto op = agrpc::make_reactor<
+                        agrpc::ClientBidiReactor<pb::WriteUploadRequest, pb::UploadStatus>>(ex);
+                    authenticate(op->context());
+                    const auto& task = x.task_;
+                    const auto start_off = x.source_->offset();
+                    op->start(&Stub::async::StreamUpload, stub_->async());
+                    std::stop_callback cancel(stop_, [&] { op->context().TryCancel(); });
+                    tx::StreamWindow win(x);
+                    std::exception_ptr rd_err;
+                    bool rd_done = false;
+                    asio::steady_timer wake(ex);
+                    wake.expires_at(asio::steady_timer::time_point::max());
+                    auto reader = [&](asio::executor_arg_t,
+                                      cobalt::executor) -> cobalt::promise<void>
+                    {
+                        try
+                        {
+                            pb::UploadStatus ack;
+                            while (true)
+                            {
+                                ack.Clear();
+                                op->initiate_read(ack);
+                                if (!co_await op->wait_for_read(cobalt::use_op))
+                                    break;
+                                win.acceptAck(ack.committed_offset(), ack.prefix_sha256());
+                                last_out = ack;
+                                wake.cancel();
+                            }
+                        }
+                        catch (...)
+                        {
+                            rd_err = std::current_exception();
+                            wake.cancel();
+                        }
+                        rd_done = true;
+                    };
+                    auto rd = reader(asio::executor_arg, conn_ex);
+                    std::exception_ptr wr_err;
+                    try
+                    {
+                        pb::WriteUploadRequest msg;
+                        auto send = [&]() -> cobalt::task<bool>
+                        {
+                            op->initiate_write(msg);
+                            co_return co_await op->wait_for_write(cobalt::use_op);
+                        };
+                        msg.mutable_header()->set_upload_id(task.id_);
+                        msg.mutable_header()->set_offset(start_off);
+                        msg.mutable_header()->set_prefix_digest(true);
+                        if (!co_await send())
+                            throw tx::Retryable("gRPC bidi header failed");
+                        do
+                        {
+                            while (win.inflight() >= tx::StreamWindow::max_inflight && !rd_err &&
+                                   !rd_done)
+                            {
+                                wake.expires_at(asio::steady_timer::time_point::max());
+                                boost::system::error_code ec;
+                                co_await wake.async_wait(asio::redirect_error(cobalt::use_op, ec));
+                            }
+                            if (rd_err)
+                                std::rethrow_exception(rd_err);
+                            const auto cur_off = win.curOffset();
+                            const auto cur_data = win.curData();
+                            const auto& cur_dig = win.curDigest();
+                            win.pushCurrent();
+                            win.beginPrefetch(conn_ex, stop_);
+                            std::size_t sent = 0;
+                            while (sent < cur_data.size())
+                            {
+                                x.check();
+                                std::size_t capacity =
+                                    std::min<std::size_t>(x.chunk_, cur_data.size() - sent);
+                                std::optional<tx::RateGrant> grant;
+                                if (x.options_.flow_.limited())
+                                {
+                                    grant.emplace(co_await x.options_.flow_.acquire(
+                                        capacity, x.options_.stop_));
+                                    capacity = grant->size();
+                                }
+                                if (grant)
+                                    grant->commit(capacity);
+                                auto* chunk = msg.mutable_chunk();
+                                chunk->set_offset(cur_off + sent);
+                                chunk->set_data(cur_data.data() + sent, capacity);
+                                if (!co_await send())
+                                    throw tx::Retryable("gRPC bidi chunk failed");
+                                sent += capacity;
+                            }
+                            auto* dg = msg.mutable_part_digest();
+                            dg->set_offset(cur_off);
+                            dg->set_length(cur_data.size());
+                            dg->set_sha256(cur_dig);
+                            dg->set_prefix(true);
+                            if (!co_await send())
+                                throw tx::Retryable("gRPC bidi digest failed");
+                        }
+                        while (co_await win.advance(stop_));
+                        op->initiate_writes_done();
+                        if (!co_await op->wait_for_writes_done(cobalt::use_op))
+                            throw tx::Retryable("gRPC bidi writes_done failed");
+                    }
+                    catch (...)
+                    {
+                        wr_err = std::current_exception();
+                        op->context().TryCancel();
+                    }
+                    co_await win.waitPrefetch();
+                    co_await rd;
+                    auto status = co_await op->wait_for_finish(cobalt::use_op);
+                    if (wr_err)
+                        std::rethrow_exception(wr_err);
+                    if (rd_err)
+                        std::rethrow_exception(rd_err);
+                    checkStatus(status);
+                    if (!win.empty())
+                        throw tx::Retryable("Incomplete gRPC stream ACKs");
+                }
                 template <class In, class Out>
                 auto stream(void (Stub::async::*method)(::grpc::ClientContext*, Out*,
                                                         ::grpc::ClientWriteReactor<In>*),
@@ -579,6 +705,7 @@ namespace netdisk::service::grpc
                             r.chunk_ = c.max_chunk_bytes();
                             r.cross_ = c.cross_protocol();
                             r.prefix_digest_ = c.prefix_digest();
+                            r.stream_upload_ = c.stream_upload();
                         }
                         co_return r;
                     }
@@ -628,6 +755,8 @@ namespace netdisk::service::grpc
                     {
                         if (t.delta_)
                             co_await stream(&Stub::async::WriteUploadDelta, x, out);
+                        else if (x.prefix_digest_ && x.stream_upload_)
+                            co_await streamBidi(x, out);
                         else
                             co_await stream(&Stub::async::WriteUpload, x, out);
                     }

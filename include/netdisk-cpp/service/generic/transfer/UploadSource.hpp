@@ -38,6 +38,9 @@ namespace netdisk::service::transfer
             void installPrefetched(std::vector<char>&& block, utils::Sha256&& candidate,
                                    std::string&& part);
             void accept(std::uint64_t end, std::string_view digest);
+            void acceptStream(std::uint64_t end, utils::Sha256&& confirmed,
+                              std::string_view digest);
+            auto takeBlock() -> std::vector<char>;
             auto ordinary(std::size_t limit) -> std::string_view;
             auto offset() const { return offset_; }
             auto size() const { return size_; }

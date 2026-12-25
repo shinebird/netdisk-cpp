@@ -297,6 +297,9 @@ namespace netdisk::controller::grpc
             auto WriteUpload(::grpc::CallbackServerContext* context,
                              transfer::v1::UploadStatus* response)
                 -> ::grpc::ServerReadReactor<transfer::v1::WriteUploadRequest>* override;
+            auto StreamUpload(::grpc::CallbackServerContext* context)
+                -> ::grpc::ServerBidiReactor<transfer::v1::WriteUploadRequest,
+                                             transfer::v1::UploadStatus>* override;
 
         private:
             boost::asio::any_io_executor executor_;

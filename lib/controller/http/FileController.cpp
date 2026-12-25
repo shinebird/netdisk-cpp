@@ -672,7 +672,8 @@ namespace netdisk::controller::http
                         {"receiptTtlSeconds",     tx::receipt_seconds},
                         {       "persistent",                    true},
                         {    "crossProtocol", config.uploads_->cross_},
-                        {     "prefixDigest",                    true}
+                        {     "prefixDigest",                    true},
+                        {     "streamUpload",                    true}
                     };
                 }
                 return boost::json::serialize(result);

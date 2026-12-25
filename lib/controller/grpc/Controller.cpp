@@ -22,9 +22,11 @@
 
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <expected>
 #include <iterator>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <stop_token>
@@ -39,6 +41,7 @@
 #include <boost/asio/detached.hpp>
 #include <boost/asio/post.hpp>
 #include <boost/asio/strand.hpp>
+#include <boost/asio/uses_executor.hpp>
 #include <boost/cobalt.hpp>
 #include <boost/scope/scope_exit.hpp>
 
@@ -1119,35 +1122,166 @@ namespace netdisk::controller::grpc
             ::grpc::Status result;
             try
             {
-                for (;;)
+                struct WriteItem
                 {
-                    input.Clear();
-                    reactor.initiate_read(input);
-                    bool read = co_await reactor.wait_for_read(cobalt::use_op);
-                    call.check(stop);
-                    if (!read)
-                        break;
-                    if (flow->limited() && input.has_chunk())
-                        co_await flow->consume(input.chunk().data().size(), stop);
-                    auto accept = [&]
+                        int kind_{};
+                        std::uint64_t offset_{};
+                        std::uint64_t length_{};
+                        std::string data_;
+                        bool flag_{};
+                };
+                constexpr std::size_t max_slots = 16;
+                struct PipeState
+                {
+                        std::mutex mu_;
+                        std::deque<WriteItem> q_;
+                        std::exception_ptr err_;
+                };
+                auto pipe = std::make_shared<PipeState>();
+                const auto conn_ex = co_await cobalt::this_coro::executor;
+                std::optional<cobalt::promise<void>> active;
+                auto drain = [&](asio::executor_arg_t, cobalt::executor) -> cobalt::promise<void>
+                {
+                    auto job = [pipe, &writer, &call, uploads, stop]()
                     {
-                        call.check(stop);
-                        if (!writer && input.has_header() && input.header().has_offset())
-                            writer = uploads->open(call.owner_, input.header().upload_id(),
-                                                   input.header().offset(), false, {}, false,
-                                                   input.header().prefix_digest());
-                        else if (writer && input.has_chunk())
-                            writer->append(input.chunk().offset(), input.chunk().data(),
-                                           [&] { call.check(stop); });
-                        else if (writer && input.has_part_digest())
+                        while (true)
                         {
-                            const auto& d = input.part_digest();
-                            writer->checkpoint(d.offset(), d.length(), d.sha256(), d.prefix());
+                            WriteItem item;
+                            {
+                                std::lock_guard lk(pipe->mu_);
+                                if (pipe->q_.empty())
+                                    return;
+                                item = std::move(pipe->q_.front());
+                                pipe->q_.pop_front();
+                            }
+                            call.check(stop);
+                            if (item.kind_ == 0 && !writer)
+                                writer = uploads->open(call.owner_, item.data_, item.offset_, false,
+                                                       {}, false, item.flag_);
+                            else if (item.kind_ == 1 && writer)
+                                writer->append(item.offset_, item.data_, [&] { call.check(stop); });
+                            else if (item.kind_ == 2 && writer)
+                                writer->checkpoint(item.offset_, item.length_, item.data_,
+                                                   item.flag_);
+                            else
+                                throw tx::UploadError(tx::Issue::invalid, "Invalid write sequence");
+                        }
+                    };
+                    try
+                    {
+                        co_await work::run(call.workers_, work::WorkKind::file, job, stop);
+                    }
+                    catch (...)
+                    {
+                        std::lock_guard lk(pipe->mu_);
+                        if (!pipe->err_)
+                            pipe->err_ = std::current_exception();
+                    }
+                };
+                auto flush_pipe = [&]() -> cobalt::task<void>
+                {
+                    while (true)
+                    {
+                        if (active)
+                        {
+                            co_await *active;
+                            active.reset();
+                        }
+                        std::lock_guard lk(pipe->mu_);
+                        if (pipe->err_)
+                            std::rethrow_exception(pipe->err_);
+                        if (pipe->q_.empty())
+                            break;
+                        active.emplace(drain(asio::executor_arg, conn_ex));
+                    }
+                };
+                std::exception_ptr loop_err;
+                try
+                {
+                    for (;;)
+                    {
+                        input.Clear();
+                        reactor.initiate_read(input);
+                        bool read = co_await reactor.wait_for_read(cobalt::use_op);
+                        call.check(stop);
+                        if (!read)
+                            break;
+                        if (flow->limited() && input.has_chunk())
+                            co_await flow->consume(input.chunk().data().size(), stop);
+                        WriteItem item;
+                        if (input.has_header() && input.header().has_offset())
+                        {
+                            item.kind_ = 0;
+                            item.offset_ = input.header().offset();
+                            item.data_ = std::move(*input.mutable_header()->mutable_upload_id());
+                            item.flag_ = input.header().prefix_digest();
+                        }
+                        else if (input.has_chunk())
+                        {
+                            item.kind_ = 1;
+                            item.offset_ = input.chunk().offset();
+                            item.data_ = std::move(*input.mutable_chunk()->mutable_data());
+                        }
+                        else if (input.has_part_digest())
+                        {
+                            item.kind_ = 2;
+                            auto& d = *input.mutable_part_digest();
+                            item.offset_ = d.offset();
+                            item.length_ = d.length();
+                            item.data_ = std::move(*d.mutable_sha256());
+                            item.flag_ = d.prefix();
                         }
                         else
                             throw tx::UploadError(tx::Issue::invalid, "Invalid write sequence");
-                    };
-                    co_await work::run(call.workers_, work::WorkKind::file, accept, stop);
+                        std::size_t qsz{};
+                        {
+                            std::lock_guard lk(pipe->mu_);
+                            if (pipe->err_)
+                                std::rethrow_exception(pipe->err_);
+                            qsz = pipe->q_.size();
+                        }
+                        if (qsz >= max_slots && active)
+                        {
+                            co_await *active;
+                            active.reset();
+                            std::lock_guard lk(pipe->mu_);
+                            if (pipe->err_)
+                                std::rethrow_exception(pipe->err_);
+                        }
+                        bool need_spawn = false;
+                        {
+                            std::lock_guard lk(pipe->mu_);
+                            pipe->q_.push_back(std::move(item));
+                            need_spawn = !active.has_value();
+                        }
+                        if (active && active->ready())
+                        {
+                            co_await *active;
+                            active.reset();
+                            std::lock_guard lk(pipe->mu_);
+                            if (pipe->err_)
+                                std::rethrow_exception(pipe->err_);
+                            need_spawn = !pipe->q_.empty();
+                        }
+                        if (need_spawn)
+                            active.emplace(drain(asio::executor_arg, conn_ex));
+                    }
+                    co_await flush_pipe();
+                }
+                catch (...)
+                {
+                    loop_err = std::current_exception();
+                }
+                if (loop_err)
+                {
+                    try
+                    {
+                        co_await flush_pipe();
+                    }
+                    catch (...)
+                    {
+                    }
+                    std::rethrow_exception(loop_err);
                 }
                 if (!writer)
                     throw tx::UploadError(tx::Issue::invalid, "Missing header");
@@ -1269,6 +1403,7 @@ namespace netdisk::controller::grpc
                         caps->set_persistent(true);
                         caps->set_cross_protocol(uploads->cross_);
                         caps->set_prefix_digest(true);
+                        caps->set_stream_upload(true);
                     }
                 }
             }
@@ -2950,6 +3085,222 @@ namespace netdisk::controller::grpc
             [batches = batches_, request](agrpc::ServerUnaryReactor&, Request& call,
                                           std::stop_token stop)
             { return batchControl(call, stop, batches, nullptr, nullptr, nullptr, request); });
+    }
+    namespace
+    {
+        using BidiWriter = agrpc::ServerBidiReactor<v1::WriteUploadRequest, v1::UploadStatus>;
+        auto streamParts(BidiWriter& reactor, Request& call, std::stop_token stop,
+                         tx::UploadService* uploads) -> cobalt::task<::grpc::Status>
+        {
+            if (!uploads)
+                co_return ::grpc::Status(::grpc::PERMISSION_DENIED, "Resumable upload disabled");
+            if (!uploads->writers_.try_acquire())
+                throw work::WorkException(work::WorkError::busy);
+            boost::scope::scope_exit release([&] { uploads->writers_.release(); });
+            auto flow = tx::admit(call.workers_.transfers_, call.owner_, tx::Direction::receive);
+            if (!flow)
+                throw work::WorkException(work::WorkError::busy);
+            const auto active = call.workers_.trackTransfer();
+            struct SItem
+            {
+                    int kind_{};
+                    std::uint64_t off_{};
+                    std::uint64_t len_{};
+                    std::string data_;
+                    bool flag_{};
+            };
+            constexpr std::size_t smax = 16;
+            struct SPipe
+            {
+                    std::mutex mu_;
+                    std::deque<SItem> q_;
+                    std::exception_ptr err_;
+            };
+            auto spipe = std::make_shared<SPipe>();
+            const auto conn_ex = co_await cobalt::this_coro::executor;
+            std::unique_ptr<tx::UploadWriter> writer;
+            std::optional<cobalt::promise<void>> sactive;
+            auto sdrain = [&](asio::executor_arg_t, cobalt::executor) -> cobalt::promise<void>
+            {
+                try
+                {
+                    while (true)
+                    {
+                        v1::UploadStatus ack;
+                        auto job = [spipe, &writer, &call, uploads, stop, &ack]() -> bool
+                        {
+                            while (true)
+                            {
+                                SItem item;
+                                {
+                                    std::lock_guard lk(spipe->mu_);
+                                    if (spipe->q_.empty())
+                                        return false;
+                                    item = std::move(spipe->q_.front());
+                                    spipe->q_.pop_front();
+                                }
+                                call.check(stop);
+                                if (item.kind_ == 0 && !writer)
+                                    writer = uploads->open(call.owner_, item.data_, item.off_,
+                                                           false, {}, false, item.flag_);
+                                else if (item.kind_ == 1 && writer)
+                                    writer->append(item.off_, item.data_,
+                                                   [&] { call.check(stop); });
+                                else if (item.kind_ == 2 && writer)
+                                {
+                                    writer->checkpoint(item.off_, item.len_, item.data_,
+                                                       item.flag_);
+                                    describe(writer->finish(), ack);
+                                    return true;
+                                }
+                                else
+                                    throw tx::UploadError(tx::Issue::invalid,
+                                                          "Invalid write sequence");
+                            }
+                        };
+                        bool has_ack =
+                            co_await work::run(call.workers_, work::WorkKind::file, job, stop);
+                        if (has_ack)
+                        {
+                            reactor.initiate_write(ack);
+                            if (!co_await reactor.wait_for_write(cobalt::use_op))
+                                throw tx::UploadError(tx::Issue::invalid, "Write closed");
+                        }
+                        std::lock_guard lk(spipe->mu_);
+                        if (spipe->q_.empty())
+                            break;
+                    }
+                }
+                catch (...)
+                {
+                    std::lock_guard lk(spipe->mu_);
+                    if (!spipe->err_)
+                        spipe->err_ = std::current_exception();
+                }
+            };
+            auto sflush = [&]() -> cobalt::task<void>
+            {
+                while (true)
+                {
+                    if (sactive)
+                    {
+                        co_await *sactive;
+                        sactive.reset();
+                    }
+                    std::lock_guard lk(spipe->mu_);
+                    if (spipe->err_)
+                        std::rethrow_exception(spipe->err_);
+                    if (spipe->q_.empty())
+                        break;
+                    sactive.emplace(sdrain(asio::executor_arg, conn_ex));
+                }
+            };
+            v1::WriteUploadRequest input;
+            ::grpc::Status result;
+            try
+            {
+                for (;;)
+                {
+                    input.Clear();
+                    reactor.initiate_read(input);
+                    bool ok = co_await reactor.wait_for_read(cobalt::use_op);
+                    call.check(stop);
+                    if (!ok)
+                        break;
+                    if (flow->limited() && input.has_chunk())
+                        co_await flow->consume(input.chunk().data().size(), stop);
+                    SItem item;
+                    if (input.has_header() && input.header().has_offset())
+                    {
+                        item.kind_ = 0;
+                        item.off_ = input.header().offset();
+                        item.data_ = std::move(*input.mutable_header()->mutable_upload_id());
+                        item.flag_ = input.header().prefix_digest();
+                    }
+                    else if (input.has_chunk())
+                    {
+                        item.kind_ = 1;
+                        item.off_ = input.chunk().offset();
+                        item.data_ = std::move(*input.mutable_chunk()->mutable_data());
+                    }
+                    else if (input.has_part_digest())
+                    {
+                        item.kind_ = 2;
+                        auto& d = *input.mutable_part_digest();
+                        item.off_ = d.offset();
+                        item.len_ = d.length();
+                        item.data_ = std::move(*d.mutable_sha256());
+                        item.flag_ = d.prefix();
+                    }
+                    else
+                        throw tx::UploadError(tx::Issue::invalid, "Invalid write sequence");
+                    std::size_t qsz{};
+                    {
+                        std::lock_guard lk(spipe->mu_);
+                        if (spipe->err_)
+                            std::rethrow_exception(spipe->err_);
+                        qsz = spipe->q_.size();
+                    }
+                    if (qsz >= smax && sactive)
+                    {
+                        co_await *sactive;
+                        sactive.reset();
+                        std::lock_guard lk(spipe->mu_);
+                        if (spipe->err_)
+                            std::rethrow_exception(spipe->err_);
+                    }
+                    bool need = false;
+                    {
+                        std::lock_guard lk(spipe->mu_);
+                        spipe->q_.push_back(std::move(item));
+                        need = !sactive.has_value();
+                    }
+                    if (sactive && sactive->ready())
+                    {
+                        co_await *sactive;
+                        sactive.reset();
+                        std::lock_guard lk(spipe->mu_);
+                        if (spipe->err_)
+                            std::rethrow_exception(spipe->err_);
+                        need = !spipe->q_.empty();
+                    }
+                    if (need)
+                        sactive.emplace(sdrain(asio::executor_arg, conn_ex));
+                }
+                co_await sflush();
+                if (!writer)
+                    throw tx::UploadError(tx::Issue::invalid, "Missing header");
+            }
+            catch (...)
+            {
+                result = failure();
+            }
+            if (sactive)
+            {
+                try
+                {
+                    co_await *sactive;
+                }
+                catch (...)
+                {
+                }
+                sactive.reset();
+            }
+            auto cleanup = [&] { writer.reset(); };
+            co_await work::run(call.workers_, work::WorkKind::file, cleanup);
+            co_return result;
+        }
+    } // namespace
+
+    auto TransferController::StreamUpload(::grpc::CallbackServerContext* context)
+        -> ::grpc::ServerBidiReactor<transfer::v1::WriteUploadRequest, transfer::v1::UploadStatus>*
+    {
+        return startCall<BidiWriter>(
+            executor_,
+            {*context, authentication_, workers_, ready_.load(), bearer(*context),
+             Permission::upload_file},
+            [uploads = resumable_](BidiWriter& reactor, Request& call, std::stop_token stop)
+            { return streamParts(reactor, call, stop, uploads); });
     }
     void registerAll(::grpc::ServerBuilder& builder, TransferController& controller)
     {

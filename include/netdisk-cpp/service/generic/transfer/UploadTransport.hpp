@@ -27,7 +27,7 @@ namespace netdisk::service::transfer
             std::uint64_t size_{}, offset_{}, verified_{};
             std::int64_t committed_{};
             unsigned checkpoint_{}, chunk_{};
-            bool ordinary_{}, cross_{}, prefix_digest_{};
+            bool ordinary_{}, cross_{}, prefix_digest_{}, stream_upload_{};
             bool supports_delta_{};
             repository::FileDeltaRecord delta_;
             std::string signatures_;
@@ -44,7 +44,7 @@ namespace netdisk::service::transfer
             std::unique_ptr<UploadSource> source_;
             unsigned chunk_{};
             unsigned first_block_{};
-            bool prefix_digest_{};
+            bool prefix_digest_{}, stream_upload_{};
             repository::FileDeltaRecord progress_delta_;
             std::optional<utils::delta::DeltaPlan> plan_;
             std::vector<utils::delta::DeltaSlice> slices_;

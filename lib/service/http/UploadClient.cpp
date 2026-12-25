@@ -3,6 +3,7 @@
 #include "TransferConnection.hpp"
 #include "netdisk-cpp/core/http/detail/ChunkBuffer.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
+#include "netdisk-cpp/service/generic/transfer/UploadStream.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadTask.hpp"
 #include "netdisk-cpp/service/http/ArchiveConflict.hpp"
 #include "netdisk-cpp/service/http/ArchiveLinks.hpp"
@@ -11,8 +12,12 @@
 
 #include <charconv>
 #include <chrono>
+#include <cstring>
 
+#include <boost/asio/as_tuple.hpp>
+#include <boost/asio/redirect_error.hpp>
 #include <boost/asio/steady_timer.hpp>
+#include <boost/asio/uses_executor.hpp>
 #include <boost/asio/write.hpp>
 #include <boost/beast/core/flat_buffer.hpp>
 #include <boost/beast/http.hpp>
@@ -113,6 +118,8 @@ namespace netdisk::service::http
                     r.cross_ = caps->at("crossProtocol").as_bool();
                     if (auto pd = caps->try_at("prefixDigest"); pd && pd->is_bool())
                         r.prefix_digest_ = pd->as_bool();
+                    if (auto su = caps->try_at("streamUpload"); su && su->is_bool())
+                        r.stream_upload_ = su->as_bool();
                     if (!r.checkpoint_ || !r.chunk_)
                         throw std::runtime_error("Invalid upload capabilities");
                 }
@@ -171,6 +178,183 @@ namespace netdisk::service::http
                     input_.consume(input_.size());
                 }
 
+                auto streamUpload(Transfer& x, const std::string& token) -> cobalt::task<Reply>
+                {
+                    if (!connection_)
+                    {
+                        stop_ = std::stop_source{};
+                        connection_ = std::make_unique<TransferConnection>(
+                            executor_, tls_, boost::urls::parse_authority(authority_).value(),
+                            stop_.get_token(), 1028 * 1024);
+                    }
+                    std::stop_callback cancel(user_stop_, [source = stop_]() mutable
+                                              { source.request_stop(); });
+                    auto& socket = connection_->stream();
+                    if (!socket.next_layer().is_open())
+                        co_await connection_->connect(true, options_.outbound_);
+                    const auto& t = x.task_;
+                    const auto start_off = x.source_->offset();
+                    Header header(wire::verb::post, "/service/file/uploads/write", 11);
+                    header.set(wire::field::host, authority_);
+                    header.set("username", x.options_.username_);
+                    header.set("Token", token);
+                    header.set("Upload-Id", tx::hex(t.id_));
+                    header.set("Upload-Offset", std::to_string(start_off));
+                    header.set("Upload-Stream", "1");
+                    header.set(wire::field::content_type, "application/octet-stream");
+                    header.chunked(true);
+                    wire::request_serializer<wire::empty_body> hwriter(header);
+                    co_await wire::async_write_header(socket, hwriter, cobalt::use_op);
+                    tx::StreamWindow win(x);
+                    Reply last_reply;
+                    std::exception_ptr rd_err;
+                    bool rd_done = false;
+                    asio::steady_timer wake(executor_);
+                    wake.expires_at(asio::steady_timer::time_point::max());
+                    static constexpr std::size_t kChunkCap = 1024U * 1024U;
+                    core::http::detail::ChunkBuffer cbuf(kChunkCap);
+                    auto send_framed = [&](std::size_t size) -> cobalt::task<void>
+                    {
+                        auto framed = cbuf.frame(size);
+                        co_await asio::async_write(
+                            socket, framed, core::http::detail::WriteRemaining(framed.size()),
+                            cobalt::use_op);
+                    };
+                    const auto conn_ex = co_await cobalt::this_coro::executor;
+                    auto reader = [&](asio::executor_arg_t,
+                                      cobalt::executor) -> cobalt::promise<void>
+                    {
+                        try
+                        {
+                            wire::response_parser<wire::buffer_body> rp;
+                            rp.body_limit(1024ULL * 1024 * 64);
+                            co_await wire::async_read_header(socket, input_, rp, cobalt::use_op);
+                            if (rp.get().result_int() != 200)
+                                throw std::runtime_error("Stream HTTP " +
+                                                         std::to_string(rp.get().result_int()));
+                            std::string acc;
+                            std::string buf(64 * 1024, '\0');
+                            auto& b = rp.get().body();
+                            while (!rp.is_done())
+                            {
+                                b.data = buf.data();
+                                b.size = buf.size();
+                                auto [ec, used] = co_await wire::async_read_some(
+                                    socket, input_, rp, asio::as_tuple(cobalt::use_op));
+                                if (ec && ec != wire::error::need_buffer)
+                                    throw boost::system::system_error(ec);
+                                acc.append(buf.data(), buf.size() - b.size);
+                                while (true)
+                                {
+                                    auto nl = acc.find('\n');
+                                    if (nl == std::string::npos)
+                                        break;
+                                    auto line = std::string_view(acc).substr(0, nl);
+                                    if (!line.empty())
+                                    {
+                                        auto doc = json::parse(line);
+                                        auto r = decode(Operation::write, doc);
+                                        win.acceptAck(r.offset_, r.prefix_);
+                                        last_reply = std::move(r);
+                                        wake.cancel();
+                                    }
+                                    acc.erase(0, nl + 1);
+                                }
+                            }
+                            if (!rp.keep_alive() || input_.size())
+                                disconnect();
+                        }
+                        catch (...)
+                        {
+                            rd_err = std::current_exception();
+                            wake.cancel();
+                        }
+                        rd_done = true;
+                    };
+                    auto rd = reader(asio::executor_arg, conn_ex);
+                    auto put_u64 = [](char* p, std::uint64_t v)
+                    {
+                        for (int i = 0; i < 8; ++i)
+                            p[i] = static_cast<char>((v >> (i * 8)) & 0xFF);
+                    };
+                    std::exception_ptr wr_err;
+                    try
+                    {
+                        do
+                        {
+                            while (win.inflight() >= tx::StreamWindow::max_inflight && !rd_err &&
+                                   !rd_done)
+                            {
+                                wake.expires_at(asio::steady_timer::time_point::max());
+                                boost::system::error_code ec;
+                                co_await wake.async_wait(asio::redirect_error(cobalt::use_op, ec));
+                            }
+                            if (rd_err)
+                                std::rethrow_exception(rd_err);
+                            const auto cur_off = win.curOffset();
+                            const auto cur_data = win.curData();
+                            const auto& cur_dig = win.curDigest();
+                            win.pushCurrent();
+                            win.beginPrefetch(conn_ex, options_.stop_);
+                            auto dst = cbuf.payload();
+                            put_u64(dst.data(), cur_off);
+                            put_u64(dst.data() + 8, cur_data.size());
+                            std::memcpy(dst.data() + 16, cur_dig.data(), 32);
+                            std::size_t first_take =
+                                std::min<std::size_t>(kChunkCap - 48U, cur_data.size());
+                            x.check();
+                            std::optional<tx::RateGrant> first_grant;
+                            if (options_.flow_.limited() && first_take)
+                            {
+                                first_grant.emplace(
+                                    co_await options_.flow_.acquire(first_take, options_.stop_));
+                                first_take = first_grant->size();
+                            }
+                            if (first_grant)
+                                first_grant->commit(first_take);
+                            std::memcpy(dst.data() + 48, cur_data.data(), first_take);
+                            co_await send_framed(48U + first_take);
+                            std::size_t sent = first_take;
+                            while (sent < cur_data.size())
+                            {
+                                x.check();
+                                std::size_t blk =
+                                    std::min<std::size_t>(kChunkCap, cur_data.size() - sent);
+                                std::optional<tx::RateGrant> grant;
+                                if (options_.flow_.limited())
+                                {
+                                    grant.emplace(
+                                        co_await options_.flow_.acquire(blk, options_.stop_));
+                                    blk = grant->size();
+                                }
+                                if (grant)
+                                    grant->commit(blk);
+                                std::memcpy(dst.data(), cur_data.data() + sent, blk);
+                                co_await send_framed(blk);
+                                sent += blk;
+                            }
+                        }
+                        while (co_await win.advance(options_.stop_));
+                        auto dst = cbuf.payload();
+                        std::memset(dst.data(), 0, 16);
+                        co_await send_framed(16);
+                        co_await send_framed(0);
+                    }
+                    catch (...)
+                    {
+                        wr_err = std::current_exception();
+                        disconnect();
+                    }
+                    co_await win.waitPrefetch();
+                    co_await rd;
+                    if (wr_err)
+                        std::rethrow_exception(wr_err);
+                    if (rd_err)
+                        std::rethrow_exception(rd_err);
+                    if (!win.empty())
+                        throw tx::Retryable("Incomplete stream ACKs");
+                    co_return last_reply;
+                }
                 auto request(Header& header, std::string_view body, Transfer* x = nullptr)
                     -> cobalt::task<wire::response<wire::string_body>>
                 {
@@ -285,6 +469,8 @@ namespace netdisk::service::http
                     std::string control;
                     std::string_view body;
                     Transfer* file = nullptr;
+                    if (op == Operation::write && !t.delta_ && x.prefix_digest_ && x.stream_upload_)
+                        co_return co_await peer_.streamUpload(x, token_);
                     if (op == Operation::capabilities)
                         header.target("/service/capabilities");
                     else if (op == Operation::ordinary)

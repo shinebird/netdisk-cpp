@@ -5,10 +5,17 @@
 #include "netdisk-cpp/service/http/FileDelta.hpp"
 #include "netdisk-cpp/service/http/TransferFlow.hpp"
 
+#include <array>
 #include <charconv>
+#include <deque>
+#include <mutex>
+#include <optional>
 #include <span>
 #include <string_view>
+#include <vector>
 
+#include <boost/asio/uses_executor.hpp>
+#include <boost/asio/write.hpp>
 #include <boost/cobalt.hpp>
 #include <boost/json.hpp>
 #include <boost/scope/scope_exit.hpp>
@@ -23,6 +30,9 @@ namespace netdisk::controller::http
         namespace json = boost::json;
         namespace http = boost::beast::http;
         using Status = http::status;
+        struct StreamDone
+        {
+        };
         struct Reply
         {
                 Status status_;
@@ -280,6 +290,258 @@ namespace netdisk::controller::http
                 };
                 auto id = tx::binary(header("Upload-Id"), 16);
                 auto offset = number(header("Upload-Offset"));
+                if (body.get().count("Upload-Stream") && body.get()["Upload-Stream"] == "1")
+                {
+                    if (!service->writers_.try_acquire())
+                        throw tx::UploadError(tx::Issue::limit, "Too many uploads");
+                    boost::scope::scope_exit release([&] { service->writers_.release(); });
+                    auto active_tx = config.workers().trackTransfer();
+                    auto stop = config.workers().stopToken();
+                    const auto conn_ex = co_await boost::cobalt::this_coro::executor;
+                    auto open_fn = [&]
+                    { writer = service->open(owner, id, offset, false, {}, false, true); };
+                    co_await work::run(config.workers(), work::WorkKind::file, open_fn);
+                    static constexpr std::string_view resp_hdr =
+                        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n"
+                        "Content-Type: application/x-ndjson\r\nConnection: keep-alive\r\n\r\n";
+                    co_await boost::asio::async_write(stream, boost::asio::buffer(resp_hdr),
+                                                      boost::cobalt::use_op);
+                    buffer.reserve(64U * 1024U);
+                    auto source = service::http::pacedSource(
+                        core::http::fromHttpBody(stream, buffer, body), flow, stop);
+                    auto exact = [&](std::span<char> dest) -> boost::cobalt::task<void>
+                    {
+                        while (!dest.empty())
+                        {
+                            auto n = co_await source(dest);
+                            require(n && n <= dest.size());
+                            dest = dest.subspan(n);
+                        }
+                    };
+                    auto send_chunk = [&](std::string_view payload) -> boost::cobalt::task<void>
+                    {
+                        std::array<char, 32> hbuf{};
+                        auto [ptr, ec] = std::to_chars(hbuf.data(), hbuf.data() + hbuf.size(),
+                                                       payload.size(), 16);
+                        std::string frame;
+                        frame.reserve(payload.size() + 24);
+                        frame.append(hbuf.data(), static_cast<std::size_t>(ptr - hbuf.data()));
+                        frame.append("\r\n");
+                        frame.append(payload);
+                        frame.append("\r\n");
+                        co_await boost::asio::async_write(stream, boost::asio::buffer(frame),
+                                                          boost::cobalt::use_op);
+                    };
+                    struct SItem
+                    {
+                            int kind_{};
+                            std::uint64_t off_{};
+                            std::uint64_t len_{};
+                            std::string data_;
+                    };
+                    constexpr std::size_t smax = 16;
+                    struct SPipe
+                    {
+                            std::mutex mu_;
+                            std::deque<SItem> q_;
+                            std::vector<std::string> pool_;
+                            std::exception_ptr err_;
+                    };
+                    auto spipe = std::make_shared<SPipe>();
+                    std::optional<boost::cobalt::promise<void>> sactive;
+                    auto sdrain = [&](boost::asio::executor_arg_t,
+                                      boost::cobalt::executor) -> boost::cobalt::promise<void>
+                    {
+                        try
+                        {
+                            while (true)
+                            {
+                                std::string ack;
+                                auto job = [spipe, &writer, stop, &ack]() -> bool
+                                {
+                                    auto check = [&]
+                                    {
+                                        if (stop.stop_requested())
+                                            throw work::WorkException(work::WorkError::stopping);
+                                    };
+                                    while (true)
+                                    {
+                                        SItem item;
+                                        {
+                                            std::lock_guard lk(spipe->mu_);
+                                            if (spipe->q_.empty())
+                                                return false;
+                                            item = std::move(spipe->q_.front());
+                                            spipe->q_.pop_front();
+                                        }
+                                        if (item.kind_ == 1)
+                                        {
+                                            writer->append(item.off_, item.data_, check);
+                                            std::lock_guard lk(spipe->mu_);
+                                            item.data_.clear();
+                                            if (spipe->pool_.size() < smax)
+                                                spipe->pool_.push_back(std::move(item.data_));
+                                        }
+                                        else
+                                        {
+                                            writer->checkpoint(item.off_, item.len_, item.data_,
+                                                               true);
+                                            ack = json::serialize(describe(writer->finish()));
+                                            ack.push_back('\n');
+                                            return true;
+                                        }
+                                    }
+                                };
+                                bool has_ack =
+                                    co_await work::run(config.workers(), work::WorkKind::file, job);
+                                if (has_ack)
+                                    co_await send_chunk(ack);
+                                std::lock_guard lk(spipe->mu_);
+                                if (spipe->q_.empty())
+                                    break;
+                            }
+                        }
+                        catch (...)
+                        {
+                            std::lock_guard lk(spipe->mu_);
+                            if (!spipe->err_)
+                                spipe->err_ = std::current_exception();
+                        }
+                    };
+                    auto sflush = [&]() -> boost::cobalt::task<void>
+                    {
+                        while (true)
+                        {
+                            if (sactive)
+                            {
+                                co_await *sactive;
+                                sactive.reset();
+                            }
+                            std::lock_guard lk(spipe->mu_);
+                            if (spipe->err_)
+                                std::rethrow_exception(spipe->err_);
+                            if (spipe->q_.empty())
+                                break;
+                            sactive.emplace(sdrain(boost::asio::executor_arg, conn_ex));
+                        }
+                    };
+                    auto push_item = [&](SItem item) -> boost::cobalt::task<void>
+                    {
+                        std::size_t qsz{};
+                        {
+                            std::lock_guard lk(spipe->mu_);
+                            if (spipe->err_)
+                                std::rethrow_exception(spipe->err_);
+                            qsz = spipe->q_.size();
+                        }
+                        if (qsz >= smax && sactive)
+                        {
+                            co_await *sactive;
+                            sactive.reset();
+                            std::lock_guard lk(spipe->mu_);
+                            if (spipe->err_)
+                                std::rethrow_exception(spipe->err_);
+                        }
+                        bool need = false;
+                        {
+                            std::lock_guard lk(spipe->mu_);
+                            spipe->q_.push_back(std::move(item));
+                            need = !sactive.has_value();
+                        }
+                        if (sactive && sactive->ready())
+                        {
+                            co_await *sactive;
+                            sactive.reset();
+                            std::lock_guard lk(spipe->mu_);
+                            if (spipe->err_)
+                                std::rethrow_exception(spipe->err_);
+                            need = !spipe->q_.empty();
+                        }
+                        if (need)
+                            sactive.emplace(sdrain(boost::asio::executor_arg, conn_ex));
+                    };
+                    auto read_u64 = [](const char* p) -> std::uint64_t
+                    {
+                        std::uint64_t v{};
+                        for (int i = 0; i < 8; ++i)
+                            v |= std::uint64_t(static_cast<unsigned char>(p[i])) << (i * 8);
+                        return v;
+                    };
+                    std::exception_ptr serr;
+                    try
+                    {
+                        while (true)
+                        {
+                            std::array<char, 16> hdr{};
+                            co_await exact(hdr);
+                            const auto poff = read_u64(hdr.data());
+                            const auto plen = read_u64(hdr.data() + 8);
+                            if (plen == 0)
+                                break;
+                            require(plen <= tx::checkpoint_bytes);
+                            std::string pdig(32, '\0');
+                            co_await exact(pdig);
+                            std::uint64_t pused = 0;
+                            while (pused < plen)
+                            {
+                                std::string buf;
+                                {
+                                    std::lock_guard lk(spipe->mu_);
+                                    if (!spipe->pool_.empty())
+                                    {
+                                        buf = std::move(spipe->pool_.back());
+                                        spipe->pool_.pop_back();
+                                    }
+                                }
+                                const auto want = static_cast<std::size_t>(
+                                    std::min<std::uint64_t>(tx::chunk_bytes, plen - pused));
+                                buf.resize(want);
+                                std::size_t got = 0;
+                                while (got < want)
+                                {
+                                    auto n = co_await source(
+                                        std::span<char>(buf.data() + got, want - got));
+                                    require(n && n <= want - got);
+                                    got += n;
+                                }
+                                co_await push_item(SItem{1, poff + pused, want, std::move(buf)});
+                                pused += want;
+                            }
+                            co_await push_item(SItem{2, poff, plen, std::move(pdig)});
+                        }
+                        std::array<char, 1> eof_buf{};
+                        require((co_await source(eof_buf)) == 0);
+                        require(body.is_done());
+                        co_await sflush();
+                        static constexpr std::string_view term = "0\r\n\r\n";
+                        co_await boost::asio::async_write(stream, boost::asio::buffer(term),
+                                                          boost::cobalt::use_op);
+                        extra_data = StreamDone{};
+                        auto cleanup = [&] { writer.reset(); };
+                        co_await work::run(config.workers(), work::WorkKind::file, cleanup);
+                        body.get().body() = {};
+                        co_return pro::make_proxy<core::http::proxy::Request>(
+                            std::move(body.get()));
+                    }
+                    catch (...)
+                    {
+                        serr = std::current_exception();
+                    }
+                    try
+                    {
+                        co_await sflush();
+                    }
+                    catch (...)
+                    {
+                    }
+                    if (writer)
+                    {
+                        auto cleanup = [&] { writer.reset(); };
+                        co_await work::run(config.workers(), work::WorkKind::file, cleanup);
+                    }
+                    body.get().keep_alive(false);
+                    std::rethrow_exception(serr);
+                }
                 const bool prefix_digest = body.get().count("Upload-Prefix-SHA256") != 0;
                 if (prefix_digest)
                     require(body.get().count("Upload-Part-SHA256") == 0);
@@ -385,26 +647,148 @@ namespace netdisk::controller::http
                     require((co_await source(block)) == 0);
                 }
                 else
-                    while (const auto n = co_await source(block.subspan(filled)))
+                {
+                    constexpr std::size_t max_slots = 16;
+                    struct PipeState
                     {
-                        require(n <= *length - used - filled);
-                        filled += n;
-                        if (filled < block.size() && used + filled < *length)
-                            continue;
-                        auto append = [&]
+                            std::mutex mu_;
+                            std::deque<std::pair<std::uint64_t, std::string>> q_;
+                            std::vector<std::string> pool_;
+                            std::exception_ptr err_;
+                    };
+                    auto pipe = std::make_shared<PipeState>();
+                    std::optional<boost::cobalt::promise<void>> active;
+                    auto stop = config.workers().stopToken();
+                    const auto conn_ex = co_await boost::cobalt::this_coro::executor;
+                    auto drain = [&](boost::asio::executor_arg_t,
+                                     boost::cobalt::executor) -> boost::cobalt::promise<void>
+                    {
+                        auto job = [pipe, &writer, stop]()
                         {
-                            writer->append(offset + used, {block.data(), filled},
-                                           [&]
-                                           {
-                                               if (config.workers().stopToken().stop_requested())
-                                                   throw work::WorkException(
-                                                       work::WorkError::stopping);
-                                           });
+                            auto check = [&]
+                            {
+                                if (stop.stop_requested())
+                                    throw work::WorkException(work::WorkError::stopping);
+                            };
+                            while (true)
+                            {
+                                std::pair<std::uint64_t, std::string> item;
+                                {
+                                    std::lock_guard lk(pipe->mu_);
+                                    if (pipe->q_.empty())
+                                        return;
+                                    item = std::move(pipe->q_.front());
+                                    pipe->q_.pop_front();
+                                }
+                                writer->append(item.first, item.second, check);
+                                std::lock_guard lk(pipe->mu_);
+                                item.second.clear();
+                                if (pipe->pool_.size() < max_slots)
+                                    pipe->pool_.push_back(std::move(item.second));
+                            }
                         };
-                        co_await work::run(config.workers(), work::WorkKind::file, append);
-                        used += filled;
-                        filled = 0;
+                        try
+                        {
+                            co_await work::run(config.workers(), work::WorkKind::file, job);
+                        }
+                        catch (...)
+                        {
+                            std::lock_guard lk(pipe->mu_);
+                            if (!pipe->err_)
+                                pipe->err_ = std::current_exception();
+                        }
+                    };
+                    auto flush_pipe = [&]() -> boost::cobalt::task<void>
+                    {
+                        while (true)
+                        {
+                            if (active)
+                            {
+                                co_await *active;
+                                active.reset();
+                            }
+                            std::lock_guard lk(pipe->mu_);
+                            if (pipe->err_)
+                                std::rethrow_exception(pipe->err_);
+                            if (pipe->q_.empty())
+                                break;
+                            active.emplace(drain(boost::asio::executor_arg, conn_ex));
+                        }
+                    };
+                    std::string cur;
+                    cur.resize(tx::chunk_bytes);
+                    std::exception_ptr loop_err;
+                    try
+                    {
+                        while (const auto n = co_await source(
+                                   std::span<char>(cur.data() + filled, cur.size() - filled)))
+                        {
+                            require(n <= *length - used - filled);
+                            filled += n;
+                            if (filled < cur.size() && used + filled < *length)
+                                continue;
+                            cur.resize(filled);
+                            std::size_t qsz{};
+                            {
+                                std::lock_guard lk(pipe->mu_);
+                                if (pipe->err_)
+                                    std::rethrow_exception(pipe->err_);
+                                qsz = pipe->q_.size();
+                            }
+                            if (qsz >= max_slots && active)
+                            {
+                                co_await *active;
+                                active.reset();
+                                std::lock_guard lk(pipe->mu_);
+                                if (pipe->err_)
+                                    std::rethrow_exception(pipe->err_);
+                            }
+                            bool need_spawn = false;
+                            std::string next_buf;
+                            {
+                                std::lock_guard lk(pipe->mu_);
+                                pipe->q_.emplace_back(offset + used, std::move(cur));
+                                need_spawn = !active.has_value();
+                                if (!pipe->pool_.empty())
+                                {
+                                    next_buf = std::move(pipe->pool_.back());
+                                    pipe->pool_.pop_back();
+                                }
+                            }
+                            if (active && active->ready())
+                            {
+                                co_await *active;
+                                active.reset();
+                                std::lock_guard lk(pipe->mu_);
+                                if (pipe->err_)
+                                    std::rethrow_exception(pipe->err_);
+                                need_spawn = !pipe->q_.empty();
+                            }
+                            if (need_spawn)
+                                active.emplace(drain(boost::asio::executor_arg, conn_ex));
+                            used += filled;
+                            filled = 0;
+                            cur = std::move(next_buf);
+                            cur.resize(tx::chunk_bytes);
+                        }
+                        co_await flush_pipe();
                     }
+                    catch (...)
+                    {
+                        loop_err = std::current_exception();
+                    }
+                    if (loop_err)
+                    {
+                        try
+                        {
+                            co_await flush_pipe();
+                        }
+                        catch (...)
+                        {
+                        }
+                        std::rethrow_exception(loop_err);
+                    }
+                }
                 require(body.is_done() && used == *length);
                 auto finish = [&]
                 {
@@ -489,6 +873,8 @@ namespace netdisk::controller::http
         }
         NETDISK_CONTROLLER_RESPONSE(resumableUpload)
         {
+            if (std::any_cast<StreamDone>(&extra_data))
+                co_return;
             Reply reply;
             if (const auto* result = std::any_cast<Reply>(&extra_data))
                 reply = *result;

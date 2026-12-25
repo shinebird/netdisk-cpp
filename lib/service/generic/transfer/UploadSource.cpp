@@ -181,6 +181,21 @@ namespace netdisk::service::transfer
         offset_ = end;
         part_.clear();
     }
+    auto UploadSource::takeBlock() -> std::vector<char>
+    {
+        part_.clear();
+        return std::move(block_);
+    }
+    void UploadSource::acceptStream(std::uint64_t end, utils::Sha256&& confirmed,
+                                    std::string_view digest)
+    {
+        if (end < offset_ || end > size_ || confirmed.digest() != digest)
+            throw std::runtime_error("Bad server checkpoint");
+        confirmed_ = std::move(confirmed);
+        offset_ = end;
+        part_.clear();
+        block_.clear();
+    }
     auto UploadSource::ordinary(std::size_t limit) -> std::string_view
     {
         read(static_cast<std::size_t>(std::min<std::uint64_t>(size_ - offset_, limit)));
