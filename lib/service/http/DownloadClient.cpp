@@ -2,6 +2,7 @@
 #include "TransferConnection.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/http/FileDelta.hpp"
+#include "netdisk-cpp/utils/ssl/TlsBuffer.hpp"
 #include "netdisk-cpp/utils/url/HTTPParamEncodings.hpp"
 
 #include <limits>
@@ -178,6 +179,11 @@ namespace netdisk::service::http
                                 connection_ = std::make_unique<TransferConnection>(
                                     ex, tls_, origin.authority(), x.options_.stop_);
                                 co_await connection_->connect(true, x.options_.outbound_);
+                                // Match default 64 KiB SO_RCVBUF to avoid Windows WSARecv
+                                // large-buffer stalls.
+                                constexpr std::size_t download_tls_input_bytes = 64UZ * 1024;
+                                (void)utils::ssl::swapTlsBuffers(connection_->stream(),
+                                                                 download_tls_input_bytes, 0);
                             }
                             auto& socket = connection_->stream();
                             co_await wire::async_write(socket, request, cobalt::use_op);
