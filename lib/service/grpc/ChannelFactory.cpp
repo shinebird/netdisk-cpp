@@ -1,5 +1,6 @@
 #include "netdisk-cpp/service/grpc/ChannelFactory.hpp"
 #include "netdisk-cpp/service/generic/network/tcp/OutboundOptions.hpp"
+#include "netdisk-cpp/service/grpc/FastEventEngine.hpp"
 #include "netdisk-cpp/utils/ssl/HelloRecord.hpp"
 
 #include <algorithm>
@@ -980,16 +981,21 @@ namespace netdisk::service::grpc
         const auto target = std::string(url.encoded_host()) + ":" + port;
         ::grpc::ChannelArguments args;
         auto tls = ::grpc::SslCredentials({options.trust_.pem(), {}, {}});
+        auto base = makeFastEventEngine(ee::GetDefaultEventEngine());
         if (options.outbound_.type_ == network::ProxyType::direct &&
             !options.outbound_.tls_hello_record_bytes_)
         {
             if (direct)
                 args.SetInt(GRPC_ARG_ENABLE_HTTP_PROXY, 0);
+#ifdef _WIN32
+            args.SetPointerWithVtable(GRPC_ARG_EVENT_ENGINE, &base,
+                                      ee::grpc_event_engine_arg_vtable());
+#endif
             return ::grpc::CreateCustomChannel(target, tls, args);
         }
         utils::ssl::validateHelloLimit(options.outbound_.tls_hello_record_bytes_);
         std::shared_ptr<EventEngine> engine = std::make_shared<RoutingEventEngine>(
-            ee::GetDefaultEventEngine(), options.outbound_, url.host_address(), port, target);
+            std::move(base), options.outbound_, url.host_address(), port, target);
         args.SetInt(GRPC_ARG_ENABLE_HTTP_PROXY, 0);
         args.SetPointerWithVtable(GRPC_ARG_EVENT_ENGINE, &engine,
                                   ee::grpc_event_engine_arg_vtable());
