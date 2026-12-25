@@ -1,7 +1,6 @@
 #include "netdisk-cpp/core/http/Server.hpp"
 #include "netdisk-cpp/core/http/Connection.hpp"
 #include "netdisk-cpp/core/http/Request.hpp"
-#include "netdisk-cpp/core/http/detail/ChunkBuffer.hpp"
 #include "netdisk-cpp/utils/Config.h"
 #include "netdisk-cpp/utils/ssl/SSL.hpp"
 #include "netdisk-cpp/utils/url/Matches.hpp"
@@ -111,9 +110,7 @@ namespace netdisk::core::http
     struct Server::Session : std::enable_shared_from_this<Session>
     {
             Session(SocketType socket, boost::asio::ssl::context& context)
-                : stream_(std::move(socket), context, 0,
-                          detail::download_block_size + detail::tls_output_overhead),
-                  deadline_(stream_.get_executor())
+                : stream_(std::move(socket), context, 0, 0), deadline_(stream_.get_executor())
             {
             }
 

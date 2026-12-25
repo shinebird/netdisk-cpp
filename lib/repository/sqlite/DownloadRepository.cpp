@@ -1,11 +1,39 @@
 #include "netdisk-cpp/repository/sqlite/DownloadRepository.hpp"
 
+#include <algorithm>
+#include <chrono>
 #include <stdexcept>
+#include <thread>
+
+#include <sqlite3.h>
 
 namespace netdisk::repository::sqlite
 {
     namespace
     {
+        template <typename Fn> void retryBusy(Fn&& fn)
+        {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            auto delay = std::chrono::milliseconds(5);
+            for (;;)
+            {
+                try
+                {
+                    fn();
+                    return;
+                }
+                catch (const SQLite::Exception& ex)
+                {
+                    const int code = ex.getErrorCode();
+                    if ((code != SQLITE_BUSY && code != SQLITE_LOCKED) ||
+                        std::chrono::steady_clock::now() >= deadline)
+                        throw;
+                    std::this_thread::sleep_for(delay);
+                    delay = std::min(delay * 2, std::chrono::milliseconds(25));
+                }
+            }
+        }
+
         auto database(const std::filesystem::path& directory, OpenMode mode) -> std::string
         {
             if (directory.empty())
@@ -129,29 +157,49 @@ namespace netdisk::repository::sqlite
             return;
         }
         db_.exec("PRAGMA foreign_keys=ON");
-        db_.exec("PRAGMA journal_mode=WAL");
+        retryBusy(
+            [&]
+            {
+                if (db_.execAndGet("PRAGMA journal_mode").getString() != "wal")
+                    db_.exec("PRAGMA journal_mode=WAL");
+            });
         db_.exec("PRAGMA synchronous=FULL");
-        db_.exec(
-            "CREATE TABLE IF NOT EXISTS download_task("
-            "task_id TEXT PRIMARY KEY, server TEXT NOT NULL, username TEXT NOT NULL,"
-            "protocol TEXT NOT NULL CHECK(protocol IN ('http','grpc')),remote_path TEXT NOT NULL,"
-            "local_path TEXT NOT NULL,stage_identity TEXT NOT NULL,file_version TEXT NOT NULL,"
-            "prefix_sha256 BLOB NOT NULL,expected_sha256 BLOB NOT NULL,final_sha256 BLOB NOT NULL,"
-            "state TEXT NOT NULL CHECK(state IN "
-            "('DOWNLOADING','PAUSED','STALE','FAILED','READY','PUBLISHING')),"
-            "file_size INTEGER NOT NULL CHECK(file_size>=0),"
-            "confirmed_bytes INTEGER NOT NULL CHECK(confirmed_bytes BETWEEN 0 AND file_size),"
-            "grpc_port INTEGER NOT NULL CHECK(grpc_port BETWEEN 0 AND 65535),"
-            "overwrite INTEGER NOT NULL CHECK(overwrite IN (0,1)),"
-            "updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')))");
-        db_.exec(
-            "CREATE TABLE IF NOT EXISTS download_delta(task_id TEXT PRIMARY KEY REFERENCES "
-            "download_task(task_id) ON DELETE CASCADE,"
-            "fallback INTEGER NOT NULL,reused INTEGER NOT NULL,literal INTEGER NOT NULL,signatures "
-            "INTEGER NOT NULL,source_digest BLOB NOT NULL,basis TEXT NOT NULL)");
-        db_.exec("CREATE TABLE IF NOT EXISTS download_limits(task_id TEXT PRIMARY KEY REFERENCES "
-                 "download_task(task_id) ON DELETE CASCADE,rate INTEGER NOT NULL CHECK(rate "
-                 "BETWEEN 1 AND 9007199254740991))");
+        retryBusy(
+            [&]
+            {
+                if (db_.tableExists("download_task") && db_.tableExists("download_delta") &&
+                    db_.tableExists("download_limits"))
+                    return;
+                SQLite::Transaction tx(db_, SQLite::TransactionBehavior::IMMEDIATE);
+                db_.exec("CREATE TABLE IF NOT EXISTS download_task("
+                         "task_id TEXT PRIMARY KEY, server TEXT NOT NULL, username TEXT NOT NULL,"
+                         "protocol TEXT NOT NULL CHECK(protocol IN ('http','grpc')),remote_path "
+                         "TEXT NOT NULL,"
+                         "local_path TEXT NOT NULL,stage_identity TEXT NOT NULL,file_version TEXT "
+                         "NOT NULL,"
+                         "prefix_sha256 BLOB NOT NULL,expected_sha256 BLOB NOT NULL,final_sha256 "
+                         "BLOB NOT NULL,"
+                         "state TEXT NOT NULL CHECK(state IN "
+                         "('DOWNLOADING','PAUSED','STALE','FAILED','READY','PUBLISHING')),"
+                         "file_size INTEGER NOT NULL CHECK(file_size>=0),"
+                         "confirmed_bytes INTEGER NOT NULL CHECK(confirmed_bytes BETWEEN 0 AND "
+                         "file_size),"
+                         "grpc_port INTEGER NOT NULL CHECK(grpc_port BETWEEN 0 AND 65535),"
+                         "overwrite INTEGER NOT NULL CHECK(overwrite IN (0,1)),"
+                         "updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')))");
+                db_.exec(
+                    "CREATE TABLE IF NOT EXISTS download_delta(task_id TEXT PRIMARY KEY REFERENCES "
+                    "download_task(task_id) ON DELETE CASCADE,"
+                    "fallback INTEGER NOT NULL,reused INTEGER NOT NULL,literal INTEGER NOT "
+                    "NULL,signatures "
+                    "INTEGER NOT NULL,source_digest BLOB NOT NULL,basis TEXT NOT NULL)");
+                db_.exec(
+                    "CREATE TABLE IF NOT EXISTS download_limits(task_id TEXT PRIMARY KEY "
+                    "REFERENCES "
+                    "download_task(task_id) ON DELETE CASCADE,rate INTEGER NOT NULL CHECK(rate "
+                    "BETWEEN 1 AND 9007199254740991))");
+                tx.commit();
+            });
         delta_ = true;
     }
 
@@ -174,7 +222,7 @@ namespace netdisk::repository::sqlite
     }
     void DownloadRepository::insert(const DownloadRecord& r)
     {
-        SQLite::Transaction tx(db_);
+        SQLite::Transaction tx(db_, SQLite::TransactionBehavior::IMMEDIATE);
         SQLite::Statement q(db_, "INSERT INTO download_task(" + columns +
                                      ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
         int i = 1;
@@ -195,7 +243,7 @@ namespace netdisk::repository::sqlite
     }
     void DownloadRepository::save(const DownloadRecord& r)
     {
-        SQLite::Transaction tx(db_);
+        SQLite::Transaction tx(db_, SQLite::TransactionBehavior::IMMEDIATE);
         SQLite::Statement q(
             db_,
             "UPDATE download_task SET confirmed_bytes=?,prefix_sha256=?,final_sha256=?,state=?,"
