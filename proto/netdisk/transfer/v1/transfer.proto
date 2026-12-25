@@ -729,6 +729,8 @@ message DownloadFileRequest {
   }
   // When resuming, supply the opaque version from the original header.
   optional string if_version = 4;
+  // 0 (legacy clients) keeps 256 KiB chunks; clamped to [1, 1 MiB].
+  uint32 max_chunk_bytes = 5;
 }
 
 message DownloadHeader {

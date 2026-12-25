@@ -339,12 +339,13 @@ namespace netdisk::controller::http
                             std::uint64_t len_{};
                             std::string data_;
                     };
-                    constexpr std::size_t smax = 16;
+                    constexpr std::size_t smax_bytes = 4U * 1024U * 1024U;
                     struct SPipe
                     {
                             std::mutex mu_;
                             std::deque<SItem> q_;
                             std::vector<std::string> pool_;
+                            std::size_t bytes_{};
                             std::exception_ptr err_;
                     };
                     auto spipe = std::make_shared<SPipe>();
@@ -372,14 +373,17 @@ namespace netdisk::controller::http
                                             if (spipe->q_.empty())
                                                 return false;
                                             item = std::move(spipe->q_.front());
+                                            if (item.kind_ == 1)
+                                                spipe->bytes_ -= item.data_.size();
                                             spipe->q_.pop_front();
                                         }
                                         if (item.kind_ == 1)
                                         {
-                                            writer->append(item.off_, item.data_, check);
+                                            writer->append(item.off_, item.data_, check,
+                                                           tx::stream_chunk_bytes);
                                             std::lock_guard lk(spipe->mu_);
                                             item.data_.clear();
-                                            if (spipe->pool_.size() < smax)
+                                            if (spipe->pool_.size() < 4)
                                                 spipe->pool_.push_back(std::move(item.data_));
                                         }
                                         else
@@ -427,14 +431,14 @@ namespace netdisk::controller::http
                     };
                     auto push_item = [&](SItem item) -> boost::cobalt::task<void>
                     {
-                        std::size_t qsz{};
+                        std::size_t qbytes{};
                         {
                             std::lock_guard lk(spipe->mu_);
                             if (spipe->err_)
                                 std::rethrow_exception(spipe->err_);
-                            qsz = spipe->q_.size();
+                            qbytes = spipe->bytes_;
                         }
-                        if (qsz >= smax && sactive)
+                        if (qbytes >= smax_bytes && sactive)
                         {
                             co_await *sactive;
                             sactive.reset();
@@ -445,6 +449,8 @@ namespace netdisk::controller::http
                         bool need = false;
                         {
                             std::lock_guard lk(spipe->mu_);
+                            if (item.kind_ == 1)
+                                spipe->bytes_ += item.data_.size();
                             spipe->q_.push_back(std::move(item));
                             need = !sactive.has_value();
                         }
@@ -494,7 +500,7 @@ namespace netdisk::controller::http
                                     }
                                 }
                                 const auto want = static_cast<std::size_t>(
-                                    std::min<std::uint64_t>(tx::chunk_bytes, plen - pused));
+                                    std::min<std::uint64_t>(tx::stream_chunk_bytes, plen - pused));
                                 buf.resize(want);
                                 std::size_t got = 0;
                                 while (got < want)

@@ -1,4 +1,5 @@
 #include "netdisk-cpp/service/grpc/DownloadClient.hpp"
+#include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/grpc/ChannelFactory.hpp"
 #include "netdisk/transfer/v1/transfer.grpc.pb.h"
 
@@ -113,6 +114,7 @@ namespace netdisk::service::grpc
                 const auto& record = x.sink_.record();
                 pb::DownloadFileRequest request;
                 request.set_path(record.remote_);
+                request.set_max_chunk_bytes(tx::stream_chunk_bytes);
                 if (!record.version_.empty())
                     request.set_if_version(record.version_);
                 if (x.range_end_)
@@ -130,12 +132,18 @@ namespace netdisk::service::grpc
                 op->start(&Stub::async::DownloadFile, stub_->async(), request);
                 std::stop_callback cancel(x.options_.stop_, [&] { op->context().TryCancel(); });
                 std::exception_ptr failure;
-                tx::DownloadPipe pipe(x);
+                tx::DownloadPipe pipe(x, tx::stream_chunk_bytes);
                 try
                 {
                     for (;;)
                     {
                         message.Clear();
+                        if (x.header_)
+                        {
+                            auto recycled = pipe.takeBuffer(0);
+                            if (recycled.capacity() > 0)
+                                message.mutable_chunk()->mutable_data()->swap(recycled);
+                        }
                         op->initiate_read(message);
                         if (!co_await op->wait_for_read(cobalt::use_op))
                             break;

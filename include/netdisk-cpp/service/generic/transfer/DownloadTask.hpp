@@ -30,7 +30,7 @@ namespace netdisk::service::transfer
             auto write(std::uint64_t offset, std::string_view bytes) -> boost::cobalt::task<void>;
             void progress(const char* phase) const;
     };
-    // Bounded ring buffer (up to 16 x 256 KiB = 4 MiB) that overlaps network reads with batched
+    // Bounded ring buffer (up to 4 MiB) that overlaps network reads with batched
     // file writes, SHA-256 hashing, and checkpoint fsync/SQLite commits on the file worker pool.
     class DownloadPipe
     {
@@ -42,7 +42,7 @@ namespace netdisk::service::transfer
                 -> boost::cobalt::promise<void>;
 
         public:
-            explicit DownloadPipe(DownloadTransfer& transfer);
+            explicit DownloadPipe(DownloadTransfer& transfer, std::size_t max_chunk = 0);
             ~DownloadPipe();
             DownloadPipe(const DownloadPipe&) = delete;
             auto operator=(const DownloadPipe&) -> DownloadPipe& = delete;

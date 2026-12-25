@@ -9,10 +9,13 @@
 #include "netdisk-cpp/service/grpc/ChannelFactory.hpp"
 #include "netdisk/transfer/v1/transfer.grpc.pb.h"
 
+#include <array>
 #include <charconv>
 #include <chrono>
+#include <cstring>
 #include <exception>
 #include <limits>
+#include <span>
 #include <type_traits>
 
 #include <agrpc/client_callback.hpp>
@@ -164,6 +167,20 @@ namespace netdisk::service::grpc
                 std::unique_ptr<Stub> stub_;
                 std::string token_;
                 std::stop_token stop_;
+                static constexpr std::size_t kStreamChunkCap = 1024U * 1024U;
+                static constexpr std::size_t kStreamSlots = 8;
+                struct PooledPart
+                {
+                        std::array<std::string, kStreamSlots> slots_;
+                        std::array<std::size_t, kStreamSlots> lens_{};
+                        std::size_t count_{};
+                        utils::Sha256 hash_;
+                        std::string digest_;
+                        std::uint64_t off_{};
+                        std::uint64_t total_{};
+                        bool ok_{};
+                };
+                std::array<std::shared_ptr<PooledPart>, 2> stream_pool_;
                 void authenticate(::grpc::ClientContext& ctx) const
                 {
                     ctx.AddMetadata("authorization", "Bearer " + token_);
@@ -199,6 +216,237 @@ namespace netdisk::service::grpc
                     const auto start_off = x.source_->offset();
                     op->start(&Stub::async::StreamUpload, stub_->async());
                     std::stop_callback cancel(stop_, [&] { op->context().TryCancel(); });
+                    if (!x.options_.flow_.limited())
+                    {
+                        for (auto& slot : stream_pool_)
+                            if (!slot)
+                                slot = std::make_shared<PooledPart>();
+                        struct Pending
+                        {
+                                std::uint64_t end_{};
+                                utils::Sha256 hash_;
+                                std::string digest_;
+                        };
+                        std::deque<Pending> inflight;
+                        std::exception_ptr rd_err;
+                        bool rd_done = false;
+                        asio::steady_timer wake(ex);
+                        wake.expires_at(asio::steady_timer::time_point::max());
+                        auto reader = [&](asio::executor_arg_t,
+                                          cobalt::executor) -> cobalt::promise<void>
+                        {
+                            try
+                            {
+                                pb::UploadStatus ack;
+                                while (true)
+                                {
+                                    ack.Clear();
+                                    op->initiate_read(ack);
+                                    if (!co_await op->wait_for_read(cobalt::use_op))
+                                        break;
+                                    if (inflight.empty() ||
+                                        ack.committed_offset() != inflight.front().end_ ||
+                                        ack.prefix_sha256() != inflight.front().digest_)
+                                        throw std::runtime_error("Bad stream ACK");
+                                    auto item = std::move(inflight.front());
+                                    inflight.pop_front();
+                                    x.source_->acceptStream(item.end_, std::move(item.hash_),
+                                                            item.digest_);
+                                    x.progress("confirmed", item.end_, item.end_);
+                                    last_out = ack;
+                                    wake.cancel();
+                                }
+                            }
+                            catch (...)
+                            {
+                                rd_err = std::current_exception();
+                                wake.cancel();
+                            }
+                            rd_done = true;
+                        };
+                        auto rd = reader(asio::executor_arg, conn_ex);
+                        auto fill_part = [](PooledPart& part, tx::UploadSource* source,
+                                            std::uint64_t off, utils::Sha256 base)
+                        {
+                            std::array<std::span<char>, kStreamSlots> spans{};
+                            for (std::size_t i = 0; i < kStreamSlots; ++i)
+                            {
+                                part.slots_[i].resize(kStreamChunkCap);
+                                spans[i] = part.slots_[i];
+                            }
+                            auto [total, hd] = source->readInto(off, spans, std::move(base), true);
+                            part.off_ = off;
+                            part.total_ = total;
+                            part.hash_ = std::move(hd.first);
+                            part.digest_ = std::move(hd.second);
+                            part.count_ = 0;
+                            std::uint64_t rem = total;
+                            for (std::size_t i = 0; i < kStreamSlots && rem; ++i)
+                            {
+                                const auto take = static_cast<std::size_t>(
+                                    std::min<std::uint64_t>(rem, kStreamChunkCap));
+                                part.lens_[i] = take;
+                                rem -= take;
+                                ++part.count_;
+                            }
+                            part.ok_ = true;
+                        };
+                        int cur_idx = 0;
+                        {
+                            auto& p0 = *stream_pool_[cur_idx];
+                            const auto first_data = x.source_->data();
+                            p0.off_ = start_off;
+                            p0.total_ = first_data.size();
+                            p0.hash_ = x.source_->cloneCandidate();
+                            p0.digest_ = x.source_->part();
+                            p0.count_ = 0;
+                            std::size_t pos = 0;
+                            for (std::size_t i = 0; i < kStreamSlots && pos < first_data.size();
+                                 ++i)
+                            {
+                                const auto take =
+                                    std::min(kStreamChunkCap, first_data.size() - pos);
+                                p0.slots_[i].resize(take);
+                                std::memcpy(p0.slots_[i].data(), first_data.data() + pos, take);
+                                p0.lens_[i] = take;
+                                pos += take;
+                                ++p0.count_;
+                            }
+                            (void)x.source_->takeBlock();
+                            p0.ok_ = true;
+                        }
+                        std::optional<cobalt::promise<void>> pf_task;
+                        std::exception_ptr wr_err;
+                        try
+                        {
+                            pb::WriteUploadRequest msg;
+                            auto send = [&]() -> cobalt::task<bool>
+                            {
+                                op->initiate_write(msg);
+                                co_return co_await op->wait_for_write(cobalt::use_op);
+                            };
+                            msg.mutable_header()->set_upload_id(task.id_);
+                            msg.mutable_header()->set_offset(start_off);
+                            msg.mutable_header()->set_prefix_digest(true);
+                            if (!co_await send())
+                                throw tx::Retryable("gRPC bidi header failed");
+                            while (true)
+                            {
+                                while (inflight.size() >= tx::StreamWindow::max_inflight &&
+                                       !rd_err && !rd_done)
+                                {
+                                    wake.expires_at(asio::steady_timer::time_point::max());
+                                    boost::system::error_code ec;
+                                    co_await wake.async_wait(
+                                        asio::redirect_error(cobalt::use_op, ec));
+                                }
+                                if (rd_err)
+                                    std::rethrow_exception(rd_err);
+                                auto& cur = *stream_pool_[cur_idx];
+                                const auto next_off = cur.off_ + cur.total_;
+                                inflight.push_back(
+                                    Pending{next_off, std::move(cur.hash_), cur.digest_});
+                                const bool has_next = next_off < task.size_;
+                                const bool can_pf =
+                                    has_next &&
+                                    (task.size_ - next_off) >= tx::StreamWindow::short_tail_bytes;
+                                const int next_idx = 1 - cur_idx;
+                                auto next_part = stream_pool_[next_idx];
+                                next_part->ok_ = false;
+                                if (can_pf)
+                                {
+                                    auto base_clone = inflight.back().hash_.clone();
+                                    auto* source = x.source_.get();
+                                    auto* workers = &x.workers_;
+                                    auto stop = stop_;
+                                    auto launch =
+                                        [workers, source, next_off, next_part,
+                                         base = std::move(base_clone), stop, fill_part](
+                                            asio::executor_arg_t,
+                                            cobalt::executor) mutable -> cobalt::promise<void>
+                                    {
+                                        auto job = [source, next_off, next_part,
+                                                    b = std::move(base), fill_part]() mutable
+                                        { fill_part(*next_part, source, next_off, std::move(b)); };
+                                        try
+                                        {
+                                            co_await core::work::run(*workers,
+                                                                     core::work::WorkKind::file,
+                                                                     std::move(job), stop);
+                                        }
+                                        catch (...)
+                                        {
+                                        }
+                                    };
+                                    pf_task.emplace(launch(asio::executor_arg, conn_ex));
+                                }
+                                std::uint64_t off_in_part = 0;
+                                for (std::size_t i = 0; i < cur.count_; ++i)
+                                {
+                                    x.check();
+                                    auto* chunk = msg.mutable_chunk();
+                                    cur.slots_[i].resize(cur.lens_[i]);
+                                    chunk->set_offset(cur.off_ + off_in_part);
+                                    chunk->mutable_data()->swap(cur.slots_[i]);
+                                    const bool ok = co_await send();
+                                    chunk->mutable_data()->swap(cur.slots_[i]);
+                                    if (!ok)
+                                        throw tx::Retryable("gRPC bidi chunk failed");
+                                    off_in_part += cur.lens_[i];
+                                }
+                                auto* dg = msg.mutable_part_digest();
+                                dg->set_offset(cur.off_);
+                                dg->set_length(cur.total_);
+                                dg->set_sha256(cur.digest_);
+                                dg->set_prefix(true);
+                                if (!co_await send())
+                                    throw tx::Retryable("gRPC bidi digest failed");
+                                if (pf_task)
+                                {
+                                    co_await *pf_task;
+                                    pf_task.reset();
+                                }
+                                if (!has_next)
+                                    break;
+                                if (!can_pf)
+                                {
+                                    auto base_clone = inflight.back().hash_.clone();
+                                    auto* source = x.source_.get();
+                                    auto job = [source, next_off, next_part,
+                                                b = std::move(base_clone), fill_part]() mutable
+                                    { fill_part(*next_part, source, next_off, std::move(b)); };
+                                    co_await core::work::run(x.workers_, core::work::WorkKind::file,
+                                                             std::move(job), stop_);
+                                }
+                                if (!next_part->ok_)
+                                    throw std::runtime_error("Prefetch failed");
+                                cur_idx = next_idx;
+                            }
+                            op->initiate_writes_done();
+                            if (!co_await op->wait_for_writes_done(cobalt::use_op))
+                                throw tx::Retryable("gRPC bidi writes_done failed");
+                        }
+                        catch (...)
+                        {
+                            wr_err = std::current_exception();
+                            op->context().TryCancel();
+                        }
+                        if (pf_task)
+                        {
+                            co_await *pf_task;
+                            pf_task.reset();
+                        }
+                        co_await rd;
+                        auto status = co_await op->wait_for_finish(cobalt::use_op);
+                        if (wr_err)
+                            std::rethrow_exception(wr_err);
+                        if (rd_err)
+                            std::rethrow_exception(rd_err);
+                        checkStatus(status);
+                        if (!inflight.empty())
+                            throw tx::Retryable("Incomplete gRPC stream ACKs");
+                        co_return;
+                    }
                     tx::StreamWindow win(x);
                     std::exception_ptr rd_err;
                     bool rd_done = false;

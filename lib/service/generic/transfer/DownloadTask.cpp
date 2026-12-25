@@ -73,16 +73,21 @@ namespace netdisk::service::transfer
 
     struct DownloadPipe::State
     {
-            static constexpr std::size_t max_slots = 16;
+            static constexpr std::size_t max_bytes = 4U * 1024U * 1024U;
+            std::size_t max_chunk_{chunk_bytes};
             std::mutex mutex_;
             std::deque<std::pair<std::uint64_t, std::string>> queue_;
             std::vector<std::string> pool_;
+            std::size_t queued_bytes_{};
+            std::size_t pool_bytes_{};
             std::exception_ptr error_;
     };
 
-    DownloadPipe::DownloadPipe(DownloadTransfer& transfer)
+    DownloadPipe::DownloadPipe(DownloadTransfer& transfer, std::size_t max_chunk)
         : transfer_(transfer), state_(std::make_shared<State>())
     {
+        if (max_chunk)
+            state_->max_chunk_ = max_chunk;
     }
     DownloadPipe::~DownloadPipe() = default;
 
@@ -96,6 +101,7 @@ namespace netdisk::service::transfer
             if (!state_->pool_.empty())
             {
                 buffer = std::move(state_->pool_.back());
+                state_->pool_bytes_ -= buffer.capacity();
                 state_->pool_.pop_back();
             }
         }
@@ -117,13 +123,17 @@ namespace netdisk::service::transfer
                     if (state->queue_.empty())
                         return;
                     item = std::move(state->queue_.front());
+                    state->queued_bytes_ -= item.second.size();
                     state->queue_.pop_front();
                 }
-                sink.append(item.first, item.second);
+                sink.append(item.first, item.second, state->max_chunk_);
                 std::lock_guard lock(state->mutex_);
                 item.second.clear();
-                if (state->pool_.size() < State::max_slots)
+                if (state->pool_bytes_ + item.second.capacity() <= State::max_bytes)
+                {
+                    state->pool_bytes_ += item.second.capacity();
                     state->pool_.push_back(std::move(item.second));
+                }
             }
         };
         try
@@ -148,14 +158,14 @@ namespace netdisk::service::transfer
             throw std::runtime_error("Missing download header");
         if (transfer_.options_.flow_.limited())
             co_await transfer_.options_.flow_.consume(bytes.size(), transfer_.options_.stop_);
-        std::size_t queued{};
+        std::size_t queued_bytes{};
         {
             std::lock_guard lock(state_->mutex_);
             if (state_->error_)
                 std::rethrow_exception(state_->error_);
-            queued = state_->queue_.size();
+            queued_bytes = state_->queued_bytes_;
         }
-        if (queued >= State::max_slots && active_)
+        if (queued_bytes >= State::max_bytes && active_)
         {
             co_await *active_;
             active_.reset();
@@ -166,6 +176,7 @@ namespace netdisk::service::transfer
         bool need_spawn = false;
         {
             std::lock_guard lock(state_->mutex_);
+            state_->queued_bytes_ += bytes.size();
             state_->queue_.emplace_back(offset, std::move(bytes));
             need_spawn = !active_.has_value();
         }

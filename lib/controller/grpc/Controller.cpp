@@ -475,11 +475,16 @@ namespace netdisk::controller::grpc
 
                     // Replace the header or reuse the last payload only after OnWriteDone.
                     call.check(stop);
+                    const std::size_t max_chunk =
+                        request.max_chunk_bytes()
+                            ? std::clamp<std::size_t>(request.max_chunk_bytes(), 1,
+                                                      tx::stream_chunk_bytes)
+                            : tx::chunk_bytes;
                     std::optional<tx::RateGrant> grant;
                     if (flow->limited())
-                        grant.emplace(co_await flow->acquire(tx::chunk_bytes, stop));
+                        grant.emplace(co_await flow->acquire(max_chunk, stop));
                     status = co_await file->read(*message.mutable_chunk(),
-                                                 grant ? grant->size() : tx::chunk_bytes);
+                                                 grant ? grant->size() : max_chunk);
                     if (grant && status.ok())
                         grant->commit(message.chunk().data().size());
                     if (!status.ok())
@@ -3115,7 +3120,9 @@ namespace netdisk::controller::grpc
             {
                     std::mutex mu_;
                     std::deque<SItem> q_;
+                    std::vector<std::string> pool_;
                     std::size_t bytes_{};
+                    std::size_t pool_bytes_{};
                     std::exception_ptr err_;
             };
             auto spipe = std::make_shared<SPipe>();
@@ -3148,9 +3155,19 @@ namespace netdisk::controller::grpc
                                     writer = uploads->open(call.owner_, item.data_, item.off_,
                                                            false, {}, false, item.flag_);
                                 else if (item.kind_ == 1 && writer)
+                                {
                                     writer->append(
                                         item.off_, item.data_, [&] { call.check(stop); },
                                         tx::stream_chunk_bytes);
+                                    item.data_.clear();
+                                    std::lock_guard lk(spipe->mu_);
+                                    if (spipe->pool_bytes_ + item.data_.capacity() <=
+                                        smax_bytes + tx::stream_chunk_bytes)
+                                    {
+                                        spipe->pool_bytes_ += item.data_.capacity();
+                                        spipe->pool_.push_back(std::move(item.data_));
+                                    }
+                                }
                                 else if (item.kind_ == 2 && writer)
                                 {
                                     writer->checkpoint(item.off_, item.len_, item.data_,
@@ -3201,12 +3218,28 @@ namespace netdisk::controller::grpc
                 }
             };
             v1::WriteUploadRequest input;
+            bool opened = false;
             ::grpc::Status result;
             try
             {
                 for (;;)
                 {
                     input.Clear();
+                    if (opened)
+                    {
+                        std::string recycled;
+                        {
+                            std::lock_guard lk(spipe->mu_);
+                            if (!spipe->pool_.empty())
+                            {
+                                recycled = std::move(spipe->pool_.back());
+                                spipe->pool_bytes_ -= recycled.capacity();
+                                spipe->pool_.pop_back();
+                            }
+                        }
+                        if (recycled.capacity() > 0)
+                            input.mutable_chunk()->mutable_data()->swap(recycled);
+                    }
                     reactor.initiate_read(input);
                     bool ok = co_await reactor.wait_for_read(cobalt::use_op);
                     call.check(stop);
@@ -3217,6 +3250,7 @@ namespace netdisk::controller::grpc
                     SItem item;
                     if (input.has_header() && input.header().has_offset())
                     {
+                        opened = true;
                         item.kind_ = 0;
                         item.off_ = input.header().offset();
                         item.data_ = std::move(*input.mutable_header()->mutable_upload_id());

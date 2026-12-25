@@ -480,9 +480,10 @@ namespace netdisk::service::transfer
             journal_->save(next);
         record_ = std::move(next);
     }
-    void DownloadSink::append(std::uint64_t offset, std::string_view block)
+    void DownloadSink::append(std::uint64_t offset, std::string_view block, std::size_t max_chunk)
     {
-        check(file_ && offset == written_ && !block.empty() && block.size() <= chunk_bytes &&
+        const auto limit = max_chunk ? max_chunk : chunk_bytes;
+        check(file_ && offset == written_ && !block.empty() && block.size() <= limit &&
                   written_ <= record_.size_ && block.size() <= record_.size_ - written_,
               "Invalid download chunk");
         while (!block.empty())

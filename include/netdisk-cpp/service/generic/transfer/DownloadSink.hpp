@@ -49,7 +49,7 @@ namespace netdisk::service::transfer
             void appendArchive(std::uint64_t offset, std::string_view block);
             void discard();
             void begin(std::uint64_t size, const std::string& version);
-            void append(std::uint64_t offset, std::string_view block);
+            void append(std::uint64_t offset, std::string_view block, std::size_t max_chunk = 0);
             void finish();
             void pause(bool stale);
             auto received() const { return written_; }
