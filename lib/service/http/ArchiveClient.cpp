@@ -4,6 +4,7 @@
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/http/ArchivePreflight.hpp"
 #include "netdisk-cpp/service/http/TaskClient.hpp"
+#include "netdisk-cpp/utils/ssl/TlsBuffer.hpp"
 
 #include <array>
 #include <limits>
@@ -120,6 +121,8 @@ namespace netdisk::service::http
                     request.prepare_payload();
                     co_await connection.connect(true, x.options_.outbound_);
                     auto& socket = connection.stream();
+                    constexpr std::size_t download_tls_input_bytes = 64UZ * 1024;
+                    (void)utils::ssl::swapTlsBuffers(socket, download_tls_input_bytes, 0);
                     co_await wire::async_write(socket, request, cobalt::use_op);
                     boost::beast::flat_buffer input;
                     wire::response_parser<wire::buffer_body> parser;
@@ -129,6 +132,7 @@ namespace netdisk::service::http
                         parser.get().result_int() < 500)
                         task_->rejected_ = true;
                     validate(parser.get(), x);
+                    input.reserve(64U * 1024U);
                     std::vector<char> block(tx::chunk_bytes);
                     auto& body = parser.get().body();
                     while (!parser.is_done())
