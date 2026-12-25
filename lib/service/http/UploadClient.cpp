@@ -156,6 +156,27 @@ namespace netdisk::service::http
                 std::stop_source stop_;
                 std::stop_token user_stop_;
                 beast::flat_buffer input_;
+                static constexpr std::size_t kStreamChunkCap = 1024U * 1024U;
+                static constexpr std::size_t kStreamSlots = 8;
+                struct FramedPart
+                {
+                        std::vector<core::http::detail::ChunkBuffer> chunks_;
+                        std::vector<std::size_t> lens_;
+                        utils::Sha256 hash_;
+                        std::string digest_;
+                        std::uint64_t off_{};
+                        std::uint64_t total_{};
+                        bool ok_{};
+                        FramedPart()
+                        {
+                            chunks_.reserve(kStreamSlots);
+                            for (std::size_t i = 0; i < kStreamSlots; ++i)
+                                chunks_.emplace_back(i == 0 ? kStreamChunkCap + 48U
+                                                            : kStreamChunkCap);
+                            lens_.reserve(kStreamSlots);
+                        }
+                };
+                std::array<std::shared_ptr<FramedPart>, 2> stream_pool_;
 
             public:
                 Peer(cobalt::executor ex, const client::ClientOptions& options)
@@ -205,6 +226,259 @@ namespace netdisk::service::http
                     header.chunked(true);
                     wire::request_serializer<wire::empty_body> hwriter(header);
                     co_await wire::async_write_header(socket, hwriter, cobalt::use_op);
+                    if (!options_.flow_.limited())
+                    {
+                        for (auto& slot : stream_pool_)
+                            if (!slot)
+                                slot = std::make_shared<FramedPart>();
+                        struct Pending
+                        {
+                                std::uint64_t end_{};
+                                utils::Sha256 hash_;
+                                std::string digest_;
+                        };
+                        std::deque<Pending> inflight;
+                        Reply last_reply;
+                        std::exception_ptr rd_err;
+                        bool rd_done = false;
+                        asio::steady_timer wake(executor_);
+                        wake.expires_at(asio::steady_timer::time_point::max());
+                        const auto conn_ex = co_await cobalt::this_coro::executor;
+                        auto reader = [&](asio::executor_arg_t,
+                                          cobalt::executor) -> cobalt::promise<void>
+                        {
+                            try
+                            {
+                                wire::response_parser<wire::buffer_body> rp;
+                                rp.body_limit(1024ULL * 1024 * 64);
+                                co_await wire::async_read_header(socket, input_, rp,
+                                                                 cobalt::use_op);
+                                if (rp.get().result_int() != 200)
+                                    throw std::runtime_error("Stream HTTP " +
+                                                             std::to_string(rp.get().result_int()));
+                                std::string acc;
+                                std::string buf(64 * 1024, '\0');
+                                auto& b = rp.get().body();
+                                while (!rp.is_done())
+                                {
+                                    b.data = buf.data();
+                                    b.size = buf.size();
+                                    auto [ec, used] = co_await wire::async_read_some(
+                                        socket, input_, rp, asio::as_tuple(cobalt::use_op));
+                                    if (ec && ec != wire::error::need_buffer)
+                                        throw boost::system::system_error(ec);
+                                    acc.append(buf.data(), buf.size() - b.size);
+                                    while (true)
+                                    {
+                                        auto nl = acc.find('\n');
+                                        if (nl == std::string::npos)
+                                            break;
+                                        auto line = std::string_view(acc).substr(0, nl);
+                                        if (!line.empty())
+                                        {
+                                            auto doc = json::parse(line);
+                                            auto r = decode(Operation::write, doc);
+                                            if (inflight.empty() ||
+                                                r.offset_ != inflight.front().end_ ||
+                                                r.prefix_ != inflight.front().digest_)
+                                                throw std::runtime_error("Bad stream ACK");
+                                            auto item = std::move(inflight.front());
+                                            inflight.pop_front();
+                                            x.source_->acceptStream(
+                                                item.end_, std::move(item.hash_), item.digest_);
+                                            x.progress("confirmed", r.offset_, r.offset_);
+                                            last_reply = std::move(r);
+                                            wake.cancel();
+                                        }
+                                        acc.erase(0, nl + 1);
+                                    }
+                                }
+                                if (!rp.keep_alive() || input_.size())
+                                    disconnect();
+                            }
+                            catch (...)
+                            {
+                                rd_err = std::current_exception();
+                                wake.cancel();
+                            }
+                            rd_done = true;
+                        };
+                        auto rd = reader(asio::executor_arg, conn_ex);
+                        auto put_u64 = [](char* p, std::uint64_t v)
+                        {
+                            for (int i = 0; i < 8; ++i)
+                                p[i] = static_cast<char>((v >> (i * 8)) & 0xFF);
+                        };
+                        auto fill_part = [](FramedPart& part, tx::UploadSource* source,
+                                            std::uint64_t off, utils::Sha256 base)
+                        {
+                            std::array<std::span<char>, kStreamSlots> spans{};
+                            for (std::size_t i = 0; i < kStreamSlots; ++i)
+                            {
+                                auto pay = part.chunks_[i].payload();
+                                spans[i] = i == 0 ? pay.subspan(48) : pay;
+                            }
+                            auto [total, hd] = source->readInto(off, spans, std::move(base), true);
+                            part.off_ = off;
+                            part.total_ = total;
+                            part.hash_ = std::move(hd.first);
+                            part.digest_ = std::move(hd.second);
+                            part.lens_.clear();
+                            std::uint64_t rem = total;
+                            for (std::size_t i = 0; i < kStreamSlots && rem; ++i)
+                            {
+                                const auto take = static_cast<std::size_t>(
+                                    std::min<std::uint64_t>(rem, spans[i].size()));
+                                part.lens_.push_back(take);
+                                rem -= take;
+                            }
+                            part.ok_ = true;
+                        };
+                        int cur_idx = 0;
+                        {
+                            auto& p0 = *stream_pool_[cur_idx];
+                            const auto first_data = x.source_->data();
+                            p0.off_ = start_off;
+                            p0.total_ = first_data.size();
+                            p0.hash_ = x.source_->cloneCandidate();
+                            p0.digest_ = x.source_->part();
+                            p0.lens_.clear();
+                            std::size_t pos = 0;
+                            for (std::size_t i = 0; i < kStreamSlots && pos < first_data.size();
+                                 ++i)
+                            {
+                                auto pay = p0.chunks_[i].payload();
+                                auto dst = i == 0 ? pay.subspan(48) : pay;
+                                const auto take = std::min(dst.size(), first_data.size() - pos);
+                                std::memcpy(dst.data(), first_data.data() + pos, take);
+                                p0.lens_.push_back(take);
+                                pos += take;
+                            }
+                            (void)x.source_->takeBlock();
+                            p0.ok_ = true;
+                        }
+                        std::optional<cobalt::promise<void>> pf_task;
+                        std::exception_ptr wr_err;
+                        try
+                        {
+                            while (true)
+                            {
+                                while (inflight.size() >= tx::StreamWindow::max_inflight &&
+                                       !rd_err && !rd_done)
+                                {
+                                    wake.expires_at(asio::steady_timer::time_point::max());
+                                    boost::system::error_code ec;
+                                    co_await wake.async_wait(
+                                        asio::redirect_error(cobalt::use_op, ec));
+                                }
+                                if (rd_err)
+                                    std::rethrow_exception(rd_err);
+                                auto& cur = *stream_pool_[cur_idx];
+                                const auto next_off = cur.off_ + cur.total_;
+                                inflight.push_back(
+                                    Pending{next_off, std::move(cur.hash_), cur.digest_});
+                                const bool has_next = next_off < t.size_;
+                                const bool can_pf =
+                                    has_next &&
+                                    (t.size_ - next_off) >= tx::StreamWindow::short_tail_bytes;
+                                const int next_idx = 1 - cur_idx;
+                                auto next_part = stream_pool_[next_idx];
+                                next_part->ok_ = false;
+                                if (can_pf)
+                                {
+                                    auto base_clone = inflight.back().hash_.clone();
+                                    auto* source = x.source_.get();
+                                    auto* workers = &x.workers_;
+                                    auto stop = options_.stop_;
+                                    auto launch =
+                                        [workers, source, next_off, next_part,
+                                         base = std::move(base_clone), stop, fill_part](
+                                            asio::executor_arg_t,
+                                            cobalt::executor) mutable -> cobalt::promise<void>
+                                    {
+                                        auto job = [source, next_off, next_part,
+                                                    b = std::move(base), fill_part]() mutable
+                                        { fill_part(*next_part, source, next_off, std::move(b)); };
+                                        try
+                                        {
+                                            co_await core::work::run(*workers,
+                                                                     core::work::WorkKind::file,
+                                                                     std::move(job), stop);
+                                        }
+                                        catch (...)
+                                        {
+                                        }
+                                    };
+                                    pf_task.emplace(launch(asio::executor_arg, conn_ex));
+                                }
+                                {
+                                    auto pay0 = cur.chunks_[0].payload();
+                                    put_u64(pay0.data(), cur.off_);
+                                    put_u64(pay0.data() + 8, cur.total_);
+                                    std::memcpy(pay0.data() + 16, cur.digest_.data(), 32);
+                                }
+                                for (std::size_t i = 0; i < cur.lens_.size(); ++i)
+                                {
+                                    x.check();
+                                    const auto frame_len =
+                                        i == 0 ? 48U + cur.lens_[0] : cur.lens_[i];
+                                    auto framed = cur.chunks_[i].frame(frame_len);
+                                    co_await asio::async_write(
+                                        socket, framed,
+                                        core::http::detail::WriteRemaining(framed.size()),
+                                        cobalt::use_op);
+                                }
+                                if (pf_task)
+                                {
+                                    co_await *pf_task;
+                                    pf_task.reset();
+                                }
+                                if (!has_next)
+                                    break;
+                                if (!can_pf)
+                                {
+                                    auto base_clone = inflight.back().hash_.clone();
+                                    auto* source = x.source_.get();
+                                    auto job = [source, next_off, next_part,
+                                                b = std::move(base_clone), fill_part]() mutable
+                                    { fill_part(*next_part, source, next_off, std::move(b)); };
+                                    co_await core::work::run(x.workers_, core::work::WorkKind::file,
+                                                             std::move(job), options_.stop_);
+                                }
+                                if (!next_part->ok_)
+                                    throw std::runtime_error("Prefetch failed");
+                                cur_idx = next_idx;
+                            }
+                            auto& end_chunk = stream_pool_[cur_idx]->chunks_[0];
+                            std::memset(end_chunk.payload().data(), 0, 16);
+                            auto eframed = end_chunk.frame(16);
+                            co_await asio::async_write(
+                                socket, eframed, core::http::detail::WriteRemaining(eframed.size()),
+                                cobalt::use_op);
+                            auto zframed = end_chunk.frame(0);
+                            co_await asio::async_write(
+                                socket, zframed, core::http::detail::WriteRemaining(zframed.size()),
+                                cobalt::use_op);
+                        }
+                        catch (...)
+                        {
+                            wr_err = std::current_exception();
+                            disconnect();
+                        }
+                        if (pf_task)
+                        {
+                            co_await *pf_task;
+                            pf_task.reset();
+                        }
+                        co_await rd;
+                        if (wr_err)
+                            std::rethrow_exception(wr_err);
+                        if (rd_err)
+                            std::rethrow_exception(rd_err);
+                        if (!inflight.empty())
+                            throw tx::Retryable("Incomplete stream ACKs");
+                        co_return last_reply;
+                    }
                     tx::StreamWindow win(x);
                     Reply last_reply;
                     std::exception_ptr rd_err;

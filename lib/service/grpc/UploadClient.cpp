@@ -191,7 +191,7 @@ namespace netdisk::service::grpc
                 auto streamBidi(Transfer& x, pb::UploadStatus& last_out) -> cobalt::task<void>
                 {
                     const auto conn_ex = co_await cobalt::this_coro::executor;
-                    auto ex = asio::make_strand(conn_ex);
+                    auto ex = conn_ex;
                     auto op = agrpc::make_reactor<
                         agrpc::ClientBidiReactor<pb::WriteUploadRequest, pb::UploadStatus>>(ex);
                     authenticate(op->context());
@@ -264,7 +264,7 @@ namespace netdisk::service::grpc
                             {
                                 x.check();
                                 std::size_t capacity =
-                                    std::min<std::size_t>(x.chunk_, cur_data.size() - sent);
+                                    std::min<std::size_t>(x.stream_chunk_, cur_data.size() - sent);
                                 std::optional<tx::RateGrant> grant;
                                 if (x.options_.flow_.limited())
                                 {
@@ -706,6 +706,7 @@ namespace netdisk::service::grpc
                             r.cross_ = c.cross_protocol();
                             r.prefix_digest_ = c.prefix_digest();
                             r.stream_upload_ = c.stream_upload();
+                            r.stream_chunk_ = c.stream_chunk_bytes();
                         }
                         co_return r;
                     }

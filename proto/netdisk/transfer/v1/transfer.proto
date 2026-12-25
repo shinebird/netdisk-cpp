@@ -941,6 +941,7 @@ message ResumableUploadCapabilities {
   bool cross_protocol = 6;
   bool prefix_digest = 7;
   bool stream_upload = 8;
+  uint32 stream_chunk_bytes = 9;
 }
 
 enum DigestMode {

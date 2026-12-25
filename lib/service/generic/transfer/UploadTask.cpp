@@ -217,6 +217,8 @@ namespace netdisk::service::transfer
         require(t.protocol_ == options.protocol_ || caps.cross_,
                 "Cross-protocol resume not enabled");
         x.chunk_ = std::min(chunk_bytes, caps.chunk_);
+        x.stream_chunk_ =
+            caps.stream_chunk_ ? std::min(stream_chunk_bytes, caps.stream_chunk_) : x.chunk_;
         x.prefix_digest_ = caps.prefix_digest_;
         x.stream_upload_ = caps.stream_upload_;
         const auto step = std::min(checkpoint_bytes, caps.checkpoint_);

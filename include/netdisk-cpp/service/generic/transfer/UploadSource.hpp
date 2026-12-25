@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <memory>
+#include <span>
 #include <stop_token>
 #include <string>
 #include <tuple>
@@ -41,6 +42,9 @@ namespace netdisk::service::transfer
             void acceptStream(std::uint64_t end, utils::Sha256&& confirmed,
                               std::string_view digest);
             auto takeBlock() -> std::vector<char>;
+            auto readInto(std::uint64_t start, std::span<const std::span<char>> destinations,
+                          utils::Sha256 base, bool prefix_only)
+                -> std::pair<std::uint64_t, std::pair<utils::Sha256, std::string>>;
             auto ordinary(std::size_t limit) -> std::string_view;
             auto offset() const { return offset_; }
             auto size() const { return size_; }

@@ -15,6 +15,7 @@ namespace netdisk::service::transfer
     using repository::UploadPage;
     using repository::UploadRecord;
     inline constexpr unsigned chunk_bytes = 256 * 1024;
+    inline constexpr unsigned stream_chunk_bytes = 1024 * 1024;
     inline constexpr unsigned checkpoint_bytes = 8 * 1024 * 1024;
     inline constexpr unsigned session_seconds = 24 * 60 * 60;
     inline constexpr unsigned receipt_seconds = 7 * session_seconds;
@@ -65,7 +66,7 @@ namespace netdisk::service::transfer
         public:
             ~UploadWriter();
             void append(std::uint64_t offset, std::string_view bytes,
-                        const std::function<void()>& check);
+                        const std::function<void()>& check, std::size_t max_chunk = chunk_bytes);
             void copy(std::uint64_t output, std::uint64_t basis, std::uint64_t length,
                       const std::function<void()>& check);
             void checkpoint(std::uint64_t offset, std::uint64_t length, std::string_view digest,

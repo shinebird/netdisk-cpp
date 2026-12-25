@@ -601,11 +601,11 @@ namespace netdisk::service::transfer
     }
 
     void UploadWriter::append(std::uint64_t offset, std::string_view bytes,
-                              const std::function<void()>& check)
+                              const std::function<void()>& check, std::size_t max_chunk)
     {
         auto& w = *state_;
         auto& r = w.record_;
-        require(!bytes.empty() && bytes.size() <= chunk_bytes && offset == r.offset_ + w.pending_ &&
+        require(!bytes.empty() && bytes.size() <= max_chunk && offset == r.offset_ + w.pending_ &&
                 bytes.size() <= r.size_ - offset && bytes.size() <= checkpoint_bytes - w.pending_);
         if (!w.file_)
             w.attach(check);

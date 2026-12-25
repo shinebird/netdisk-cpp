@@ -26,7 +26,7 @@ namespace netdisk::service::transfer
             std::string state_, id_, directory_, name_, prefix_, digest_;
             std::uint64_t size_{}, offset_{}, verified_{};
             std::int64_t committed_{};
-            unsigned checkpoint_{}, chunk_{};
+            unsigned checkpoint_{}, chunk_{}, stream_chunk_{};
             bool ordinary_{}, cross_{}, prefix_digest_{}, stream_upload_{};
             bool supports_delta_{};
             repository::FileDeltaRecord delta_;
@@ -42,7 +42,7 @@ namespace netdisk::service::transfer
             core::work::WorkManager& workers_;
             LocalUpload task_;
             std::unique_ptr<UploadSource> source_;
-            unsigned chunk_{};
+            unsigned chunk_{}, stream_chunk_{};
             unsigned first_block_{};
             bool prefix_digest_{}, stream_upload_{};
             repository::FileDeltaRecord progress_delta_;

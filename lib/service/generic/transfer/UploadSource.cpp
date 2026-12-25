@@ -196,6 +196,42 @@ namespace netdisk::service::transfer
         part_.clear();
         block_.clear();
     }
+    auto UploadSource::readInto(std::uint64_t start, std::span<const std::span<char>> destinations,
+                                utils::Sha256 base, bool prefix_only)
+        -> std::pair<std::uint64_t, std::pair<utils::Sha256, std::string>>
+    {
+        if (start >= size_)
+            throw std::runtime_error("Invalid read start");
+        check();
+#ifdef _WIN32
+        if (_fseeki64(file_.get(), static_cast<std::int64_t>(start), SEEK_SET))
+            throw std::runtime_error("Seek failed");
+#else
+        if (fseeko(file_.get(), static_cast<off_t>(start), SEEK_SET))
+            throw std::runtime_error("Seek failed");
+#endif
+        std::uint64_t remaining = size_ - start;
+        std::uint64_t total = 0;
+        for (auto dst : destinations)
+        {
+            if (!remaining)
+                break;
+            const auto n = static_cast<std::size_t>(std::min<std::uint64_t>(remaining, dst.size()));
+            if (n && std::fread(dst.data(), 1, n, file_.get()) != n)
+                throw std::runtime_error("Short source read");
+            if (n)
+                base.add({dst.data(), n});
+            total += n;
+            remaining -= n;
+        }
+        check();
+        std::string part;
+        if (!start || prefix_only)
+            part = base.digest();
+        return {
+            total, {std::move(base), std::move(part)}
+        };
+    }
     auto UploadSource::ordinary(std::size_t limit) -> std::string_view
     {
         read(static_cast<std::size_t>(std::min<std::uint64_t>(size_ - offset_, limit)));

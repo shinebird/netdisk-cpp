@@ -1404,6 +1404,7 @@ namespace netdisk::controller::grpc
                         caps->set_cross_protocol(uploads->cross_);
                         caps->set_prefix_digest(true);
                         caps->set_stream_upload(true);
+                        caps->set_stream_chunk_bytes(tx::stream_chunk_bytes);
                     }
                 }
             }
@@ -3109,11 +3110,12 @@ namespace netdisk::controller::grpc
                     std::string data_;
                     bool flag_{};
             };
-            constexpr std::size_t smax = 16;
+            constexpr std::size_t smax_bytes = 4U * 1024U * 1024U;
             struct SPipe
             {
                     std::mutex mu_;
                     std::deque<SItem> q_;
+                    std::size_t bytes_{};
                     std::exception_ptr err_;
             };
             auto spipe = std::make_shared<SPipe>();
@@ -3137,6 +3139,8 @@ namespace netdisk::controller::grpc
                                     if (spipe->q_.empty())
                                         return false;
                                     item = std::move(spipe->q_.front());
+                                    if (item.kind_ == 1)
+                                        spipe->bytes_ -= item.data_.size();
                                     spipe->q_.pop_front();
                                 }
                                 call.check(stop);
@@ -3144,8 +3148,9 @@ namespace netdisk::controller::grpc
                                     writer = uploads->open(call.owner_, item.data_, item.off_,
                                                            false, {}, false, item.flag_);
                                 else if (item.kind_ == 1 && writer)
-                                    writer->append(item.off_, item.data_,
-                                                   [&] { call.check(stop); });
+                                    writer->append(
+                                        item.off_, item.data_, [&] { call.check(stop); },
+                                        tx::stream_chunk_bytes);
                                 else if (item.kind_ == 2 && writer)
                                 {
                                     writer->checkpoint(item.off_, item.len_, item.data_,
@@ -3234,14 +3239,14 @@ namespace netdisk::controller::grpc
                     }
                     else
                         throw tx::UploadError(tx::Issue::invalid, "Invalid write sequence");
-                    std::size_t qsz{};
+                    std::size_t queued_bytes{};
                     {
                         std::lock_guard lk(spipe->mu_);
                         if (spipe->err_)
                             std::rethrow_exception(spipe->err_);
-                        qsz = spipe->q_.size();
+                        queued_bytes = spipe->bytes_;
                     }
-                    if (qsz >= smax && sactive)
+                    if (queued_bytes >= smax_bytes && sactive)
                     {
                         co_await *sactive;
                         sactive.reset();
@@ -3250,10 +3255,13 @@ namespace netdisk::controller::grpc
                             std::rethrow_exception(spipe->err_);
                     }
                     bool need = false;
+                    const int item_kind = item.kind_;
                     {
                         std::lock_guard lk(spipe->mu_);
+                        if (item.kind_ == 1)
+                            spipe->bytes_ += item.data_.size();
                         spipe->q_.push_back(std::move(item));
-                        need = !sactive.has_value();
+                        need = !sactive.has_value() && item_kind != 0;
                     }
                     if (sactive && sactive->ready())
                     {
