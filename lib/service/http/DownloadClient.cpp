@@ -5,10 +5,12 @@
 #include "netdisk-cpp/utils/ssl/TlsBuffer.hpp"
 #include "netdisk-cpp/utils/url/HTTPParamEncodings.hpp"
 
+#include <cstring>
 #include <limits>
 #include <vector>
 
 #include <boost/asio/as_tuple.hpp>
+#include <boost/asio/read.hpp>
 #include <boost/beast/core/flat_buffer.hpp>
 #include <boost/beast/http.hpp>
 #include <boost/cobalt.hpp>
@@ -197,23 +199,37 @@ namespace netdisk::service::http
                                              length, version);
                             tx::DownloadPipe pipe(x);
                             std::uint64_t next_offset = x.sink_.received();
-                            auto& body = response.body();
                             std::exception_ptr loop_error;
                             try
                             {
-                                while (!parser.is_done())
+                                // validate() requires an identity-encoded fixed Content-Length.
+                                std::uint64_t remaining = length;
+                                while (remaining)
                                 {
                                     auto block = pipe.takeBuffer(tx::chunk_bytes);
-                                    body.data = block.data();
-                                    body.size = block.size();
-                                    auto [error, used] = co_await wire::async_read(
-                                        socket, input, parser, asio::as_tuple(cobalt::use_op));
-                                    if (error && error != wire::error::need_buffer)
-                                        throw boost::system::system_error(error);
-                                    if (body.size == block.size())
+                                    const auto want = static_cast<std::size_t>(
+                                        std::min<std::uint64_t>(remaining, block.size()));
+                                    std::size_t got = 0;
+                                    if (input.size())
+                                    {
+                                        const auto take = std::min(want, input.size());
+                                        std::memcpy(block.data(), input.data().data(), take);
+                                        input.consume(take);
+                                        got = take;
+                                    }
+                                    if (got < want)
+                                    {
+                                        auto [error, read_bytes] = co_await asio::async_read(
+                                            socket, asio::buffer(block.data() + got, want - got),
+                                            asio::as_tuple(cobalt::use_op));
+                                        if (error)
+                                            throw boost::system::system_error(error);
+                                        got += read_bytes;
+                                    }
+                                    if (!got)
                                         throw std::runtime_error("Empty download read");
-                                    const auto got = block.size() - body.size;
                                     block.resize(got);
+                                    remaining -= got;
                                     co_await pipe.push(next_offset, std::move(block));
                                     next_offset += got;
                                 }

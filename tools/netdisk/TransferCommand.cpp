@@ -16,7 +16,6 @@
 #include <boost/asio/bind_executor.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/signal_set.hpp>
-#include <boost/asio/strand.hpp>
 #include <boost/cobalt.hpp>
 #include <boost/json.hpp>
 #include <boost/scope/scope_exit.hpp>
@@ -288,7 +287,7 @@ namespace netdisk::tools
         };
         for (unsigned i = 0; i < count; ++i)
         {
-            auto ex = asio::make_strand(io_);
+            auto ex = io_.get_executor();
             cobalt::spawn(ex, lane(i),
                           asio::bind_executor(ex,
                                               [&, i](std::exception_ptr error)
@@ -305,7 +304,7 @@ namespace netdisk::tools
     }
     auto TransferRuntime::run(cobalt::task<void> task) -> int
     {
-        auto strand = asio::make_strand(io_);
+        auto executor = io_.get_executor();
         workers_.start();
         asio::signal_set signals(io_, SIGINT, SIGTERM);
 #ifdef SIGBREAK
@@ -319,8 +318,8 @@ namespace netdisk::tools
             });
         std::exception_ptr error;
         cobalt::this_thread::set_executor(io_.get_executor());
-        cobalt::spawn(strand, std::move(task),
-                      asio::bind_executor(strand,
+        cobalt::spawn(executor, std::move(task),
+                      asio::bind_executor(executor,
                                           [&](std::exception_ptr e)
                                           {
                                               error = e;
