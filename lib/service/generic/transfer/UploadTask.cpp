@@ -9,12 +9,14 @@
 #include <optional>
 
 #include <boost/asio/steady_timer.hpp>
+#include <boost/asio/uses_executor.hpp>
 #include <boost/cobalt.hpp>
 
 namespace netdisk::service::transfer
 {
     namespace
     {
+        namespace asio = boost::asio;
         namespace work = core::work;
         namespace cobalt = boost::cobalt;
         using client::Action;
@@ -368,7 +370,9 @@ namespace netdisk::service::transfer
                     pre_res->base_ = x.source_->cloneCandidate();
                     auto* src_ptr = x.source_.get();
                     const bool prefix_only = x.prefix_digest_;
-                    auto launch = [&]() -> cobalt::promise<void>
+                    const auto executor = co_await cobalt::this_coro::executor;
+                    auto launch = [&](asio::executor_arg_t,
+                                      cobalt::executor) -> cobalt::promise<void>
                     {
                         auto job = [src_ptr, cur_end, step, prefix_only, pre_res]()
                         {
@@ -386,7 +390,7 @@ namespace netdisk::service::transfer
                             // real source modification or read error on the critical path.
                         }
                     };
-                    pre_task.emplace(launch());
+                    pre_task.emplace(launch(asio::executor_arg, executor));
                 }
                 std::exception_ptr ex_err;
                 Reply next;

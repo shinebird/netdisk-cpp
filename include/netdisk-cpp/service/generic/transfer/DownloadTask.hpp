@@ -5,6 +5,8 @@
 #include <memory>
 #include <optional>
 
+#include <boost/asio/uses_executor.hpp>
+#include <boost/cobalt/op.hpp>
 #include <boost/cobalt/promise.hpp>
 
 #include <proxy/proxy.h>
@@ -36,7 +38,8 @@ namespace netdisk::service::transfer
             DownloadTransfer& transfer_;
             std::shared_ptr<State> state_;
             std::optional<boost::cobalt::promise<void>> active_;
-            auto drain() -> boost::cobalt::promise<void>;
+            auto drain(boost::asio::executor_arg_t, boost::cobalt::executor)
+                -> boost::cobalt::promise<void>;
 
         public:
             explicit DownloadPipe(DownloadTransfer& transfer);

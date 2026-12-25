@@ -12,10 +12,12 @@
 #include <vector>
 
 #include <boost/asio/steady_timer.hpp>
+#include <boost/asio/uses_executor.hpp>
 #include <boost/cobalt.hpp>
 
 namespace netdisk::service::transfer
 {
+    namespace asio = boost::asio;
     namespace work = core::work;
     namespace cobalt = boost::cobalt;
 
@@ -101,7 +103,7 @@ namespace netdisk::service::transfer
         return buffer;
     }
 
-    auto DownloadPipe::drain() -> cobalt::promise<void>
+    auto DownloadPipe::drain(asio::executor_arg_t, cobalt::executor) -> cobalt::promise<void>
     {
         auto state = state_;
         auto& sink = transfer_.sink_;
@@ -177,7 +179,10 @@ namespace netdisk::service::transfer
             need_spawn = !state_->queue_.empty();
         }
         if (need_spawn)
-            active_.emplace(drain());
+        {
+            const auto executor = co_await cobalt::this_coro::executor;
+            active_.emplace(drain(asio::executor_arg, executor));
+        }
     }
 
     auto DownloadPipe::flush() -> cobalt::task<void>
@@ -194,7 +199,8 @@ namespace netdisk::service::transfer
                 std::rethrow_exception(state_->error_);
             if (state_->queue_.empty())
                 break;
-            active_.emplace(drain());
+            const auto executor = co_await cobalt::this_coro::executor;
+            active_.emplace(drain(asio::executor_arg, executor));
         }
     }
 
