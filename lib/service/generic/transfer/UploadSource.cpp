@@ -120,14 +120,14 @@ namespace netdisk::service::transfer
         utils::delta::seek(file_.get(), offset_ + block_.size());
         return plan;
     }
-    void UploadSource::prepare(std::size_t limit)
+    void UploadSource::prepare(std::size_t limit, bool prefix_only)
     {
         if (!part_.empty())
             return;
         read(static_cast<std::size_t>(std::min<std::uint64_t>(size_ - offset_, limit)));
         candidate_ = confirmed_.clone();
         candidate_.add(data());
-        if (!offset_)
+        if (!offset_ || prefix_only)
             part_ = candidate_.digest();
         else
         {
@@ -135,6 +135,43 @@ namespace netdisk::service::transfer
             hash.add(data());
             part_ = hash.digest();
         }
+    }
+    auto UploadSource::cloneCandidate() const -> utils::Sha256 { return candidate_.clone(); }
+    auto UploadSource::prefetchNext(std::uint64_t start, std::size_t limit, utils::Sha256 base,
+                                    bool prefix_only)
+        -> std::tuple<std::vector<char>, utils::Sha256, std::string>
+    {
+        const auto n = static_cast<std::size_t>(std::min<std::uint64_t>(size_ - start, limit));
+        std::vector<char> buf(n);
+        check();
+#ifdef _WIN32
+        if (_fseeki64(file_.get(), static_cast<std::int64_t>(start), SEEK_SET))
+            throw std::runtime_error("Seek failed");
+#else
+        if (fseeko(file_.get(), static_cast<off_t>(start), SEEK_SET))
+            throw std::runtime_error("Seek failed");
+#endif
+        if (!n || std::fread(buf.data(), 1, n, file_.get()) != n)
+            throw std::runtime_error("Short source read");
+        check();
+        base.add({buf.data(), buf.size()});
+        std::string part;
+        if (!start || prefix_only)
+            part = base.digest();
+        else
+        {
+            utils::Sha256 hash;
+            hash.add({buf.data(), buf.size()});
+            part = hash.digest();
+        }
+        return {std::move(buf), std::move(base), std::move(part)};
+    }
+    void UploadSource::installPrefetched(std::vector<char>&& block, utils::Sha256&& candidate,
+                                         std::string&& part)
+    {
+        block_ = std::move(block);
+        candidate_ = std::move(candidate);
+        part_ = std::move(part);
     }
     void UploadSource::accept(std::uint64_t end, std::string_view digest)
     {

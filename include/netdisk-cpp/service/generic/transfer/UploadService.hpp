@@ -68,7 +68,8 @@ namespace netdisk::service::transfer
                         const std::function<void()>& check);
             void copy(std::uint64_t output, std::uint64_t basis, std::uint64_t length,
                       const std::function<void()>& check);
-            void checkpoint(std::uint64_t offset, std::uint64_t length, std::string_view digest);
+            void checkpoint(std::uint64_t offset, std::uint64_t length, std::string_view digest,
+                            bool prefix_digest = false);
             auto finish() const -> UploadRecord;
     };
 
@@ -90,8 +91,8 @@ namespace netdisk::service::transfer
             auto signatures(std::int64_t owner, const std::string& id, unsigned first,
                             std::stop_token stop) -> SignaturePage;
             auto open(std::int64_t owner, const std::string& id, std::uint64_t offset,
-                      bool delta = false, std::string_view digest = {}, bool fallback = false)
-                -> std::unique_ptr<UploadWriter>;
+                      bool delta = false, std::string_view digest = {}, bool fallback = false,
+                      bool prefix_digest = false) -> std::unique_ptr<UploadWriter>;
             auto commit(std::int64_t owner, const std::string& id, const std::string& digest,
                         const std::function<void()>& check) -> UploadRecord;
             auto abort(std::int64_t owner, const std::string& id) -> UploadRecord;

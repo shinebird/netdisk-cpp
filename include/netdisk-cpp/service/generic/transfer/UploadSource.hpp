@@ -8,6 +8,7 @@
 #include <memory>
 #include <stop_token>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace netdisk::service::transfer
@@ -29,7 +30,13 @@ namespace netdisk::service::transfer
             void restore(std::uint64_t offset, std::string_view digest, std::stop_token stop);
             auto match(std::uint64_t basis, std::string_view signatures, std::stop_token stop)
                 -> utils::delta::DeltaPlan;
-            void prepare(std::size_t limit);
+            void prepare(std::size_t limit, bool prefix_only = false);
+            auto cloneCandidate() const -> utils::Sha256;
+            auto prefetchNext(std::uint64_t start, std::size_t limit, utils::Sha256 base,
+                              bool prefix_only)
+                -> std::tuple<std::vector<char>, utils::Sha256, std::string>;
+            void installPrefetched(std::vector<char>&& block, utils::Sha256&& candidate,
+                                   std::string&& part);
             void accept(std::uint64_t end, std::string_view digest);
             auto ordinary(std::size_t limit) -> std::string_view;
             auto offset() const { return offset_; }

@@ -938,6 +938,7 @@ message ResumableUploadCapabilities {
   uint64 receipt_ttl_seconds = 4;
   bool persistent = 5;
   bool cross_protocol = 6;
+  bool prefix_digest = 7;
 }
 
 enum DigestMode {
@@ -963,6 +964,7 @@ message WriteUploadHeader {
   optional uint64 offset = 2;
   bytes source_sha256 = 3;
   bool fallback = 4;
+  bool prefix_digest = 5;
 }
 
 // End each part (up to 8 MiB) with its digest, even for the final short part.
@@ -970,6 +972,7 @@ message UploadPartDigest {
   uint64 offset = 1;
   uint64 length = 2;
   bytes sha256 = 3;
+  bool prefix = 4;
 }
 
 message WriteUploadRequest {

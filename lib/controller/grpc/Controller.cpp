@@ -1067,7 +1067,8 @@ namespace netdisk::controller::grpc
                         {
                             auto& header = input.header();
                             writer = uploads->open(call.owner_, header.upload_id(), header.offset(),
-                                                   true, header.source_sha256(), header.fallback());
+                                                   true, header.source_sha256(), header.fallback(),
+                                                   header.prefix_digest());
                         }
                         else if (writer && input.has_copy())
                             writer->copy(input.copy().output_offset(), input.copy().basis_offset(),
@@ -1086,7 +1087,7 @@ namespace netdisk::controller::grpc
                 auto finish = [&]
                 {
                     check();
-                    writer->checkpoint(part.offset(), part.length(), part.sha256());
+                    writer->checkpoint(part.offset(), part.length(), part.sha256(), part.prefix());
                     describe(writer->finish(), response);
                 };
                 co_await work::run(call.workers_, work::WorkKind::file, finish, stop);
@@ -1133,14 +1134,15 @@ namespace netdisk::controller::grpc
                         call.check(stop);
                         if (!writer && input.has_header() && input.header().has_offset())
                             writer = uploads->open(call.owner_, input.header().upload_id(),
-                                                   input.header().offset());
+                                                   input.header().offset(), false, {}, false,
+                                                   input.header().prefix_digest());
                         else if (writer && input.has_chunk())
                             writer->append(input.chunk().offset(), input.chunk().data(),
                                            [&] { call.check(stop); });
                         else if (writer && input.has_part_digest())
                         {
                             const auto& d = input.part_digest();
-                            writer->checkpoint(d.offset(), d.length(), d.sha256());
+                            writer->checkpoint(d.offset(), d.length(), d.sha256(), d.prefix());
                         }
                         else
                             throw tx::UploadError(tx::Issue::invalid, "Invalid write sequence");
@@ -1266,6 +1268,7 @@ namespace netdisk::controller::grpc
                         caps->set_receipt_ttl_seconds(tx::receipt_seconds);
                         caps->set_persistent(true);
                         caps->set_cross_protocol(uploads->cross_);
+                        caps->set_prefix_digest(true);
                     }
                 }
             }

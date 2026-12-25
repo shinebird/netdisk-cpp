@@ -671,7 +671,8 @@ namespace netdisk::controller::http
                         {"sessionTtlSeconds",     tx::session_seconds},
                         {"receiptTtlSeconds",     tx::receipt_seconds},
                         {       "persistent",                    true},
-                        {    "crossProtocol", config.uploads_->cross_}
+                        {    "crossProtocol", config.uploads_->cross_},
+                        {     "prefixDigest",                    true}
                     };
                 }
                 return boost::json::serialize(result);

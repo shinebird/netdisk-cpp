@@ -510,7 +510,9 @@ namespace netdisk::service::transfer
             Hash prefix_, part_;
             std::uint64_t pending_{};
             bool confirmed_{};
-            State(Sessions& sessions, UploadRecord r) : sessions_(sessions), record_(std::move(r))
+            bool prefix_digest_{};
+            State(Sessions& sessions, UploadRecord r, bool prefix_digest)
+                : sessions_(sessions), record_(std::move(r)), prefix_digest_(prefix_digest)
             {
             }
             void attach(const std::function<void()>& check)
@@ -554,7 +556,7 @@ namespace netdisk::service::transfer
     UploadWriter::~UploadWriter() = default;
 
     auto UploadService::open(std::int64_t owner, const std::string& id, std::uint64_t offset,
-                             bool delta, std::string_view digest, bool fallback)
+                             bool delta, std::string_view digest, bool fallback, bool prefix_digest)
         -> std::unique_ptr<UploadWriter>
     {
         auto& s = *sessions_;
@@ -587,7 +589,7 @@ namespace netdisk::service::transfer
                     r.delta_.signatures_ = ((size - 1) / utils::delta::blockSize(size) + 1) *
                                            utils::delta::signature_bytes;
             }
-            auto state = std::make_unique<UploadWriter::State>(s, std::move(r));
+            auto state = std::make_unique<UploadWriter::State>(s, std::move(r), prefix_digest);
             return std::unique_ptr<UploadWriter>(new UploadWriter(std::move(state)));
         }
         catch (...)
@@ -610,7 +612,8 @@ namespace netdisk::service::transfer
         if (std::fwrite(bytes.data(), 1, bytes.size(), w.file_.get()) != bytes.size())
             ioError();
         // The first part and the verified prefix cover exactly the same bytes.
-        if (r.offset_ != 0)
+        // When prefix_digest_ is negotiated, only the cumulative prefix SHA-256 is computed.
+        if (r.offset_ != 0 && !w.prefix_digest_)
             w.part_.add(bytes);
         w.prefix_.add(bytes);
         w.pending_ += bytes.size();
@@ -642,13 +645,14 @@ namespace netdisk::service::transfer
     }
 
     void UploadWriter::checkpoint(std::uint64_t offset, std::uint64_t length,
-                                  std::string_view digest)
+                                  std::string_view digest, bool prefix_digest)
     {
         auto& w = *state_;
         auto& r = w.record_;
+        require(prefix_digest == w.prefix_digest_, Issue::invalid, "Mismatched digest mode");
         require(length && offset == r.offset_ && length == w.pending_ && digest.size() == 32);
         const auto prefix = w.prefix_.digest();
-        require((offset == 0 ? prefix : w.part_.digest()) == digest, Issue::digest,
+        require((prefix_digest || offset == 0 ? prefix : w.part_.digest()) == digest, Issue::digest,
                 "Part digest mismatch");
         if (r.delta_.enabled_)
         {

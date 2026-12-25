@@ -111,6 +111,8 @@ namespace netdisk::service::http
                     r.checkpoint_ = caps->at("checkpointBytes").to_number<unsigned>();
                     r.chunk_ = caps->at("maxChunkBytes").to_number<unsigned>();
                     r.cross_ = caps->at("crossProtocol").as_bool();
+                    if (auto pd = caps->try_at("prefixDigest"); pd && pd->is_bool())
+                        r.prefix_digest_ = pd->as_bool();
                     if (!r.checkpoint_ || !r.chunk_)
                         throw std::runtime_error("Invalid upload capabilities");
                 }
@@ -307,7 +309,8 @@ namespace netdisk::service::http
                         header.set("Upload-Id", tx::hex(t.id_));
                         header.set("Upload-Offset", std::to_string(x.source_->offset()));
                         header.set("Upload-Part-Length", std::to_string(body.size()));
-                        header.set("Upload-Part-SHA256", tx::hex(x.source_->part()));
+                        header.set(x.prefix_digest_ ? "Upload-Prefix-SHA256" : "Upload-Part-SHA256",
+                                   tx::hex(x.source_->part()));
                         if (t.delta_)
                         {
                             header.target("/service/file/uploads/delta/write");

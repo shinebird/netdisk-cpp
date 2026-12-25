@@ -215,6 +215,7 @@ namespace netdisk::service::transfer
         require(t.protocol_ == options.protocol_ || caps.cross_,
                 "Cross-protocol resume not enabled");
         x.chunk_ = std::min(chunk_bytes, caps.chunk_);
+        x.prefix_digest_ = caps.prefix_digest_;
         const auto step = std::min(checkpoint_bytes, caps.checkpoint_);
         auto persist = [&] { journal.save(t); };
         auto erase = [&]
@@ -319,7 +320,7 @@ namespace netdisk::service::transfer
                         if (s.offset_ == t.size_)
                             t.digest_ = source.digest();
                         else
-                            source.prepare(step);
+                            source.prepare(step, x.prefix_digest_);
                     };
                     co_await work::run(x.workers_, work::WorkKind::file, prepare, stop);
                     if (t.task_.empty())
@@ -351,10 +352,68 @@ namespace netdisk::service::transfer
                 require(t.digest_.empty() && x.source_, "Unexpected server offset");
                 if (t.delta_)
                     co_await prepareDelta(transport, x, s);
-                auto next = co_await transport->exchange(Operation::write, x);
+                const std::uint64_t cur_end = x.source_->offset() + x.source_->data().size();
+                const bool can_prefetch =
+                    !t.delta_ && cur_end < t.size_ && (t.size_ - cur_end) >= 64U * 1024U;
+                struct PrefetchResult
+                {
+                        utils::Sha256 base_;
+                        std::tuple<std::vector<char>, utils::Sha256, std::string> data_;
+                        bool ok_{};
+                };
+                auto pre_res = std::make_shared<PrefetchResult>();
+                std::optional<cobalt::promise<void>> pre_task;
+                if (can_prefetch)
+                {
+                    pre_res->base_ = x.source_->cloneCandidate();
+                    auto* src_ptr = x.source_.get();
+                    const bool prefix_only = x.prefix_digest_;
+                    auto launch = [&]() -> cobalt::promise<void>
+                    {
+                        auto job = [src_ptr, cur_end, step, prefix_only, pre_res]()
+                        {
+                            pre_res->data_ = src_ptr->prefetchNext(
+                                cur_end, step, std::move(pre_res->base_), prefix_only);
+                            pre_res->ok_ = true;
+                        };
+                        try
+                        {
+                            co_await work::run(x.workers_, work::WorkKind::file, job, stop);
+                        }
+                        catch (...)
+                        {
+                            // Ignore prefetch errors; next iteration's prepare() will report any
+                            // real source modification or read error on the critical path.
+                        }
+                    };
+                    pre_task.emplace(launch());
+                }
+                std::exception_ptr ex_err;
+                Reply next;
+                try
+                {
+                    next = co_await transport->exchange(Operation::write, x);
+                }
+                catch (...)
+                {
+                    ex_err = std::current_exception();
+                }
+                if (pre_task)
+                {
+                    co_await *pre_task;
+                    pre_task.reset();
+                }
+                if (ex_err)
+                    std::rethrow_exception(ex_err);
                 validate(t, next);
                 x.progress_delta_ = next.delta_;
                 x.source_->accept(next.offset_, next.prefix_);
+                if (pre_res->ok_ && next.offset_ == cur_end)
+                {
+                    x.source_->installPrefetched(std::move(std::get<0>(pre_res->data_)),
+                                                 std::move(std::get<1>(pre_res->data_)),
+                                                 std::move(std::get<2>(pre_res->data_)));
+                }
                 x.progress("confirmed", next.offset_, next.offset_);
                 current = std::move(next);
                 retries = 0;

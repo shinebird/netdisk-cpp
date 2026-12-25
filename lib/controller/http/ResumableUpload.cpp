@@ -280,7 +280,11 @@ namespace netdisk::controller::http
                 };
                 auto id = tx::binary(header("Upload-Id"), 16);
                 auto offset = number(header("Upload-Offset"));
-                auto digest = tx::binary(header("Upload-Part-SHA256"), 32);
+                const bool prefix_digest = body.get().count("Upload-Prefix-SHA256") != 0;
+                if (prefix_digest)
+                    require(body.get().count("Upload-Part-SHA256") == 0);
+                auto digest = tx::binary(
+                    header(prefix_digest ? "Upload-Prefix-SHA256" : "Upload-Part-SHA256"), 32);
                 const bool delta =
                     body.get().target().starts_with("/service/file/uploads/delta/write");
                 std::string sourceDigest;
@@ -310,7 +314,10 @@ namespace netdisk::controller::http
                 boost::scope::scope_exit release([&] { service->writers_.release(); });
                 auto active = config.workers().trackTransfer();
                 auto open = [&]
-                { writer = service->open(owner, id, offset, delta, sourceDigest, fallback); };
+                {
+                    writer = service->open(owner, id, offset, delta, sourceDigest, fallback,
+                                           prefix_digest);
+                };
                 co_await work::run(config.workers(), work::WorkKind::file, open);
                 if (boost::beast::iequals(body.get()[http::field::expect], "100-continue"))
                 {
@@ -401,7 +408,7 @@ namespace netdisk::controller::http
                 require(body.is_done() && used == *length);
                 auto finish = [&]
                 {
-                    writer->checkpoint(offset, used, digest);
+                    writer->checkpoint(offset, used, digest, prefix_digest);
                     auto result = describe(writer->finish());
                     writer.reset();
                     return json::serialize(result);

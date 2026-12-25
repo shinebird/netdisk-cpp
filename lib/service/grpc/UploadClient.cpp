@@ -204,6 +204,8 @@ namespace netdisk::service::grpc
                     {
                         msg.mutable_header()->set_upload_id(task.id_);
                         msg.mutable_header()->set_offset(start);
+                        if (x.prefix_digest_)
+                            msg.mutable_header()->set_prefix_digest(true);
                         if constexpr (delta)
                         {
                             msg.mutable_header()->set_fallback(!x.cursor_);
@@ -296,6 +298,8 @@ namespace netdisk::service::grpc
                                 digest->set_offset(start);
                                 digest->set_length(length);
                                 digest->set_sha256(x.source_->part());
+                                if (x.prefix_digest_)
+                                    digest->set_prefix(true);
                             }
                             ok = co_await send();
                         }
@@ -574,6 +578,7 @@ namespace netdisk::service::grpc
                             r.checkpoint_ = static_cast<unsigned>(c.checkpoint_bytes());
                             r.chunk_ = c.max_chunk_bytes();
                             r.cross_ = c.cross_protocol();
+                            r.prefix_digest_ = c.prefix_digest();
                         }
                         co_return r;
                     }
