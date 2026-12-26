@@ -5,6 +5,7 @@
 #include <array>
 #include <charconv>
 #include <chrono>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
 #include <vector>
@@ -88,18 +89,33 @@ namespace netdisk::service::http
 
         struct Peer
         {
+                cobalt::executor executor_;
                 utils::ssl::ClientTLS tls_;
                 boost::urls::authority_view origin_;
-                TransferConnection connection_;
+                core::http::PoolKey pool_key_;
+                std::stop_token stop_;
+                std::unique_ptr<TransferConnection> connection_;
                 boost::beast::flat_buffer input_;
-                wire::response_parser<wire::buffer_body> parser_;
+                std::optional<wire::response_parser<wire::buffer_body>> parser_;
 
                 Peer(const cobalt::executor& executor, const client::ClientOptions& options,
                      std::stop_token stop)
-                    : tls_(true, options.trust_),
+                    : executor_(executor), tls_(true, options.trust_),
                       origin_(boost::urls::parse_uri(options.server_).value().authority()),
-                      connection_(executor, tls_, origin_, stop)
+                      pool_key_(makePoolKey(origin_, options.outbound_, options.trust_)),
+                      stop_(stop)
                 {
+                }
+
+                void release()
+                {
+                    if (connection_ && parser_ && parser_->is_done() &&
+                        parser_->get().keep_alive() && !input_.size() && !stop_.stop_requested())
+                    {
+                        core::http::ConnectionPool::put(executor_, pool_key_,
+                                                        connection_->releaseStream());
+                    }
+                    connection_.reset();
                 }
 
                 auto open(const client::ClientOptions& options, const std::string& token,
@@ -116,7 +132,7 @@ namespace netdisk::service::http
                     request.set(wire::field::content_type, "application/json");
                     request.set("username", options.username_);
                     request.set("Token", token);
-                    request.keep_alive(false);
+                    request.keep_alive(true);
                     json::object body{
                         {"path", path}
                     };
@@ -135,25 +151,50 @@ namespace netdisk::service::http
                     }
                     request.body() = json::serialize(body);
                     request.prepare_payload();
-                    co_await connection_.connect(true, options.outbound_);
-                    auto& socket = connection_.stream();
-                    co_await wire::async_write(socket, request, cobalt::use_op);
-                    if (list)
-                        parser_.body_limit(boost::none);
-                    else
-                        parser_.body_limit(files::max_bytes);
-                    co_await wire::async_read_header(socket, input_, parser_, cobalt::use_op);
-                    const auto& response = parser_.get();
-                    checkStatus(response.result());
-                    const auto type = list ? "application/x-ndjson" : "application/json";
-                    if (response.count(wire::field::content_type) != 1 ||
-                        response[wire::field::content_type] != type ||
-                        response.count(wire::field::content_encoding) ||
-                        response.count(wire::field::content_range) ||
-                        (list && !response.chunked()) || (!list && !parser_.content_length()))
-                        throw std::runtime_error("Invalid file query response");
-                    input_.reserve(64U * 1024U);
-                    co_return core::http::fromHttpBody(socket, input_, parser_);
+                    for (bool retry = true;; retry = false)
+                    {
+                        auto pooled = core::http::ConnectionPool::take(executor_, pool_key_);
+                        const bool reused = pooled != nullptr;
+                        connection_ = reused ? std::make_unique<TransferConnection>(
+                                                   executor_, std::move(pooled), origin_, stop_)
+                                             : std::make_unique<TransferConnection>(executor_, tls_,
+                                                                                    origin_, stop_);
+                        input_.consume(input_.size());
+                        parser_.emplace();
+                        if (list)
+                            parser_->body_limit(boost::none);
+                        else
+                            parser_->body_limit(files::max_bytes);
+                        try
+                        {
+                            if (!reused)
+                                co_await connection_->connect(true, options.outbound_);
+                            auto& socket = connection_->stream();
+                            co_await wire::async_write(socket, request, cobalt::use_op);
+                            co_await wire::async_read_header(socket, input_, *parser_,
+                                                             cobalt::use_op);
+                            const auto& response = parser_->get();
+                            checkStatus(response.result());
+                            const auto type = list ? "application/x-ndjson" : "application/json";
+                            if (response.count(wire::field::content_type) != 1 ||
+                                response[wire::field::content_type] != type ||
+                                response.count(wire::field::content_encoding) ||
+                                response.count(wire::field::content_range) ||
+                                (list && !response.chunked()) ||
+                                (!list && !parser_->content_length()))
+                                throw std::runtime_error("Invalid file query response");
+                            input_.reserve(64U * 1024U);
+                            co_return core::http::fromHttpBody(socket, input_, *parser_);
+                        }
+                        catch (const boost::system::system_error& error)
+                        {
+                            connection_.reset();
+                            if (retry && reused && !parser_->got_some() && !input_.size() &&
+                                idleDisconnect(error.code()) && !stop_.stop_requested())
+                                continue;
+                            throw;
+                        }
+                    }
                 }
         };
     } // namespace
@@ -176,23 +217,51 @@ namespace netdisk::service::http
         request.set(wire::field::host, peer.origin_.buffer());
         request.set("username", options.username_);
         request.set("Token", token);
-        request.keep_alive(false);
-        co_await peer.connection_.connect(true, options.outbound_);
-        auto& socket = peer.connection_.stream();
-        co_await wire::async_write(socket, request, cobalt::use_op);
-        wire::response_parser<wire::string_body> response;
-        response.body_limit(files::max_bytes);
-        co_await wire::async_read(socket, peer.input_, response, cobalt::use_op);
-        if (response.get().result() != wire::status::not_found)
+        request.keep_alive(true);
+        for (bool retry = true;; retry = false)
         {
-            checkStatus(response.get().result());
-            auto doc = json::parse(response.get().body());
-            auto* value = doc.as_object().if_contains("fileLinks");
-            if (value && value->is_object() && value->at("version") == 1 &&
-                value->at("inspect") == true && (!compare || value->at("compare") == true))
-                co_return;
+            auto pooled = core::http::ConnectionPool::take(ex, peer.pool_key_);
+            const bool reused = pooled != nullptr;
+            peer.connection_ = reused ? std::make_unique<TransferConnection>(
+                                            ex, std::move(pooled), peer.origin_, stop.get_token())
+                                      : std::make_unique<TransferConnection>(
+                                            ex, peer.tls_, peer.origin_, stop.get_token());
+            peer.input_.consume(peer.input_.size());
+            wire::response_parser<wire::string_body> response;
+            response.body_limit(files::max_bytes);
+            try
+            {
+                if (!reused)
+                    co_await peer.connection_->connect(true, options.outbound_);
+                auto& socket = peer.connection_->stream();
+                co_await wire::async_write(socket, request, cobalt::use_op);
+                co_await wire::async_read(socket, peer.input_, response, cobalt::use_op);
+                if (response.get().keep_alive() && !peer.input_.size() && !stop.stop_requested())
+                {
+                    core::http::ConnectionPool::put(ex, peer.pool_key_,
+                                                    peer.connection_->releaseStream());
+                }
+                peer.connection_.reset();
+                if (response.get().result() != wire::status::not_found)
+                {
+                    checkStatus(response.get().result());
+                    auto doc = json::parse(response.get().body());
+                    auto* value = doc.as_object().if_contains("fileLinks");
+                    if (value && value->is_object() && value->at("version") == 1 &&
+                        value->at("inspect") == true && (!compare || value->at("compare") == true))
+                        co_return;
+                }
+                throw std::runtime_error("Server does not support link inspection or comparison");
+            }
+            catch (const boost::system::system_error& error)
+            {
+                peer.connection_.reset();
+                if (retry && reused && !response.got_some() && !peer.input_.size() &&
+                    idleDisconnect(error.code()) && !stop.stop_requested())
+                    continue;
+                throw;
+            }
         }
-        throw std::runtime_error("Server does not support link inspection or comparison");
     }
 
     static auto readFiles(const client::ClientOptions& options, const std::string& token,
@@ -281,8 +350,9 @@ namespace netdisk::service::http
                 batch.clear();
             }
         }
-        if (!ended || !peer.parser_.is_done())
+        if (!ended || !peer.parser_ || !peer.parser_->is_done())
             throw std::runtime_error("Incomplete file listing");
+        peer.release();
         co_return progress;
     }
 
@@ -324,6 +394,7 @@ namespace netdisk::service::http
         std::array<char, 16384> block;
         while (auto n = co_await source(block))
             body.append(block.data(), n);
+        peer.release();
         const auto result = json::parse(body);
         const auto& object = result.as_object();
         files::FileDetails details{decode(object), object.at("isRegularFile").as_bool()};

@@ -3,6 +3,7 @@
 #include "netdisk-cpp/service/http/HttpProxy.hpp"
 
 #include <chrono>
+#include <string>
 
 #include <boost/asio/post.hpp>
 #include <boost/asio/steady_timer.hpp>
@@ -12,26 +13,83 @@ namespace netdisk::service::http
 {
     namespace asio = boost::asio;
     namespace cobalt = boost::cobalt;
+
+    namespace
+    {
+        void appendField(std::string& out, std::string_view value)
+        {
+            out += std::to_string(value.size());
+            out.push_back(':');
+            out.append(value);
+            out.push_back(';');
+        }
+    } // namespace
+
+    auto makePoolKey(boost::urls::authority_view origin, const TransferProxy& proxy,
+                     const utils::ssl::TrustStore& trust, std::size_t tls_input_bytes,
+                     std::size_t tls_output_bytes) -> core::http::PoolKey
+    {
+        std::string outbound;
+        outbound += std::to_string(static_cast<int>(proxy.type_));
+        outbound.push_back(';');
+        appendField(outbound, proxy.host_);
+        appendField(outbound, proxy.port_);
+        appendField(outbound, proxy.username_);
+        appendField(outbound, proxy.password_);
+        outbound += std::to_string(proxy.tls_hello_record_bytes_);
+        return {std::string(origin.buffer()), std::move(outbound), trust.pem(), tls_input_bytes,
+                tls_output_bytes};
+    }
+
     TransferConnection::TransferConnection(const cobalt::executor& executor, TLS& tls,
                                            boost::urls::authority_view authority,
                                            std::stop_token stop, std::size_t tls_output_size)
         : authority_(authority), resolver_(std::make_shared<tcp::resolver>(executor)),
           socket_(std::make_shared<TLS::Stream>(
               tls.makeStream(tcp::socket(executor), authority_.host_address(), tls_output_size))),
-          stop_(stop), cancel_(stop,
-                               [executor, resolver = resolver_, socket = socket_]
-                               {
-                                   asio::post(executor,
-                                              [resolver, socket]
-                                              {
-                                                  resolver->cancel();
-                                                  boost::system::error_code ignored;
-                                                  socket->next_layer().cancel(ignored);
-                                                  socket->next_layer().shutdown(
-                                                      tcp::socket::shutdown_both, ignored);
-                                              });
-                               })
+          stop_(stop)
     {
+        cancel_.emplace(stop_,
+                        [executor, resolver = resolver_, socket = socket_]
+                        {
+                            asio::post(executor,
+                                       [resolver, socket]
+                                       {
+                                           resolver->cancel();
+                                           boost::system::error_code ignored;
+                                           socket->next_layer().cancel(ignored);
+                                           socket->next_layer().shutdown(tcp::socket::shutdown_both,
+                                                                         ignored);
+                                       });
+                        });
+    }
+
+    TransferConnection::TransferConnection(const cobalt::executor& executor,
+                                           std::shared_ptr<TLS::Stream> existing,
+                                           boost::urls::authority_view authority,
+                                           std::stop_token stop)
+        : authority_(authority), resolver_(std::make_shared<tcp::resolver>(executor)),
+          socket_(std::move(existing)), stop_(stop)
+    {
+        cancel_.emplace(stop_,
+                        [executor, resolver = resolver_, socket = socket_]
+                        {
+                            asio::post(executor,
+                                       [resolver, socket]
+                                       {
+                                           resolver->cancel();
+                                           boost::system::error_code ignored;
+                                           socket->next_layer().cancel(ignored);
+                                           socket->next_layer().shutdown(tcp::socket::shutdown_both,
+                                                                         ignored);
+                                       });
+                        });
+    }
+
+    auto TransferConnection::releaseStream() -> std::shared_ptr<TLS::Stream>
+    {
+        cancel_.reset();
+        return std::move(socket_);
     }
     auto TransferConnection::connect(bool tls, const TransferProxy& proxy) -> cobalt::task<void>
     {

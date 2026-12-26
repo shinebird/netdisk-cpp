@@ -4,6 +4,7 @@
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/http/FileDelta.hpp"
 #include "netdisk-cpp/service/http/TransferFlow.hpp"
+#include "netdisk-cpp/utils/ssl/TlsBuffer.hpp"
 
 #include <array>
 #include <charconv>
@@ -306,6 +307,7 @@ namespace netdisk::controller::http
                         "Content-Type: application/x-ndjson\r\nConnection: keep-alive\r\n\r\n";
                     co_await boost::asio::async_write(stream, boost::asio::buffer(resp_hdr),
                                                       boost::cobalt::use_op);
+                    (void)utils::ssl::swapTlsBuffers(stream, 64UZ * 1024, 0);
                     buffer.reserve(64U * 1024U);
                     auto source = service::http::pacedSource(
                         core::http::fromHttpBody(stream, buffer, body), flow, stop);

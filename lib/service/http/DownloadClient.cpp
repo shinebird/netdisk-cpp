@@ -169,8 +169,14 @@ namespace netdisk::service::http
                         request.set(wire::field::range,
                                     "bytes=" + std::to_string(record.confirmed_) + "-");
 
-                    for (bool retry = connection_ != nullptr;; retry = false)
+                    constexpr std::size_t download_tls_input_bytes = 64UZ * 1024;
+                    const auto pool_key =
+                        reuse_ ? makePoolKey(origin.authority(), x.options_.outbound_,
+                                             x.options_.trust_, download_tls_input_bytes, 0)
+                               : core::http::PoolKey{};
+                    for (bool retry = true;; retry = false)
                     {
+                        bool reused = connection_ != nullptr;
                         boost::beast::flat_buffer input;
                         wire::response_parser<wire::buffer_body> parser;
                         parser.body_limit(std::numeric_limits<std::int64_t>::max());
@@ -178,14 +184,27 @@ namespace netdisk::service::http
                         {
                             if (!connection_)
                             {
-                                connection_ = std::make_unique<TransferConnection>(
-                                    ex, tls_, origin.authority(), x.options_.stop_);
-                                co_await connection_->connect(true, x.options_.outbound_);
-                                // Match default 64 KiB SO_RCVBUF to avoid Windows WSARecv
-                                // large-buffer stalls.
-                                constexpr std::size_t download_tls_input_bytes = 64UZ * 1024;
-                                (void)utils::ssl::swapTlsBuffers(connection_->stream(),
-                                                                 download_tls_input_bytes, 0);
+                                if (reuse_)
+                                {
+                                    if (auto pooled =
+                                            core::http::ConnectionPool::take(ex, pool_key))
+                                    {
+                                        connection_ = std::make_unique<TransferConnection>(
+                                            ex, std::move(pooled), origin.authority(),
+                                            x.options_.stop_);
+                                        reused = true;
+                                    }
+                                }
+                                if (!connection_)
+                                {
+                                    connection_ = std::make_unique<TransferConnection>(
+                                        ex, tls_, origin.authority(), x.options_.stop_);
+                                    co_await connection_->connect(true, x.options_.outbound_);
+                                    // Match default 64 KiB SO_RCVBUF to avoid Windows WSARecv
+                                    // large-buffer stalls.
+                                    (void)utils::ssl::swapTlsBuffers(connection_->stream(),
+                                                                     download_tls_input_bytes, 0);
+                                }
                             }
                             auto& socket = connection_->stream();
                             co_await wire::async_write(socket, request, cobalt::use_op);
@@ -250,16 +269,21 @@ namespace netdisk::service::http
                                 }
                                 std::rethrow_exception(loop_error);
                             }
-                            if (!reuse_ || !response.keep_alive() || input.size() ||
-                                x.sink_.received() != first + length)
-                                connection_.reset();
+                            if (reuse_ && response.keep_alive() && !input.size() &&
+                                x.sink_.received() == first + length &&
+                                !x.options_.stop_.stop_requested())
+                            {
+                                core::http::ConnectionPool::put(ex, pool_key,
+                                                                connection_->releaseStream());
+                            }
+                            connection_.reset();
                             co_return;
                         }
                         catch (const boost::system::system_error& e)
                         {
                             connection_.reset();
                             const auto ec = e.code();
-                            if (retry && !parser.got_some() && !input.size() &&
+                            if (retry && reused && !parser.got_some() && !input.size() &&
                                 idleDisconnect(ec) && !x.options_.stop_.stop_requested())
                                 continue;
                             if (idleDisconnect(ec) || ec == asio::error::connection_refused ||

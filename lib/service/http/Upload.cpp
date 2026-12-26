@@ -2,6 +2,7 @@
 #include "netdisk-cpp/core/work/Worker.hpp"
 #include "netdisk-cpp/service/http/TransferFlow.hpp"
 #include "netdisk-cpp/utils/filesystem/TemporaryUpload.hpp"
+#include "netdisk-cpp/utils/ssl/TlsBuffer.hpp"
 
 #include <optional>
 
@@ -90,6 +91,7 @@ namespace netdisk::service::http
                 co_await http::async_write(stream, response, boost::cobalt::use_op);
             }
 
+            (void)utils::ssl::swapTlsBuffers(stream, 64UZ * 1024, 0);
             std::uint64_t received = 0;
             constexpr std::size_t block_size = 64U * 1024U;
             bool need_more = buffer.size() == 0;
