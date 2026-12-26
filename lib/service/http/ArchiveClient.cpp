@@ -92,15 +92,13 @@ namespace netdisk::service::http
                 {
                     const auto ex = co_await cobalt::this_coro::executor;
                     const auto origin = boost::urls::parse_uri(x.options_.server_).value();
-                    TransferConnection connection(ex, tls_, origin.authority(), x.stop());
-
                     wire::request<wire::string_body> request(wire::verb::post,
                                                              "/service/file/download/archive", 11);
                     request.set(wire::field::host, origin.encoded_authority());
                     request.set(wire::field::content_type, "application/json");
                     request.set("username", x.options_.username_);
                     request.set("Token", token_);
-                    request.keep_alive(false);
+                    request.keep_alive(true);
                     request.body() = encode(x);
                     if (task_ || x.request_.base_path_ || x.plan_.links_)
                     {
@@ -119,10 +117,23 @@ namespace netdisk::service::http
                         }
                     }
                     request.prepare_payload();
-                    co_await connection.connect(true, x.options_.outbound_);
-                    auto& socket = connection.stream();
                     constexpr std::size_t download_tls_input_bytes = 64UZ * 1024;
-                    (void)utils::ssl::swapTlsBuffers(socket, download_tls_input_bytes, 0);
+                    const auto pool_key =
+                        makePoolKey(origin.authority(), x.options_.outbound_, x.options_.trust_,
+                                    download_tls_input_bytes, 0);
+                    auto pooled = core::http::ConnectionPool::take(ex, pool_key);
+                    const bool reused = pooled != nullptr;
+                    TransferConnection connection =
+                        reused ? TransferConnection(ex, std::move(pooled), origin.authority(),
+                                                    x.stop())
+                               : TransferConnection(ex, tls_, origin.authority(), x.stop());
+                    if (!reused)
+                    {
+                        co_await connection.connect(true, x.options_.outbound_);
+                        (void)utils::ssl::swapTlsBuffers(connection.stream(),
+                                                         download_tls_input_bytes, 0);
+                    }
+                    auto& socket = connection.stream();
                     co_await wire::async_write(socket, request, cobalt::use_op);
                     boost::beast::flat_buffer input;
                     wire::response_parser<wire::buffer_body> parser;
@@ -148,6 +159,11 @@ namespace netdisk::service::http
                             co_await x.write(x.received(), std::string_view(block.data(), count));
                         else if (!parser.is_done())
                             throw std::runtime_error("Empty archive read");
+                    }
+                    if (parser.is_done() && parser.get().keep_alive() && !input.size() &&
+                        !x.stop().stop_requested())
+                    {
+                        core::http::ConnectionPool::put(ex, pool_key, connection.releaseStream());
                     }
                 }
         };

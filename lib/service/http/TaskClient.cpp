@@ -399,53 +399,82 @@ namespace netdisk::service::http
                             throw TaskRefused("Task request too large");
                         req.prepare_payload();
                     }
-                    if (!connection_)
+                    const auto pool_key =
+                        makePoolKey(authority, options_.outbound_, options_.trust_);
+                    for (bool retry = true;; retry = false)
                     {
-                        stop_ = std::stop_source{};
-                        connection_ = std::make_unique<TransferConnection>(ex, tls_, authority,
-                                                                           stop_.get_token());
-                    }
-                    std::stop_callback cancel(options_.stop_,
-                                              [s = stop_]() mutable { s.request_stop(); });
-                    boost::asio::steady_timer deadline(ex, std::chrono::seconds(60));
-                    if (!path.starts_with("/service/transfer/preflight/"))
-                        deadline.async_wait(
-                            [s = stop_](boost::system::error_code ec) mutable
+                        bool reused = connection_ != nullptr;
+                        if (!connection_)
+                        {
+                            stop_ = std::stop_source{};
+                            if (auto pooled = core::http::ConnectionPool::take(ex, pool_key))
                             {
-                                if (!ec)
-                                    s.request_stop();
-                            });
-                    try
-                    {
-                        auto& stream = connection_->stream();
-                        if (!stream.next_layer().is_open())
-                            co_await connection_->connect(true, options_.outbound_);
-                        co_await wire::async_write(stream, req, cobalt::use_op);
+                                connection_ = std::make_unique<TransferConnection>(
+                                    ex, std::move(pooled), authority, stop_.get_token());
+                                reused = true;
+                            }
+                            else
+                            {
+                                connection_ = std::make_unique<TransferConnection>(
+                                    ex, tls_, authority, stop_.get_token());
+                            }
+                        }
+                        std::stop_callback cancel(options_.stop_,
+                                                  [s = stop_]() mutable { s.request_stop(); });
+                        boost::asio::steady_timer deadline(ex, std::chrono::seconds(60));
+                        if (!path.starts_with("/service/transfer/preflight/"))
+                            deadline.async_wait(
+                                [s = stop_](boost::system::error_code ec) mutable
+                                {
+                                    if (!ec)
+                                        s.request_stop();
+                                });
                         wire::response_parser<wire::string_body> res;
                         res.body_limit(path.starts_with("/service/transfer/preflight/")
                                            ? tx::manifest_bytes
                                            : 4U * 1024U * 1024U);
-                        co_await wire::async_read(stream, buffer_, res, cobalt::use_op);
-                        if (!res.keep_alive())
+                        try
+                        {
+                            auto& stream = connection_->stream();
+                            if (!stream.next_layer().is_open())
+                                co_await connection_->connect(true, options_.outbound_);
+                            co_await wire::async_write(stream, req, cobalt::use_op);
+                            co_await wire::async_read(stream, buffer_, res, cobalt::use_op);
+                            if (res.keep_alive() && !buffer_.size() &&
+                                !options_.stop_.stop_requested())
+                            {
+                                core::http::ConnectionPool::put(ex, pool_key,
+                                                                connection_->releaseStream());
+                            }
                             connection_.reset();
-                        const auto code = res.get().result_int();
-                        if (legacy && (code == 404 || code == 405))
-                            co_return json::value{};
-                        if (code == 409 && path == "/service/transfer/rename")
-                            throw TaskRefused(
-                                "Task instance or name has changed. Refresh before editing.");
-                        if (code != expected)
-                            checkStatus(code);
-                        auto doc = json::parse(res.get().body());
-                        if (!doc.is_object())
-                            throw std::runtime_error("Invalid task reply");
-                        co_return doc;
-                    }
-                    catch (...)
-                    {
-                        connection_.reset();
-                        buffer_.consume(buffer_.size());
-                        throw;
+                            const auto code = res.get().result_int();
+                            if (legacy && (code == 404 || code == 405))
+                                co_return json::value{};
+                            if (code == 409 && path == "/service/transfer/rename")
+                                throw TaskRefused(
+                                    "Task instance or name has changed. Refresh before editing.");
+                            if (code != expected)
+                                checkStatus(code);
+                            auto doc = json::parse(res.get().body());
+                            if (!doc.is_object())
+                                throw std::runtime_error("Invalid task reply");
+                            co_return doc;
+                        }
+                        catch (const boost::system::system_error& error)
+                        {
+                            connection_.reset();
+                            buffer_.consume(buffer_.size());
+                            if (retry && reused && get && !res.got_some() &&
+                                idleDisconnect(error.code()) && !options_.stop_.stop_requested())
+                                continue;
+                            throw;
+                        }
+                        catch (...)
+                        {
+                            connection_.reset();
+                            buffer_.consume(buffer_.size());
+                            throw;
+                        }
                     }
                 }
 

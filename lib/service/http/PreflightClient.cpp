@@ -28,12 +28,25 @@ namespace netdisk::service::http
                 const std::string& token_;
                 utils::ssl::ClientTLS tls_;
                 boost::urls::authority_view origin_;
+                core::http::PoolKey pool_key_;
+                cobalt::executor executor_;
                 std::unique_ptr<TransferConnection> connection_;
                 boost::beast::flat_buffer input_;
                 Peer(const client::ClientOptions& options, const std::string& token)
                     : options_(options), token_(token), tls_(true, options.trust_),
-                      origin_(boost::urls::parse_uri(options.server_).value().authority())
+                      origin_(boost::urls::parse_uri(options.server_).value().authority()),
+                      pool_key_(makePoolKey(origin_, options.outbound_, options.trust_))
                 {
+                }
+                void release(const wire::response_parser<wire::buffer_body>& parser)
+                {
+                    if (connection_ && parser.is_done() && parser.get().keep_alive() &&
+                        !input_.size() && !options_.stop_.stop_requested())
+                    {
+                        core::http::ConnectionPool::put(executor_, pool_key_,
+                                                        connection_->releaseStream());
+                    }
+                    connection_.reset();
                 }
                 auto send(bool source, const json::object& body,
                           wire::response_parser<wire::buffer_body>& parser, bool select = false,
@@ -41,10 +54,18 @@ namespace netdisk::service::http
                 {
                     if (!connection_)
                     {
-                        auto ex = co_await cobalt::this_coro::executor;
-                        connection_ =
-                            std::make_unique<TransferConnection>(ex, tls_, origin_, options_.stop_);
-                        co_await connection_->connect(true, options_.outbound_);
+                        executor_ = co_await cobalt::this_coro::executor;
+                        if (auto pooled = core::http::ConnectionPool::take(executor_, pool_key_))
+                        {
+                            connection_ = std::make_unique<TransferConnection>(
+                                executor_, std::move(pooled), origin_, options_.stop_);
+                        }
+                        else
+                        {
+                            connection_ = std::make_unique<TransferConnection>(
+                                executor_, tls_, origin_, options_.stop_);
+                            co_await connection_->connect(true, options_.outbound_);
+                        }
                     }
                     wire::request<wire::string_body> req(
                         wire::verb::post,
@@ -114,8 +135,7 @@ namespace netdisk::service::http
                     std::string text;
                     while (auto n = co_await source(block))
                         text.append(block.data(), n);
-                    if (!parser.get().keep_alive())
-                        connection_.reset();
+                    release(parser);
                     tx::accumulate(exchange_bytes_, text.size());
                     auto value = json::parse(text);
                     auto& o = value.as_object();
@@ -159,8 +179,7 @@ namespace netdisk::service::http
                     std::string text;
                     while (auto n = co_await source(block))
                         text.append(block.data(), n);
-                    if (!parser.get().keep_alive())
-                        connection_.reset();
+                    release(parser);
                     tx::accumulate(exchange_bytes_, text.size());
                     auto result = decodeFrame(json::parse(text).as_object());
                     for (auto size : {frame.page_.size(), result.page_.size()})
@@ -259,6 +278,7 @@ namespace netdisk::service::http
                                         std::string data;
                                         while (auto m = co_await response(block))
                                             data.append(block.data(), m);
+                                        control.release(ack);
                                         auto status = decodeProgress(json::parse(data).as_object());
                                         if (status.id_ != session_id_ ||
                                             status.content_version_ != 1)
@@ -310,8 +330,7 @@ namespace netdisk::service::http
                         while (auto n = co_await source(block))
                             text.append(block.data(), n);
                     }
-                    if (!parser.get().keep_alive())
-                        connection_.reset();
+                    release(parser);
                     co_return decodeReport(json::parse(text).as_object());
                 }
         };
@@ -331,9 +350,15 @@ namespace netdisk::service::http
                 if (!ec)
                     stop.request_stop();
             });
+        const auto pool_key = makePoolKey(origin, options.outbound_, options.trust_);
+        auto pooled = core::http::ConnectionPool::take(ex, pool_key);
+        const bool reused = pooled != nullptr;
         utils::ssl::ClientTLS tls(true, options.trust_);
-        TransferConnection connection(ex, tls, origin, stop.get_token());
-        co_await connection.connect(true, options.outbound_);
+        TransferConnection connection =
+            reused ? TransferConnection(ex, std::move(pooled), origin, stop.get_token())
+                   : TransferConnection(ex, tls, origin, stop.get_token());
+        if (!reused)
+            co_await connection.connect(true, options.outbound_);
         std::string path = "/service/file/archive/preflight/";
         path += action;
         wire::request<wire::string_body> req(wire::verb::post, path, 11);
@@ -345,7 +370,7 @@ namespace netdisk::service::http
             {action == "open" ? "kind" : "preflightId", value}
         });
         req.prepare_payload();
-        req.keep_alive(false);
+        req.keep_alive(true);
         auto& socket = connection.stream();
         co_await wire::async_write(socket, req, cobalt::use_op);
         boost::beast::flat_buffer buffer;
@@ -353,6 +378,8 @@ namespace netdisk::service::http
         parser.body_limit(16384);
         co_await wire::async_read(socket, buffer, parser, cobalt::use_op);
         auto& response = parser.get();
+        if (response.keep_alive() && !buffer.size() && !stop.stop_requested())
+            core::http::ConnectionPool::put(ex, pool_key, connection.releaseStream());
         auto code = response.result_int();
         if (action == "open" && (code == 404 || code == 405 || code == 501))
             co_return std::nullopt;

@@ -42,8 +42,7 @@ namespace netdisk::service::http
                         s.request_stop();
                 });
         }
-        TransferConnection connection(ex, tls, origin, local.get_token());
-        co_await connection.connect(true, options.outbound_);
+        const auto pool_key = makePoolKey(origin, options.outbound_, options.trust_);
         const char* path = "/service/capabilities";
         json::object body;
         switch (action)
@@ -80,7 +79,7 @@ namespace netdisk::service::http
         request.set(wire::field::host, origin.buffer());
         request.set("username", options.username_);
         request.set("Token", remote.token_);
-        request.keep_alive(false);
+        request.keep_alive(true);
         if (!caps)
         {
             request.set(wire::field::content_type, "application/json");
@@ -89,53 +88,79 @@ namespace netdisk::service::http
         }
         if (action == A::digests)
             co_await remote.charge(true, request.body().size());
-        auto& socket = connection.stream();
-        co_await wire::async_write(socket, request, cobalt::use_op);
-        boost::beast::flat_buffer input;
-        wire::response_parser<wire::buffer_body> parser;
-        if (stream)
-            parser.body_limit(boost::none);
-        else
-            parser.body_limit(1024 * 1024);
-        co_await wire::async_read_header(socket, input, parser, cobalt::use_op);
-        auto& response = parser.get();
-        if (response.result_int() != 200)
-            throw std::runtime_error("Integrity HTTPS request failed (HTTP " +
-                                     std::to_string(response.result_int()) + ")");
-        ig::require(!response.count(wire::field::content_encoding) &&
+        std::string text;
+        for (bool retry = true;; retry = false)
+        {
+            auto pooled = core::http::ConnectionPool::take(ex, pool_key);
+            const bool reused = pooled != nullptr;
+            TransferConnection connection =
+                reused ? TransferConnection(ex, std::move(pooled), origin, local.get_token())
+                       : TransferConnection(ex, tls, origin, local.get_token());
+            boost::beast::flat_buffer input;
+            wire::response_parser<wire::buffer_body> parser;
+            if (stream)
+                parser.body_limit(boost::none);
+            else
+                parser.body_limit(1024 * 1024);
+            try
+            {
+                if (!reused)
+                    co_await connection.connect(true, options.outbound_);
+                auto& socket = connection.stream();
+                co_await wire::async_write(socket, request, cobalt::use_op);
+                co_await wire::async_read_header(socket, input, parser, cobalt::use_op);
+                auto& response = parser.get();
+                if (response.result_int() != 200)
+                    throw std::runtime_error("Integrity HTTPS request failed (HTTP " +
+                                             std::to_string(response.result_int()) + ")");
+                ig::require(
+                    !response.count(wire::field::content_encoding) &&
                     (!stream || (response.chunked() &&
                                  response[wire::field::content_type] == "application/x-ndjson")));
-        input.reserve(65536);
-        auto source = core::http::fromHttpBody(socket, input, parser);
-        std::array<char, 16384> block;
-        std::string text;
-        while (auto n = co_await source(block))
-        {
-            text.append(block.data(), n);
-            if (!stream)
-                continue;
-            co_await remote.charge(false, n);
-            std::size_t begin = 0;
-            for (;;)
-            {
-                auto end = text.find('\n', begin);
-                if (end == text.npos)
-                    break;
-                ig::require(end - begin < ig::batch_bytes);
-                auto batch = codec::batch(
-                    json::parse(std::string_view(text).substr(begin, end - begin)).as_object());
-                ig::require(batch.id_ == call.id_);
-                co_await (*call.receive_)(batch);
-                begin = end + 1;
+                input.reserve(65536);
+                auto source = core::http::fromHttpBody(socket, input, parser);
+                std::array<char, 16384> block;
+                text.clear();
+                while (auto n = co_await source(block))
+                {
+                    text.append(block.data(), n);
+                    if (!stream)
+                        continue;
+                    co_await remote.charge(false, n);
+                    std::size_t begin = 0;
+                    for (;;)
+                    {
+                        auto end = text.find('\n', begin);
+                        if (end == text.npos)
+                            break;
+                        ig::require(end - begin < ig::batch_bytes);
+                        auto batch = codec::batch(
+                            json::parse(std::string_view(text).substr(begin, end - begin))
+                                .as_object());
+                        ig::require(batch.id_ == call.id_);
+                        co_await (*call.receive_)(batch);
+                        begin = end + 1;
+                    }
+                    text.erase(0, begin);
+                    ig::require(text.size() < ig::batch_bytes);
+                }
+                ig::require(parser.is_done());
+                if (response.keep_alive() && !input.size() && !local.stop_requested())
+                    core::http::ConnectionPool::put(ex, pool_key, connection.releaseStream());
+                if (stream)
+                {
+                    ig::require(text.empty());
+                    co_return;
+                }
+                break;
             }
-            text.erase(0, begin);
-            ig::require(text.size() < ig::batch_bytes);
-        }
-        ig::require(parser.is_done());
-        if (stream)
-        {
-            ig::require(text.empty());
-            co_return;
+            catch (const boost::system::system_error& error)
+            {
+                if (retry && reused && caps && !parser.got_some() && !input.size() &&
+                    idleDisconnect(error.code()) && !local.stop_requested())
+                    continue;
+                throw;
+            }
         }
         auto value = json::parse(text);
         auto& obj = value.as_object();
