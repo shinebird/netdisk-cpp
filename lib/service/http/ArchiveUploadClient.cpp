@@ -96,10 +96,10 @@ namespace netdisk::service::http
                     const auto& profile = *x.plan_.profile_;
                     const bool tar = profile.method_ == "tar";
                     using Block = utils::compression::TarBlockSize;
-                    auto block = tar ? Block::large : Block::regular;
+                    auto block = tar ? Block::large : Block::medium;
                     auto capacity = static_cast<std::size_t>(block);
                     TransferConnection peer(executor, tls_, url.authority(), x.options_.stop_,
-                                            tar ? capacity + detail::tls_output_overhead : 0);
+                                            capacity + detail::tls_output_overhead);
                     co_await peer.connect(true, x.options_.outbound_);
                     auto& stream = peer.stream();
                     wire::request<wire::empty_body> request(wire::verb::post,

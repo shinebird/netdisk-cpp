@@ -302,10 +302,10 @@ namespace netdisk::service::http
         if (stop.stop_requested())
             throw std::runtime_error("Stopped");
         const bool tar = method == "tar";
-        const auto block = tar ? archive::TarBlockSize::large : archive::TarBlockSize::regular;
+        const auto block = tar ? archive::TarBlockSize::large : archive::TarBlockSize::medium;
         const auto capacity = static_cast<std::size_t>(block);
         // Allow for the HTTP framing and TLS record overhead on the data connection only.
-        const auto tls_output_size = tar ? capacity + http_detail::tls_output_overhead : 0;
+        const auto tls_output_size = capacity + http_detail::tls_output_overhead;
         TransferConnection peer(executor, tls, boost::urls::parse_authority(input.host_).value(),
                                 stop, tls_output_size);
         co_await peer.connect(true, input.proxy_);

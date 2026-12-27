@@ -8,6 +8,7 @@
 #include "netdisk-cpp/service/http/ArchiveLinks.hpp"
 #include "netdisk-cpp/service/http/ArchivePreflight.hpp"
 #include "netdisk-cpp/service/http/TransferFlow.hpp"
+#include "netdisk-cpp/utils/ssl/TlsBuffer.hpp"
 #include "netdisk-cpp/utils/url/HTTPParamEncodings.hpp"
 
 #include <array>
@@ -15,6 +16,7 @@
 
 #include <boost/cobalt.hpp>
 #include <boost/json.hpp>
+#include <boost/scope/scope_exit.hpp>
 
 namespace netdisk::controller::http
 {
@@ -147,6 +149,13 @@ namespace netdisk::controller::http
                         http::response<http::empty_body> interim{Status::continue_, 11};
                         co_await http::async_write(stream_, interim, cobalt::use_op);
                     }
+                    const bool upgraded = utils::ssl::swapTlsBuffers(stream_, 64UZ * 1024, 0);
+                    boost::scope::scope_exit restore_tls(
+                        [&]
+                        {
+                            if (upgraded && body_.get().keep_alive())
+                                (void)utils::ssl::swapTlsBuffers(stream_, 0, 0);
+                        });
                     buffer_.reserve(64U * 1024U);
                     auto source = service::http::pacedSource(
                         core::http::fromHttpBody(stream_, buffer_, body_), flow_, stop_);

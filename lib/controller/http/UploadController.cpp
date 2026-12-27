@@ -6,6 +6,7 @@
 #include "netdisk-cpp/service/http/TransferFlow.hpp"
 #include "netdisk-cpp/service/http/Upload.hpp"
 #include "netdisk-cpp/utils/filesystem/TemporaryUpload.hpp"
+#include "netdisk-cpp/utils/ssl/TlsBuffer.hpp"
 #include "netdisk-cpp/utils/url/HTTPParamEncodings.hpp"
 
 #include <algorithm>
@@ -14,6 +15,7 @@
 
 #include <boost/beast/core/string.hpp>
 #include <boost/json.hpp>
+#include <boost/scope/scope_exit.hpp>
 
 namespace netdisk::controller::http
 {
@@ -171,6 +173,13 @@ namespace netdisk::controller::http
                         file_started = co_await receipts->fileStarted(owner, session_id);
                 }
             }
+            const bool upgraded = utils::ssl::swapTlsBuffers(stream, 64UZ * 1024, 0);
+            boost::scope::scope_exit restore_tls(
+                [&]
+                {
+                    if (upgraded && body.get().keep_alive())
+                        (void)utils::ssl::swapTlsBuffers(stream, 0, 0);
+                });
             buffer.reserve(64U * 1024U);
             extra_data = co_await service::http::receiveBatchArchive(
                 service::http::pacedSource(core::http::fromHttpBody(stream, buffer, body), flow,
