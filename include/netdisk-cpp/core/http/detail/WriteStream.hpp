@@ -35,16 +35,25 @@ namespace netdisk::core::http::detail
         }
         http::response_serializer<http::empty_body> serializer(res);
         bool upgraded = false;
+        std::size_t block_cap = download_block_size;
         if (length && *length > download_block_size)
+        {
             upgraded = utils::ssl::swapTlsBuffers(stream, 0,
                                                   download_large_block_size + tls_output_overhead);
+            if (upgraded)
+                block_cap = download_large_block_size;
+        }
+        else if (!length)
+        {
+            upgraded =
+                utils::ssl::swapTlsBuffers(stream, 0, download_block_size + tls_output_overhead);
+        }
         boost::scope::scope_exit restore_tls(
             [&]
             {
                 if (upgraded && res.keep_alive())
                     (void)utils::ssl::swapTlsBuffers(stream, 0, 0);
             });
-        const std::size_t block_cap = upgraded ? download_large_block_size : download_block_size;
         const auto capacity = length ? std::min<std::uint64_t>(*length, block_cap) : block_cap;
         ChunkBuffer block(capacity);
         const auto payload = block.payload();
