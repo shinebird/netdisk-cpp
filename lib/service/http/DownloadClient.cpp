@@ -1,4 +1,5 @@
 #include "netdisk-cpp/service/http/DownloadClient.hpp"
+#include "DirectTlsLease.hpp"
 #include "TransferConnection.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/http/FileDelta.hpp"
@@ -7,6 +8,7 @@
 
 #include <cstring>
 #include <limits>
+#include <tuple>
 #include <vector>
 
 #include <boost/asio/as_tuple.hpp>
@@ -26,6 +28,9 @@ namespace netdisk::service::http
         namespace wire = boost::beast::http;
         namespace cobalt = boost::cobalt;
         using Response = wire::response<wire::buffer_body>;
+        constexpr std::size_t download_tls_input_bytes = 64UZ * 1024;
+        constexpr std::size_t download_direct_tls_input_bytes = 256UZ * 1024;
+        constexpr std::size_t download_direct_tls_output_bytes = 17UZ * 1024;
 
         auto validate(const Response& head, const repository::DownloadRecord& record,
                       std::uint64_t start, std::uint64_t end) -> std::uint64_t
@@ -71,6 +76,48 @@ namespace netdisk::service::http
                 utils::ssl::ClientTLS tls_;
                 bool reuse_{};
                 std::unique_ptr<TransferConnection> connection_{};
+                std::optional<DirectTlsLease> lease_{};
+                cobalt::executor pool_executor_{};
+                core::http::PoolKey pool_key_{};
+                std::stop_token pool_stop_{};
+                bool is_64k_bio_{false};
+                bool poolable_{false};
+
+                DownloadPeer(const std::string& token, utils::ssl::ClientTLS tls,
+                             bool reuse = false)
+                    : token_(token), tls_(std::move(tls)), reuse_(reuse)
+                {
+                }
+
+                DownloadPeer(const DownloadPeer&) = delete;
+                auto operator=(const DownloadPeer&) -> DownloadPeer& = delete;
+                DownloadPeer(DownloadPeer&&) = delete;
+                auto operator=(DownloadPeer&&) -> DownloadPeer& = delete;
+
+                ~DownloadPeer()
+                {
+                    const bool clean_bio = !lease_ || lease_->restore();
+                    lease_.reset();
+                    if (poolable_ && clean_bio && connection_ && pool_executor_ &&
+                        !pool_stop_.stop_requested())
+                    {
+                        try
+                        {
+                            if (!is_64k_bio_)
+                            {
+                                (void)utils::ssl::swapTlsBuffers(connection_->stream(),
+                                                                 download_tls_input_bytes, 0);
+                                is_64k_bio_ = true;
+                            }
+                            core::http::ConnectionPool::put(pool_executor_, std::move(pool_key_),
+                                                            connection_->releaseStream());
+                        }
+                        catch (...)
+                        {
+                        }
+                    }
+                    connection_.reset();
+                }
 
                 auto calculate(const client::ClientOptions& options, bool preview,
                                const tx::FileDeltaQuery& query) -> cobalt::task<tx::FileDeltaReply>
@@ -169,7 +216,6 @@ namespace netdisk::service::http
                         request.set(wire::field::range,
                                     "bytes=" + std::to_string(record.confirmed_) + "-");
 
-                    constexpr std::size_t download_tls_input_bytes = 64UZ * 1024;
                     const auto pool_key =
                         reuse_ ? makePoolKey(origin.authority(), x.options_.outbound_,
                                              x.options_.trust_, download_tls_input_bytes, 0)
@@ -177,6 +223,7 @@ namespace netdisk::service::http
                     for (bool retry = true;; retry = false)
                     {
                         bool reused = connection_ != nullptr;
+                        poolable_ = false;
                         boost::beast::flat_buffer input;
                         wire::response_parser<wire::buffer_body> parser;
                         parser.body_limit(std::numeric_limits<std::int64_t>::max());
@@ -193,6 +240,7 @@ namespace netdisk::service::http
                                             ex, std::move(pooled), origin.authority(),
                                             x.options_.stop_);
                                         reused = true;
+                                        is_64k_bio_ = true;
                                     }
                                 }
                                 if (!connection_)
@@ -200,15 +248,50 @@ namespace netdisk::service::http
                                     connection_ = std::make_unique<TransferConnection>(
                                         ex, tls_, origin.authority(), x.options_.stop_);
                                     co_await connection_->connect(true, x.options_.outbound_);
-                                    // Match default 64 KiB SO_RCVBUF to avoid Windows WSARecv
-                                    // large-buffer stalls.
-                                    (void)utils::ssl::swapTlsBuffers(connection_->stream(),
-                                                                     download_tls_input_bytes, 0);
+                                    // Skip 64 KiB Asio BIO swap when DirectTlsLease takes over.
+                                    is_64k_bio_ = false;
                                 }
                             }
                             auto& socket = connection_->stream();
-                            co_await wire::async_write(socket, request, cobalt::use_op);
-                            co_await wire::async_read_header(socket, input, parser, cobalt::use_op);
+                            if (!lease_)
+                            {
+                                if (auto next = DirectTlsLease::tryAcquire(
+                                        socket, download_direct_tls_input_bytes,
+                                        download_direct_tls_output_bytes))
+                                {
+                                    lease_.emplace(std::move(*next));
+                                }
+                            }
+                            if (lease_)
+                            {
+                                std::string raw_req;
+                                raw_req.reserve(512);
+                                raw_req += "GET ";
+                                raw_req += target.buffer();
+                                raw_req += " HTTP/1.1\r\n";
+                                for (const auto& field : request)
+                                {
+                                    raw_req += field.name_string();
+                                    raw_req += ": ";
+                                    raw_req += field.value();
+                                    raw_req += "\r\n";
+                                }
+                                raw_req += "\r\n";
+                                co_await lease_->writeAll(raw_req.data(), raw_req.size());
+                                co_await lease_->readHeader(input, parser);
+                            }
+                            else
+                            {
+                                if (!is_64k_bio_)
+                                {
+                                    (void)utils::ssl::swapTlsBuffers(socket,
+                                                                     download_tls_input_bytes, 0);
+                                    is_64k_bio_ = true;
+                                }
+                                co_await wire::async_write(socket, request, cobalt::use_op);
+                                co_await wire::async_read_header(socket, input, parser,
+                                                                 cobalt::use_op);
+                            }
                             auto& response = parser.get();
                             const auto first =
                                 validate(response, record, x.range_start_, x.range_end_);
@@ -238,9 +321,21 @@ namespace netdisk::service::http
                                     }
                                     if (got < want)
                                     {
-                                        auto [error, read_bytes] = co_await asio::async_read(
-                                            socket, asio::buffer(block.data() + got, want - got),
-                                            asio::as_tuple(cobalt::use_op));
+                                        boost::system::error_code error;
+                                        std::size_t read_bytes = 0;
+                                        if (lease_)
+                                        {
+                                            std::tie(error, read_bytes) =
+                                                co_await lease_->readExact(block.data() + got,
+                                                                           want - got);
+                                        }
+                                        else
+                                        {
+                                            std::tie(error, read_bytes) = co_await asio::async_read(
+                                                socket,
+                                                asio::buffer(block.data() + got, want - got),
+                                                asio::as_tuple(cobalt::use_op));
+                                        }
                                         if (error)
                                             throw boost::system::system_error(error);
                                         got += read_bytes;
@@ -269,19 +364,42 @@ namespace netdisk::service::http
                                 }
                                 std::rethrow_exception(loop_error);
                             }
-                            if (reuse_ && response.keep_alive() && !input.size() &&
-                                x.sink_.received() == first + length &&
-                                !x.options_.stop_.stop_requested())
+                            const bool keep = reuse_ && response.keep_alive() && !input.size() &&
+                                              x.sink_.received() == first + length &&
+                                              !x.options_.stop_.stop_requested();
+                            if (keep && lease_ && lease_->isClean())
                             {
+                                // Keep DirectTlsLease active on this lane; ~DownloadPeer() restores
+                                // and returns the connection to ConnectionPool when the lane ends.
+                                pool_executor_ = ex;
+                                pool_key_ = pool_key;
+                                pool_stop_ = x.options_.stop_;
+                                poolable_ = true;
+                                co_return;
+                            }
+                            const bool clean_bio = !lease_ || lease_->restore();
+                            lease_.reset();
+                            if (keep && clean_bio)
+                            {
+                                if (!is_64k_bio_)
+                                {
+                                    (void)utils::ssl::swapTlsBuffers(connection_->stream(),
+                                                                     download_tls_input_bytes, 0);
+                                    is_64k_bio_ = true;
+                                }
                                 core::http::ConnectionPool::put(ex, pool_key,
                                                                 connection_->releaseStream());
                             }
                             connection_.reset();
+                            is_64k_bio_ = false;
                             co_return;
                         }
                         catch (const boost::system::system_error& e)
                         {
+                            lease_.reset();
                             connection_.reset();
+                            is_64k_bio_ = false;
+                            poolable_ = false;
                             const auto ec = e.code();
                             if (retry && reused && !parser.got_some() && !input.size() &&
                                 idleDisconnect(ec) && !x.options_.stop_.stop_requested())
@@ -293,7 +411,10 @@ namespace netdisk::service::http
                         }
                         catch (...)
                         {
+                            lease_.reset();
                             connection_.reset();
+                            is_64k_bio_ = false;
+                            poolable_ = false;
                             throw;
                         }
                     }
