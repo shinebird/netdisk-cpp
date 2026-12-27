@@ -46,8 +46,8 @@ namespace netdisk::core::http
             }
             auto streamReply(boost::beast::http::status status, StreamSource source,
                              std::optional<std::uint64_t> length, std::string_view mime_type,
-                             Config& config, const boost::beast::http::fields& fields = {})
-                -> boost::cobalt::task<void>;
+                             Config& config, const boost::beast::http::fields& fields = {},
+                             bool large_chunked = false) -> boost::cobalt::task<void>;
 
             auto errorReply(boost::beast::http::status status, std::string_view msg, Config& config)
                 -> boost::cobalt::task<void>;

@@ -7,8 +7,8 @@ namespace netdisk::service::transfer
     namespace compression = utils::compression;
     auto ArchivePlan::blockSize() const -> compression::TarBlockSize
     {
-        return profile_->method_ == "tar" ? compression::TarBlockSize::medium
-                                          : compression::TarBlockSize::regular;
+        return profile_->method_ == "tar" ? compression::TarBlockSize::large
+                                          : compression::TarBlockSize::medium;
     }
 
     ArchiveReader::ArchiveReader(ArchivePlan plan, const core::work::WorkPermit& permit,

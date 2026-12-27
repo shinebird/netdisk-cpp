@@ -20,7 +20,8 @@ namespace netdisk::core::http::detail
     auto writeStream(Stream& stream,
                      boost::beast::http::response<boost::beast::http::empty_body>& res,
                      StreamSource& source, std::optional<std::uint64_t> length,
-                     bool& response_started) -> boost::cobalt::task<void>
+                     bool& response_started, bool large_chunked = false)
+        -> boost::cobalt::task<void>
     {
         namespace http = boost::beast::http;
         const bool chunked = !length && res.version() >= 11;
@@ -45,8 +46,11 @@ namespace netdisk::core::http::detail
         }
         else if (!length)
         {
-            upgraded =
-                utils::ssl::swapTlsBuffers(stream, 0, download_block_size + tls_output_overhead);
+            const std::size_t target =
+                large_chunked ? download_large_block_size : download_block_size;
+            upgraded = utils::ssl::swapTlsBuffers(stream, 0, target + tls_output_overhead);
+            if (upgraded)
+                block_cap = target;
         }
         boost::scope::scope_exit restore_tls(
             [&]

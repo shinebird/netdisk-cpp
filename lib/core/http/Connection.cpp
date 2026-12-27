@@ -55,8 +55,8 @@ namespace netdisk::core::http
 
     auto Connection::streamReply(boost::beast::http::status status, StreamSource source,
                                  std::optional<std::uint64_t> length, std::string_view mime_type,
-                                 Config& config, const boost::beast::http::fields& fields)
-        -> boost::cobalt::task<void>
+                                 Config& config, const boost::beast::http::fields& fields,
+                                 bool large_chunked) -> boost::cobalt::task<void>
     {
         namespace http = boost::beast::http;
         http::response<http::empty_body> res{status, request_->version()};
@@ -78,7 +78,8 @@ namespace netdisk::core::http
             co_await http::async_write_header(socket_, serializer, boost::cobalt::use_op);
         }
         else
-            co_await detail::writeStream(socket_, res, source, length, response_started_);
+            co_await detail::writeStream(socket_, res, source, length, response_started_,
+                                         large_chunked);
         if (!res.keep_alive())
         {
             boost::system::error_code ignored;

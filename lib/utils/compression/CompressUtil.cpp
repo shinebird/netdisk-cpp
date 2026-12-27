@@ -279,11 +279,8 @@ namespace netdisk::utils::compression
                     }
                 }
             }
-            if (profile.method_ == "tar")
-            {
-                check(archive_write_set_bytes_per_block(writer, std::to_underlying(tar_block_size)),
-                      writer);
-            }
+            check(archive_write_set_bytes_per_block(writer, std::to_underlying(tar_block_size)),
+                  writer);
             check(archive_write_set_bytes_in_last_block(writer, 1), writer);
         }
 

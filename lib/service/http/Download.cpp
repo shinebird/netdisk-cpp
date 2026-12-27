@@ -1,6 +1,7 @@
 #include "DownloadRange.hpp"
 #include "netdisk-cpp/core/http/Connection.hpp"
 #include "netdisk-cpp/core/http/detail/ChunkBuffer.hpp"
+#include "netdisk-cpp/core/http/detail/WriteStream.hpp"
 #include "netdisk-cpp/core/work/Worker.hpp"
 #include "netdisk-cpp/mime_types/MimeTypes.hpp"
 #include "netdisk-cpp/service/generic/transfer/ArchiveDownload.hpp"
@@ -101,6 +102,8 @@ namespace netdisk::service::http
             }
             static_assert(static_cast<std::size_t>(compression::TarBlockSize::medium) ==
                           core::http::detail::download_block_size);
+            static_assert(static_cast<std::size_t>(compression::TarBlockSize::large) ==
+                          core::http::detail::download_large_block_size);
             const auto stop = config.workers().stopToken();
             auto permit =
                 co_await config.workers().acquire(core::work::WorkKind::stream_output, stop);
@@ -112,7 +115,7 @@ namespace netdisk::service::http
                 http::status::ok,
                 pacedSource([&archive](std::span<char> block) -> cobalt::task<std::size_t>
                             { return archive.read(block); }, flow, stop),
-                std::nullopt, type, config, fields);
+                std::nullopt, type, config, fields, profile->method_ == "tar");
         }
 
     } // namespace
