@@ -9,6 +9,10 @@
     #include "netdisk-cpp/service/grpc/ArchiveClient.hpp"
     #include "netdisk-cpp/service/grpc/DownloadClient.hpp"
 #endif
+#ifdef NETDISK_ENABLE_HTTP3
+    #include "netdisk-cpp/service/http3/ArchiveClient.hpp"
+    #include "netdisk-cpp/service/http3/DownloadClient.hpp"
+#endif
 
 #include <stdexcept>
 #include <utility>
@@ -49,6 +53,9 @@ namespace netdisk::client
         boost::scope::scope_exit release([&] { busy_ = false; });
         grpc_.reset();
         http_.reset();
+        http3_.reset();
+        http3_port_cache_.reset();
+        http3_probed_ = false;
         token_.clear();
         token_ = co_await service::http::login(options_, password);
     }
@@ -83,6 +90,37 @@ namespace netdisk::client
         if (options_.protocol_ == Protocol::grpc)
             co_return co_await service::grpc::extractArchive(archive, token_);
 #endif
+#ifdef NETDISK_ENABLE_HTTP3
+        if (options_.protocol_ == Protocol::http3 || options_.protocol_ == Protocol::http3_auto)
+        {
+            const bool auto_mode = options_.protocol_ == Protocol::http3_auto;
+            if (!http3_probed_)
+            {
+                http3_port_cache_ = co_await service::http3::discoverPort(options_, token_);
+                http3_probed_ = true;
+            }
+            if (!http3_port_cache_)
+            {
+                if (!auto_mode)
+                    throw std::runtime_error("Server does not advertise HTTP/3 support");
+            }
+            else
+            {
+                try
+                {
+                    co_return co_await service::http3::extractArchive(archive, token_, http3_,
+                                                                      *http3_port_cache_);
+                }
+                catch (const std::exception&)
+                {
+                    http3_.reset();
+                    if (!auto_mode || archive.received() != 0 || options_.stop_.stop_requested())
+                        throw;
+                    http3_port_cache_.reset();
+                }
+            }
+        }
+#endif
         co_return co_await service::http::extractArchive(archive, token_);
     }
 
@@ -102,6 +140,38 @@ namespace netdisk::client
             if (options_.protocol_ == Protocol::grpc)
                 co_return co_await service::grpc::downloadArchive(archive, token_);
 #endif
+#ifdef NETDISK_ENABLE_HTTP3
+            if (options_.protocol_ == Protocol::http3 || options_.protocol_ == Protocol::http3_auto)
+            {
+                const bool auto_mode = options_.protocol_ == Protocol::http3_auto;
+                if (!http3_probed_)
+                {
+                    http3_port_cache_ = co_await service::http3::discoverPort(options_, token_);
+                    http3_probed_ = true;
+                }
+                if (!http3_port_cache_)
+                {
+                    if (!auto_mode)
+                        throw std::runtime_error("Server does not advertise HTTP/3 support");
+                }
+                else
+                {
+                    try
+                    {
+                        co_return co_await service::http3::downloadArchive(archive, token_, http3_,
+                                                                           *http3_port_cache_);
+                    }
+                    catch (const std::exception&)
+                    {
+                        http3_.reset();
+                        if (!auto_mode || archive.received() != 0 ||
+                            options_.stop_.stop_requested())
+                            throw;
+                        http3_port_cache_.reset();
+                    }
+                }
+            }
+#endif
             co_return co_await service::http::downloadArchive(archive, token_);
         }
         if (!request.task_.empty() &&
@@ -114,6 +184,51 @@ namespace netdisk::client
 #ifdef NETDISK_ENABLE_GRPC
         if (options_.protocol_ == Protocol::grpc)
         {
+    #ifdef NETDISK_ENABLE_HTTP3
+            if (options_.protocol_ == Protocol::http3 || options_.protocol_ == Protocol::http3_auto)
+            {
+                const bool auto_mode = options_.protocol_ == Protocol::http3_auto;
+                if (!http3_probed_)
+                {
+                    http3_port_cache_ = co_await service::http3::discoverPort(options_, token_);
+                    http3_probed_ = true;
+                }
+                if (!http3_port_cache_)
+                {
+                    if (!auto_mode)
+                        throw std::runtime_error("Server does not advertise HTTP/3 support");
+                }
+                else
+                {
+                    const bool reuse = reuse_.enabled() && request.task_.empty() && !request.delta_;
+                    auto current = std::move(http3_);
+                    if (!reuse)
+                        current.reset();
+                    try
+                    {
+                        auto result = co_await service::http3::download(transfer, token_, current,
+                                                                        reuse, *http3_port_cache_);
+                        const bool resumed =
+                            options_.mode_ != ResumeMode::off && !result.version_.empty();
+                        if (reuse && (resumed ? reuse_.resumable_ : reuse_.ordinary_) &&
+                            !options_.stop_.stop_requested())
+                            http3_ = std::move(current);
+                        co_return result;
+                    }
+                    catch (const service::transfer::FileChanged&)
+                    {
+                        throw;
+                    }
+                    catch (const std::exception&)
+                    {
+                        current.reset();
+                        if (!auto_mode || transfer.header_ || options_.stop_.stop_requested())
+                            throw;
+                        http3_port_cache_.reset();
+                    }
+                }
+            }
+    #endif
             const bool reuse = reuse_.enabled() && request.task_.empty() && !request.delta_;
             auto current = std::move(grpc_);
             if (!reuse)
@@ -124,6 +239,51 @@ namespace netdisk::client
                 !options_.stop_.stop_requested())
                 grpc_ = std::move(current);
             co_return result;
+        }
+#endif
+#ifdef NETDISK_ENABLE_HTTP3
+        if (options_.protocol_ == Protocol::http3 || options_.protocol_ == Protocol::http3_auto)
+        {
+            const bool auto_mode = options_.protocol_ == Protocol::http3_auto;
+            if (!http3_probed_)
+            {
+                http3_port_cache_ = co_await service::http3::discoverPort(options_, token_);
+                http3_probed_ = true;
+            }
+            if (!http3_port_cache_)
+            {
+                if (!auto_mode)
+                    throw std::runtime_error("Server does not advertise HTTP/3 support");
+            }
+            else
+            {
+                const bool reuse = reuse_.enabled() && request.task_.empty() && !request.delta_;
+                auto current = std::move(http3_);
+                if (!reuse)
+                    current.reset();
+                try
+                {
+                    auto result = co_await service::http3::download(transfer, token_, current,
+                                                                    reuse, *http3_port_cache_);
+                    const bool resumed =
+                        options_.mode_ != ResumeMode::off && !result.version_.empty();
+                    if (reuse && (resumed ? reuse_.resumable_ : reuse_.ordinary_) &&
+                        !options_.stop_.stop_requested())
+                        http3_ = std::move(current);
+                    co_return result;
+                }
+                catch (const service::transfer::FileChanged&)
+                {
+                    throw;
+                }
+                catch (const std::exception&)
+                {
+                    current.reset();
+                    if (!auto_mode || transfer.header_ || options_.stop_.stop_requested())
+                        throw;
+                    http3_port_cache_.reset();
+                }
+            }
         }
 #endif
         const bool reuse = reuse_.enabled() && request.task_.empty() && !request.delta_;

@@ -1,13 +1,12 @@
 #include "Commands.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadSource.hpp"
+#include "netdisk-cpp/utils/string/StringUtils.hpp"
 
 #include <filesystem>
 #include <iostream>
 #include <string>
 #include <utility>
 #include <vector>
-
-#include <boost/algorithm/string/predicate.hpp>
 
 namespace
 {
@@ -43,7 +42,7 @@ int main(int argc, char** argv)
             args.push_back(pathText(fs::path(argv[i])));
 
         // Dispatch before constructing the server or a transfer client.
-        if (boost::iequals(pathText(executable.stem()), "netdisk-upload"))
+        if (netdisk::utils::string::iequalsAscii(pathText(executable.stem()), "netdisk-upload"))
             return netdisk::tools::runUpload(std::move(args), true);
         if (args.empty() || args.front() == "--help" || args.front() == "-h")
         {

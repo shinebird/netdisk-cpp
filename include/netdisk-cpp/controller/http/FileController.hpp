@@ -36,6 +36,8 @@ namespace netdisk::controller::http
         NETDISK_CONTROLLER_REQUEST(capabilities);
     } // namespace request
 
+    auto capabilitiesJson(core::http::Config& config, bool is_admin) -> std::string;
+
     namespace response
     {
         NETDISK_CONTROLLER_RESPONSE(getShareableFiles);

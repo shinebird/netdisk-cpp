@@ -10,6 +10,7 @@
 #include "netdisk-cpp/service/http/TransferFlow.hpp"
 #include "netdisk-cpp/utils/ssl/DirectTlsLease.hpp"
 #include "netdisk-cpp/utils/ssl/TlsBuffer.hpp"
+#include "netdisk-cpp/utils/string/StringUtils.hpp"
 #include "netdisk-cpp/utils/url/HTTPParamEncodings.hpp"
 
 #include <algorithm>
@@ -86,11 +87,11 @@ namespace netdisk::controller::http
             };
             require(req.version() == 11 && body.chunked() && !req.count(Field::content_length) &&
                     !req.count(Field::content_encoding) && !req.count(Field::content_digest) &&
-                    boost::beast::iequals(one("Transfer-Encoding"), "chunked") &&
-                    boost::beast::iequals(one("Trailer"), "Content-Digest") &&
-                    boost::beast::iequals(one("Content-Type"), "application/octet-stream"));
+                    utils::string::iequalsAscii(one("Transfer-Encoding"), "chunked") &&
+                    utils::string::iequalsAscii(one("Trailer"), "Content-Digest") &&
+                    utils::string::iequalsAscii(one("Content-Type"), "application/octet-stream"));
             if (req.count(Field::expect))
-                require(boost::beast::iequals(one("Expect"), "100-continue"));
+                require(utils::string::iequalsAscii(one("Expect"), "100-continue"));
             tx::ArchiveUploadHeader h;
             using Mode = utils::compression::ArchiveLinks;
             if (req.count("Netdisk-Archive-Links"))

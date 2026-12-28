@@ -283,6 +283,9 @@ namespace netdisk::service::http
         }
         if (options.versioned_)
             fields.set("Netdisk-File-Version", initial.version_);
+        if (config.http3_port_ != 0)
+            fields.set(http::field::alt_svc,
+                       "h3=\":" + std::to_string(config.http3_port_) + "\"; ma=86400");
         fields.set(http::field::accept_ranges, "bytes");
         auto header = connection.getRequestProxy()->operator[](http::field::range);
         // aria2 requests bytes=0- even on the first GET. An empty representation

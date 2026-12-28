@@ -271,7 +271,21 @@ namespace netdisk::service::transfer
             r.delta_.basis_ = basisVersion(r);
         }
         checkTarget(r);
-        r.protocol_ = options_.protocol_ == client::Protocol::grpc ? "grpc" : "http";
+        switch (options_.protocol_)
+        {
+        case client::Protocol::grpc:
+            r.protocol_ = "grpc";
+            break;
+        case client::Protocol::http3:
+            r.protocol_ = "http3";
+            break;
+        case client::Protocol::http3_auto:
+            r.protocol_ = "http3-auto";
+            break;
+        default:
+            r.protocol_ = "http";
+            break;
+        }
         r.grpc_port_ = options_.grpc_port_;
         if (options_.limit_)
             r.limit_ = *options_.limit_;
@@ -360,7 +374,21 @@ namespace netdisk::service::transfer
             check(!written_ || written_ < r.size_, "Missing final download status");
             seekAndTrim(file_, written_);
         }
-        r.protocol_ = options_.protocol_ == client::Protocol::grpc ? "grpc" : "http";
+        switch (options_.protocol_)
+        {
+        case client::Protocol::grpc:
+            r.protocol_ = "grpc";
+            break;
+        case client::Protocol::http3:
+            r.protocol_ = "http3";
+            break;
+        case client::Protocol::http3_auto:
+            r.protocol_ = "http3-auto";
+            break;
+        default:
+            r.protocol_ = "http";
+            break;
+        }
         r.grpc_port_ = options_.grpc_port_;
         if (options_.limit_)
             r.limit_ = *options_.limit_;

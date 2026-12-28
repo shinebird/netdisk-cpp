@@ -131,8 +131,14 @@ namespace
             if (extract)
             {
                 const auto result = co_await api.extract(request);
-                outputExtraction(result, request, 1,
-                                 protocol == client::Protocol::grpc ? "grpc" : "http");
+                std::string_view proto_name = "http";
+                if (protocol == client::Protocol::grpc)
+                    proto_name = "grpc";
+                else if (protocol == client::Protocol::http3)
+                    proto_name = "http3";
+                else if (protocol == client::Protocol::http3_auto)
+                    proto_name = "http3-auto";
+                outputExtraction(result, request, 1, proto_name);
                 continue;
             }
             const auto result = co_await api.execute(request);
@@ -149,6 +155,8 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
     std::string command, server, username, protocol, mode = "auto", resume = "auto", task, digest,
                                                      directory, state;
     unsigned port = 0;
+    unsigned http3_port = 0;
+    std::size_t http3_max_packet = 1452UZ;
     client::ArchiveSelection archive;
     int level{};
     std::vector<std::string> sources;
@@ -162,8 +170,11 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
         "username", po::value(&username), "Account")("password-stdin",
                                                      "Read one password line from stdin")(
         "tls-ca-file", po::value<std::string>(), "Trusted PEM certificates for HTTPS and gRPC")(
-        "protocol", po::value(&protocol),
-        "http (default) or grpc")("grpc-port", po::value(&port), "gRPC TLS port on the same host")(
+        "protocol", po::value(&protocol), "http (default), grpc, http3, or http3-auto")(
+        "grpc-port", po::value(&port), "gRPC TLS port on the same host")(
+        "http3-port", po::value(&http3_port), "HTTP/3 UDP port on the same host")(
+        "http3-max-packet", po::value(&http3_max_packet)->default_value(1452UZ),
+        "HTTP/3 max TX UDP payload size in bytes (1200-16384, default 1452)")(
         "source", po::value(&sources)->composing(),
         "Remote absolute path or HTTP(S) archive URL with --archive --extract, repeatable")(
         "destination", po::value(&directory), "Local directory")(
@@ -268,6 +279,10 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
 
     if (vm.count("grpc-port") && (!port || port > 65535))
         throw std::invalid_argument("Invalid --grpc-port");
+    if (vm.count("http3-port") && (!http3_port || http3_port > 65535))
+        throw std::invalid_argument("Invalid --http3-port");
+    if (http3_max_packet < 1200UZ || http3_max_packet > 16384UZ)
+        throw std::invalid_argument("Invalid --http3-max-packet");
     std::vector<client::DownloadRequest> queue;
     if (command == "download")
     {
@@ -359,6 +374,10 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
     }
     if (protocol == "grpc")
         options.protocol_ = client::Protocol::grpc;
+    else if (protocol == "http3")
+        options.protocol_ = client::Protocol::http3;
+    else if (protocol == "http3-auto")
+        options.protocol_ = client::Protocol::http3_auto;
     else if (!protocol.empty() && protocol != "http")
         throw std::invalid_argument("Invalid protocol");
     if (resume == "required")
@@ -373,6 +392,8 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
     options.server_ = server;
     options.username_ = username;
     options.grpc_port_ = static_cast<std::uint16_t>(port);
+    options.http3_port_ = static_cast<std::uint16_t>(http3_port);
+    options.http3_max_packet_ = http3_max_packet;
     Display display;
     options.progress_ = std::ref(display);
     netdisk::tools::readNetworkOptions(options, vm);

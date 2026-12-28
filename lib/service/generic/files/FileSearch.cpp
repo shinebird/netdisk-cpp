@@ -3,6 +3,7 @@
 #include "netdisk-cpp/data/ShareableFile.hpp"
 #include "netdisk-cpp/service/generic/transfer/BatchDownload.hpp"
 #include "netdisk-cpp/utils/filesystem/UploadPath.hpp"
+#include "netdisk-cpp/utils/string/StringUtils.hpp"
 
 #include <algorithm>
 #include <stdexcept>
@@ -31,10 +32,7 @@ namespace netdisk::service::files
             return !text.contains('\0');
         }
 
-        auto fold(char c) -> char
-        {
-            return c >= 'A' && c <= 'Z' ? static_cast<char>(c + ('a' - 'A')) : c;
-        }
+        auto fold(char c) -> char { return utils::string::toLowerAsciiChar(c); }
 
         auto matches(std::string_view name, const SearchOptions& options) -> bool
         {

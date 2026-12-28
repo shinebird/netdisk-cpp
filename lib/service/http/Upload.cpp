@@ -3,6 +3,7 @@
 #include "netdisk-cpp/service/http/TransferFlow.hpp"
 #include "netdisk-cpp/utils/filesystem/TemporaryUpload.hpp"
 #include "netdisk-cpp/utils/ssl/TlsBuffer.hpp"
+#include "netdisk-cpp/utils/string/StringUtils.hpp"
 
 #include <optional>
 
@@ -84,7 +85,7 @@ namespace netdisk::service::http
         try
         {
             if (!parser.is_done() &&
-                beast::iequals(parser.get()[http::field::expect], "100-continue"))
+                utils::string::iequalsAscii(parser.get()[http::field::expect], "100-continue"))
             {
                 http::response<http::empty_body> response{http::status::continue_,
                                                           parser.get().version()};

@@ -3,6 +3,7 @@
 #include "netdisk-cpp/core/work/Worker.hpp"
 #include "netdisk-cpp/service/generic/transfer/BatchDownloadService.hpp"
 #include "netdisk-cpp/service/http/FileService.hpp"
+#include "netdisk-cpp/utils/string/StringUtils.hpp"
 
 #include <optional>
 #include <utility>
@@ -138,9 +139,10 @@ namespace netdisk::controller::http
                 !req["Token"].empty() && req.count(wire::field::host) == 1 &&
                 req.count(wire::field::origin) <= 1 &&
                 (!req.count(wire::field::origin) ||
-                 boost::beast::iequals(origin, "https://" + std::string(req[wire::field::host]))) &&
+                 utils::string::iequalsAscii(origin,
+                                             "https://" + std::string(req[wire::field::host]))) &&
                 req.count(wire::field::content_type) == 1 &&
-                boost::beast::iequals(req[wire::field::content_type], "application/json") &&
+                utils::string::iequalsAscii(req[wire::field::content_type], "application/json") &&
                 !req.count(wire::field::range) && !req.target().contains('?'))
                 extra_data = std::move(req.body());
             co_return pro::make_proxy<core::http::proxy::Request>(std::move(req));

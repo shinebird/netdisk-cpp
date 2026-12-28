@@ -29,6 +29,10 @@ namespace netdisk::server
     {
             boost::asio::ip::address listen_address_ = boost::asio::ip::address_v6::any();
             std::uint16_t http_port_{};
+            boost::asio::ip::address http3_listen_address_ = boost::asio::ip::address_v6::any();
+            std::optional<std::uint16_t> http3_port_;
+            std::size_t http3_max_packet_{1452UZ};
+            std::string http3_uso_{"auto"};
             boost::asio::ip::address grpc_listen_address_ = boost::asio::ip::address_v4::loopback();
             std::optional<std::uint16_t> grpc_port_;
             unsigned threads_ = std::max(1U, std::thread::hardware_concurrency());

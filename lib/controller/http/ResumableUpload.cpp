@@ -5,6 +5,7 @@
 #include "netdisk-cpp/service/http/FileDelta.hpp"
 #include "netdisk-cpp/service/http/TransferFlow.hpp"
 #include "netdisk-cpp/utils/ssl/TlsBuffer.hpp"
+#include "netdisk-cpp/utils/string/StringUtils.hpp"
 
 #include <array>
 #include <charconv>
@@ -589,7 +590,7 @@ namespace netdisk::controller::http
                                            prefix_digest);
                 };
                 co_await work::run(config.workers(), work::WorkKind::file, open);
-                if (boost::beast::iequals(body.get()[http::field::expect], "100-continue"))
+                if (utils::string::iequalsAscii(body.get()[http::field::expect], "100-continue"))
                 {
                     http::response<http::empty_body> interim{Status::continue_,
                                                              body.get().version()};

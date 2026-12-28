@@ -30,6 +30,10 @@
     #include "netdisk-cpp/service/grpc/ArchiveClient.hpp"
     #include "netdisk-cpp/service/grpc/UploadClient.hpp"
 #endif
+#ifdef NETDISK_ENABLE_HTTP3
+    #include "netdisk-cpp/controller/http3/Controller.hpp"
+    #include "netdisk-cpp/core/http3/Server.hpp"
+#endif
 
 #include <csignal>
 #include <fstream>
@@ -109,10 +113,14 @@ namespace netdisk::server
         utils::ssl::validateHelloLimit(hello_bytes_);
         if (!tls_verify_peer_ && !trust_.pem().empty())
             throw std::invalid_argument("--tls-ca-file requires TLS peer verification");
-        if (http_port_ == 0 || grpc_port_ == 0)
+        if (http_port_ == 0 || grpc_port_ == 0 || http3_port_ == 0)
         {
             throw std::invalid_argument("Invalid listening port");
         }
+        if (http3_max_packet_ < 1200UZ || http3_max_packet_ > 16384UZ)
+            throw std::invalid_argument("Invalid --http3-max-packet (expected 1200-16384)");
+        if (http3_uso_ != "auto" && http3_uso_ != "on" && http3_uso_ != "off")
+            throw std::invalid_argument("Invalid --http3-uso (expected auto, on, or off)");
         if (threads_ == 0)
         {
             throw std::invalid_argument("--threads must be positive");
@@ -138,6 +146,17 @@ namespace netdisk::server
             throw std::invalid_argument("Invalid --archive-receipts");
         if (upload_verification_ != "stream" && upload_verification_ != "readback")
             throw std::invalid_argument("Invalid --upload-verification");
+        if (http3_port_)
+        {
+#ifndef NETDISK_ENABLE_HTTP3
+            throw std::invalid_argument("--http3-port requires NETDISK_ENABLE_HTTP3=ON");
+#else
+            if (tls_cert_chain_.empty())
+            {
+                throw std::invalid_argument("HTTP/3 requires explicit TLS certificate and key");
+            }
+#endif
+        }
         if (!grpc_port_)
         {
             return;
@@ -342,6 +361,7 @@ namespace netdisk::server
         sessions.onRevoke([&batches](std::int64_t owner, std::string_view digest)
                           { batches.revokeSession(owner, digest); });
         config.sessions_ = &sessions;
+        config.http3_port_ = options_.http3_port_.value_or(0);
         core::http::Server http(io.get_executor(), config);
         http.setLogger(dependencies_.logger_);
         const auto receipts =
@@ -364,6 +384,33 @@ namespace netdisk::server
             SPDLOG_LOGGER_ERROR(dependencies_.logger_, "HTTP listener stopped: {}", error.what());
             throw;
         }
+#ifdef NETDISK_ENABLE_HTTP3
+        std::unique_ptr<core::http3::Server> http3;
+        if (options_.http3_port_)
+        {
+            core::http3::ServerOptions h3_opts{
+                .max_udp_payload_ = options_.http3_max_packet_,
+                .uso_mode_ = options_.http3_uso_,
+                .uso_latch_ = true,
+                .bbr_ = false,
+            };
+            http3 = std::make_unique<core::http3::Server>(io.get_executor(), config,
+                                                          std::move(h3_opts));
+            http3->setLogger(dependencies_.logger_);
+            controller::http3::registerAll(*http3);
+            http3->initSSL(chain, key);
+            try
+            {
+                http3->prepare({options_.http3_listen_address_, *options_.http3_port_});
+            }
+            catch (const std::exception& error)
+            {
+                SPDLOG_LOGGER_ERROR(dependencies_.logger_, "HTTP/3 listener stopped: {}",
+                                    error.what());
+                throw;
+            }
+        }
+#endif
         boost::asio::signal_set signals(io, SIGINT, SIGTERM);
 #ifdef NETDISK_ENABLE_GRPC
         std::unique_ptr<core::grpc::Server> rpc;
@@ -414,6 +461,12 @@ namespace netdisk::server
                         expireUploads(workers, uploads.get(), tasks, dependencies_.logger_),
                         boost::asio::detached);
                 http.start(report);
+#ifdef NETDISK_ENABLE_HTTP3
+                if (http3)
+                {
+                    http3->start(report);
+                }
+#endif
 #ifdef NETDISK_ENABLE_GRPC
                 if (rpc)
                 {
@@ -422,7 +475,8 @@ namespace netdisk::server
 #endif
                 state_ = State::running;
                 SPDLOG_LOGGER_INFO(dependencies_.logger_,
-                                   "Server ready, HTTPS port {}, gRPC port {}", options_.http_port_,
+                                   "Server ready, HTTPS port {}, HTTP/3 port {}, gRPC port {}",
+                                   options_.http_port_, options_.http3_port_.value_or(0),
                                    options_.grpc_port_.value_or(0));
                 stop_.wait(false);
             }
@@ -444,6 +498,12 @@ namespace netdisk::server
         tasks.beginDrain();
         workers.beginDrain(deadline);
         http.requestStop(deadline);
+#ifdef NETDISK_ENABLE_HTTP3
+        if (http3)
+        {
+            http3->requestStop(deadline);
+        }
+#endif
         service::http::stopTransfers(io);
         boost::system::error_code ignored;
         (void)signals.cancel(ignored);

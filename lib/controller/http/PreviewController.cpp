@@ -3,6 +3,7 @@
 #include "netdisk-cpp/core/work/Worker.hpp"
 #include "netdisk-cpp/service/http/FileIcon.hpp"
 #include "netdisk-cpp/utils/filesystem/UploadPath.hpp"
+#include "netdisk-cpp/utils/string/StringUtils.hpp"
 #include "netdisk-cpp/utils/url/HTTPParamEncodings.hpp"
 
 #include <filesystem>
@@ -67,8 +68,8 @@ namespace netdisk::controller::http
             if (post)
             {
                 if (request->target() == "/service/preview/fileIcon" &&
-                    boost::beast::iequals(request->operator[](wire::field::content_type),
-                                          "application/json"))
+                    utils::string::iequalsAscii(request->operator[](wire::field::content_type),
+                                                "application/json"))
                     icon = parseIcon(std::any_cast<const boost::json::value&>(extra_data));
             }
             else if (const auto url = boost::urls::parse_origin_form(request->target()))

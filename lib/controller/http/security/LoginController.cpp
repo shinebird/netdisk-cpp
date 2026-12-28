@@ -7,6 +7,7 @@
 #include "netdisk-cpp/core/work/Worker.hpp"
 #include "netdisk-cpp/service/generic/session/SessionService.hpp"
 #include "netdisk-cpp/utils/Config.h"
+#include "netdisk-cpp/utils/string/StringUtils.hpp"
 
 #include <optional>
 #include <string>
@@ -33,9 +34,10 @@ namespace netdisk::controller::http::security
                 req.count(wire::field::host) == 1 && !req[wire::field::host].empty() &&
                 req.count(wire::field::origin) <= 1 &&
                 (!req.count(wire::field::origin) ||
-                 boost::beast::iequals(origin, "https://" + std::string(req[wire::field::host]))) &&
+                 utils::string::iequalsAscii(origin,
+                                             "https://" + std::string(req[wire::field::host]))) &&
                 req.count(wire::field::content_type) == 1 &&
-                boost::beast::iequals(req[wire::field::content_type], "application/json"))
+                utils::string::iequalsAscii(req[wire::field::content_type], "application/json"))
             {
                 boost::system::error_code ec;
                 auto parsed = boost::json::parse(req.body(), ec);

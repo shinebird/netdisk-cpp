@@ -18,6 +18,10 @@ namespace netdisk::service::grpc
 {
     struct DownloadSession;
 }
+namespace netdisk::service::http3
+{
+    struct DownloadSession;
+}
 
 namespace netdisk::service::transfer
 {
@@ -76,6 +80,9 @@ namespace netdisk::client
             std::string token_;
             std::shared_ptr<service::grpc::DownloadSession> grpc_;
             std::shared_ptr<service::http::DownloadSession> http_;
+            std::shared_ptr<service::http3::DownloadSession> http3_;
+            std::optional<std::uint16_t> http3_port_cache_;
+            bool http3_probed_{};
             FileReuse reuse_;
             bool busy_{};
 

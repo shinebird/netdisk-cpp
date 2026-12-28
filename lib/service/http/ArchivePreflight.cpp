@@ -1,7 +1,7 @@
 #include "netdisk-cpp/service/http/ArchivePreflight.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
+#include "netdisk-cpp/utils/string/StringUtils.hpp"
 
-#include <charconv>
 #include <stdexcept>
 
 #include <openssl/evp.h>
@@ -12,12 +12,11 @@ namespace netdisk::service::http
     namespace json = boost::json;
     static auto number(const json::value& value) -> std::uint64_t
     {
-        auto& text = value.as_string();
-        std::uint64_t n{};
-        auto [end, ec] = std::from_chars(text.begin(), text.end(), n);
-        if (ec != std::errc{} || end != text.end())
+        const auto& text = value.as_string();
+        const auto parsed = utils::string::parseUint64({text.data(), text.size()});
+        if (!parsed)
             throw std::invalid_argument("Invalid count");
-        return n;
+        return *parsed;
     }
     auto preflightId(std::string_view id, std::size_t count) -> std::string
     {

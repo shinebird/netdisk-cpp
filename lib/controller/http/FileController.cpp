@@ -308,6 +308,232 @@ namespace netdisk::controller::http
         }
     } // namespace request
 
+    auto capabilitiesJson(core::http::Config& config, bool is_admin) -> std::string
+    {
+        boost::json::array profiles;
+        for (const auto& profile : utils::compression::archiveProfiles())
+        {
+            profiles.emplace_back(boost::json::object{
+                {      "method",        profile.method_},
+                {       "codec",         profile.codec_},
+                {    "minLevel",     profile.min_level_},
+                {    "maxLevel",     profile.max_level_},
+                {"defaultLevel", profile.default_level_},
+            });
+        }
+        boost::json::object result{
+            {                      "version",       1                                             },
+            {                     "download",                                  std::move(profiles)},
+            {                  "socks5Proxy",                                                 true},
+            {                "websocketAuth",                                                 true},
+            {                    "listFiles",                                                 true},
+            {                  "getFileInfo",                                                 true},
+            {         "batchDownloadArchive",                                                 true},
+            {           "batchDownloadLinks",                           config.batches_ != nullptr},
+            {                "transferTasks",                             config.tasks_ != nullptr},
+            {        "backgroundBatchUpload",                             config.tasks_ != nullptr},
+            {        "backgroundArchivePull",       config.tasks_ && config.tasks_->supportsPull()},
+            {           "backgroundGrpcPull",   config.tasks_ && config.tasks_->supportsGrpcPull()},
+            {              "outboundVersion",                                                    1},
+            {"backgroundVerifiedHttpsUpload",
+             config.tasks_ && config.tasks_->supportsVerifiedHttpsUpload()                        },
+            {         "backgroundGrpcUpload", config.tasks_ && config.tasks_->supportsGrpcUpload()},
+            {         "backgroundExtraction",                             config.tasks_ != nullptr},
+            {                "sessionLogout",                          config.sessions_ != nullptr},
+            {            "logoutAllSessions",                          config.sessions_ != nullptr},
+            {                 "downloadFile",                                                 true},
+            {            "versionedDownload",                                                 true},
+            {              "downloadArchive",                                                 true},
+            {       "browserArchiveDownload",                                                 true},
+            {          "browserFileDownload",                                                 true},
+            {           "browserFilePreview",                                                 true},
+            {                "uploadArchive",                                                 true},
+            {           "batchUploadArchive",                                                 true},
+        };
+        if (config.http3_port_ != 0)
+        {
+            result["http3"] = boost::json::object{
+                { "version",                  1},
+                {    "port", config.http3_port_},
+                {"download",               true}
+            };
+        }
+        if (config.tasks_ && config.tasks_->incremental_.resume_enabled_)
+        {
+            boost::json::array methods;
+            for (const auto& profile : utils::compression::archiveProfiles())
+                if (utils::compression::supportsIncremental(profile.method_))
+                    methods.emplace_back(profile.method_);
+            result["archiveResume"] = boost::json::object{
+                {         "version",                                     1},
+                {          "upload", config.tasks_->receipts_.persistent()},
+                {        "download",                                  true},
+                {            "peer",           config.tasks_->persistent()},
+                {      "persistent",                                  true},
+                {     "incremental",                                  true},
+                {           "delta",                                  true},
+                {"retentionSeconds",                                 86400},
+                {         "methods",                    std::move(methods)}
+            };
+        }
+        result["deltaPreflight"] = boost::json::object{
+            {        "version",                          1},
+            {     "fileUpload", config.uploads_ != nullptr},
+            {   "fileDownload",                       true},
+            {  "archiveUpload",   config.tasks_ != nullptr},
+            {"archiveDownload",   config.tasks_ != nullptr},
+            {    "archivePeer",   config.tasks_ != nullptr},
+            {"storageEstimate",                       true},
+            {"trafficEstimate",                       true}
+        };
+        result["fileDelta"] = boost::json::object{
+            {        "version",                                   1},
+            {         "upload",          config.uploads_ != nullptr},
+            {       "download",                                true},
+            {  "weakAlgorithm",                         "rollsum32"},
+            {"strongAlgorithm",                            "sha256"},
+            {   "minFileBytes",                             4194304},
+            {   "maxFileBytes",                      68719476736ULL},
+            {      "maxBlocks",                               65536},
+            {"checkpointBytes", service::transfer::checkpoint_bytes}
+        };
+        result["archiveDelta"] = boost::json::object{
+            {           "version",                        1},
+            {"incrementalVersion",                        2},
+            {     "weakAlgorithm",              "rollsum32"},
+            {   "strongAlgorithm",                 "sha256"},
+            {            "upload",                     true},
+            {          "download",                     true},
+            {    "backgroundPush", config.tasks_ != nullptr},
+            {    "backgroundPull", config.tasks_ != nullptr},
+            {      "minFileBytes",                  4194304},
+            {         "maxBlocks",                    65536}
+        };
+        result["archiveIncremental"] = boost::json::object{
+            {        "version",                                                         1},
+            {      "algorithm",                                                  "sha256"},
+            {        "methods", boost::json::value_from(utils::compression::link_methods)},
+            {         "upload",                                                      true},
+            {       "download",                                                      true},
+            { "backgroundPush",                                  config.tasks_ != nullptr},
+            { "backgroundPull",                                  config.tasks_ != nullptr},
+            {"maxBatchEntries",                         service::transfer::manifest_batch},
+            {  "maxBatchBytes",                         service::transfer::manifest_bytes}
+        };
+        result["archiveConflicts"] = boost::json::object{
+            {             "version",                        1},
+            {       "skipIdentical",                     true},
+            {"overwriteIfDifferent",                     true},
+            {        "skipExisting",                     true},
+            {       "skipWithLinks",                    false},
+            {      "backgroundPush", config.tasks_ != nullptr},
+            {      "backgroundPull", config.tasks_ != nullptr}
+        };
+        result["archiveLinks"] = service::http::linkwire::capabilities(
+            config.tasks_ && config.tasks_->allow_archive_links_);
+        result["archiveTree"] = boost::json::object{
+            {        "version",    service::transfer::archive_tree_version},
+            {  "maxSelections", service::transfer::archive_tree_selections},
+            {"maxRequestBytes",   service::transfer::archive_request_bytes}
+        };
+        if (config.tasks_)
+            result["integrityVerification"] = boost::json::object{
+                {          "version",        1},
+                {        "algorithm", "sha256"},
+                {             "file",     true},
+                {        "directory",     true},
+                {            "links",     true},
+                {             "peer",     true},
+                {"progressWebSocket",     true},
+                {       "maxEntries",  1000000},
+                {        "maxIssues",     1000}
+            };
+        result["serverStatus"] = config.tasks_ && config.tasks_->monitor_ && is_admin;
+        result["archivePreflight"] = boost::json::object{
+            {            "version",                                    1},
+            {             "source",                                 true},
+            {        "destination",                                 true},
+            {               "peer",             config.tasks_ != nullptr},
+            {          "maxIssues",       service::transfer::issue_limit},
+            {"issueSummaryVersion",                                    1},
+            {       "issueContext",                                 true},
+            {     "contentVersion",                                    1},
+            {      "contentSource",                                 true},
+            { "contentDestination",                                 true},
+            {        "contentPeer",             config.tasks_ != nullptr},
+            {   "contentAlgorithm",                             "sha256"},
+            {     "maxIssueGroups", service::transfer::issue_group_limit},
+            {     "sessionVersion",                                    1},
+            {  "progressWebSocket",                                 true},
+            {       "cancellation",                                 true},
+            {    "maxBatchEntries",                                  256},
+            {      "maxBatchBytes",                               262144}
+        };
+        result["fileLinks"] = boost::json::object{
+            {"version",    1},
+            {"inspect", true},
+            {"compare", true}
+        };
+        result["fileSearch"] = boost::json::object{
+            {   "version",                           1},
+            {"maxResults", service::files::max_results},
+            {  "maxDepth",   service::files::max_depth},
+            {"maxScanned", service::files::max_scanned}
+        };
+        if (config.tasks_)
+        {
+            result.emplace("backgroundArchiveLinks", boost::json::value(result.at("archiveLinks")));
+            result.emplace("backgroundArchiveTree", boost::json::value(result.at("archiveTree")));
+            result["taskListWebSocket"] = boost::json::object{
+                {         "version",   1},
+                {"sampleIntervalMs", 500}
+            };
+            result["transferLimits"] = boost::json::object{
+                {        "version",    1},
+                {       "taskRate", true},
+                {"dynamicTaskRate", true}
+            };
+            result["taskNaming"] = boost::json::object{
+                {      "version",                                   1},
+                {"maxCodePoints", service::transfer::task_name_points},
+                {     "maxBytes",  service::transfer::task_name_bytes},
+                {       "rename",                                true}
+            };
+            result["taskManagement"] = boost::json::object{
+                {          "version",                                        1},
+                {         "maxItems", service::transfer::task_management_limit},
+                {        "batchStop",                                     true},
+                {"historyVisibility",                                     true}
+            };
+            result["taskHistory"] = boost::json::object{
+                {      "persistent",        config.tasks_->persistent()},
+                {"retentionSeconds", repository::task_retention_seconds},
+                {      "maxPerUser",       repository::task_owner_limit},
+                {        "maxTotal",       repository::task_total_limit}
+            };
+            result["archiveReceipts"] = boost::json::object{
+                {"retentionSeconds", service::transfer::archive_retention_seconds},
+                {      "persistent",        config.tasks_->receipts_.persistent()},
+                {   "crossProtocol",              config.tasks_->receipts_.cross_}
+            };
+        }
+        if (config.uploads_)
+        {
+            namespace tx = service::transfer;
+            result["resumableUpload"] = boost::json::object{
+                {    "maxChunkBytes",         tx::chunk_bytes},
+                {  "checkpointBytes",    tx::checkpoint_bytes},
+                {"sessionTtlSeconds",     tx::session_seconds},
+                {"receiptTtlSeconds",     tx::receipt_seconds},
+                {       "persistent",                    true},
+                {    "crossProtocol", config.uploads_->cross_},
+                {     "prefixDigest",                    true},
+                {     "streamUpload",                    true}
+            };
+        }
+        return boost::json::serialize(result);
+    }
+
     namespace response
     {
         NETDISK_CONTROLLER_RESPONSE(getShareableFiles)
@@ -458,228 +684,13 @@ namespace netdisk::controller::http
 
         NETDISK_CONTROLLER_RESPONSE(capabilities)
         {
-            const std::string body = [&] -> std::string
-            {
-                boost::json::array profiles;
-                for (const auto& profile : utils::compression::archiveProfiles())
-                {
-                    profiles.emplace_back(boost::json::object{
-                        {      "method",        profile.method_},
-                        {       "codec",         profile.codec_},
-                        {    "minLevel",     profile.min_level_},
-                        {    "maxLevel",     profile.max_level_},
-                        {"defaultLevel", profile.default_level_},
-                    });
-                }
-                boost::json::object result{
-                    {                      "version",1                                                     },
-                    {                     "download",                                  std::move(profiles)},
-                    {                  "socks5Proxy",                                                 true},
-                    {                "websocketAuth",                                                 true},
-                    {                    "listFiles",                                                 true},
-                    {                  "getFileInfo",                                                 true},
-                    {         "batchDownloadArchive",                                                 true},
-                    {           "batchDownloadLinks",                           config.batches_ != nullptr},
-                    {                "transferTasks",                             config.tasks_ != nullptr},
-                    {        "backgroundBatchUpload",                             config.tasks_ != nullptr},
-                    {        "backgroundArchivePull",       config.tasks_ && config.tasks_->supportsPull()},
-                    {           "backgroundGrpcPull",   config.tasks_ && config.tasks_->supportsGrpcPull()},
-                    {              "outboundVersion",                                                    1},
-                    {"backgroundVerifiedHttpsUpload",
-                     config.tasks_ && config.tasks_->supportsVerifiedHttpsUpload()                        },
-                    {         "backgroundGrpcUpload", config.tasks_ && config.tasks_->supportsGrpcUpload()},
-                    {         "backgroundExtraction",                             config.tasks_ != nullptr},
-                    {                "sessionLogout",                          config.sessions_ != nullptr},
-                    {            "logoutAllSessions",                          config.sessions_ != nullptr},
-                    {                 "downloadFile",                                                 true},
-                    {            "versionedDownload",                                                 true},
-                    {              "downloadArchive",                                                 true},
-                    {       "browserArchiveDownload",                                                 true},
-                    {          "browserFileDownload",                                                 true},
-                    {           "browserFilePreview",                                                 true},
-                    {                "uploadArchive",                                                 true},
-                    {           "batchUploadArchive",                                                 true},
-                };
-                if (config.tasks_ && config.tasks_->incremental_.resume_enabled_)
-                {
-                    boost::json::array methods;
-                    for (const auto& profile : utils::compression::archiveProfiles())
-                        if (utils::compression::supportsIncremental(profile.method_))
-                            methods.emplace_back(profile.method_);
-                    result["archiveResume"] = boost::json::object{
-                        {         "version",                                     1},
-                        {          "upload", config.tasks_->receipts_.persistent()},
-                        {        "download",                                  true},
-                        {            "peer",           config.tasks_->persistent()},
-                        {      "persistent",                                  true},
-                        {     "incremental",                                  true},
-                        {           "delta",                                  true},
-                        {"retentionSeconds",                                 86400},
-                        {         "methods",                    std::move(methods)}
-                    };
-                }
-                result["deltaPreflight"] = boost::json::object{
-                    {        "version",                          1},
-                    {     "fileUpload", config.uploads_ != nullptr},
-                    {   "fileDownload",                       true},
-                    {  "archiveUpload",   config.tasks_ != nullptr},
-                    {"archiveDownload",   config.tasks_ != nullptr},
-                    {    "archivePeer",   config.tasks_ != nullptr},
-                    {"storageEstimate",                       true},
-                    {"trafficEstimate",                       true}
-                };
-                result["fileDelta"] = boost::json::object{
-                    {        "version",                                   1},
-                    {         "upload",          config.uploads_ != nullptr},
-                    {       "download",                                true},
-                    {  "weakAlgorithm",                         "rollsum32"},
-                    {"strongAlgorithm",                            "sha256"},
-                    {   "minFileBytes",                             4194304},
-                    {   "maxFileBytes",                      68719476736ULL},
-                    {      "maxBlocks",                               65536},
-                    {"checkpointBytes", service::transfer::checkpoint_bytes}
-                };
-                result["archiveDelta"] = boost::json::object{
-                    {           "version",                        1},
-                    {"incrementalVersion",                        2},
-                    {     "weakAlgorithm",              "rollsum32"},
-                    {   "strongAlgorithm",                 "sha256"},
-                    {            "upload",                     true},
-                    {          "download",                     true},
-                    {    "backgroundPush", config.tasks_ != nullptr},
-                    {    "backgroundPull", config.tasks_ != nullptr},
-                    {      "minFileBytes",                  4194304},
-                    {         "maxBlocks",                    65536}
-                };
-                result["archiveIncremental"] = boost::json::object{
-                    {        "version",                                                         1},
-                    {      "algorithm",                                                  "sha256"},
-                    {        "methods", boost::json::value_from(utils::compression::link_methods)},
-                    {         "upload",                                                      true},
-                    {       "download",                                                      true},
-                    { "backgroundPush",                                  config.tasks_ != nullptr},
-                    { "backgroundPull",                                  config.tasks_ != nullptr},
-                    {"maxBatchEntries",                         service::transfer::manifest_batch},
-                    {  "maxBatchBytes",                         service::transfer::manifest_bytes}
-                };
-                result["archiveConflicts"] = boost::json::object{
-                    {             "version",                        1},
-                    {       "skipIdentical",                     true},
-                    {"overwriteIfDifferent",                     true},
-                    {        "skipExisting",                     true},
-                    {       "skipWithLinks",                    false},
-                    {      "backgroundPush", config.tasks_ != nullptr},
-                    {      "backgroundPull", config.tasks_ != nullptr}
-                };
-                result["archiveLinks"] = service::http::linkwire::capabilities(
-                    config.tasks_ && config.tasks_->allow_archive_links_);
-                result["archiveTree"] = boost::json::object{
-                    {        "version",    service::transfer::archive_tree_version},
-                    {  "maxSelections", service::transfer::archive_tree_selections},
-                    {"maxRequestBytes",   service::transfer::archive_request_bytes}
-                };
-                if (config.tasks_)
-                    result["integrityVerification"] = boost::json::object{
-                        {          "version",        1},
-                        {        "algorithm", "sha256"},
-                        {             "file",     true},
-                        {        "directory",     true},
-                        {            "links",     true},
-                        {             "peer",     true},
-                        {"progressWebSocket",     true},
-                        {       "maxEntries",  1000000},
-                        {        "maxIssues",     1000}
-                    };
-                result["serverStatus"] = config.tasks_ && config.tasks_->monitor_ &&
-                                         security::isAdministrator(connection, config);
-                result["archivePreflight"] = boost::json::object{
-                    {            "version",                                    1},
-                    {             "source",                                 true},
-                    {        "destination",                                 true},
-                    {               "peer",             config.tasks_ != nullptr},
-                    {          "maxIssues",       service::transfer::issue_limit},
-                    {"issueSummaryVersion",                                    1},
-                    {       "issueContext",                                 true},
-                    {     "contentVersion",                                    1},
-                    {      "contentSource",                                 true},
-                    { "contentDestination",                                 true},
-                    {        "contentPeer",             config.tasks_ != nullptr},
-                    {   "contentAlgorithm",                             "sha256"},
-                    {     "maxIssueGroups", service::transfer::issue_group_limit},
-                    {     "sessionVersion",                                    1},
-                    {  "progressWebSocket",                                 true},
-                    {       "cancellation",                                 true},
-                    {    "maxBatchEntries",                                  256},
-                    {      "maxBatchBytes",                               262144}
-                };
-                result["fileLinks"] = boost::json::object{
-                    {"version",    1},
-                    {"inspect", true},
-                    {"compare", true}
-                };
-                result["fileSearch"] = boost::json::object{
-                    {   "version",                           1},
-                    {"maxResults", service::files::max_results},
-                    {  "maxDepth",   service::files::max_depth},
-                    {"maxScanned", service::files::max_scanned}
-                };
-                if (config.tasks_)
-                {
-                    result.emplace("backgroundArchiveLinks",
-                                   boost::json::value(result.at("archiveLinks")));
-                    result.emplace("backgroundArchiveTree",
-                                   boost::json::value(result.at("archiveTree")));
-                    result["taskListWebSocket"] = boost::json::object{
-                        {         "version",   1},
-                        {"sampleIntervalMs", 500}
-                    };
-                    result["transferLimits"] = boost::json::object{
-                        {        "version",    1},
-                        {       "taskRate", true},
-                        {"dynamicTaskRate", true}
-                    };
-                    result["taskNaming"] = boost::json::object{
-                        {      "version",                                   1},
-                        {"maxCodePoints", service::transfer::task_name_points},
-                        {     "maxBytes",  service::transfer::task_name_bytes},
-                        {       "rename",                                true}
-                    };
-                    result["taskManagement"] = boost::json::object{
-                        {          "version",                                        1},
-                        {         "maxItems", service::transfer::task_management_limit},
-                        {        "batchStop",                                     true},
-                        {"historyVisibility",                                     true}
-                    };
-                    result["taskHistory"] = boost::json::object{
-                        {      "persistent",        config.tasks_->persistent()},
-                        {"retentionSeconds", repository::task_retention_seconds},
-                        {      "maxPerUser",       repository::task_owner_limit},
-                        {        "maxTotal",       repository::task_total_limit}
-                    };
-                    result["archiveReceipts"] = boost::json::object{
-                        {"retentionSeconds", service::transfer::archive_retention_seconds},
-                        {      "persistent",        config.tasks_->receipts_.persistent()},
-                        {   "crossProtocol",              config.tasks_->receipts_.cross_}
-                    };
-                }
-                if (config.uploads_)
-                {
-                    namespace tx = service::transfer;
-                    result["resumableUpload"] = boost::json::object{
-                        {    "maxChunkBytes",         tx::chunk_bytes},
-                        {  "checkpointBytes",    tx::checkpoint_bytes},
-                        {"sessionTtlSeconds",     tx::session_seconds},
-                        {"receiptTtlSeconds",     tx::receipt_seconds},
-                        {       "persistent",                    true},
-                        {    "crossProtocol", config.uploads_->cross_},
-                        {     "prefixDigest",                    true},
-                        {     "streamUpload",                    true}
-                    };
-                }
-                return boost::json::serialize(result);
-            }();
+            const std::string body =
+                capabilitiesJson(config, security::isAdministrator(connection, config));
             boost::beast::http::fields fields;
             fields.set(boost::beast::http::field::cache_control, "private, no-store");
+            if (config.http3_port_ != 0)
+                fields.set(boost::beast::http::field::alt_svc,
+                           "h3=\":" + std::to_string(config.http3_port_) + "\"; ma=86400");
             co_await connection.staticBodyReply(boost::beast::http::status::ok, body, body.size(),
                                                 "application/json", config, fields);
         }

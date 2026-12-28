@@ -2,8 +2,7 @@
 #include "netdisk-cpp/service/generic/transfer/TransferResourceManager.hpp"
 #include "netdisk-cpp/service/http/ArchiveConflict.hpp"
 #include "netdisk-cpp/utils/ssl/HelloRecord.hpp"
-#include <boost/algorithm/string/predicate.hpp>
-#include <boost/asio/experimental/concurrent_channel.hpp>
+#include "netdisk-cpp/utils/string/StringUtils.hpp"
 
 #include <chrono>
 #include <csignal>
@@ -14,6 +13,7 @@
 #include <utility>
 
 #include <boost/asio/bind_executor.hpp>
+#include <boost/asio/experimental/concurrent_channel.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/signal_set.hpp>
 #include <boost/cobalt.hpp>
@@ -252,7 +252,8 @@ namespace netdisk::tools
             {
                 auto name = std::string_view(source).substr(source.find_last_of("/\\") + 1);
                 if (name.empty() ||
-                    std::ranges::any_of(names, [&](auto n) { return boost::iequals(n, name); }))
+                    std::ranges::any_of(names, [&](auto n)
+                                        { return netdisk::utils::string::iequalsAscii(n, name); }))
                     throw std::invalid_argument(
                         "Duplicate or invalid destination for parallel transfer");
                 names.push_back(name);

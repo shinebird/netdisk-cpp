@@ -173,7 +173,8 @@ namespace netdisk::repository::sqlite
                 SQLite::Transaction tx(db_, SQLite::TransactionBehavior::IMMEDIATE);
                 db_.exec("CREATE TABLE IF NOT EXISTS download_task("
                          "task_id TEXT PRIMARY KEY, server TEXT NOT NULL, username TEXT NOT NULL,"
-                         "protocol TEXT NOT NULL CHECK(protocol IN ('http','grpc')),remote_path "
+                         "protocol TEXT NOT NULL CHECK(protocol IN "
+                         "('http','grpc','http3','http3-auto')),remote_path "
                          "TEXT NOT NULL,"
                          "local_path TEXT NOT NULL,stage_identity TEXT NOT NULL,file_version TEXT "
                          "NOT NULL,"

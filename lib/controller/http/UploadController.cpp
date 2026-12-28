@@ -7,6 +7,7 @@
 #include "netdisk-cpp/service/http/Upload.hpp"
 #include "netdisk-cpp/utils/filesystem/TemporaryUpload.hpp"
 #include "netdisk-cpp/utils/ssl/TlsBuffer.hpp"
+#include "netdisk-cpp/utils/string/StringUtils.hpp"
 #include "netdisk-cpp/utils/url/HTTPParamEncodings.hpp"
 
 #include <algorithm>
@@ -119,8 +120,8 @@ namespace netdisk::controller::http
             }
             else if (const auto* value = confirmed->if_string())
             {
-                replace = boost::beast::iequals(*value, "true");
-                if (!replace && !boost::beast::iequals(*value, "false"))
+                replace = utils::string::iequalsAscii(*value, "true");
+                if (!replace && !utils::string::iequalsAscii(*value, "false"))
                 {
                     invalidInfo();
                 }
@@ -150,7 +151,7 @@ namespace netdisk::controller::http
             auto permit = co_await config.workers().acquire(core::work::WorkKind::stream_input);
             http::request_parser<http::buffer_body> body{std::move(parser)};
             if (!body.is_done() &&
-                boost::beast::iequals(body.get()[http::field::expect], "100-continue"))
+                utils::string::iequalsAscii(body.get()[http::field::expect], "100-continue"))
             {
                 http::response<http::empty_body> interim{http::status::continue_,
                                                          body.get().version()};

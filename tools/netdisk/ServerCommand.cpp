@@ -43,7 +43,15 @@ auto netdisk::tools::runServer(const std::string& program, const std::vector<std
         "Trusted PEM certificates for outgoing HTTPS and gRPC")(
         "tls-verify-peer", boost::program_options::value<bool>()->default_value(true, "true"),
         "Verify the certificate chain and host name for outgoing TLS connections")(
-        "grpc-port", boost::program_options::value<int>(), "Enable gRPC over TLS on this port")(
+        "grpc-port", boost::program_options::value<int>(),
+        "Enable gRPC over TLS on this port")("http3-port", boost::program_options::value<int>(),
+                                             "Enable HTTP/3 (QUIC) over UDP on this port")(
+        "http3-listen-address", boost::program_options::value<std::string>(),
+        "IPv4 or IPv6 address to listen on (HTTP/3, defaults to --listen-address)")(
+        "http3-max-packet", boost::program_options::value<std::size_t>()->default_value(1452UZ),
+        "HTTP/3 max TX UDP payload size in bytes (1200-16384, default 1452)")(
+        "http3-uso", boost::program_options::value<std::string>()->default_value("auto"),
+        "HTTP/3 Windows UDP Segmentation Offload mode (auto, on, off)")(
         "resumable-upload", boost::program_options::value<std::string>()->default_value("off"),
         "Persistent ordinary file uploads (off, http, grpc, both)")(
         "allow-archive-links", "Allow restoring verified archive file links")(
@@ -142,6 +150,9 @@ auto netdisk::tools::runServer(const std::string& program, const std::vector<std
             return result;
         };
         options.listen_address_ = address("listen-address");
+        options.http3_listen_address_ = vm.contains("http3-listen-address")
+                                            ? address("http3-listen-address")
+                                            : options.listen_address_;
         options.grpc_listen_address_ = address("grpc-listen-address");
         if (!vm.contains("http-port"))
         {
@@ -167,6 +178,12 @@ auto netdisk::tools::runServer(const std::string& program, const std::vector<std
         {
             options.grpc_port_ = port("grpc-port");
         }
+        if (vm.contains("http3-port"))
+        {
+            options.http3_port_ = port("http3-port");
+        }
+        options.http3_max_packet_ = vm.at("http3-max-packet").as<std::size_t>();
+        options.http3_uso_ = vm.at("http3-uso").as<std::string>();
         if (vm.contains("tls-cert-chain"))
         {
             options.tls_cert_chain_ = vm.at("tls-cert-chain").as<std::string>();

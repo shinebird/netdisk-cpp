@@ -1,6 +1,7 @@
 #include "netdisk-cpp/service/http/FileClient.hpp"
 #include "TransferConnection.hpp"
 #include "netdisk-cpp/core/http/StreamSource.hpp"
+#include "netdisk-cpp/utils/string/StringUtils.hpp"
 
 #include <array>
 #include <charconv>
@@ -28,6 +29,13 @@ namespace netdisk::service::http
         template <class T> auto number(const json::value& value) -> T
         {
             const auto& text = value.as_string();
+            if constexpr (std::same_as<T, std::uint64_t>)
+            {
+                const auto parsed = utils::string::parseUint64({text.data(), text.size()});
+                if (!parsed)
+                    throw std::runtime_error("Invalid file metadata");
+                return *parsed;
+            }
             const auto* end = text.data() + text.size();
             T result{};
             const auto [ptr, error] = std::from_chars(text.data(), end, result);

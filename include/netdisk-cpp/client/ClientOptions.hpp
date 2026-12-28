@@ -30,7 +30,9 @@ namespace netdisk::client
     enum class Protocol
     {
         http,
-        grpc
+        grpc,
+        http3,
+        http3_auto
     };
     enum class ResumeMode
     {
@@ -63,6 +65,8 @@ namespace netdisk::client
     {
             std::string server_, username_;
             std::uint16_t grpc_port_{};
+            std::uint16_t http3_port_{};
+            std::size_t http3_max_packet_{1452UZ};
             Protocol protocol_ = Protocol::http;
             ResumeMode mode_ = ResumeMode::automatic;
             std::filesystem::path state_dir_;

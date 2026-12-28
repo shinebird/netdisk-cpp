@@ -6,6 +6,7 @@
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/http/BrowserDownload.hpp"
 #include "netdisk-cpp/utils/Sha256.hpp"
+#include "netdisk-cpp/utils/string/StringUtils.hpp"
 
 #include <charconv>
 
@@ -252,7 +253,8 @@ namespace netdisk::controller::http::security
             const auto host = request->operator[]("Host");
             const auto origin = request->operator[]("Origin");
             if (id.empty() || host.empty() ||
-                (!origin.empty() && !boost::beast::iequals(origin, "https://" + std::string(host))))
+                (!origin.empty() &&
+                 !utils::string::iequalsAscii(origin, "https://" + std::string(host))))
                 return false;
             const auto subject = ticketOwner(config, request->operator[]("Cookie"),
                                              std::string(host) + "/" + std::string(id),
@@ -267,8 +269,8 @@ namespace netdisk::controller::http::security
             const auto id = archiveId(target);
             const auto host = request->operator[]("Host");
             if (id.empty() || host.empty() ||
-                !boost::beast::iequals(request->operator[]("Origin"),
-                                       "https://" + std::string(host)))
+                !utils::string::iequalsAscii(request->operator[]("Origin"),
+                                             "https://" + std::string(host)))
                 return false;
             const auto subject = ticketOwner(config, request->operator[]("Cookie"),
                                              std::string(host) + "/" + std::string(id),
@@ -292,7 +294,8 @@ namespace netdisk::controller::http::security
         {
             const auto host = request->operator[]("Host");
             const auto origin = request->operator[]("Origin");
-            if (!origin.empty() && !boost::beast::iequals(origin, "https://" + std::string(host)))
+            if (!origin.empty() &&
+                !utils::string::iequalsAscii(origin, "https://" + std::string(host)))
                 return false;
             service::http::BrowserDownloadIdentity identity{};
             if (!origin.empty() && ticketOwner(config, request->operator[]("Cookie"), host,

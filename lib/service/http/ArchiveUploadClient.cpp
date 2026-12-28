@@ -6,9 +6,9 @@
 #include "netdisk-cpp/service/http/ArchiveLinks.hpp"
 #include "netdisk-cpp/service/http/ArchivePreflight.hpp"
 #include "netdisk-cpp/service/http/UploadClient.hpp"
+#include "netdisk-cpp/utils/string/StringUtils.hpp"
 #include "netdisk-cpp/utils/url/HTTPParamEncodings.hpp"
 
-#include <charconv>
 #include <exception>
 
 #include <boost/beast/core/flat_buffer.hpp>
@@ -31,11 +31,10 @@ namespace netdisk::service::http
         auto number(const json::value& field) -> std::uint64_t
         {
             const auto& text = field.as_string();
-            std::uint64_t value{};
-            auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
-            if (error != std::errc{} || end != text.data() + text.size())
+            const auto parsed = utils::string::parseUint64({text.data(), text.size()});
+            if (!parsed)
                 throw std::runtime_error("Invalid archive receipt");
-            return value;
+            return *parsed;
         }
         [[noreturn]] void reject(const Response& response, tx::TaskSession* task)
         {

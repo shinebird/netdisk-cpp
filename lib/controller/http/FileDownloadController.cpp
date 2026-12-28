@@ -6,6 +6,7 @@
 #include "netdisk-cpp/service/http/BrowserDownload.hpp"
 #include "netdisk-cpp/service/http/FileService.hpp"
 #include "netdisk-cpp/utils/filesystem/UploadPath.hpp"
+#include "netdisk-cpp/utils/string/StringUtils.hpp"
 
 #include <filesystem>
 #include <utility>
@@ -30,13 +31,13 @@ namespace netdisk::controller::http
                                  request.target() == security::file_prepare;
             const bool valid = request.count(wire::field::host) == 1 && !host.empty() &&
                                request.count(wire::field::origin) == 1 &&
-                               boost::beast::iequals(request[wire::field::origin],
-                                                     "https://" + std::string(host)) &&
+                               utils::string::iequalsAscii(request[wire::field::origin],
+                                                           "https://" + std::string(host)) &&
                                !request.count(wire::field::range);
             if (valid && prepare && request.count("username") == 1 && request.count("Token") == 1 &&
                 !request["username"].empty() && !request["Token"].empty() &&
                 request.count(wire::field::content_type) == 1 &&
-                boost::beast::iequals(request[wire::field::content_type], "application/json"))
+                utils::string::iequalsAscii(request[wire::field::content_type], "application/json"))
                 extra_data = std::move(request.body());
             else if (valid && !prepare && !security::archiveId(request.target()).empty() &&
                      request.count(wire::field::cookie) == 1 && !request.count("username") &&

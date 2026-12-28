@@ -60,6 +60,7 @@ namespace netdisk
                 service::transfer::UploadService* uploads_{};
                 service::transfer::BatchDownloadService* batches_{};
                 service::session::SessionService* sessions_{};
+                std::uint16_t http3_port_{};
                 [[nodiscard]] auto getCORS() -> config::CORS&;
                 [[nodiscard]] auto getPort() const -> std::uint16_t;
                 [[nodiscard]] auto getNumThreads() const -> std::uint64_t;

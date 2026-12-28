@@ -3,6 +3,7 @@
 
 #ifdef _WIN32
     #include "netdisk-cpp/mime_types/MimeTypes.hpp"
+    #include "netdisk-cpp/utils/string/StringUtils.hpp"
 
     #include <algorithm>
     #include <string_view>
@@ -74,9 +75,7 @@ namespace netdisk::service::http
                 return {};
             auto extension = path.extension().u8string();
             std::string key(extension.begin(), extension.end());
-            std::ranges::transform(
-                key, key.begin(), [](char c)
-                { return c >= 'A' && c <= 'Z' ? static_cast<char>(c + ('a' - 'A')) : c; });
+            utils::string::toLowerAsciiInPlace(key);
             const bool thumbnail =
                 !folder &&
                 std::ranges::any_of(utils::mime_type::getMimeTypes(key), [](std::string_view type)
