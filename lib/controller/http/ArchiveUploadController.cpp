@@ -8,11 +8,17 @@
 #include "netdisk-cpp/service/http/ArchiveLinks.hpp"
 #include "netdisk-cpp/service/http/ArchivePreflight.hpp"
 #include "netdisk-cpp/service/http/TransferFlow.hpp"
+#include "netdisk-cpp/utils/ssl/DirectTlsLease.hpp"
 #include "netdisk-cpp/utils/ssl/TlsBuffer.hpp"
 #include "netdisk-cpp/utils/url/HTTPParamEncodings.hpp"
 
+#include <algorithm>
 #include <array>
 #include <charconv>
+#include <cstring>
+#include <optional>
+#include <utility>
+#include <vector>
 
 #include <boost/cobalt.hpp>
 #include <boost/json.hpp>
@@ -28,7 +34,37 @@ namespace netdisk::controller::http
         namespace cobalt = boost::cobalt;
         using Status = http::status;
         using Field = http::field;
-        using Parser = http::request_parser<http::buffer_body>;
+        // parser.put receives one contiguous flat_buffer. Its payload is borrowed until consume().
+        struct BorrowedBody
+        {
+                using value_type = boost::asio::const_buffer;
+                class Reader
+                {
+                        value_type& payload_;
+
+                    public:
+                        template <bool Request, class Fields>
+                        Reader(http::header<Request, Fields>& /*header*/, value_type& payload)
+                            : payload_(payload)
+                        {
+                        }
+                        static void init(const boost::optional<std::uint64_t>& /*length*/,
+                                         boost::beast::error_code& error)
+                        {
+                            error.clear();
+                        }
+                        auto put(boost::asio::const_buffer buffer, boost::beast::error_code& error)
+                            -> std::size_t
+                        {
+                            error.clear();
+                            payload_ = buffer;
+                            return payload_.size();
+                        }
+                        static void finish(boost::beast::error_code& error) { error.clear(); }
+                };
+                using reader = Reader;
+        };
+        using Parser = http::request_parser<BorrowedBody>;
         struct Reply
         {
                 Status status_;
@@ -149,23 +185,92 @@ namespace netdisk::controller::http
                         http::response<http::empty_body> interim{Status::continue_, 11};
                         co_await http::async_write(stream_, interim, cobalt::use_op);
                     }
-                    const bool upgraded = utils::ssl::swapTlsBuffers(stream_, 64UZ * 1024, 0);
+                    constexpr std::size_t kCap = 256UZ * 1024;
+                    using Lease =
+                        utils::ssl::DirectTlsLease<core::http::SSLSocketType::next_layer_type>;
+                    body_.eager(false);
+                    auto lease = Lease::tryAcquire(stream_, kCap, 17UZ * 1024);
+                    const bool upgraded =
+                        !lease && utils::ssl::swapTlsBuffers(stream_, 64UZ * 1024, 0);
                     boost::scope::scope_exit restore_tls(
                         [&]
                         {
-                            if (upgraded && body_.get().keep_alive())
+                            if (lease && !lease->restore())
+                                body_.get().keep_alive(false);
+                            else if (upgraded && body_.get().keep_alive())
                                 (void)utils::ssl::swapTlsBuffers(stream_, 0, 0);
                         });
-                    buffer_.reserve(64U * 1024U);
-                    auto source = service::http::pacedSource(
-                        core::http::fromHttpBody(stream_, buffer_, body_), flow_, stop_);
-                    std::array<char, 64 * 1024> block;
-                    while (auto n = co_await source(block))
+                    buffer_.reserve(lease ? kCap : 64U * 1024U);
+                    std::vector<char> block(kCap);
+                    std::size_t filled = 0;
+                    auto flush_block = [&]() -> cobalt::task<bool>
                     {
-                        if (!co_await receiver.append(receiver.received(),
-                                                      std::span(block).first(n)))
-                            co_return std::string{};
+                        if (filled == 0)
+                            co_return true;
+                        const auto ok = co_await receiver.append(receiver.received(),
+                                                                 std::span(block).first(filled));
+                        filled = 0;
+                        co_return ok;
+                    };
+                    auto push_payload = [&](std::span<const char> data) -> cobalt::task<bool>
+                    {
+                        if (flow_.limited())
+                            co_await flow_.consume(data.size(), stop_);
+                        while (!data.empty())
+                        {
+                            const auto take = std::min(data.size(), kCap - filled);
+                            std::memcpy(block.data() + filled, data.data(), take);
+                            filled += take;
+                            data = data.subspan(take);
+                            if (filled == kCap && !co_await flush_block())
+                                co_return false;
+                        }
+                        co_return true;
+                    };
+                    const std::size_t read_limit = lease ? kCap : 64U * 1024U;
+                    bool need_more = buffer_.size() == 0;
+                    while (!body_.is_done())
+                    {
+                        if (stop_.stop_requested())
+                            throw std::runtime_error("Archive stopped");
+                        if (need_more)
+                        {
+                            if (buffer_.size() >= read_limit)
+                                throw boost::system::system_error(http::error::header_limit);
+                            auto mb = buffer_.prepare(read_limit - buffer_.size());
+                            if (lease)
+                            {
+                                auto [ec, n] = co_await lease->readSome(
+                                    static_cast<char*>(mb.data()), mb.size());
+                                if (n > 0)
+                                    buffer_.commit(n);
+                                if (ec)
+                                    throw boost::system::system_error(
+                                        ec == boost::asio::error::eof ? http::error::end_of_stream
+                                                                      : ec);
+                            }
+                            else
+                            {
+                                const auto n = co_await stream_.async_read_some(mb, cobalt::use_op);
+                                buffer_.commit(n);
+                            }
+                        }
+                        boost::beast::error_code error;
+                        const auto used = body_.put(buffer_.data(), error);
+                        if (error && error != http::error::need_more)
+                            throw boost::system::system_error(error);
+                        const auto payload = std::exchange(body_.get().body(), {});
+                        if (payload.size() != 0)
+                        {
+                            if (!co_await push_payload(std::span(
+                                    static_cast<const char*>(payload.data()), payload.size())))
+                                co_return std::string{};
+                        }
+                        buffer_.consume(used);
+                        need_more = buffer_.size() == 0 || error == http::error::need_more;
                     }
+                    if (!co_await flush_block())
+                        co_return std::string{};
                     require(body_.is_done() && body_.get().count(Field::content_digest) == 1);
                     co_return service::http::parseDigest(body_.get()[Field::content_digest]);
                 }

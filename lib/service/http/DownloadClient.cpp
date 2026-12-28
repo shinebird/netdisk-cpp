@@ -1,8 +1,8 @@
 #include "netdisk-cpp/service/http/DownloadClient.hpp"
-#include "DirectTlsLease.hpp"
 #include "TransferConnection.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/http/FileDelta.hpp"
+#include "netdisk-cpp/utils/ssl/DirectTlsLease.hpp"
 #include "netdisk-cpp/utils/ssl/TlsBuffer.hpp"
 #include "netdisk-cpp/utils/url/HTTPParamEncodings.hpp"
 
@@ -76,7 +76,9 @@ namespace netdisk::service::http
                 utils::ssl::ClientTLS tls_;
                 bool reuse_{};
                 std::unique_ptr<TransferConnection> connection_{};
-                std::optional<DirectTlsLease> lease_{};
+                using Lease =
+                    utils::ssl::DirectTlsLease<utils::ssl::ClientTLS::Stream::next_layer_type>;
+                std::optional<Lease> lease_{};
                 cobalt::executor pool_executor_{};
                 core::http::PoolKey pool_key_{};
                 std::stop_token pool_stop_{};
@@ -255,9 +257,9 @@ namespace netdisk::service::http
                             auto& socket = connection_->stream();
                             if (!lease_)
                             {
-                                if (auto next = DirectTlsLease::tryAcquire(
-                                        socket, download_direct_tls_input_bytes,
-                                        download_direct_tls_output_bytes))
+                                if (auto next =
+                                        Lease::tryAcquire(socket, download_direct_tls_input_bytes,
+                                                          download_direct_tls_output_bytes))
                                 {
                                     lease_.emplace(std::move(*next));
                                 }

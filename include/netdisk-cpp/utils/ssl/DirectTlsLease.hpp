@@ -1,7 +1,5 @@
 #pragma once
 
-#include "netdisk-cpp/utils/ssl/ClientTLS.hpp"
-
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -11,8 +9,6 @@
 #include <boost/asio/as_tuple.hpp>
 #include <boost/asio/buffer.hpp>
 #include <boost/asio/error.hpp>
-#include <boost/asio/ip/tcp.hpp>
-#include <boost/asio/ssl/error.hpp>
 #include <boost/asio/write.hpp>
 #include <boost/beast/core/flat_buffer.hpp>
 #include <boost/beast/http/error.hpp>
@@ -25,17 +21,12 @@
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 
-namespace netdisk::service::http
+namespace netdisk::utils::ssl
 {
-    // Temporarily borrows an already-handshaked ClientTLS::Stream's SSL* and socket reference
-    // with a caller-sized BIO pair, keeping TransferConnection's stop_token callback and
-    // ConnectionPool compatibility intact. Always restore() before returning the stream to a pool.
-    class DirectTlsLease
+    // Shared non-template OpenSSL BIO-pair state used by DirectTlsLease.
+    class DirectTlsState
     {
-            using tcp = boost::asio::ip::tcp;
-            using ReadResult = std::pair<boost::system::error_code, std::size_t>;
-
-            tcp::socket& socket_;
+        protected:
             SSL* ssl_{nullptr};
             BIO* old_rbio_{nullptr};
             BIO* old_wbio_{nullptr};
@@ -45,79 +36,60 @@ namespace netdisk::service::http
             bool restored_{false};
             boost::system::error_code pending_error_;
 
-            DirectTlsLease(tcp::socket& socket, SSL* ssl, BIO* old_rbio, BIO* old_wbio,
-                           BIO* ext_bio, long old_mode) noexcept
-                : socket_(socket), ssl_(ssl), old_rbio_(old_rbio), old_wbio_(old_wbio),
-                  ext_bio_(ext_bio), old_mode_(old_mode)
+            DirectTlsState(SSL* ssl, BIO* old_rbio, BIO* old_wbio, BIO* ext_bio,
+                           long old_mode) noexcept
+                : ssl_(ssl), old_rbio_(old_rbio), old_wbio_(old_wbio), ext_bio_(ext_bio),
+                  old_mode_(old_mode)
             {
             }
 
-            static auto mapSslError(int ssl_err, int sys_err) noexcept -> boost::system::error_code
+        public:
+            DirectTlsState(DirectTlsState&& other) noexcept
+                : ssl_(std::exchange(other.ssl_, nullptr)),
+                  old_rbio_(std::exchange(other.old_rbio_, nullptr)),
+                  old_wbio_(std::exchange(other.old_wbio_, nullptr)),
+                  ext_bio_(std::exchange(other.ext_bio_, nullptr)), old_mode_(other.old_mode_),
+                  eof_(other.eof_), restored_(std::exchange(other.restored_, true)),
+                  pending_error_(other.pending_error_)
             {
-                namespace asio = boost::asio;
-                if (ssl_err == SSL_ERROR_SSL)
-                    return {sys_err, asio::error::get_ssl_category()};
-                if (ssl_err == SSL_ERROR_SYSCALL)
-                    return sys_err == 0 ? boost::system::error_code(
-                                              asio::ssl::error::unspecified_system_error)
-                                        : boost::system::error_code(
-                                              sys_err, asio::error::get_ssl_category());
-                return asio::ssl::error::unexpected_result;
             }
 
-            auto mapReadEof() noexcept -> boost::system::error_code
-            {
-                namespace asio = boost::asio;
-                if (::BIO_ctrl_pending(ext_bio_) > 0U || ::BIO_ctrl_wpending(ext_bio_) > 0U ||
-                    (::SSL_get_shutdown(ssl_) & SSL_RECEIVED_SHUTDOWN) == 0)
-                    return asio::ssl::error::stream_truncated;
-                eof_ = true;
-                return asio::error::eof;
-            }
+            DirectTlsState(const DirectTlsState&) = delete;
+            auto operator=(const DirectTlsState&) -> DirectTlsState& = delete;
+            auto operator=(DirectTlsState&&) -> DirectTlsState& = delete;
+
+            ~DirectTlsState() { (void)restore(); }
+
+        protected:
+            static auto mapSslError(int ssl_err, int sys_err) noexcept -> boost::system::error_code;
+
+            auto mapReadEof() noexcept -> boost::system::error_code;
 
             auto drainBuffered(char* dst, std::size_t cap, std::size_t& total,
-                               boost::system::error_code& out_ec, bool& need_flush) noexcept -> void
+                               boost::system::error_code& out_ec, bool& need_flush) noexcept
+                -> void;
+
+            static auto acquire(SSL* ssl, std::size_t input_size, std::size_t output_size)
+                -> std::optional<DirectTlsState>;
+
+        public:
+            auto isClean() const noexcept -> bool;
+
+            auto restore() noexcept -> bool;
+    };
+
+    // Temporarily borrows an already-handshaked TLS stream's SSL* and socket reference
+    // with a caller-sized BIO pair, keeping stop_token callbacks and ConnectionPool compatibility
+    // intact. Always restore() before returning the stream to a pool.
+    template <class Socket> class DirectTlsLease : public DirectTlsState
+    {
+            using ReadResult = std::pair<boost::system::error_code, std::size_t>;
+
+            Socket& socket_;
+
+            DirectTlsLease(Socket& socket, DirectTlsState state) noexcept
+                : DirectTlsState(std::move(state)), socket_(socket)
             {
-                namespace asio = boost::asio;
-                need_flush = false;
-                out_ec = {};
-                while (total < cap)
-                {
-                    ::ERR_clear_error();
-                    std::size_t got = 0;
-                    const int rc = ::SSL_read_ex(ssl_, dst + total, cap - total, &got);
-                    const int ssl_err = ::SSL_get_error(ssl_, rc);
-                    const auto sys_err = static_cast<int>(::ERR_get_error());
-                    if (rc == 1 && got > 0U)
-                        total += got;
-                    if (::BIO_ctrl_pending(ext_bio_) > 0U)
-                    {
-                        need_flush = true;
-                        return;
-                    }
-                    if (rc == 1)
-                        continue;
-                    if (ssl_err == SSL_ERROR_WANT_WRITE)
-                    {
-                        need_flush = true;
-                        return;
-                    }
-                    if (ssl_err == SSL_ERROR_WANT_READ)
-                        return;
-                    if (ssl_err == SSL_ERROR_ZERO_RETURN)
-                    {
-                        eof_ = true;
-                        if (total == 0U)
-                            out_ec = asio::error::eof;
-                        return;
-                    }
-                    const auto err_code = mapSslError(ssl_err, sys_err);
-                    if (total > 0U)
-                        pending_error_ = err_code;
-                    else
-                        out_ec = err_code;
-                    return;
-                }
             }
 
             auto flushOutput() -> boost::cobalt::task<boost::system::error_code>
@@ -261,76 +233,24 @@ namespace netdisk::service::http
 
         public:
             DirectTlsLease(DirectTlsLease&& other) noexcept
-                : socket_(other.socket_), ssl_(std::exchange(other.ssl_, nullptr)),
-                  old_rbio_(std::exchange(other.old_rbio_, nullptr)),
-                  old_wbio_(std::exchange(other.old_wbio_, nullptr)),
-                  ext_bio_(std::exchange(other.ext_bio_, nullptr)), old_mode_(other.old_mode_),
-                  eof_(other.eof_), restored_(std::exchange(other.restored_, true)),
-                  pending_error_(other.pending_error_)
+                : DirectTlsState(std::move(other)), socket_(other.socket_)
             {
             }
 
             DirectTlsLease(const DirectTlsLease&) = delete;
             auto operator=(const DirectTlsLease&) -> DirectTlsLease& = delete;
             auto operator=(DirectTlsLease&&) -> DirectTlsLease& = delete;
+            ~DirectTlsLease() = default;
 
-            ~DirectTlsLease() { (void)restore(); }
-
-            static auto tryAcquire(utils::ssl::ClientTLS::Stream& stream,
-                                   std::size_t input_size = 256UZ * 1024,
+            template <class Stream>
+            static auto tryAcquire(Stream& stream, std::size_t input_size = 256UZ * 1024,
                                    std::size_t output_size = 17UZ * 1024)
                 -> std::optional<DirectTlsLease>
             {
-                SSL* ssl = stream.native_handle();
-                if (!ssl || ::SSL_pending(ssl) != 0)
+                auto state = acquire(stream.native_handle(), input_size, output_size);
+                if (!state)
                     return std::nullopt;
-                BIO* old_rbio = ::SSL_get_rbio(ssl);
-                BIO* old_wbio = ::SSL_get_wbio(ssl);
-                if (!old_rbio || !old_wbio || ::BIO_ctrl_pending(old_rbio) != 0 ||
-                    ::BIO_ctrl_pending(old_wbio) != 0)
-                    return std::nullopt;
-
-                BIO* int_bio = nullptr;
-                BIO* ext_bio = nullptr;
-                if (::BIO_new_bio_pair(&int_bio, output_size, &ext_bio, input_size) != 1)
-                    return std::nullopt;
-
-                // OpenSSL's SSL_set_bio consumes only one reference when rbio == wbio.
-                ::BIO_up_ref(old_rbio);
-                if (old_wbio != old_rbio)
-                    ::BIO_up_ref(old_wbio);
-
-                const long old_mode = ::SSL_get_mode(ssl);
-                ::SSL_set_bio(ssl, int_bio, int_bio);
-                ::SSL_set_mode(ssl,
-                               SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
-                return DirectTlsLease(stream.next_layer(), ssl, old_rbio, old_wbio, ext_bio,
-                                      old_mode);
-            }
-
-            auto isClean() const noexcept -> bool
-            {
-                return !restored_ && !eof_ && !pending_error_ && ::SSL_pending(ssl_) == 0 &&
-                       ::BIO_ctrl_pending(ext_bio_) == 0 && ::BIO_ctrl_wpending(ext_bio_) == 0;
-            }
-
-            auto restore() noexcept -> bool
-            {
-                if (restored_)
-                    return false;
-                restored_ = true;
-                const bool clean = !eof_ && !pending_error_ && ::SSL_pending(ssl_) == 0 &&
-                                   ::BIO_ctrl_pending(ext_bio_) == 0 &&
-                                   ::BIO_ctrl_wpending(ext_bio_) == 0;
-                ::SSL_set_bio(ssl_, old_rbio_, old_wbio_);
-                old_rbio_ = nullptr;
-                old_wbio_ = nullptr;
-                const long current_mode = ::SSL_get_mode(ssl_);
-                ::SSL_clear_mode(ssl_, current_mode & ~old_mode_);
-                ::SSL_set_mode(ssl_, old_mode_);
-                ::BIO_free(ext_bio_);
-                ext_bio_ = nullptr;
-                return clean;
+                return DirectTlsLease(stream.next_layer(), std::move(*state));
             }
 
             auto readExact(void* dst_ptr, std::size_t want) -> boost::cobalt::task<ReadResult>
@@ -369,6 +289,7 @@ namespace netdisk::service::http
             auto readSome(void* dst_ptr, std::size_t cap) -> boost::cobalt::task<ReadResult>
             {
                 namespace asio = boost::asio;
+                namespace cobalt = boost::cobalt;
                 auto* dst = static_cast<char*>(dst_ptr);
                 if (cap == 0U)
                     co_return ReadResult{boost::system::error_code{}, 0UZ};
@@ -377,16 +298,42 @@ namespace netdisk::service::http
                 if (eof_)
                     co_return ReadResult{boost::system::error_code(asio::error::eof), 0UZ};
                 std::size_t total = 0;
-                if (::BIO_ctrl_pending(ext_bio_) > 0U)
-                    co_return co_await readSlow(dst, cap, 0);
                 boost::system::error_code ec;
                 bool need_flush = false;
-                drainBuffered(dst, cap, total, ec, need_flush);
-                if (need_flush)
-                    co_return co_await readSlow(dst, cap, total);
-                if (total > 0U || ec)
-                    co_return ReadResult{ec, total};
-                co_return co_await readSlow(dst, cap, 0);
+                while (total < cap)
+                {
+                    if (::BIO_ctrl_pending(ext_bio_) > 0U)
+                    {
+                        const auto fec = co_await flushOutput();
+                        if (fec)
+                        {
+                            if (total > 0U)
+                            {
+                                pending_error_ = fec;
+                                co_return ReadResult{boost::system::error_code{}, total};
+                            }
+                            co_return ReadResult{fec, 0UZ};
+                        }
+                    }
+                    drainBuffered(dst, cap, total, ec, need_flush);
+                    if (need_flush)
+                        continue;
+                    if (total > 0U || ec)
+                        co_return ReadResult{ec, total};
+                    char* bio_dst = nullptr;
+                    const int space = ::BIO_nwrite0(ext_bio_, &bio_dst);
+                    if (space <= 0 || !bio_dst)
+                        co_return ReadResult{
+                            boost::system::error_code(asio::error::no_buffer_space), 0UZ};
+                    auto [rec, n] = co_await socket_.async_read_some(
+                        asio::buffer(bio_dst, static_cast<std::size_t>(space)),
+                        asio::as_tuple(cobalt::use_op));
+                    if (n > 0U)
+                        ::BIO_nwrite(ext_bio_, &bio_dst, static_cast<int>(n));
+                    if (rec)
+                        co_return ReadResult{rec == asio::error::eof ? mapReadEof() : rec, 0UZ};
+                }
+                co_return ReadResult{boost::system::error_code{}, total};
             }
 
             auto writeAll(const void* src_ptr, std::size_t len) -> boost::cobalt::task<void>
@@ -464,4 +411,4 @@ namespace netdisk::service::http
                 }
             }
     };
-} // namespace netdisk::service::http
+} // namespace netdisk::utils::ssl
