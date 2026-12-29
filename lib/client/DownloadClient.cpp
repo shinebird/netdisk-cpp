@@ -44,6 +44,12 @@ namespace netdisk::client
         }
         auto result = std::make_unique<DownloadClient>(std::move(options), workers_, reuse_);
         result->token_ = token_;
+        if (reuse_.enabled() && http3_)
+        {
+            result->http3_ = http3_;
+            result->http3_port_cache_ = http3_port_cache_;
+            result->http3_probed_ = http3_probed_;
+        }
         return result;
     }
     auto DownloadClient::login(std::string password) -> boost::cobalt::task<void>
@@ -58,6 +64,11 @@ namespace netdisk::client
         http3_probed_ = false;
         token_.clear();
         token_ = co_await service::http::login(options_, password);
+#ifdef NETDISK_ENABLE_HTTP3
+        if (reuse_.enabled() &&
+            (options_.protocol_ == Protocol::http3 || options_.protocol_ == Protocol::http3_auto))
+            http3_ = service::http3::makeDownloadSession();
+#endif
     }
     auto extractUrl(const ClientOptions& options, core::work::WorkManager& workers,
                     DownloadRequest request) -> boost::cobalt::task<ExtractionResult>
@@ -258,9 +269,9 @@ namespace netdisk::client
             else
             {
                 const bool reuse = reuse_.enabled() && request.task_.empty() && !request.delta_;
-                auto current = std::move(http3_);
-                if (!reuse)
-                    current.reset();
+                auto current = reuse ? http3_ : std::shared_ptr<service::http3::DownloadSession>{};
+                if (reuse && !current)
+                    current = http3_ = service::http3::makeDownloadSession();
                 try
                 {
                     auto result = co_await service::http3::download(transfer, token_, current,

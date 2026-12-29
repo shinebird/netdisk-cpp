@@ -15,8 +15,11 @@ namespace netdisk::service::http3
 {
     struct UploadSession;
 
+    [[nodiscard]] auto makeUploadSession() -> std::shared_ptr<UploadSession>;
+
     // Discovers the peer's HTTP/3 UDP port when capabilities.http3.upload == true.
-    auto discoverUploadPort(const client::ClientOptions& options, const std::string& token)
+    auto discoverUploadPort(const client::ClientOptions& options, const std::string& token,
+                            std::shared_ptr<UploadSession>& session)
         -> boost::cobalt::task<std::optional<std::uint16_t>>;
 
     auto upload(transfer::Transfer& transfer, const client::Request& request,

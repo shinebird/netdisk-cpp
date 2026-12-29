@@ -73,15 +73,6 @@ namespace netdisk::core::http3
         constexpr std::uint64_t h3_internal_error = NGHTTP3_H3_INTERNAL_ERROR;
         constexpr std::uint64_t h3_request_cancelled = NGHTTP3_H3_REQUEST_CANCELLED;
 
-        auto parseUsoMode(std::string_view text) -> d::UsoMode
-        {
-            if (text == "off")
-                return d::UsoMode::off;
-            if (text == "on")
-                return d::UsoMode::on;
-            return d::UsoMode::automatic;
-        }
-
         auto alpnSelectCb(SSL* /*ssl*/, const unsigned char** out, unsigned char* outlen,
                           const unsigned char* in, unsigned int inlen, void* /*arg*/) -> int
         {
@@ -213,6 +204,7 @@ namespace netdisk::core::http3
             sockaddr_storage local_addr_{};
             int local_len_{0};
             std::uint16_t bound_port_{0};
+            d::HighResTimerGuard timer_guard_;
             d::UdpSender sender_;
 
             SSL_CTX* ssl_ctx_{nullptr};
@@ -249,7 +241,7 @@ namespace netdisk::core::http3
 
             Impl(Server::Executor executor, core::http::Config& config, ServerOptions options)
                 : strand_(asio::make_strand(executor)), config_(config),
-                  options_(std::move(options)), uso_mode_(parseUsoMode(options_.uso_mode_)),
+                  options_(std::move(options)), uso_mode_(d::parseUsoMode(options_.uso_mode_)),
                   max_udp_payload_(
                       std::clamp(options_.max_udp_payload_, 1200UZ, d::max_allowed_udp_payload)),
                   sock_(strand_), timer_(strand_), write_retry_timer_(strand_),
@@ -752,9 +744,13 @@ namespace netdisk::core::http3
         }
         const std::size_t max_pkt = std::min<std::size_t>(
             max_udp_payload_, ::ngtcp2_conn_get_max_tx_udp_payload_size(sc->conn_));
-        ngtcp2_conn_info ci{};
-        ::ngtcp2_conn_get_conn_info(sc->conn_, &ci);
-        sc->uso_.observe(ci.pkt_lost, static_cast<std::size_t>(ci.cwnd), options_.uso_latch_);
+        if (sender_.usoAvailable() && !sc->uso_.latched_ &&
+            sc->total_acked_bytes_ > d::uso_min_acked_bytes)
+        {
+            ngtcp2_conn_info ci{};
+            ::ngtcp2_conn_get_conn_info(sc->conn_, &ci);
+            sc->uso_.observe(ci.pkt_lost, static_cast<std::size_t>(ci.cwnd), options_.uso_latch_);
+        }
 
         const std::size_t quantum =
             std::max<std::size_t>(max_pkt, ::ngtcp2_conn_get_send_quantum(sc->conn_));
@@ -988,6 +984,8 @@ namespace netdisk::core::http3
             if (max_udp_payload_ > d::default_max_udp_payload)
                 st.no_tx_udp_payload_size_shaping = 1;
             st.ack_thresh = d::quic_ack_thresh;
+            if (d::isLoopbackSockAddr(remote))
+                st.initial_rtt = d::loopback_initial_rtt_ns;
 
             ngtcp2_transport_params tp{};
             ::ngtcp2_transport_params_default(&tp);
@@ -1942,7 +1940,8 @@ namespace netdisk::core::http3
         impl_->sock_.bind(endpoint);
         impl_->sock_.non_blocking(true);
         d::setSocketBuffers(impl_->sock_, 16 * 1024 * 1024, 16 * 1024 * 1024);
-        impl_->sender_.init(impl_->sock_, impl_->uso_mode_);
+        impl_->sender_.init(impl_->sock_,
+                            d::effectiveUsoMode(impl_->uso_mode_, impl_->max_udp_payload_));
         const auto bound = impl_->sock_.local_endpoint();
         impl_->bound_port_ = bound.port();
         impl_->local_len_ = static_cast<int>(bound.size());

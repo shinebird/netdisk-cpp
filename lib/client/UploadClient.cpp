@@ -41,6 +41,12 @@ namespace netdisk::client
         }
         auto result = std::make_unique<UploadClient>(std::move(options), workers_, reuse_);
         result->token_ = token_;
+        if (reuse_.enabled() && http3_)
+        {
+            result->http3_ = http3_;
+            result->http3_port_cache_ = http3_port_cache_;
+            result->http3_probed_ = http3_probed_;
+        }
         return result;
     }
     auto UploadClient::login(std::string password) -> boost::cobalt::task<void>
@@ -55,6 +61,11 @@ namespace netdisk::client
         http3_probed_ = false;
         token_.clear();
         token_ = co_await service::http::login(options_, password);
+#ifdef NETDISK_ENABLE_HTTP3
+        if (reuse_.enabled() &&
+            (options_.protocol_ == Protocol::http3 || options_.protocol_ == Protocol::http3_auto))
+            http3_ = service::http3::makeUploadSession();
+#endif
     }
     auto UploadClient::uploadArchive(ArchiveUploadRequest request)
         -> boost::cobalt::task<ArchiveUploadResult>
@@ -77,11 +88,13 @@ namespace netdisk::client
             const bool auto_mode = options_.protocol_ == Protocol::http3_auto;
             if (!http3_probed_)
             {
-                http3_port_cache_ = co_await service::http3::discoverUploadPort(options_, token_);
+                http3_port_cache_ =
+                    co_await service::http3::discoverUploadPort(options_, token_, http3_);
                 http3_probed_ = true;
             }
             if (!http3_port_cache_)
             {
+                http3_.reset();
                 if (!auto_mode)
                     throw std::runtime_error("Server does not advertise HTTP/3 upload support");
             }
@@ -124,11 +137,13 @@ namespace netdisk::client
             const bool auto_mode = options_.protocol_ == Protocol::http3_auto;
             if (!http3_probed_)
             {
-                http3_port_cache_ = co_await service::http3::discoverUploadPort(options_, token_);
+                http3_port_cache_ =
+                    co_await service::http3::discoverUploadPort(options_, token_, http3_);
                 http3_probed_ = true;
             }
             if (!http3_port_cache_)
             {
+                http3_.reset();
                 if (!auto_mode)
                     throw std::runtime_error("Server does not advertise HTTP/3 upload support");
             }
@@ -180,26 +195,31 @@ namespace netdisk::client
         if (options_.protocol_ == Protocol::http3 || options_.protocol_ == Protocol::http3_auto)
         {
             const bool auto_mode = options_.protocol_ == Protocol::http3_auto;
+            const bool reuse = files && reuse_.enabled();
+            auto current = reuse ? http3_ : std::shared_ptr<service::http3::UploadSession>{};
+            if (reuse && !current)
+                current = http3_ = service::http3::makeUploadSession();
             if (!http3_probed_)
             {
-                http3_port_cache_ = co_await service::http3::discoverUploadPort(options_, token_);
+                http3_port_cache_ =
+                    co_await service::http3::discoverUploadPort(options_, token_, current);
                 http3_probed_ = true;
             }
             if (!http3_port_cache_)
             {
+                current.reset();
+                if (!reuse)
+                    http3_.reset();
                 if (!auto_mode)
                     throw std::runtime_error("Server does not advertise HTTP/3 upload support");
             }
             else
             {
-                auto current = std::move(http3_);
-                if (!files)
-                    current.reset();
                 try
                 {
                     auto result = co_await service::http3::upload(transfer, request, token_,
                                                                   current, *http3_port_cache_);
-                    if (files && !options_.stop_.stop_requested() &&
+                    if (reuse && !options_.stop_.stop_requested() &&
                         ((reuse_.ordinary_ && result.state_ == "UPLOADED") ||
                          (reuse_.resumable_ && result.state_ == "COMMITTED")))
                         http3_ = std::move(current);

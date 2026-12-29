@@ -92,9 +92,10 @@ namespace netdisk::service::http3
                         {"username", x.options_.username_},
                         {   "token",               token_},
                     };
+                    std::shared_ptr<core::http3::ClientSession> conn;
                     try
                     {
-                        auto conn = co_await session_->ensureConnected(x.options_, port_);
+                        conn = co_await session_->ensureConnected(x.options_, port_);
                         auto read_all = [&](core::http3::ClientStreamHandle& st,
                                             std::size_t limit) -> cobalt::task<std::string>
                         {
@@ -151,7 +152,7 @@ namespace netdisk::service::http3
                     }
                     catch (const boost::system::system_error&)
                     {
-                        session_->reset();
+                        session_->reset(conn);
                         throw tx::DownloadRetryable("Interrupted HTTP/3 delta plan");
                     }
                 }
@@ -183,9 +184,10 @@ namespace netdisk::service::http3
                         bool reused =
                             session_->conn_ != nullptr && session_->conn_->canAcceptNewStream();
                         bool headers_received = false;
+                        std::shared_ptr<core::http3::ClientSession> conn;
                         try
                         {
-                            auto conn = co_await session_->ensureConnected(x.options_, port_);
+                            conn = co_await session_->ensureConnected(x.options_, port_);
                             auto stream = conn->openStream("GET", origin.encoded_authority(),
                                                            target.buffer(), headers);
                             const auto response =
@@ -196,7 +198,9 @@ namespace netdisk::service::http3
                             const std::string version(response.header("netdisk-file-version"));
                             co_await x.begin(first || x.range_end_ ? record.size_ : length, first,
                                              length, version);
-                            tx::DownloadPipe pipe(x);
+                            const std::size_t read_chunk =
+                                x.options_.flow_.limited() ? tx::chunk_bytes : 1024UZ * 1024UZ;
+                            tx::DownloadPipe pipe(x, read_chunk);
                             std::uint64_t next_offset = x.sink_.received();
                             std::exception_ptr loop_error;
                             try
@@ -204,7 +208,7 @@ namespace netdisk::service::http3
                                 std::uint64_t remaining = length;
                                 while (remaining > 0ULL)
                                 {
-                                    auto block = pipe.takeBuffer(tx::chunk_bytes);
+                                    auto block = pipe.takeBuffer(read_chunk);
                                     const auto want = static_cast<std::size_t>(
                                         std::min<std::uint64_t>(remaining, block.size()));
                                     const std::size_t got = co_await stream->asyncReadData(
@@ -236,7 +240,7 @@ namespace netdisk::service::http3
                             }
                             stream->close();
                             if (!reuse_ || x.options_.stop_.stop_requested() || !conn->isAlive())
-                                session_->reset();
+                                session_->reset(conn);
                             co_return;
                         }
                         catch (const tx::FileChanged&)
@@ -245,7 +249,7 @@ namespace netdisk::service::http3
                         }
                         catch (const tx::DownloadRetryable&)
                         {
-                            session_->reset();
+                            session_->reset(conn);
                             throw;
                         }
                         catch (const std::invalid_argument&)
@@ -254,7 +258,7 @@ namespace netdisk::service::http3
                         }
                         catch (const boost::system::system_error& e)
                         {
-                            session_->reset();
+                            session_->reset(conn);
                             if (x.options_.stop_.stop_requested() ||
                                 e.code() == asio::error::operation_aborted)
                                 throw;
@@ -264,7 +268,7 @@ namespace netdisk::service::http3
                         }
                         catch (const std::runtime_error&)
                         {
-                            session_->reset();
+                            session_->reset(conn);
                             if (retry && reused && !headers_received)
                                 continue;
                             throw;
@@ -273,6 +277,11 @@ namespace netdisk::service::http3
                 }
         };
     } // namespace
+
+    auto makeDownloadSession() -> std::shared_ptr<DownloadSession>
+    {
+        return std::make_shared<DownloadSession>();
+    }
 
     auto discoverPort(const client::ClientOptions& options, const std::string& token)
         -> cobalt::task<std::optional<std::uint16_t>>
@@ -341,10 +350,14 @@ namespace netdisk::service::http3
         DownloadPeer peer{token, session, port, reuse};
         auto result =
             co_await tx::runDownload(pro::make_proxy_view<tx::DownloadTransport>(peer), x);
-        if (!reuse || !session->conn_ || !session->conn_->isAlive())
+        if (!reuse)
         {
             session->reset();
             session.reset();
+        }
+        else if (session->conn_ && !session->conn_->isAlive())
+        {
+            session->reset(session->conn_);
         }
         co_return result;
     }

@@ -23,7 +23,7 @@ namespace netdisk::core::http3::detail
     class StreamSendRing
     {
         public:
-            static constexpr std::size_t default_capacity = 2UZ * 1024UZ * 1024UZ;
+            static constexpr std::size_t default_capacity = 4UZ * 1024UZ * 1024UZ;
 
             explicit StreamSendRing(std::size_t capacity = default_capacity) : buf_(capacity) {}
 
@@ -92,7 +92,8 @@ namespace netdisk::core::http3::detail
             void acknowledge(std::size_t n, std::vector<DataCompletion>& wake) noexcept
             {
                 ack_pos_ = std::min(read_pos_, ack_pos_ + n);
-                if (writableBytes() > 0UZ)
+                const std::size_t threshold = std::max<std::size_t>(1UZ, buf_.size() / 4UZ);
+                if (writableBytes() >= threshold)
                     producer_signal_.notifyDeferred(wake);
             }
 

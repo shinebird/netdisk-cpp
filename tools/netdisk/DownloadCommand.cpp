@@ -157,6 +157,7 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
     unsigned port = 0;
     unsigned http3_port = 0;
     std::size_t http3_max_packet = 1452UZ;
+    std::string http3_uso = "auto";
     client::ArchiveSelection archive;
     int level{};
     std::vector<std::string> sources;
@@ -175,6 +176,8 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
         "http3-port", po::value(&http3_port), "HTTP/3 UDP port on the same host")(
         "http3-max-packet", po::value(&http3_max_packet)->default_value(1452UZ),
         "HTTP/3 max TX UDP payload size in bytes (1200-16384, default 1452)")(
+        "http3-uso", po::value(&http3_uso)->default_value("auto"),
+        "HTTP/3 client UDP Segmentation Offload mode (auto, on, off)")(
         "source", po::value(&sources)->composing(),
         "Remote absolute path or HTTP(S) archive URL with --archive --extract, repeatable")(
         "destination", po::value(&directory), "Local directory")(
@@ -283,6 +286,8 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
         throw std::invalid_argument("Invalid --http3-port");
     if (http3_max_packet < 1200UZ || http3_max_packet > 16384UZ)
         throw std::invalid_argument("Invalid --http3-max-packet");
+    if (http3_uso != "auto" && http3_uso != "on" && http3_uso != "off")
+        throw std::invalid_argument("Invalid --http3-uso");
     std::vector<client::DownloadRequest> queue;
     if (command == "download")
     {
@@ -394,6 +399,7 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
     options.grpc_port_ = static_cast<std::uint16_t>(port);
     options.http3_port_ = static_cast<std::uint16_t>(http3_port);
     options.http3_max_packet_ = http3_max_packet;
+    options.http3_uso_ = http3_uso;
     Display display;
     options.progress_ = std::ref(display);
     netdisk::tools::readNetworkOptions(options, vm);

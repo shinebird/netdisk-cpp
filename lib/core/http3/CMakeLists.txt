@@ -7,6 +7,6 @@ target_include_directories(NetdiskCoreHTTP3 PUBLIC "${CMAKE_SOURCE_DIR}/include"
 target_link_libraries(NetdiskCoreHTTP3 PUBLIC Boost::cobalt Boost::url OpenSSL::SSL OpenSSL::Crypto
     Netdisk::Core::HTTP Netdisk::Utils ${NETDISK_NGHTTP3_TARGET} ${NETDISK_NGTCP2_TARGETS})
 if(WIN32)
-    target_link_libraries(NetdiskCoreHTTP3 PUBLIC ws2_32)
+    target_link_libraries(NetdiskCoreHTTP3 PUBLIC ws2_32 winmm)
 endif()
 target_compile_definitions(NetdiskCoreHTTP3 PUBLIC NETDISK_ENABLE_HTTP3)

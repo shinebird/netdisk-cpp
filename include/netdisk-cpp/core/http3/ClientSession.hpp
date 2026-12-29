@@ -108,7 +108,8 @@ namespace netdisk::core::http3
             connect(boost::asio::any_io_executor ex, const boost::asio::ip::udp::endpoint& peer,
                     std::string_view sni_host, const ClientTlsOptions& tls_opts,
                     std::chrono::milliseconds timeout = std::chrono::seconds(10),
-                    std::stop_token stop = {}, std::size_t max_udp_payload = 1452UZ)
+                    std::stop_token stop = {}, std::size_t max_udp_payload = 1452UZ,
+                    std::string_view uso_mode = "auto")
                 -> boost::cobalt::promise<std::shared_ptr<ClientSession>>;
 
             ~ClientSession();
@@ -134,6 +135,7 @@ namespace netdisk::core::http3
             friend class ClientStreamHandle;
             explicit ClientSession(std::unique_ptr<Impl> impl);
             auto onStreamDrained(std::int64_t sid) noexcept -> void;
+            auto releaseClosedStreamCredit(std::uint64_t credit) noexcept -> void;
             auto cancelStream(std::int64_t sid) noexcept -> void;
 
             std::unique_ptr<Impl> impl_;

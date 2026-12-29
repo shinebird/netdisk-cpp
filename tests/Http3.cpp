@@ -1122,6 +1122,93 @@ namespace
         std::cout
             << "PASS Phase 2B HTTP/3 routes, CORS, archive trailer/TE checks, shared tickets\n";
     }
+
+    auto testClosedStreamWindowRelease() -> cobalt::task<void>
+    {
+        const auto good = generateSelfSignedCert("IP:127.0.0.1");
+        const auto ca_path = std::filesystem::temp_directory_path() / "netdisk_h3_winrel_ca.pem";
+        const boost::scope::scope_exit remove_ca(
+            [&]
+            {
+                std::error_code e;
+                std::filesystem::remove(ca_path, e);
+            });
+        const auto trust = makeTrustStore(good.cert_pem_, ca_path);
+
+        asio::io_context io;
+        netdisk::core::work::WorkManager workers(io.get_executor(), {});
+        netdisk::core::http::Config config(8443, 1, nullptr, nullptr, nullptr, workers);
+        const std::string big_14m(14UZ * 1024UZ * 1024UZ, 'W');
+        const std::string tail_2m(2UZ * 1024UZ * 1024UZ, 'T');
+
+        h3::Server server(io.get_executor(), config,
+                          {.max_udp_payload_ = 16384UZ, .uso_mode_ = "auto", .uso_latch_ = true});
+        server.setAuthorizationHandler(
+            [](const h3::Request&, netdisk::core::http::Config&, std::int64_t& owner)
+            {
+                owner = 1;
+                return true;
+            });
+        server.addHandler("GET", "/big14m",
+                          [&](h3::ResponseStream& resp, const h3::Request&,
+                              const boost::urls::matches&, netdisk::core::http::Config&,
+                              std::uint64_t) -> cobalt::task<void>
+                          {
+                              resp.sendStaticBody(200U, "application/octet-stream", big_14m);
+                              co_return;
+                          });
+        server.addHandler("GET", "/tail2m",
+                          [&](h3::ResponseStream& resp, const h3::Request&,
+                              const boost::urls::matches&, netdisk::core::http::Config&,
+                              std::uint64_t) -> cobalt::task<void>
+                          {
+                              resp.sendStaticBody(200U, "application/octet-stream", tail_2m);
+                              co_return;
+                          });
+        server.initSSL(good.cert_pem_, good.key_pem_);
+        server.prepare({asio::ip::make_address("127.0.0.1"), 0});
+        const std::uint16_t port = server.port();
+        server.start([](std::exception_ptr) {});
+        std::jthread server_thread([&] { io.run(); });
+        std::shared_ptr<h3::ClientSession> session;
+        const boost::scope::scope_exit stop_all(
+            [&]
+            {
+                if (session)
+                    session->close();
+                server.requestStop(std::chrono::steady_clock::now() + std::chrono::seconds(2));
+                workers.requestStop();
+                if (server_thread.joinable())
+                    server_thread.join();
+                workers.join();
+            });
+
+        const auto ex = co_await cobalt::this_coro::executor;
+        const asio::ip::udp::endpoint ep(asio::ip::make_address("127.0.0.1"), port);
+        session = co_await h3::ClientSession::connect(ex, ep, "127.0.0.1",
+                                                      {.verify_peer_ = true, .trust_ = trust},
+                                                      std::chrono::seconds(5), {}, 16384UZ);
+
+        // Close 6 unread 14 MiB streams (84 MiB total, > 32 MiB conn window & > 8 MiB hold each).
+        for (int i = 0; i < 6; ++i)
+        {
+            auto st = session->openStream("GET", "127.0.0.1", "/big14m", {});
+            const auto hdr = co_await st->asyncReadHeaders();
+            require(hdr.status_code_ == 200U, "big14m status mismatch");
+            asio::steady_timer t(ex);
+            t.expires_after(std::chrono::milliseconds(150));
+            co_await t.async_wait(cobalt::use_op);
+            st->close();
+        }
+        auto tail = session->openStream("GET", "127.0.0.1", "/tail2m", {});
+        const auto thdr = co_await tail->asyncReadHeaders();
+        require(thdr.status_code_ == 200U, "tail2m status mismatch");
+        const auto tbody = co_await readAll(tail);
+        require(tbody == tail_2m, "tail2m body mismatch after closed-stream window release");
+        session->close();
+        session.reset();
+        std::cout << "PASS HTTP/3 closed-stream connection window release (> 32 MiB)\n";
+    }
 } // namespace
 
 auto main() -> int
@@ -1137,6 +1224,7 @@ auto main() -> int
         cobalt::run(testLoopbackRoundTrip());
         cobalt::run(testPhase2Primitives());
         cobalt::run(testPhase2Routes());
+        cobalt::run(testClosedStreamWindowRelease());
         std::cout << "All HTTP/3 unit tests passed\n";
         return 0;
     }

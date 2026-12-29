@@ -147,6 +147,7 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
     unsigned port = 0;
     unsigned http3_port = 0;
     std::size_t http3_max_packet = 1452UZ;
+    std::string http3_uso = "auto";
     std::vector<std::string> sources;
     po::options_description desc(
         legacy ? "netdisk-upload upload|resume|status|abort|list|receipt|pause [options]"
@@ -165,6 +166,8 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
         "http3-port", po::value(&http3_port), "Explicit HTTP/3 UDP port on the same host")(
         "http3-max-packet", po::value(&http3_max_packet),
         "HTTP/3 max TX UDP payload size (1200-16384, default 1452)")(
+        "http3-uso", po::value(&http3_uso)->default_value("auto"),
+        "HTTP/3 client UDP Segmentation Offload mode (auto, on, off)")(
         "source", po::value(&sources)->composing(),
         "Local file or archive source, repeat for multiple paths")(
         "destination", po::value(&directory), "Remote absolute directory")(
@@ -368,7 +371,10 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
     options.username_ = username;
     options.grpc_port_ = static_cast<std::uint16_t>(port);
     options.http3_port_ = static_cast<std::uint16_t>(http3_port);
+    if (http3_uso != "auto" && http3_uso != "on" && http3_uso != "off")
+        throw std::invalid_argument("Invalid --http3-uso");
     options.http3_max_packet_ = http3_max_packet;
+    options.http3_uso_ = http3_uso;
     Display display;
     options.progress_ = std::ref(display);
     netdisk::tools::readNetworkOptions(options, vm);

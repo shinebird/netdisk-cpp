@@ -401,7 +401,8 @@ namespace netdisk::controller::http3::detail
         std::exception_ptr failure;
         try
         {
-            std::vector<char> buf(64UZ * 1024UZ);
+            const std::size_t buf_cap = flow.limited() ? 256UZ * 1024UZ : 1024UZ * 1024UZ;
+            std::vector<char> buf(buf_cap);
             std::uint64_t received = 0ULL;
             while (true)
             {

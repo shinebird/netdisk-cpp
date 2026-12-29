@@ -6,6 +6,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
+#include <string_view>
 
 #ifdef _WIN32
     #ifndef WIN32_LEAN_AND_MEAN
@@ -15,6 +17,7 @@
         #define NOMINMAX
     #endif
     #include <mswsock.h>
+    #include <timeapi.h>
     #include <winsock2.h>
     #include <ws2tcpip.h>
     #ifndef UDP_SEND_MSG_SIZE
@@ -43,10 +46,91 @@ namespace netdisk::core::http3::detail
     inline constexpr std::size_t recv_batch_size = 256UZ;
     inline constexpr std::size_t quic_ack_thresh = 32UZ;
     inline constexpr ngtcp2_duration quic_max_ack_delay_ns = 10ULL * NGTCP2_MILLISECONDS;
+    inline constexpr ngtcp2_duration loopback_initial_rtt_ns = 50ULL * NGTCP2_MILLISECONDS;
+    inline constexpr std::uint64_t uso_min_acked_bytes = 65536ULL;
     inline constexpr std::uint64_t conn_rx_window = 32ULL * 1024ULL * 1024ULL;
     inline constexpr std::uint64_t bidi_stream_rx_window = 16ULL * 1024ULL * 1024ULL;
     inline constexpr std::uint64_t uni_stream_rx_window = 256ULL * 1024ULL;
     inline constexpr std::uint64_t max_concurrent_bidi_streams = 100ULL;
+
+    inline auto isLoopbackSockAddr(const sockaddr_storage& ss) noexcept -> bool
+    {
+        if (ss.ss_family == AF_INET)
+        {
+            const auto* sin = reinterpret_cast<const sockaddr_in*>(&ss);
+            const auto addr = ntohl(sin->sin_addr.s_addr);
+            return (addr >> 24) == 127UL;
+        }
+        if (ss.ss_family == AF_INET6)
+        {
+            const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(&ss);
+            if (IN6_IS_ADDR_LOOPBACK(&sin6->sin6_addr))
+                return true;
+            if (IN6_IS_ADDR_V4MAPPED(&sin6->sin6_addr))
+            {
+                const auto* bytes = reinterpret_cast<const std::uint8_t*>(&sin6->sin6_addr);
+                return bytes[12] == 127U;
+            }
+        }
+        return false;
+    }
+
+    // Scopes Windows 1 ms multimedia timer resolution to active HTTP/3 endpoints so
+    // short delayed-ACK and pacing waits do not oversleep to the 15.625 ms default tick.
+    class HighResTimerGuard
+    {
+        public:
+            HighResTimerGuard() noexcept
+            {
+#ifdef _WIN32
+                std::lock_guard lock(mu_);
+                if (ref_count_ == 0UZ)
+                    (void)::timeBeginPeriod(1U);
+                ++ref_count_;
+                active_ = true;
+#endif
+            }
+
+            ~HighResTimerGuard() noexcept { release(); }
+
+            HighResTimerGuard(const HighResTimerGuard&) = delete;
+            auto operator=(const HighResTimerGuard&) -> HighResTimerGuard& = delete;
+
+            HighResTimerGuard(HighResTimerGuard&& other) noexcept : active_(other.active_)
+            {
+                other.active_ = false;
+            }
+
+            auto operator=(HighResTimerGuard&& other) noexcept -> HighResTimerGuard&
+            {
+                if (this != &other)
+                {
+                    release();
+                    active_ = other.active_;
+                    other.active_ = false;
+                }
+                return *this;
+            }
+
+        private:
+            void release() noexcept
+            {
+#ifdef _WIN32
+                if (!active_)
+                    return;
+                std::lock_guard lock(mu_);
+                if (ref_count_ > 0UZ && --ref_count_ == 0UZ)
+                    (void)::timeEndPeriod(1U);
+                active_ = false;
+#endif
+            }
+
+#ifdef _WIN32
+            static inline std::mutex mu_;
+            static inline std::size_t ref_count_{0};
+#endif
+            bool active_{false};
+    };
 
     enum class UsoMode : std::uint8_t
     {
@@ -54,6 +138,24 @@ namespace netdisk::core::http3::detail
         on,
         off,
     };
+
+    inline auto parseUsoMode(std::string_view text) noexcept -> UsoMode
+    {
+        if (text == "off")
+            return UsoMode::off;
+        if (text == "on")
+            return UsoMode::on;
+        return UsoMode::automatic;
+    }
+
+    inline auto effectiveUsoMode(UsoMode mode, std::size_t max_udp_payload) noexcept -> UsoMode
+    {
+        // On jumbo loopback payloads (> 1452 B), 3x16 KiB Windows USO batches drop packets
+        // before latching off; "auto" skips USO unless explicitly forced with "on".
+        if (mode == UsoMode::automatic && max_udp_payload > default_max_udp_payload)
+            return UsoMode::off;
+        return mode;
+    }
 
     inline auto nowNs() noexcept -> ngtcp2_tstamp
     {
@@ -104,7 +206,8 @@ namespace netdisk::core::http3::detail
                                       std::uint64_t acked_bytes) const noexcept -> bool
             {
                 return uso_available && !backoff_ && !latched_ && cnt >= min_cnt &&
-                       cnt <= max_cnt && bytes <= uso_max_datagram && acked_bytes > 65536ULL;
+                       cnt <= max_cnt && bytes <= uso_max_datagram &&
+                       acked_bytes > uso_min_acked_bytes;
             }
     };
 
@@ -160,7 +263,7 @@ namespace netdisk::core::http3::detail
                     wbuf.len = static_cast<ULONG>(total_len);
                     WSAMSG msg{};
                     msg.name = const_cast<LPSOCKADDR>(remote_addr);
-                    msg.namelen = remote_len;
+                    msg.namelen = remote_addr ? remote_len : 0;
                     msg.lpBuffers = &wbuf;
                     msg.dwBufferCount = 1;
                     msg.Control.buf = cmsg_buf;
@@ -186,8 +289,10 @@ namespace netdisk::core::http3::detail
                 while (sent_offset < total_len)
                 {
                     const std::size_t chunk = std::min(seg_size, total_len - sent_offset);
-                    const int rc = ::sendto(fd, reinterpret_cast<const char*>(data + sent_offset),
-                                            static_cast<int>(chunk), 0, remote_addr, remote_len);
+                    const auto* ptr = reinterpret_cast<const char*>(data + sent_offset);
+                    const int rc = remote_addr ? ::sendto(fd, ptr, static_cast<int>(chunk), 0,
+                                                          remote_addr, remote_len)
+                                               : ::send(fd, ptr, static_cast<int>(chunk), 0);
                     if (rc >= 0)
                     {
                         sent_offset += chunk;
@@ -209,8 +314,10 @@ namespace netdisk::core::http3::detail
                 while (sent_offset < total_len)
                 {
                     const std::size_t chunk = std::min(seg_size, total_len - sent_offset);
-                    const ssize_t rc = ::sendto(fd, data + sent_offset, chunk, 0, remote_addr,
-                                                static_cast<socklen_t>(remote_len));
+                    const ssize_t rc = remote_addr
+                                           ? ::sendto(fd, data + sent_offset, chunk, 0, remote_addr,
+                                                      static_cast<socklen_t>(remote_len))
+                                           : ::send(fd, data + sent_offset, chunk, 0);
                     if (rc >= 0)
                     {
                         sent_offset += chunk;

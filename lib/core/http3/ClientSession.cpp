@@ -78,7 +78,10 @@ namespace netdisk::core::http3
         {
                 std::array<std::byte, dgram_slot_size> data_{};
                 std::vector<std::byte> overflow_;
+                std::size_t off_{0};
                 std::size_t len_{0};
+                std::size_t seg_{0};
+                bool use_uso_{false};
 
                 [[nodiscard]] auto ptr() const noexcept -> const std::byte*
                 {
@@ -455,8 +458,14 @@ namespace netdisk::core::http3
             ClientStreamHandle::State* single_stream_{nullptr};
 
             std::size_t max_udp_payload_{d::default_max_udp_payload};
+            std::size_t min_uso_pkts_{32UZ};
+            std::size_t max_uso_pkts_{45UZ};
+            d::HighResTimerGuard timer_guard_;
+            d::UdpSender sender_;
+            d::UsoState uso_;
+            std::uint64_t total_acked_bytes_{0};
             std::vector<std::byte> rx_buf_;
-            std::array<std::byte, d::max_allowed_udp_payload> tx_buf_{};
+            std::array<std::byte, d::uso_max_datagram> tx_buf_{};
             std::deque<DgramSlot> out_dgrams_;
             std::vector<DgramSlot> out_pool_;
             std::chrono::steady_clock::time_point armed_deadline_ =
@@ -487,7 +496,8 @@ namespace netdisk::core::http3
 
             Impl(asio::any_io_executor ex, const asio::ip::udp::endpoint& peer,
                  std::string_view sni_host, const ClientTlsOptions& tls_opts,
-                 std::chrono::milliseconds timeout, std::size_t max_udp_payload)
+                 std::chrono::milliseconds timeout, std::size_t max_udp_payload,
+                 std::string_view uso_mode)
                 : executor_(std::move(ex)), udp_sock_(executor_), peer_ep_(peer),
                   ssl_ctx_(acquireTlsClientContext(tls_opts)),
                   max_udp_payload_(std::clamp(max_udp_payload, 1200UZ, d::max_allowed_udp_payload)),
@@ -504,7 +514,16 @@ namespace netdisk::core::http3
                 if (ec)
                     throw boost::system::system_error(ec);
                 (void)udp_sock_.non_blocking(true, ec);
-                d::setSocketBuffers(udp_sock_, 8 * 1024 * 1024, 2 * 1024 * 1024);
+                d::setSocketBuffers(udp_sock_, 8 * 1024 * 1024, 8 * 1024 * 1024);
+                sender_.init(udp_sock_,
+                             d::effectiveUsoMode(d::parseUsoMode(uso_mode), max_udp_payload_));
+                if (max_udp_payload_ > d::default_max_udp_payload)
+                {
+                    const std::size_t per_batch =
+                        std::max<std::size_t>(1UZ, d::uso_max_datagram / max_udp_payload_);
+                    min_uso_pkts_ = std::max<std::size_t>(2UZ, per_batch);
+                    max_uso_pkts_ = std::max<std::size_t>(2UZ, per_batch);
+                }
 
                 const auto local_ep = udp_sock_.local_endpoint(ec);
                 if (ec)
@@ -535,6 +554,10 @@ namespace netdisk::core::http3
                     settings.no_tx_udp_payload_size_shaping = 1;
                 settings.cc_algo = NGTCP2_CC_ALGO_CUBIC;
                 settings.ack_thresh = d::quic_ack_thresh;
+                sockaddr_storage remote_ss{};
+                std::memcpy(&remote_ss, remote_addr_storage_.data(), sizeof(remote_ss));
+                if (d::isLoopbackSockAddr(remote_ss))
+                    settings.initial_rtt = d::loopback_initial_rtt_ns;
 
                 ngtcp2_transport_params params{};
                 ::ngtcp2_transport_params_default(&params);
@@ -730,6 +753,8 @@ namespace netdisk::core::http3
                     ::ngtcp2_conn_get_conn_info(conn_, &ci);
                     last_stats_.pkt_sent_ = ci.pkt_sent;
                     last_stats_.pkt_lost_ = ci.pkt_lost;
+                    last_stats_.uso_trips_ = uso_.trips_;
+                    last_stats_.uso_latched_ = uso_.latched_;
                     last_stats_.max_tx_udp_payload_size_ =
                         ::ngtcp2_conn_get_max_tx_udp_payload_size(conn_);
                     last_stats_.session_reused_ = session_reused_;
@@ -779,7 +804,8 @@ namespace netdisk::core::http3
                 }
             }
 
-            auto allocOutSlot(const std::byte* data, std::size_t len) -> DgramSlot
+            auto allocOutSlot(const std::byte* data, std::size_t len, std::size_t seg, bool use_uso)
+                -> DgramSlot
             {
                 DgramSlot slot;
                 if (!out_pool_.empty())
@@ -797,7 +823,10 @@ namespace netdisk::core::http3
                 {
                     slot.overflow_.assign(data, data + len);
                 }
+                slot.off_ = 0UZ;
                 slot.len_ = len;
+                slot.seg_ = seg;
+                slot.use_uso_ = use_uso;
                 return slot;
             }
 
@@ -805,30 +834,41 @@ namespace netdisk::core::http3
             {
                 if (out_pool_.size() < max_out_pool_slots && slot.overflow_.empty())
                 {
+                    slot.off_ = 0UZ;
                     slot.len_ = 0UZ;
+                    slot.seg_ = 0UZ;
+                    slot.use_uso_ = false;
                     out_pool_.push_back(std::move(slot));
                 }
             }
 
-            auto sendDatagramFast(const std::byte* data, std::size_t len) -> bool
+            auto drainPendingTx() -> bool
             {
-                if (closed_ || len == 0UZ)
-                    return false;
-                if (out_dgrams_.empty())
+                while (!out_dgrams_.empty() && !closed_)
                 {
-                    const auto res = d::UdpSender::sendConnectedNonBlocking(udp_sock_, data, len);
-                    if (res == d::SendResult::sent)
-                        return true;
+                    auto& dgram = out_dgrams_.front();
+                    const std::size_t rem = dgram.len_ - dgram.off_;
+                    std::size_t sent_off = 0UZ;
+                    const auto res =
+                        sender_.sendBatch(udp_sock_, nullptr, 0, dgram.ptr() + dgram.off_, rem,
+                                          dgram.seg_ ? dgram.seg_ : rem,
+                                          dgram.use_uso_ && dgram.off_ == 0UZ, sent_off);
+                    if (res == d::SendResult::would_block)
+                    {
+                        dgram.off_ += sent_off;
+                        return false;
+                    }
                     if (res == d::SendResult::error)
                     {
                         failAll(
                             std::make_exception_ptr(std::runtime_error("HTTP/3 UDP send failed")));
                         return false;
                     }
+                    auto done = std::move(out_dgrams_.front());
+                    out_dgrams_.pop_front();
+                    recycleOutSlot(std::move(done));
                 }
-                out_dgrams_.push_back(allocOutSlot(data, len));
-                write_signal_.notify();
-                return true;
+                return !closed_;
             }
 
             auto extendRxCredit(std::int64_t sid, std::uint64_t bytes) noexcept -> void
@@ -924,19 +964,86 @@ namespace netdisk::core::http3
             {
                 if (closed_ || !conn_)
                     return;
+                if (!out_dgrams_.empty() && !drainPendingTx())
+                    return;
                 if (ts == 0)
                     ts = d::nowNs();
                 const std::size_t max_pkt = std::min<std::size_t>(
-                    tx_buf_.size(), ::ngtcp2_conn_get_max_tx_udp_payload_size(conn_));
+                    max_udp_payload_, ::ngtcp2_conn_get_max_tx_udp_payload_size(conn_));
+                if (sender_.usoAvailable() && !uso_.latched_ &&
+                    total_acked_bytes_ > d::uso_min_acked_bytes)
+                {
+                    ngtcp2_conn_info ci{};
+                    ::ngtcp2_conn_get_conn_info(conn_, &ci);
+                    uso_.observe(ci.pkt_lost, static_cast<std::size_t>(ci.cwnd), true);
+                }
+
                 const std::size_t quantum =
                     std::max<std::size_t>(max_pkt, ::ngtcp2_conn_get_send_quantum(conn_));
                 const bool can_write_stream =
                     h3_ != nullptr && ::ngtcp2_conn_get_max_data_left(conn_) > 0;
+                const std::size_t batch_limit =
+                    std::min<std::size_t>(d::uso_max_datagram, tx_buf_.size());
+                const std::size_t eff_max_uso = std::min<std::size_t>(
+                    max_uso_pkts_, batch_limit / std::max<std::size_t>(1UZ, max_pkt));
 
                 std::size_t total_sent = 0UZ;
+                std::size_t batch_off = 0UZ;
+                std::size_t batch_seg = 0UZ;
+                std::size_t batch_cnt = 0UZ;
                 bool sent_any = false;
-                while (total_sent < quantum && !closed_)
+                bool blocked = false;
+                bool socket_blocked = false;
+
+                auto flush = [&]() -> bool
                 {
+                    if (batch_off == 0UZ)
+                        return true;
+                    const bool use_uso =
+                        uso_.canUse(sender_.usoAvailable(), batch_cnt, min_uso_pkts_, eff_max_uso,
+                                    batch_off, total_acked_bytes_);
+                    std::size_t sent_off = 0UZ;
+                    const auto res = sender_.sendBatch(udp_sock_, nullptr, 0, tx_buf_.data(),
+                                                       batch_off, batch_seg, use_uso, sent_off);
+                    if (res == d::SendResult::would_block)
+                    {
+                        out_dgrams_.push_back(allocOutSlot(tx_buf_.data() + sent_off,
+                                                           batch_off - sent_off, batch_seg,
+                                                           use_uso && sent_off == 0UZ));
+                        write_signal_.notify();
+                        socket_blocked = true;
+                        batch_off = 0UZ;
+                        batch_seg = 0UZ;
+                        batch_cnt = 0UZ;
+                        sent_any = true;
+                        return false;
+                    }
+                    if (res == d::SendResult::error)
+                    {
+                        failAll(
+                            std::make_exception_ptr(std::runtime_error("HTTP/3 UDP send failed")));
+                        socket_blocked = true;
+                        batch_off = 0UZ;
+                        batch_seg = 0UZ;
+                        batch_cnt = 0UZ;
+                        return false;
+                    }
+                    batch_off = 0UZ;
+                    batch_seg = 0UZ;
+                    batch_cnt = 0UZ;
+                    sent_any = true;
+                    return true;
+                };
+
+                while (total_sent < quantum && !blocked && !socket_blocked && !closed_)
+                {
+                    if (batch_off + max_pkt > batch_limit ||
+                        batch_cnt >= std::max<std::size_t>(1UZ, eff_max_uso))
+                    {
+                        if (!flush())
+                            break;
+                    }
+
                     std::array<nghttp3_vec, 16> vecs{};
                     std::int64_t sid = -1;
                     int fin = 0;
@@ -962,15 +1069,14 @@ namespace netdisk::core::http3
                                                     (fin ? NGTCP2_WRITE_STREAM_FLAG_FIN : 0U);
                         ngtcp2_ssize ndatalen = -1;
                         const ngtcp2_ssize n = ::ngtcp2_conn_writev_stream(
-                            conn_, &path_, nullptr, reinterpret_cast<std::uint8_t*>(tx_buf_.data()),
-                            max_pkt, &ndatalen, flags, sid,
-                            reinterpret_cast<const ngtcp2_vec*>(vecs.data()),
+                            conn_, &path_, nullptr,
+                            reinterpret_cast<std::uint8_t*>(tx_buf_.data() + batch_off), max_pkt,
+                            &ndatalen, flags, sid, reinterpret_cast<const ngtcp2_vec*>(vecs.data()),
                             static_cast<std::size_t>(veccnt), ts);
                         if (n == 0)
                         {
-                            if (sent_any)
-                                ::ngtcp2_conn_update_pkt_tx_time(conn_, ts);
-                            return;
+                            blocked = true;
+                            break;
                         }
                         if (n < 0)
                         {
@@ -999,13 +1105,45 @@ namespace netdisk::core::http3
                         if (ndatalen >= 0 && h3_)
                             (void)::nghttp3_conn_add_write_offset(
                                 h3_, sid, static_cast<std::size_t>(ndatalen));
-                        if (!sendDatagramFast(tx_buf_.data(), static_cast<std::size_t>(n)))
-                            return;
-                        total_sent += static_cast<std::size_t>(n);
-                        sent_any = true;
+                        const auto pkt_len = static_cast<std::size_t>(n);
+                        total_sent += pkt_len;
+                        if (batch_cnt == 0UZ)
+                        {
+                            batch_seg = pkt_len;
+                            batch_off = pkt_len;
+                            batch_cnt = 1UZ;
+                        }
+                        else if (pkt_len == batch_seg)
+                        {
+                            batch_off += pkt_len;
+                            ++batch_cnt;
+                        }
+                        else if (pkt_len < batch_seg)
+                        {
+                            batch_off += pkt_len;
+                            ++batch_cnt;
+                            if (!flush())
+                                break;
+                        }
+                        else
+                        {
+                            std::array<std::byte, d::max_allowed_udp_payload> saved{};
+                            const bool can_save = pkt_len <= saved.size();
+                            if (can_save)
+                                std::memcpy(saved.data(), tx_buf_.data() + batch_off, pkt_len);
+                            if (!flush())
+                                break;
+                            if (can_save)
+                                std::memcpy(tx_buf_.data(), saved.data(), pkt_len);
+                            batch_seg = pkt_len;
+                            batch_off = pkt_len;
+                            batch_cnt = 1UZ;
+                        }
                         break;
                     }
                 }
+                if (!socket_blocked && !closed_)
+                    (void)flush();
                 if (sent_any && conn_)
                     ::ngtcp2_conn_update_pkt_tx_time(conn_, ts);
             }
@@ -1156,6 +1294,7 @@ namespace netdisk::core::http3
                                               std::uint64_t datalen, void* ud, void*) -> int
             {
                 auto* self = static_cast<Impl*>(ud);
+                self->total_acked_bytes_ += datalen;
                 if (self->h3_)
                 {
                     const int rv = ::nghttp3_conn_add_ack_offset(self->h3_, sid, datalen);
@@ -1496,12 +1635,16 @@ namespace netdisk::core::http3
                 {
                     while (!self->out_dgrams_.empty() && !self->closed_)
                     {
-                        auto dgram = std::move(self->out_dgrams_.front());
-                        self->out_dgrams_.pop_front();
-                        auto [ec, sent] = co_await cobalt::as_tuple(self->udp_sock_.async_send(
-                            asio::buffer(dgram.ptr(), dgram.len_), cobalt::use_op));
-                        (void)sent;
-                        self->recycleOutSlot(std::move(dgram));
+                        if (self->drainPendingTx())
+                        {
+                            self->progressEgress();
+                            self->maybeNotifyTimer();
+                            break;
+                        }
+                        if (self->closed_)
+                            co_return;
+                        auto [ec] = co_await cobalt::as_tuple(self->udp_sock_.async_wait(
+                            asio::ip::udp::socket::wait_write, cobalt::use_op));
                         if (ec && !self->closed_)
                         {
                             self->failAll(std::make_exception_ptr(boost::system::system_error(ec)));
@@ -1735,21 +1878,27 @@ namespace netdisk::core::http3
         if (state_ && !state_->closed_by_caller_)
         {
             state_->closed_by_caller_ = true;
-            if (!state_->eof_ && session_)
-                session_->cancelStream(state_->stream_id_);
+            if (session_)
+            {
+                if (!state_->eof_)
+                    session_->cancelStream(state_->stream_id_);
+                else if (state_->held_rx_credit_ > 0ULL)
+                    session_->releaseClosedStreamCredit(
+                        std::exchange(state_->held_rx_credit_, 0ULL));
+            }
         }
     }
 
     auto ClientSession::connect(asio::any_io_executor ex, const asio::ip::udp::endpoint& peer,
                                 std::string_view sni_host, const ClientTlsOptions& tls_opts,
                                 std::chrono::milliseconds timeout, std::stop_token stop,
-                                std::size_t max_udp_payload)
+                                std::size_t max_udp_payload, std::string_view uso_mode)
         -> cobalt::promise<std::shared_ptr<ClientSession>>
     {
         if (stop.stop_requested())
             throw boost::system::system_error(asio::error::operation_aborted);
         auto impl = std::make_unique<Impl>(std::move(ex), peer, sni_host, tls_opts, timeout,
-                                           max_udp_payload);
+                                           max_udp_payload, uso_mode);
         std::shared_ptr<ClientSession> session(new ClientSession(std::move(impl)));
         auto* self = session->impl_.get();
 
@@ -1988,6 +2137,18 @@ namespace netdisk::core::http3
                 impl_->maybeNotifyTimer();
             }
         }
+    }
+
+    auto ClientSession::releaseClosedStreamCredit(std::uint64_t credit) noexcept -> void
+    {
+        if (!impl_ || impl_->closed_ || !impl_->conn_ || credit == 0ULL)
+            return;
+        if (impl_->in_rx_burst_)
+            impl_->pending_conn_credit_ += credit;
+        else
+            ::ngtcp2_conn_extend_max_offset(impl_->conn_, credit);
+        impl_->progressEgress();
+        impl_->maybeNotifyTimer();
     }
 
     auto ClientSession::cancelStream(std::int64_t sid) noexcept -> void

@@ -632,7 +632,7 @@ namespace netdisk::service::http3
                     {
                         if (stream)
                             stream->close();
-                        session_->reset();
+                        session_->reset(conn);
                         throw;
                     }
                     catch (const std::invalid_argument&)
@@ -645,7 +645,7 @@ namespace netdisk::service::http3
                     {
                         if (stream)
                             stream->close();
-                        session_->reset();
+                        session_->reset(conn);
                         if (options_.stop_.stop_requested() ||
                             e.code() == asio::error::operation_aborted)
                             throw;
@@ -661,7 +661,13 @@ namespace netdisk::service::http3
         };
     } // namespace
 
-    auto discoverUploadPort(const client::ClientOptions& options, const std::string& token)
+    auto makeUploadSession() -> std::shared_ptr<UploadSession>
+    {
+        return std::make_shared<UploadSession>();
+    }
+
+    auto discoverUploadPort(const client::ClientOptions& options, const std::string& token,
+                            std::shared_ptr<UploadSession>& session)
         -> cobalt::task<std::optional<std::uint16_t>>
     {
         if (options.outbound_.type_ != service::generic::network::tcp::ProxyType::direct)
@@ -669,10 +675,12 @@ namespace netdisk::service::http3
         const auto port = co_await discoverPort(options, token);
         if (!port)
             co_return std::nullopt;
+        if (!session)
+            session = std::make_shared<UploadSession>();
+        std::shared_ptr<core::http3::ClientSession> conn;
         try
         {
-            UploadSession session;
-            auto conn = co_await session.ensureConnected(options, *port);
+            conn = co_await session->ensureConnected(options, *port);
             const auto origin = boost::urls::parse_uri(options.server_).value();
             std::vector<std::pair<std::string, std::string>> headers{
                 {"username", options.username_},
@@ -704,6 +712,7 @@ namespace netdisk::service::http3
         }
         catch (...)
         {
+            session->reset(conn);
             co_return std::nullopt;
         }
     }
@@ -748,11 +757,8 @@ namespace netdisk::service::http3
         UploadPeer peer(transfer.options_, token, session, port);
         auto result = co_await tx::runUpload(pro::make_proxy_view<tx::UploadTransport>(peer),
                                              transfer, request);
-        if (!session->conn_ || !session->conn_->isAlive())
-        {
-            session->reset();
-            session.reset();
-        }
+        if (session->conn_ && !session->conn_->isAlive())
+            session->reset(session->conn_);
         co_return result;
     }
 } // namespace netdisk::service::http3

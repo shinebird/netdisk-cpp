@@ -67,6 +67,7 @@ namespace netdisk::client
             std::uint16_t grpc_port_{};
             std::uint16_t http3_port_{};
             std::size_t http3_max_packet_{1452UZ};
+            std::string http3_uso_{"auto"};
             Protocol protocol_ = Protocol::http;
             ResumeMode mode_ = ResumeMode::automatic;
             std::filesystem::path state_dir_;
