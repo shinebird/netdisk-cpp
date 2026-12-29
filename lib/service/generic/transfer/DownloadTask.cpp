@@ -123,7 +123,7 @@ namespace netdisk::service::transfer
                     if (state->queue_.empty())
                         return;
                     item = std::move(state->queue_.front());
-                    state->queued_bytes_ -= item.second.size();
+                    state->queued_bytes_ -= item.second.capacity();
                     state->queue_.pop_front();
                 }
                 sink.append(item.first, item.second, state->max_chunk_);
@@ -176,7 +176,7 @@ namespace netdisk::service::transfer
         bool need_spawn = false;
         {
             std::lock_guard lock(state_->mutex_);
-            state_->queued_bytes_ += bytes.size();
+            state_->queued_bytes_ += bytes.capacity();
             state_->queue_.emplace_back(offset, std::move(bytes));
             need_spawn = !active_.has_value();
         }

@@ -211,15 +211,23 @@ namespace netdisk::service::http3
                                     auto block = pipe.takeBuffer(read_chunk);
                                     const auto want = static_cast<std::size_t>(
                                         std::min<std::uint64_t>(remaining, block.size()));
-                                    const std::size_t got = co_await stream->asyncReadData(
-                                        std::span(reinterpret_cast<std::byte*>(block.data()), want),
-                                        x.options_.stop_);
-                                    if (got == 0UZ)
-                                        throw tx::DownloadRetryable("Incomplete HTTP/3 download");
-                                    block.resize(got);
-                                    remaining -= got;
+                                    std::size_t filled = 0UZ;
+                                    while (filled < want)
+                                    {
+                                        const std::size_t got = co_await stream->asyncReadData(
+                                            std::span(
+                                                reinterpret_cast<std::byte*>(block.data() + filled),
+                                                want - filled),
+                                            x.options_.stop_);
+                                        if (got == 0UZ)
+                                            throw tx::DownloadRetryable(
+                                                "Incomplete HTTP/3 download");
+                                        filled += got;
+                                    }
+                                    block.resize(filled);
+                                    remaining -= filled;
                                     co_await pipe.push(next_offset, std::move(block));
-                                    next_offset += got;
+                                    next_offset += filled;
                                 }
                                 co_await pipe.flush();
                             }
