@@ -189,19 +189,23 @@ namespace netdisk::service::transfer
         pacing::refund(std::move(stream_), size_ - n);
         size_ = 0;
     }
-    auto TransferFlow::limited() const -> bool
+    auto TransferFlow::effectiveLimit() const -> std::uint64_t
     {
         if (!stream_)
-            return false;
+            return 0ULL;
         const auto global = stream_->state_->rate_.load(), user = stream_->state_->per_user_.load();
         if (!stream_->policy_)
-            return global || user;
+        {
+            const auto cap = std::min(global ? global : UINT64_MAX, user ? user : UINT64_MAX);
+            return cap == UINT64_MAX ? 0ULL : cap;
+        }
         const auto task = stream_->policy_->rate_.load();
         const auto cap = std::min(
             {global ? global : UINT64_MAX, user ? user : UINT64_MAX, task ? task : UINT64_MAX});
         stream_->policy_->ceiling_ = cap == UINT64_MAX ? 0 : cap;
-        return cap != UINT64_MAX;
+        return cap == UINT64_MAX ? 0ULL : cap;
     }
+    auto TransferFlow::limited() const -> bool { return effectiveLimit() != 0ULL; }
     auto TransferFlow::acquire(std::size_t requested, std::stop_token stop) const
         -> cobalt::task<RateGrant>
     {

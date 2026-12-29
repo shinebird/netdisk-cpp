@@ -198,8 +198,13 @@ namespace netdisk::service::http3
                             const std::string version(response.header("netdisk-file-version"));
                             co_await x.begin(first || x.range_end_ ? record.size_ : length, first,
                                              length, version);
+                            constexpr std::uint64_t large_chunk_min_rate =
+                                32ULL * 1024ULL * 1024ULL;
+                            const std::uint64_t eff_limit = x.options_.flow_.effectiveLimit();
                             const std::size_t read_chunk =
-                                x.options_.flow_.limited() ? tx::chunk_bytes : 1024UZ * 1024UZ;
+                                (eff_limit == 0ULL || eff_limit >= large_chunk_min_rate)
+                                    ? (1024UZ * 1024UZ)
+                                    : tx::chunk_bytes;
                             tx::DownloadPipe pipe(x, read_chunk);
                             std::uint64_t next_offset = x.sink_.received();
                             std::exception_ptr loop_error;

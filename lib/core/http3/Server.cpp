@@ -744,16 +744,17 @@ namespace netdisk::core::http3
         }
         const std::size_t max_pkt = std::min<std::size_t>(
             max_udp_payload_, ::ngtcp2_conn_get_max_tx_udp_payload_size(sc->conn_));
+        ngtcp2_conn_info ci{};
+        ::ngtcp2_conn_get_conn_info(sc->conn_, &ci);
         if (sender_.usoAvailable() && !sc->uso_.latched_ &&
             sc->total_acked_bytes_ > d::uso_min_acked_bytes)
         {
-            ngtcp2_conn_info ci{};
-            ::ngtcp2_conn_get_conn_info(sc->conn_, &ci);
             sc->uso_.observe(ci.pkt_lost, static_cast<std::size_t>(ci.cwnd), options_.uso_latch_);
         }
 
         const std::size_t quantum =
             std::max<std::size_t>(max_pkt, ::ngtcp2_conn_get_send_quantum(sc->conn_));
+        const std::size_t burst_cap = d::computePacingBurstCap(ci, quantum);
         const bool can_stream =
             sc->h3_ != nullptr && ::ngtcp2_conn_get_max_data_left(sc->conn_) > 0;
         const std::size_t batch_limit = std::min<std::size_t>(d::uso_max_datagram, tx_buf_.size());
@@ -814,7 +815,7 @@ namespace netdisk::core::http3
             return true;
         };
 
-        while (total_sent < quantum && !blocked && !socket_blocked)
+        while (total_sent < burst_cap && !blocked && !socket_blocked)
         {
             if (batch_off + max_pkt > batch_limit ||
                 batch_cnt >= std::max<std::size_t>(1UZ, eff_max_uso))

@@ -47,7 +47,23 @@ namespace netdisk::core::http3::detail
     inline constexpr std::size_t quic_ack_thresh = 32UZ;
     inline constexpr ngtcp2_duration quic_max_ack_delay_ns = 10ULL * NGTCP2_MILLISECONDS;
     inline constexpr ngtcp2_duration loopback_initial_rtt_ns = 50ULL * NGTCP2_MILLISECONDS;
+    inline constexpr std::size_t max_pacing_burst_bytes = 1024UZ * 1024UZ;
     inline constexpr std::uint64_t uso_min_acked_bytes = 65536ULL;
+
+    inline auto computePacingBurstCap(const ngtcp2_conn_info& ci, std::size_t quantum) noexcept
+        -> std::size_t
+    {
+        if (ci.smoothed_rtt == 0ULL || ci.cwnd == 0ULL)
+            return quantum;
+        // Align pacing bursts with ~1 ms OS timer granularity on high-bandwidth links;
+        // lower-rate/congested paths naturally fall back to ngtcp2's send_quantum.
+        const std::uint64_t one_ms =
+            ci.smoothed_rtt <= NGTCP2_MILLISECONDS
+                ? ci.cwnd
+                : (ci.cwnd / std::max<std::uint64_t>(1ULL, ci.smoothed_rtt / NGTCP2_MILLISECONDS));
+        return std::max(quantum, static_cast<std::size_t>(std::min<std::uint64_t>(
+                                     one_ms, static_cast<std::uint64_t>(max_pacing_burst_bytes))));
+    }
     inline constexpr std::uint64_t conn_rx_window = 32ULL * 1024ULL * 1024ULL;
     inline constexpr std::uint64_t bidi_stream_rx_window = 16ULL * 1024ULL * 1024ULL;
     inline constexpr std::uint64_t uni_stream_rx_window = 256ULL * 1024ULL;

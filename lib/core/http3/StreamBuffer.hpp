@@ -23,7 +23,7 @@ namespace netdisk::core::http3::detail
     class StreamSendRing
     {
         public:
-            static constexpr std::size_t default_capacity = 4UZ * 1024UZ * 1024UZ;
+            static constexpr std::size_t default_capacity = 8UZ * 1024UZ * 1024UZ;
 
             explicit StreamSendRing(std::size_t capacity = default_capacity) : buf_(capacity) {}
 

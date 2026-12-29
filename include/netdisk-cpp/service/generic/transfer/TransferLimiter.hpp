@@ -41,6 +41,7 @@ namespace netdisk::service::transfer
             friend class TransferLimiter;
 
         public:
+            auto effectiveLimit() const -> std::uint64_t;
             auto limited() const -> bool;
             auto acquire(std::size_t requested, std::stop_token stop = {}) const
                 -> boost::cobalt::task<RateGrant>;

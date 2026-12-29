@@ -490,7 +490,10 @@ namespace netdisk::service::transfer
     }
     void DownloadSink::checkpoint(bool final)
     {
-        sync(file_);
+        if (journal_ || !final)
+            sync(file_);
+        else if (std::fflush(file_.get()))
+            ioFailure();
         auto next = record_;
         next.prefix_ = hash_.digest();
         next.confirmed_ = written_;
