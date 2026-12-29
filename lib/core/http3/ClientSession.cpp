@@ -489,6 +489,9 @@ namespace netdisk::core::http3
             bool goaway_received_{false};
             bool handshake_done_{false};
             bool session_reused_{false};
+            std::uint64_t unacked_rx_pkts_{0};
+            ngtcp2_tstamp first_unacked_rx_ns_{0};
+            std::chrono::steady_clock::time_point first_unacked_rx_tp_{};
             ConnectionStats last_stats_{};
             std::exception_ptr handshake_error_;
             std::uint64_t peer_max_streams_{d::max_concurrent_bidi_streams};
@@ -1145,7 +1148,48 @@ namespace netdisk::core::http3
                 if (!socket_blocked && !closed_)
                     (void)flush();
                 if (sent_any && conn_)
+                {
+                    resetAckDefer();
                     ::ngtcp2_conn_update_pkt_tx_time(conn_, ts);
+                }
+            }
+
+            auto resetAckDefer() noexcept -> void
+            {
+                unacked_rx_pkts_ = 0ULL;
+                first_unacked_rx_ns_ = 0ULL;
+                first_unacked_rx_tp_ = {};
+            }
+
+            [[nodiscard]] auto canDeferAck(ngtcp2_tstamp now_ns) const noexcept -> bool
+            {
+                if (!handshake_done_ || !out_dgrams_.empty() || !conn_)
+                    return false;
+                if (unacked_rx_pkts_ == 0ULL || unacked_rx_pkts_ >= d::quic_ack_thresh)
+                    return false;
+                if (first_unacked_rx_ns_ == 0ULL ||
+                    now_ns >= first_unacked_rx_ns_ + d::quic_min_ack_defer_ns)
+                    return false;
+                const auto has_pending_upload = [](const ClientStreamHandle::State& st) noexcept
+                {
+                    return st.send_ring_ != nullptr ||
+                           (!st.request_body_.empty() && !st.headers_done_);
+                };
+                if (single_stream_)
+                {
+                    if (has_pending_upload(*single_stream_))
+                        return false;
+                }
+                else
+                {
+                    for (const auto& [sid, st] : streams_)
+                    {
+                        (void)sid;
+                        if (has_pending_upload(*st))
+                            return false;
+                    }
+                }
+                return true;
             }
 
             auto maybeNotifyTimer(std::chrono::steady_clock::time_point now_tp = {},
@@ -1607,6 +1651,7 @@ namespace netdisk::core::http3
                     const ngtcp2_tstamp ts = d::nowNs();
                     self->current_rx_ts_ = ts;
                     self->in_rx_burst_ = true;
+                    std::uint64_t rx_n = 1ULL;
                     bool ok = self->processIncomingPacket(self->rx_buf_.data(), n, ts);
                     for (std::size_t i = 1UZ; ok && i < d::recv_batch_size && !self->closed_; ++i)
                     {
@@ -1614,6 +1659,7 @@ namespace netdisk::core::http3
                             self->udp_sock_, self->rx_buf_.data(), self->rx_buf_.size());
                         if (got == 0UZ)
                             break;
+                        ++rx_n;
                         ok = self->processIncomingPacket(self->rx_buf_.data(), got, ts);
                     }
                     self->flushRxCredits();
@@ -1621,8 +1667,25 @@ namespace netdisk::core::http3
                     {
                         const auto end_tp = std::chrono::steady_clock::now();
                         const ngtcp2_tstamp end_ns = toNs(end_tp);
-                        self->progressEgress(end_ns);
-                        self->maybeNotifyTimer(end_tp, end_ns);
+                        if (self->unacked_rx_pkts_ == 0ULL)
+                        {
+                            self->first_unacked_rx_ns_ = end_ns;
+                            self->first_unacked_rx_tp_ = end_tp;
+                        }
+                        self->unacked_rx_pkts_ += rx_n;
+                        if (self->canDeferAck(end_ns))
+                        {
+                            const auto defer_tp =
+                                self->first_unacked_rx_tp_ +
+                                std::chrono::nanoseconds(d::quic_min_ack_defer_ns);
+                            if (defer_tp < self->armed_deadline_)
+                                self->pump_signal_.notify();
+                        }
+                        else
+                        {
+                            self->progressEgress(end_ns);
+                            self->maybeNotifyTimer(end_tp, end_ns);
+                        }
                     }
                     self->flushDataWakes();
                 }
@@ -1673,6 +1736,17 @@ namespace netdisk::core::http3
                             self->failAll(std::make_exception_ptr(std::runtime_error(
                                 std::string("ngtcp2 expiry error: ") + ::ngtcp2_strerror(rv))));
                             break;
+                        }
+                    }
+                    if (self->canDeferAck(now))
+                    {
+                        const auto defer_tp = self->first_unacked_rx_tp_ +
+                                              std::chrono::nanoseconds(d::quic_min_ack_defer_ns);
+                        if (defer_tp > std::chrono::steady_clock::now())
+                        {
+                            self->armed_deadline_ = defer_tp;
+                            co_await self->pump_signal_.waitUntil(defer_tp);
+                            continue;
                         }
                     }
                     self->progressEgress(now);
