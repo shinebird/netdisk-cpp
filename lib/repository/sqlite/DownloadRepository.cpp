@@ -5,6 +5,8 @@
 #include <stdexcept>
 #include <thread>
 
+#include <boost/scope/scope_exit.hpp>
+
 #include <sqlite3.h>
 
 namespace netdisk::repository::sqlite
@@ -167,27 +169,79 @@ namespace netdisk::repository::sqlite
         retryBusy(
             [&]
             {
-                if (db_.tableExists("download_task") && db_.tableExists("download_delta") &&
+                const bool has_task = db_.tableExists("download_task");
+                bool needs_protocol_migration = false;
+                if (has_task)
+                {
+                    SQLite::Statement schema_q(
+                        db_, "SELECT sql FROM sqlite_master WHERE type='table' AND "
+                             "name='download_task'");
+                    if (schema_q.executeStep())
+                    {
+                        const std::string ddl = schema_q.getColumn(0).getString();
+                        needs_protocol_migration = ddl.find("'http3'") == std::string::npos ||
+                                                   ddl.find("'http3-auto'") == std::string::npos;
+                    }
+                }
+                if (has_task && !needs_protocol_migration && db_.tableExists("download_delta") &&
                     db_.tableExists("download_limits"))
                     return;
+                const boost::scope::scope_exit restore_fk(
+                    [&]
+                    {
+                        if (needs_protocol_migration)
+                            db_.exec("PRAGMA foreign_keys=ON");
+                    });
+                if (needs_protocol_migration)
+                    db_.exec("PRAGMA foreign_keys=OFF");
                 SQLite::Transaction tx(db_, SQLite::TransactionBehavior::IMMEDIATE);
-                db_.exec("CREATE TABLE IF NOT EXISTS download_task("
-                         "task_id TEXT PRIMARY KEY, server TEXT NOT NULL, username TEXT NOT NULL,"
-                         "protocol TEXT NOT NULL CHECK(protocol IN "
-                         "('http','grpc','http3','http3-auto')),remote_path "
-                         "TEXT NOT NULL,"
-                         "local_path TEXT NOT NULL,stage_identity TEXT NOT NULL,file_version TEXT "
-                         "NOT NULL,"
-                         "prefix_sha256 BLOB NOT NULL,expected_sha256 BLOB NOT NULL,final_sha256 "
-                         "BLOB NOT NULL,"
-                         "state TEXT NOT NULL CHECK(state IN "
-                         "('DOWNLOADING','PAUSED','STALE','FAILED','READY','PUBLISHING')),"
-                         "file_size INTEGER NOT NULL CHECK(file_size>=0),"
-                         "confirmed_bytes INTEGER NOT NULL CHECK(confirmed_bytes BETWEEN 0 AND "
-                         "file_size),"
-                         "grpc_port INTEGER NOT NULL CHECK(grpc_port BETWEEN 0 AND 65535),"
-                         "overwrite INTEGER NOT NULL CHECK(overwrite IN (0,1)),"
-                         "updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')))");
+                if (needs_protocol_migration)
+                {
+                    db_.exec("DROP TABLE IF EXISTS download_task_new");
+                    db_.exec(
+                        "CREATE TABLE download_task_new("
+                        "task_id TEXT PRIMARY KEY, server TEXT NOT NULL, username TEXT NOT NULL,"
+                        "protocol TEXT NOT NULL CHECK(protocol IN "
+                        "('http','grpc','http3','http3-auto')),remote_path "
+                        "TEXT NOT NULL,"
+                        "local_path TEXT NOT NULL,stage_identity TEXT NOT NULL,file_version TEXT "
+                        "NOT NULL,"
+                        "prefix_sha256 BLOB NOT NULL,expected_sha256 BLOB NOT NULL,final_sha256 "
+                        "BLOB NOT NULL,"
+                        "state TEXT NOT NULL CHECK(state IN "
+                        "('DOWNLOADING','PAUSED','STALE','FAILED','READY','PUBLISHING')),"
+                        "file_size INTEGER NOT NULL CHECK(file_size>=0),"
+                        "confirmed_bytes INTEGER NOT NULL CHECK(confirmed_bytes BETWEEN 0 AND "
+                        "file_size),"
+                        "grpc_port INTEGER NOT NULL CHECK(grpc_port BETWEEN 0 AND 65535),"
+                        "overwrite INTEGER NOT NULL CHECK(overwrite IN (0,1)),"
+                        "updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')))");
+                    db_.exec("INSERT INTO download_task_new(" + columns + ",updated_at) SELECT " +
+                             columns + ",updated_at FROM download_task");
+                    db_.exec("DROP TABLE download_task");
+                    db_.exec("ALTER TABLE download_task_new RENAME TO download_task");
+                }
+                else
+                {
+                    db_.exec(
+                        "CREATE TABLE IF NOT EXISTS download_task("
+                        "task_id TEXT PRIMARY KEY, server TEXT NOT NULL, username TEXT NOT NULL,"
+                        "protocol TEXT NOT NULL CHECK(protocol IN "
+                        "('http','grpc','http3','http3-auto')),remote_path "
+                        "TEXT NOT NULL,"
+                        "local_path TEXT NOT NULL,stage_identity TEXT NOT NULL,file_version TEXT "
+                        "NOT NULL,"
+                        "prefix_sha256 BLOB NOT NULL,expected_sha256 BLOB NOT NULL,final_sha256 "
+                        "BLOB NOT NULL,"
+                        "state TEXT NOT NULL CHECK(state IN "
+                        "('DOWNLOADING','PAUSED','STALE','FAILED','READY','PUBLISHING')),"
+                        "file_size INTEGER NOT NULL CHECK(file_size>=0),"
+                        "confirmed_bytes INTEGER NOT NULL CHECK(confirmed_bytes BETWEEN 0 AND "
+                        "file_size),"
+                        "grpc_port INTEGER NOT NULL CHECK(grpc_port BETWEEN 0 AND 65535),"
+                        "overwrite INTEGER NOT NULL CHECK(overwrite IN (0,1)),"
+                        "updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')))");
+                }
                 db_.exec(
                     "CREATE TABLE IF NOT EXISTS download_delta(task_id TEXT PRIMARY KEY REFERENCES "
                     "download_task(task_id) ON DELETE CASCADE,"

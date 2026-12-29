@@ -19,7 +19,9 @@
 #include "netdisk-cpp/service/generic/transfer/BatchDownloadService.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/http/ArchiveClient.hpp"
+#include "netdisk-cpp/service/http/ArchiveTickets.hpp"
 #include "netdisk-cpp/service/http/BatchUploadReceipts.hpp"
+#include "netdisk-cpp/service/http/BrowserDownload.hpp"
 #include "netdisk-cpp/service/http/TaskExecutor.hpp"
 #include "netdisk-cpp/service/http/TransferSession.hpp"
 #include "netdisk-cpp/service/http/UploadClient.hpp"
@@ -366,7 +368,13 @@ namespace netdisk::server
         http.setLogger(dependencies_.logger_);
         const auto receipts =
             std::make_shared<service::http::BatchUploadReceipts>(io.get_executor());
-        controller::http::registerAll(http, receipts);
+        const controller::http::SharedDownloads shared_downloads{
+            .files_ = std::make_shared<service::http::FileDownloads>(io.get_executor(),
+                                                                     workers.drainToken()),
+            .tickets_ = std::make_shared<service::http::ArchiveTickets>(io.get_executor(),
+                                                                        workers.drainToken()),
+        };
+        controller::http::registerAll(http, receipts, shared_downloads);
         controller::websocket::registerAll(http, receipts);
         std::string chain, key;
         if (!options_.tls_cert_chain_.empty())
@@ -397,7 +405,7 @@ namespace netdisk::server
             http3 = std::make_unique<core::http3::Server>(io.get_executor(), config,
                                                           std::move(h3_opts));
             http3->setLogger(dependencies_.logger_);
-            controller::http3::registerAll(*http3);
+            controller::http3::registerAll(*http3, receipts, shared_downloads);
             http3->initSSL(chain, key);
             try
             {

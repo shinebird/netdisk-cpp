@@ -2,6 +2,8 @@
 #include "StreamBuffer.hpp"
 #include "UdpTransport.hpp"
 #include "netdisk-cpp/core/http/Connection.hpp"
+#include "netdisk-cpp/core/http3/ByteRingBuffer.hpp"
+#include "netdisk-cpp/core/http3/DataSignal.hpp"
 #include "netdisk-cpp/core/work/Worker.hpp"
 #include "netdisk-cpp/utils/Config.h"
 #include "netdisk-cpp/utils/string/StringUtils.hpp"
@@ -13,6 +15,7 @@
 #include <cstring>
 #include <format>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -63,8 +66,12 @@ namespace netdisk::core::http3
         struct RouteEntry
         {
                 Handler handler_;
-                std::size_t body_limit_{Server::default_body_limit};
+                RouteOptions options_{};
         };
+
+        constexpr std::size_t max_stream_recv_buffer = 4UZ * 1024UZ * 1024UZ;
+        constexpr std::uint64_t h3_internal_error = NGHTTP3_H3_INTERNAL_ERROR;
+        constexpr std::uint64_t h3_request_cancelled = NGHTTP3_H3_REQUEST_CANCELLED;
 
         auto parseUsoMode(std::string_view text) -> d::UsoMode
         {
@@ -158,10 +165,17 @@ namespace netdisk::core::http3
                 std::int64_t sid_{-1};
                 Request req_;
                 std::size_t body_limit_{Server::default_body_limit};
+                bool streaming_request_{false};
+                bool headers_done_{false};
+                bool body_eof_{false};
                 bool request_dispatched_{false};
                 bool response_started_{false};
                 bool closed_{false};
+                bool stream_response_open_{false};
                 std::stop_source stop_source_;
+                ByteRingBuffer recv_buf_;
+                std::uint64_t held_rx_credit_{0};
+                DataSignal recv_signal_;
                 std::shared_ptr<d::StreamSendRing> send_ring_;
                 std::string static_body_;
                 std::size_t static_off_{0};
@@ -195,6 +209,7 @@ namespace netdisk::core::http3
             asio::ip::udp::socket sock_;
             asio::steady_timer timer_;
             asio::steady_timer write_retry_timer_;
+            asio::steady_timer drain_timer_;
             sockaddr_storage local_addr_{};
             int local_len_{0};
             std::uint16_t bound_port_{0};
@@ -217,6 +232,10 @@ namespace netdisk::core::http3
             std::array<std::byte, d::uso_max_datagram> tx_buf_{};
             ngtcp2_tstamp current_rx_ts_{0};
 
+            mutable std::mutex stats_mu_;
+            ConnectionStats retired_stats_{};
+            ConnectionStats active_stats_{};
+
             std::atomic_uint64_t next_conn_id_{1};
             std::atomic_bool draining_{false};
             bool write_wakeup_posted_{false};
@@ -224,6 +243,7 @@ namespace netdisk::core::http3
             bool loop_running_{false};
             bool read_waiting_{false};
             bool timer_armed_{false};
+            bool drain_timer_armed_{false};
             std::size_t active_handlers_{0};
             std::optional<std::function<void()>> drain_done_;
 
@@ -232,7 +252,8 @@ namespace netdisk::core::http3
                   options_(std::move(options)), uso_mode_(parseUsoMode(options_.uso_mode_)),
                   max_udp_payload_(
                       std::clamp(options_.max_udp_payload_, 1200UZ, d::max_allowed_udp_payload)),
-                  sock_(strand_), timer_(strand_), write_retry_timer_(strand_)
+                  sock_(strand_), timer_(strand_), write_retry_timer_(strand_),
+                  drain_timer_(strand_)
             {
                 if (max_udp_payload_ > d::default_max_udp_payload)
                 {
@@ -253,22 +274,25 @@ namespace netdisk::core::http3
                 }
             }
 
-            auto matchBodyLimit(std::string_view method, std::string_view target) -> std::size_t
+            auto matchRoute(std::string_view method, std::string_view target)
+                -> std::optional<RouteOptions>
             {
                 const auto it = routers_.find(utils::string::toUpperAscii(method));
                 if (it == routers_.end())
-                    return 0UZ;
+                    return std::nullopt;
                 auto url = boost::urls::parse_relative_ref(target);
                 if (!url)
-                    return 0UZ;
+                    return std::nullopt;
                 boost::urls::url stripped(*url);
                 boost::urls::matches match;
                 if (const auto* route =
                         it->second.find(stripped.remove_query().encoded_segments(), match))
-                    return route->body_limit_;
-                return 0UZ;
+                    return route->options_;
+                return std::nullopt;
             }
 
+            void snapshotActiveStats() noexcept;
+            void retireConnStats(ServerConnState* conn) noexcept;
             auto schedulePump() -> void;
             void flushWakes() noexcept;
             void removeConn(ServerConnState* conn) noexcept;
@@ -315,6 +339,7 @@ namespace netdisk::core::http3
             std::int64_t pending_stream_sid_{-1};
             std::uint64_t pending_stream_credit_{0};
             std::unordered_map<std::int64_t, std::uint64_t> pending_stream_credits_;
+            bool stats_retired_{false};
             bool need_write_{false};
             bool closed_{false};
 
@@ -346,6 +371,22 @@ namespace netdisk::core::http3
             static auto getConn(ngtcp2_crypto_conn_ref* ref) -> ngtcp2_conn*
             {
                 return static_cast<ServerConnState*>(ref->user_data)->conn_;
+            }
+
+            void addRxCredit(std::int64_t sid, std::uint64_t bytes) noexcept
+            {
+                if (closed_ || !conn_ || bytes == 0ULL)
+                    return;
+                pending_conn_credit_ += bytes;
+                if (pending_stream_sid_ == sid)
+                    pending_stream_credit_ += bytes;
+                else if (pending_stream_sid_ == -1)
+                {
+                    pending_stream_sid_ = sid;
+                    pending_stream_credit_ = bytes;
+                }
+                else
+                    pending_stream_credits_[sid] += bytes;
             }
 
             void flushRxCredits() noexcept
@@ -384,13 +425,55 @@ namespace netdisk::core::http3
             h(boost::system::error_code{});
     }
 
+    void Server::Impl::snapshotActiveStats() noexcept
+    {
+        ConnectionStats active{};
+        for (const auto& sc : conns_)
+        {
+            if (!sc->conn_ || sc->closed_ || sc->stats_retired_)
+                continue;
+            ngtcp2_conn_info ci{};
+            ::ngtcp2_conn_get_conn_info(sc->conn_, &ci);
+            active.pkt_sent_ += ci.pkt_sent;
+            active.pkt_lost_ += ci.pkt_lost;
+            active.uso_trips_ += sc->uso_.trips_;
+            active.uso_latched_ = active.uso_latched_ || sc->uso_.latched_;
+            active.max_tx_udp_payload_size_ =
+                std::max(active.max_tx_udp_payload_size_,
+                         ::ngtcp2_conn_get_max_tx_udp_payload_size(sc->conn_));
+        }
+        std::lock_guard lock(stats_mu_);
+        active_stats_ = active;
+    }
+
+    void Server::Impl::retireConnStats(ServerConnState* conn) noexcept
+    {
+        if (!conn || conn->stats_retired_ || !conn->conn_)
+            return;
+        conn->stats_retired_ = true;
+        ngtcp2_conn_info ci{};
+        ::ngtcp2_conn_get_conn_info(conn->conn_, &ci);
+        const std::size_t max_pkt = ::ngtcp2_conn_get_max_tx_udp_payload_size(conn->conn_);
+        std::lock_guard lock(stats_mu_);
+        retired_stats_.pkt_sent_ += ci.pkt_sent;
+        retired_stats_.pkt_lost_ += ci.pkt_lost;
+        retired_stats_.uso_trips_ += conn->uso_.trips_;
+        retired_stats_.uso_latched_ = retired_stats_.uso_latched_ || conn->uso_.latched_;
+        retired_stats_.max_tx_udp_payload_size_ =
+            std::max(retired_stats_.max_tx_udp_payload_size_, max_pkt);
+    }
+
     void Server::Impl::destroyConnResources(ServerConnState* conn) noexcept
     {
+        retireConnStats(conn);
         conn->closed_ = true;
         for (auto& [sid, st] : conn->streams_)
         {
             st->closed_ = true;
+            st->body_eof_ = true;
+            st->held_rx_credit_ = 0ULL;
             st->stop_source_.request_stop();
+            st->recv_signal_.notifyDeferred(deferred_wakes_);
             if (st->send_ring_)
                 st->send_ring_->markClosed(deferred_wakes_);
         }
@@ -455,10 +538,30 @@ namespace netdisk::core::http3
             else if (k == ":path")
                 st->req_.target_.assign(v);
             else if (!k.starts_with(':'))
-                st->req_.headers_.emplace_back(utils::string::toLowerAscii(k), std::string(v));
+            {
+                auto& dst = st->headers_done_ ? st->req_.trailers_ : st->req_.headers_;
+                dst.emplace_back(utils::string::toLowerAscii(k), std::string(v));
+            }
             return 0;
         };
-        cbs.end_headers = [](nghttp3_conn* /*h3*/, std::int64_t sid, int /*fin*/, void* ud,
+        cbs.recv_trailer = [](nghttp3_conn* /*h3*/, std::int64_t sid, std::int32_t /*token*/,
+                              nghttp3_rcbuf* name, nghttp3_rcbuf* val, std::uint8_t /*flags*/,
+                              void* ud, void* /*sud*/) -> int
+        {
+            auto* c = static_cast<ServerConnState*>(ud);
+            auto it = c->streams_.find(sid);
+            if (it == c->streams_.end())
+                return 0;
+            const auto nb = ::nghttp3_rcbuf_get_buf(name);
+            const auto vb = ::nghttp3_rcbuf_get_buf(val);
+            const std::string_view k(reinterpret_cast<const char*>(nb.base), nb.len);
+            const std::string_view v(reinterpret_cast<const char*>(vb.base), vb.len);
+            if (!k.starts_with(':'))
+                it->second->req_.trailers_.emplace_back(utils::string::toLowerAscii(k),
+                                                        std::string(v));
+            return 0;
+        };
+        cbs.end_headers = [](nghttp3_conn* /*h3*/, std::int64_t sid, int fin, void* ud,
                              void* /*sud*/) -> int
         {
             auto* c = static_cast<ServerConnState*>(ud);
@@ -466,7 +569,26 @@ namespace netdisk::core::http3
             if (it == c->streams_.end())
                 return 0;
             auto& st = it->second;
-            st->body_limit_ = c->server_->matchBodyLimit(st->req_.method_, st->req_.target_);
+            if (st->headers_done_)
+                return 0;
+            st->headers_done_ = true;
+            if (const auto route = c->server_->matchRoute(st->req_.method_, st->req_.target_))
+            {
+                st->body_limit_ = route->body_limit_;
+                st->streaming_request_ = route->streaming_request_;
+            }
+            else
+            {
+                st->body_limit_ = 0UZ;
+                st->streaming_request_ = false;
+            }
+            if (fin != 0)
+                st->body_eof_ = true;
+            if (st->streaming_request_ && !st->request_dispatched_)
+            {
+                st->request_dispatched_ = true;
+                c->server_->pending_dispatch_.push_back(PendingDispatch{c->shared_from_this(), st});
+            }
             return 0;
         };
         cbs.recv_data = [](nghttp3_conn* /*h3*/, std::int64_t sid, const std::uint8_t* data,
@@ -475,8 +597,32 @@ namespace netdisk::core::http3
             auto* c = static_cast<ServerConnState*>(ud);
             auto it = c->streams_.find(sid);
             if (it == c->streams_.end())
+            {
+                c->addRxCredit(sid, datalen);
                 return 0;
+            }
             auto& st = it->second;
+            if (st->streaming_request_)
+            {
+                if (st->req_.body_too_large_ ||
+                    (st->body_limit_ != 0UZ &&
+                     st->req_.body_.size() + st->recv_buf_.size() + datalen > st->body_limit_))
+                {
+                    st->req_.body_too_large_ = true;
+                    c->addRxCredit(sid, datalen + std::exchange(st->held_rx_credit_, 0ULL));
+                    st->recv_signal_.notifyDeferred(c->server_->deferred_wakes_);
+                    return 0;
+                }
+                if (datalen > 0UZ)
+                    st->recv_buf_.append(reinterpret_cast<const std::byte*>(data), datalen);
+                if (st->recv_buf_.size() <= max_stream_recv_buffer)
+                    c->addRxCredit(sid, datalen);
+                else
+                    st->held_rx_credit_ += datalen;
+                st->recv_signal_.notifyDeferred(c->server_->deferred_wakes_);
+                return 0;
+            }
+            c->addRxCredit(sid, datalen);
             if (st->req_.body_too_large_)
                 return 0;
             if (st->req_.body_.size() + datalen > st->body_limit_)
@@ -488,15 +634,26 @@ namespace netdisk::core::http3
             st->req_.body_.append(reinterpret_cast<const char*>(data), datalen);
             return 0;
         };
+        cbs.deferred_consume = [](nghttp3_conn* /*h3*/, std::int64_t sid, std::size_t consumed,
+                                  void* ud, void* /*sud*/) -> int
+        {
+            static_cast<ServerConnState*>(ud)->addRxCredit(sid, consumed);
+            return 0;
+        };
         cbs.end_stream = [](nghttp3_conn* /*h3*/, std::int64_t sid, void* ud, void* /*sud*/) -> int
         {
             auto* c = static_cast<ServerConnState*>(ud);
             auto it = c->streams_.find(sid);
-            if (it == c->streams_.end() || it->second->request_dispatched_)
+            if (it == c->streams_.end())
                 return 0;
-            it->second->request_dispatched_ = true;
-            c->server_->pending_dispatch_.push_back(
-                PendingDispatch{c->shared_from_this(), it->second});
+            auto& st = it->second;
+            st->body_eof_ = true;
+            st->recv_signal_.notifyDeferred(c->server_->deferred_wakes_);
+            if (!st->request_dispatched_)
+            {
+                st->request_dispatched_ = true;
+                c->server_->pending_dispatch_.push_back(PendingDispatch{c->shared_from_this(), st});
+            }
             return 0;
         };
         cbs.acked_stream_data = [](nghttp3_conn* /*h3*/, std::int64_t sid, std::uint64_t datalen,
@@ -521,8 +678,15 @@ namespace netdisk::core::http3
             auto* c = static_cast<ServerConnState*>(ud);
             if (auto it = c->streams_.find(sid); it != c->streams_.end())
             {
+                if (it->second->held_rx_credit_ > 0ULL)
+                {
+                    c->pending_conn_credit_ += it->second->held_rx_credit_;
+                    it->second->held_rx_credit_ = 0ULL;
+                }
                 it->second->closed_ = true;
+                it->second->body_eof_ = true;
                 it->second->stop_source_.request_stop();
+                it->second->recv_signal_.notifyDeferred(c->server_->deferred_wakes_);
                 if (it->second->send_ring_)
                     it->second->send_ring_->markClosed(c->server_->deferred_wakes_);
                 c->streams_.erase(it);
@@ -818,6 +982,7 @@ namespace netdisk::core::http3
             st.initial_ts = ts;
             st.cc_algo = options_.bbr_ ? NGTCP2_CC_ALGO_BBR : NGTCP2_CC_ALGO_CUBIC;
             st.max_window = d::conn_rx_window;
+            st.max_stream_window = 0U;
             st.max_tx_udp_payload_size = max_udp_payload_;
             st.no_pmtud = max_udp_payload_ > d::default_max_udp_payload ? 1 : 0;
             if (max_udp_payload_ > d::default_max_udp_payload)
@@ -881,19 +1046,7 @@ namespace netdisk::core::http3
                 if (n < 0)
                     return NGTCP2_ERR_CALLBACK_FAILURE;
                 if (n > 0)
-                {
-                    const auto u = static_cast<std::uint64_t>(n);
-                    c->pending_conn_credit_ += u;
-                    if (c->pending_stream_sid_ == sid)
-                        c->pending_stream_credit_ += u;
-                    else if (c->pending_stream_sid_ == -1)
-                    {
-                        c->pending_stream_sid_ = sid;
-                        c->pending_stream_credit_ = u;
-                    }
-                    else
-                        c->pending_stream_credits_[sid] += u;
-                }
+                    c->addRxCredit(sid, static_cast<std::uint64_t>(n));
                 return 0;
             };
             cbs.acked_stream_data_offset = [](ngtcp2_conn*, std::int64_t sid, std::uint64_t /*off*/,
@@ -915,8 +1068,15 @@ namespace netdisk::core::http3
                     ::nghttp3_conn_close_stream(c->h3_, sid, code);
                 if (auto it = c->streams_.find(sid); it != c->streams_.end())
                 {
+                    if (it->second->held_rx_credit_ > 0ULL)
+                    {
+                        c->pending_conn_credit_ += it->second->held_rx_credit_;
+                        it->second->held_rx_credit_ = 0ULL;
+                    }
                     it->second->closed_ = true;
+                    it->second->body_eof_ = true;
                     it->second->stop_source_.request_stop();
+                    it->second->recv_signal_.notifyDeferred(c->server_->deferred_wakes_);
                     if (it->second->send_ring_)
                         it->second->send_ring_->markClosed(c->server_->deferred_wakes_);
                     c->streams_.erase(it);
@@ -960,8 +1120,27 @@ namespace netdisk::core::http3
             return;
         last_conn_ = target;
         ngtcp2_pkt_info pi{};
-        if (::ngtcp2_conn_read_pkt(target->conn_, &target->path_, &pi, udata, len, ts) != 0)
+        const int read_rc =
+            ::ngtcp2_conn_read_pkt(target->conn_, &target->path_, &pi, udata, len, ts);
+        if (read_rc != 0)
+        {
+            ngtcp2_ccerr ccerr{};
+            ::ngtcp2_ccerr_set_application_error(&ccerr, NGHTTP3_H3_MESSAGE_ERROR, nullptr, 0);
+            std::array<std::uint8_t, 1280> buf{};
+            ngtcp2_path_storage ps{};
+            ::ngtcp2_path_storage_zero(&ps);
+            const auto cn = ::ngtcp2_conn_write_connection_close(
+                target->conn_, &ps.path, nullptr, buf.data(), buf.size(), &ccerr, ts);
+            if (cn > 0)
+            {
+                std::size_t off = 0UZ;
+                (void)sender_.sendBatch(
+                    sock_, reinterpret_cast<const sockaddr*>(&target->remote_addr_),
+                    target->remote_len_, reinterpret_cast<const std::byte*>(buf.data()),
+                    static_cast<std::size_t>(cn), static_cast<std::size_t>(cn), false, off);
+            }
             target->closed_ = true;
+        }
         else
             target->need_write_ = true;
     }
@@ -1043,7 +1222,7 @@ namespace netdisk::core::http3
                     {
                         auto done = std::move(*self_->drain_done_);
                         self_->drain_done_.reset();
-                        done();
+                        asio::post(self_->strand_, std::move(done));
                     }
                 }
         } guard{this};
@@ -1186,7 +1365,8 @@ namespace netdisk::core::http3
         }
         flushWakes();
         processDispatchQueue();
-        if (!draining_)
+        snapshotActiveStats();
+        if (!draining_ || active_handlers_ > 0UZ)
         {
             armTimer(ts);
             armRead();
@@ -1232,21 +1412,21 @@ namespace netdisk::core::http3
             [self = shared_from_this()](boost::system::error_code ec)
             {
                 self->timer_armed_ = false;
-                if (!ec && !self->draining_)
+                if (!ec && (!self->draining_ || self->active_handlers_ > 0UZ))
                     self->pumpOnce(d::nowNs());
             });
     }
 
     void Server::Impl::armRead()
     {
-        if (read_waiting_ || draining_ || !sock_.is_open())
+        if (read_waiting_ || (draining_ && active_handlers_ == 0UZ) || !sock_.is_open())
             return;
         read_waiting_ = true;
         sock_.async_wait(asio::ip::udp::socket::wait_read,
                          [self = shared_from_this()](boost::system::error_code ec)
                          {
                              self->read_waiting_ = false;
-                             if (!ec && !self->draining_)
+                             if (!ec && (!self->draining_ || self->active_handlers_ > 0UZ))
                                  self->pumpOnce(d::nowNs());
                          });
     }
@@ -1254,12 +1434,19 @@ namespace netdisk::core::http3
     void Server::Impl::closeAllForDrain() noexcept
     {
         const auto ts = d::nowNs();
+        drain_done_.reset();
+        if (drain_timer_armed_)
+        {
+            drain_timer_armed_ = false;
+            drain_timer_.cancel();
+        }
         for (auto& c : conns_)
         {
             sendConnectionClose(c.get(), ts);
             removeConn(c.get());
         }
         conns_.clear();
+        snapshotActiveStats();
         pending_tx_.clear();
         flushWakes();
         boost::system::error_code ignored;
@@ -1281,21 +1468,118 @@ namespace netdisk::core::http3
         return impl_->stream_->response_started_;
     }
 
+    auto ResponseStream::bodyEof() const noexcept -> bool
+    {
+        return impl_->stream_->body_eof_ && impl_->stream_->recv_buf_.size() == 0UZ;
+    }
+
+    auto ResponseStream::bodyTrailers() const noexcept -> const Headers&
+    {
+        return impl_->stream_->req_.trailers_;
+    }
+
+    auto ResponseStream::sendInterim(unsigned status, const Headers& headers) -> bool
+    {
+        auto server = impl_->server_.lock();
+        if (!server || impl_->conn_->closed_ || impl_->stream_->closed_ || !impl_->conn_->h3_ ||
+            impl_->stream_->response_started_)
+            return false;
+        const std::string status_str = std::to_string(status);
+        std::vector<nghttp3_nv> nva;
+        nva.reserve(1UZ + headers.size());
+        nva.push_back(d::makeNv(":status", status_str));
+        for (const auto& [k, v] : headers)
+            nva.push_back(d::makeNv(k, v));
+        const int rv = ::nghttp3_conn_submit_info(impl_->conn_->h3_, impl_->stream_->sid_,
+                                                  nva.data(), nva.size());
+        if (rv != 0)
+            return false;
+        impl_->conn_->need_write_ = true;
+        server->schedulePump();
+        return true;
+    }
+
+    auto ResponseStream::readBody(std::span<char> out, std::stop_token stop)
+        -> cobalt::task<std::size_t>
+    {
+        auto server = impl_->server_.lock();
+        if (!server)
+            co_return 0UZ;
+        auto& conn = *impl_->conn_;
+        auto& st = *impl_->stream_;
+        if (out.empty())
+            co_return 0UZ;
+
+        auto release_credit = [&]() noexcept
+        {
+            if (st.held_rx_credit_ > 0ULL && st.recv_buf_.size() <= max_stream_recv_buffer / 2UZ &&
+                !conn.closed_ && !st.closed_ && conn.conn_)
+            {
+                const std::uint64_t credit = st.held_rx_credit_;
+                st.held_rx_credit_ = 0ULL;
+                (void)::ngtcp2_conn_extend_max_stream_offset(conn.conn_, st.sid_, credit);
+                ::ngtcp2_conn_extend_max_offset(conn.conn_, credit);
+                conn.need_write_ = true;
+                server->schedulePump();
+            }
+        };
+
+        auto byte_out = std::span(reinterpret_cast<std::byte*>(out.data()), out.size());
+        if (const std::size_t got = st.recv_buf_.drain(byte_out); got > 0UZ)
+        {
+            release_credit();
+            co_return got;
+        }
+        if (st.body_eof_ || st.closed_ || conn.closed_)
+            co_return 0UZ;
+
+        auto combined = st.stop_source_.get_token();
+        std::stop_callback stop_cb(stop, [&] { st.stop_source_.request_stop(); });
+        std::stop_callback wake_cb(
+            combined,
+            [weak_s = impl_->server_, weak_st = std::weak_ptr(impl_->stream_)]
+            {
+                if (auto srv = weak_s.lock())
+                    asio::post(srv->strand_,
+                               [weak_st]
+                               {
+                                   if (auto ctx = weak_st.lock())
+                                       ctx->recv_signal_.abortNow();
+                               });
+            });
+
+        while (st.recv_buf_.size() == 0UZ && !st.body_eof_ && !st.closed_ && !conn.closed_)
+        {
+            if (combined.stop_requested())
+                throw boost::system::system_error(asio::error::operation_aborted);
+            auto [ec] = co_await cobalt::as_tuple(DataWaitOp{st.recv_signal_});
+            if (ec)
+            {
+                st.recv_signal_.reset();
+                throw boost::system::system_error(ec);
+            }
+        }
+        const std::size_t got = st.recv_buf_.drain(byte_out);
+        release_credit();
+        co_return got;
+    }
+
     auto ResponseStream::sendStaticBody(unsigned status, std::string_view content_type,
                                         std::string_view body, const Headers& extra_headers) -> void
     {
         auto server = impl_->server_.lock();
         if (!server || impl_->conn_->closed_ || impl_->stream_->closed_)
             return;
-        impl_->stream_->static_body_.assign(body);
-        impl_->stream_->static_off_ = 0UZ;
-        if (body.empty())
+        const bool head_only = impl_->stream_->req_.method_ == "HEAD";
+        if (body.empty() || head_only)
         {
             (void)server->submitResponseHeaders(impl_->conn_.get(), impl_->stream_.get(), status,
-                                                content_type, 0ULL, extra_headers, nullptr);
+                                                content_type, body.size(), extra_headers, nullptr);
             server->schedulePump();
             return;
         }
+        impl_->stream_->static_body_.assign(body);
+        impl_->stream_->static_off_ = 0UZ;
         ::nghttp3_conn_set_stream_user_data(impl_->conn_->h3_, impl_->stream_->sid_,
                                             impl_->stream_.get());
         nghttp3_data_reader dr{};
@@ -1336,6 +1620,13 @@ namespace netdisk::core::http3
         auto server = impl_->server_.lock();
         if (!server || impl_->conn_->closed_ || impl_->stream_->closed_)
             co_return;
+        if (impl_->stream_->req_.method_ == "HEAD")
+        {
+            (void)server->submitResponseHeaders(impl_->conn_.get(), impl_->stream_.get(), status,
+                                                content_type, length, extra_headers, nullptr);
+            server->schedulePump();
+            co_return;
+        }
         auto& conn = *impl_->conn_;
         auto& st = *impl_->stream_;
         auto ring = std::make_shared<d::StreamSendRing>(d::StreamSendRing::default_capacity);
@@ -1428,6 +1719,150 @@ namespace netdisk::core::http3
         }
     }
 
+    auto ResponseStream::openStreamResponse(unsigned status, std::string_view content_type,
+                                            const Headers& extra_headers) -> bool
+    {
+        auto server = impl_->server_.lock();
+        if (!server || impl_->conn_->closed_ || impl_->stream_->closed_ || !impl_->conn_->h3_)
+            return false;
+        auto& conn = *impl_->conn_;
+        auto& st = *impl_->stream_;
+        auto ring = std::make_shared<d::StreamSendRing>(d::StreamSendRing::default_capacity);
+        st.send_ring_ = ring;
+
+        ::nghttp3_conn_set_stream_user_data(conn.h3_, st.sid_, &st);
+        nghttp3_data_reader dr{};
+        dr.read_data = [](nghttp3_conn*, std::int64_t, nghttp3_vec* vec, std::size_t veccnt,
+                          std::uint32_t* pflags, void*, void* sud) -> nghttp3_ssize
+        {
+            auto* ctx = static_cast<StreamContext*>(sud);
+            if (!ctx->send_ring_ || ctx->send_ring_->closed())
+            {
+                *pflags |= NGHTTP3_DATA_FLAG_EOF;
+                return 0;
+            }
+            std::array<nghttp3_vec, 2> tmp{};
+            const auto [count, is_eof] = ctx->send_ring_->takeReadable(tmp);
+            if (count == 0UZ)
+            {
+                if (is_eof)
+                {
+                    *pflags |= NGHTTP3_DATA_FLAG_EOF;
+                    return 0;
+                }
+                return NGHTTP3_ERR_WOULDBLOCK;
+            }
+            const std::size_t out_n = std::min(count, veccnt);
+            for (std::size_t i = 0UZ; i < out_n; ++i)
+                vec[i] = tmp[i];
+            if (is_eof)
+                *pflags |= NGHTTP3_DATA_FLAG_EOF;
+            return static_cast<nghttp3_ssize>(out_n);
+        };
+        if (!server->submitResponseHeaders(&conn, &st, status, content_type, std::nullopt,
+                                           extra_headers, &dr))
+            return false;
+        st.stream_response_open_ = true;
+        server->schedulePump();
+        return true;
+    }
+
+    auto ResponseStream::writeStreamData(std::span<const char> data, bool eof, std::stop_token stop)
+        -> cobalt::task<void>
+    {
+        auto server = impl_->server_.lock();
+        if (!server || !impl_->stream_->stream_response_open_ || !impl_->stream_->send_ring_)
+            co_return;
+        auto& conn = *impl_->conn_;
+        auto& st = *impl_->stream_;
+        auto ring = st.send_ring_;
+        auto combined = st.stop_source_.get_token();
+        std::stop_callback stop_cb(stop, [&] { st.stop_source_.request_stop(); });
+        std::stop_callback wake_cb(combined,
+                                   [weak_s = impl_->server_, ring]
+                                   {
+                                       if (auto srv = weak_s.lock())
+                                           asio::post(srv->strand_, [ring]
+                                                      { ring->producer_signal_.abortNow(); });
+                                   });
+        std::size_t pos = 0UZ;
+        while (pos < data.size())
+        {
+            if (combined.stop_requested() || conn.closed_ || st.closed_ || ring->closed())
+                throw boost::system::system_error(asio::error::operation_aborted);
+            auto span = ring->writeSpan();
+            if (span.empty())
+            {
+                auto [ec] = co_await cobalt::as_tuple(DataWaitOp{ring->producer_signal_});
+                if (ec)
+                {
+                    ring->producer_signal_.reset();
+                    throw boost::system::system_error(ec);
+                }
+                continue;
+            }
+            const std::size_t take = std::min(span.size(), data.size() - pos);
+            std::memcpy(span.data(), data.data() + pos, take);
+            pos += take;
+            const bool done = eof && pos == data.size();
+            ring->commitWrite(take, done);
+            if (!conn.closed_ && !st.closed_ && conn.h3_)
+            {
+                ::nghttp3_conn_resume_stream(conn.h3_, st.sid_);
+                conn.need_write_ = true;
+                server->schedulePump();
+            }
+        }
+        if (eof && !ring->eof())
+        {
+            ring->markEof();
+            if (!conn.closed_ && !st.closed_ && conn.h3_)
+            {
+                ::nghttp3_conn_resume_stream(conn.h3_, st.sid_);
+                conn.need_write_ = true;
+                server->schedulePump();
+            }
+        }
+    }
+
+    auto ResponseStream::finishStreamResponse() noexcept -> void
+    {
+        auto server = impl_->server_.lock();
+        if (!server || !impl_->stream_->stream_response_open_ || !impl_->stream_->send_ring_)
+            return;
+        auto& conn = *impl_->conn_;
+        auto& st = *impl_->stream_;
+        st.stream_response_open_ = false;
+        if (!st.send_ring_->eof())
+            st.send_ring_->markEof();
+        if (!conn.closed_ && !st.closed_ && conn.h3_)
+        {
+            ::nghttp3_conn_resume_stream(conn.h3_, st.sid_);
+            conn.need_write_ = true;
+            server->schedulePump();
+        }
+    }
+
+    auto ResponseStream::interrupt() noexcept -> void { resetStream(h3_request_cancelled); }
+
+    auto ResponseStream::resetStream(std::uint64_t code) noexcept -> void
+    {
+        auto server = impl_->server_.lock();
+        auto& conn = *impl_->conn_;
+        auto& st = *impl_->stream_;
+        st.closed_ = true;
+        st.body_eof_ = true;
+        st.stop_source_.request_stop();
+        st.recv_signal_.abortNow();
+        if (st.send_ring_)
+            st.send_ring_->producer_signal_.abortNow();
+        if (server)
+        {
+            server->resetStream(&conn, st.sid_, code);
+            server->schedulePump();
+        }
+    }
+
     Server::Server(Executor executor, core::http::Config& config, ServerOptions options)
         : executor_(executor), config_(config),
           impl_(std::make_shared<Impl>(executor, config, std::move(options)))
@@ -1437,6 +1872,19 @@ namespace netdisk::core::http3
     Server::~Server() = default;
 
     auto Server::port() const noexcept -> std::uint16_t { return impl_->bound_port_; }
+
+    auto Server::stats() const noexcept -> ConnectionStats
+    {
+        std::lock_guard lock(impl_->stats_mu_);
+        ConnectionStats out = impl_->retired_stats_;
+        out.pkt_sent_ += impl_->active_stats_.pkt_sent_;
+        out.pkt_lost_ += impl_->active_stats_.pkt_lost_;
+        out.uso_trips_ += impl_->active_stats_.uso_trips_;
+        out.uso_latched_ = out.uso_latched_ || impl_->active_stats_.uso_latched_;
+        out.max_tx_udp_payload_size_ =
+            std::max(out.max_tx_udp_payload_size_, impl_->active_stats_.max_tx_udp_payload_size_);
+        return out;
+    }
 
     void Server::initSSL(std::string_view chain, std::string_view key)
     {
@@ -1462,10 +1910,17 @@ namespace netdisk::core::http3
     }
 
     void Server::addHandler(std::string_view method, std::string_view pattern, Handler handler,
-                            std::size_t body_limit)
+                            RouteOptions options)
     {
         impl_->routers_[utils::string::toUpperAscii(method)].insert(
-            pattern, RouteEntry{.handler_ = std::move(handler), .body_limit_ = body_limit});
+            pattern, RouteEntry{.handler_ = std::move(handler), .options_ = options});
+    }
+
+    void Server::addHandler(std::string_view method, std::string_view pattern, Handler handler,
+                            std::size_t body_limit)
+    {
+        addHandler(method, pattern, std::move(handler),
+                   RouteOptions{.body_limit_ = body_limit, .streaming_request_ = false});
     }
 
     void Server::setAuthorizationHandler(AuthorizationHandler handler)
@@ -1505,9 +1960,29 @@ namespace netdisk::core::http3
                    });
     }
 
-    void Server::requestStop(std::chrono::steady_clock::time_point /*deadline*/)
+    void Server::requestStop(std::chrono::steady_clock::time_point deadline)
     {
         impl_->draining_.store(true);
-        asio::post(impl_->strand_, [self = impl_] { self->closeAllForDrain(); });
+        asio::post(impl_->strand_,
+                   [self = impl_, deadline]
+                   {
+                       if (self->active_handlers_ == 0UZ)
+                       {
+                           self->closeAllForDrain();
+                           return;
+                       }
+                       self->drain_done_ = [self] { self->closeAllForDrain(); };
+                       self->drain_timer_armed_ = true;
+                       self->drain_timer_.expires_at(deadline);
+                       self->drain_timer_.async_wait(
+                           [self](boost::system::error_code ec)
+                           {
+                               self->drain_timer_armed_ = false;
+                               if (!ec)
+                                   self->closeAllForDrain();
+                           });
+                       self->armTimer(d::nowNs());
+                       self->armRead();
+                   });
     }
 } // namespace netdisk::core::http3

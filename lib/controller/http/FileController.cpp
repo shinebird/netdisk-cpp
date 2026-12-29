@@ -355,7 +355,8 @@ namespace netdisk::controller::http
             result["http3"] = boost::json::object{
                 { "version",                  1},
                 {    "port", config.http3_port_},
-                {"download",               true}
+                {"download",               true},
+                {  "upload",               true}
             };
         }
         if (config.tasks_ && config.tasks_->incremental_.resume_enabled_)
@@ -688,9 +689,6 @@ namespace netdisk::controller::http
                 capabilitiesJson(config, security::isAdministrator(connection, config));
             boost::beast::http::fields fields;
             fields.set(boost::beast::http::field::cache_control, "private, no-store");
-            if (config.http3_port_ != 0)
-                fields.set(boost::beast::http::field::alt_svc,
-                           "h3=\":" + std::to_string(config.http3_port_) + "\"; ma=86400");
             co_await connection.staticBodyReply(boost::beast::http::status::ok, body, body.size(),
                                                 "application/json", config, fields);
         }

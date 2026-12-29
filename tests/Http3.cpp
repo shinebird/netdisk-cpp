@@ -1,14 +1,30 @@
 #include "../lib/core/http3/StreamBuffer.hpp"
 #include "../lib/core/http3/UdpTransport.hpp"
+#include "netdisk-cpp/controller/generic/security/UserAuthenticator.hpp"
+#include "netdisk-cpp/controller/http/security/AuthorizationManager.hpp"
+#include "netdisk-cpp/controller/http/security/AuthorizationRules.hpp"
+#include "netdisk-cpp/controller/http3/Controller.hpp"
 #include "netdisk-cpp/core/http/Config.hpp"
 #include "netdisk-cpp/core/http3/ByteRingBuffer.hpp"
 #include "netdisk-cpp/core/http3/ClientSession.hpp"
 #include "netdisk-cpp/core/http3/Server.hpp"
 #include "netdisk-cpp/core/work/WorkManager.hpp"
+#include "netdisk-cpp/repository/generic/UserRepository.hpp"
+#include "netdisk-cpp/repository/sqlite/DownloadRepository.hpp"
+#include "netdisk-cpp/service/generic/files/FileSearch.hpp"
+#include "netdisk-cpp/service/generic/session/SessionService.hpp"
+#include "netdisk-cpp/service/generic/transfer/BatchDownloadService.hpp"
+#include "netdisk-cpp/service/http/ArchiveDigest.hpp"
+#include "netdisk-cpp/service/http/ArchiveTickets.hpp"
+#include "netdisk-cpp/service/http/BatchUploadReceipts.hpp"
+#include "netdisk-cpp/service/http/BrowserDownload.hpp"
+#include "netdisk-cpp/utils/Sha256.hpp"
 #include "netdisk-cpp/utils/ssl/TrustStore.hpp"
 #include "netdisk-cpp/utils/string/StringUtils.hpp"
+#include "netdisk-cpp/utils/url/HTTPParamEncodings.hpp"
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -27,8 +43,16 @@
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/address.hpp>
 #include <boost/asio/ip/udp.hpp>
+#include <boost/asio/steady_timer.hpp>
+#include <boost/beast/http/verb.hpp>
+#include <boost/cobalt/join.hpp>
+#include <boost/cobalt/op.hpp>
 #include <boost/cobalt/run.hpp>
 #include <boost/cobalt/task.hpp>
+#include <boost/json.hpp>
+#include <boost/scope/scope_exit.hpp>
+
+#include <SQLiteCpp/SQLiteCpp.h>
 
 #include <openssl/asn1.h>
 #include <openssl/bio.h>
@@ -383,6 +407,721 @@ namespace
         server_thread.join();
         workers.join();
     }
+
+    auto makeSingleFileTar(std::string_view entry_name, std::string_view payload) -> std::string
+    {
+        std::string out(512UZ, '\0');
+        std::memcpy(out.data(), entry_name.data(), std::min<std::size_t>(entry_name.size(), 99UZ));
+        std::memcpy(out.data() + 100, "0000644\0", 8);
+        std::memcpy(out.data() + 108, "0000000\0", 8);
+        std::memcpy(out.data() + 116, "0000000\0", 8);
+        char size_oct[12]{};
+        std::snprintf(size_oct, sizeof(size_oct), "%011llo",
+                      static_cast<unsigned long long>(payload.size()));
+        std::memcpy(out.data() + 124, size_oct, 12);
+        std::memcpy(out.data() + 136, "00000000000\0", 12);
+        std::memset(out.data() + 148, ' ', 8);
+        out[156] = '0';
+        std::memcpy(out.data() + 257, "ustar\0", 6);
+        std::memcpy(out.data() + 263, "00", 2);
+        unsigned sum = 0U;
+        for (std::size_t i = 0; i < 512UZ; ++i)
+            sum += static_cast<unsigned char>(out[i]);
+        char cksum[8]{};
+        std::snprintf(cksum, sizeof(cksum), "%06o", sum);
+        std::memcpy(out.data() + 148, cksum, 6);
+        out[154] = '\0';
+        out[155] = ' ';
+        out.append(payload);
+        const std::size_t pad = (512UZ - (payload.size() % 512UZ)) % 512UZ;
+        out.append(pad, '\0');
+        out.append(1024UZ, '\0');
+        return out;
+    }
+
+    auto sha256Raw(std::string_view data) -> std::string
+    {
+        netdisk::utils::Sha256 h;
+        h.add(data);
+        return h.digest();
+    }
+
+    struct TestUserStore
+    {
+            netdisk::repository::User user_;
+
+            auto invalidUser() const -> netdisk::repository::User
+            {
+                auto out = user_;
+                out.setId(netdisk::data::User::invalid_id_);
+                out.setUsername({});
+                out.setPassword({});
+                return out;
+            }
+
+            auto findById(std::int64_t id) -> netdisk::repository::User
+            {
+                return id == user_.getId() ? user_ : invalidUser();
+            }
+
+            auto findByName(std::string_view name) -> netdisk::repository::User
+            {
+                return name == user_.getUsername() ? user_ : invalidUser();
+            }
+
+            [[nodiscard]] auto identity() const -> std::string { return "test-memory-users"; }
+    };
+
+    void testLegacyDownloadSchemaMigration()
+    {
+        const auto dir = std::filesystem::temp_directory_path() / "netdisk_h3_legacy_db_test";
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::create_directories(dir);
+        struct Cleanup
+        {
+                std::filesystem::path p_;
+                ~Cleanup()
+                {
+                    std::error_code e;
+                    std::filesystem::remove_all(p_, e);
+                }
+        } cleanup{dir};
+
+        // Seed legacy schema without 'http3' / 'http3-auto'.
+        {
+            SQLite::Database db((dir / "downloads.db").string(),
+                                SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE);
+            db.exec(
+                "CREATE TABLE download_task("
+                "task_id TEXT PRIMARY KEY, server TEXT NOT NULL, username TEXT NOT NULL,"
+                "protocol TEXT NOT NULL CHECK(protocol IN ('http','grpc')),"
+                "remote_path TEXT NOT NULL, local_path TEXT NOT NULL,"
+                "stage_identity TEXT NOT NULL, file_version TEXT NOT NULL,"
+                "prefix_sha256 BLOB NOT NULL, expected_sha256 BLOB NOT NULL,"
+                "final_sha256 BLOB NOT NULL,"
+                "state TEXT NOT NULL CHECK(state IN "
+                "('DOWNLOADING','PAUSED','STALE','FAILED','READY','PUBLISHING')),"
+                "file_size INTEGER NOT NULL CHECK(file_size>=0),"
+                "confirmed_bytes INTEGER NOT NULL CHECK(confirmed_bytes BETWEEN 0 AND file_size),"
+                "grpc_port INTEGER NOT NULL CHECK(grpc_port BETWEEN 0 AND 65535),"
+                "overwrite INTEGER NOT NULL CHECK(overwrite IN (0,1)),"
+                "updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')))");
+            SQLite::Statement ins(
+                db, "INSERT INTO download_task("
+                    "task_id,server,username,protocol,remote_path,local_path,stage_identity,"
+                    "file_version,prefix_sha256,expected_sha256,final_sha256,state,file_size,"
+                    "confirmed_bytes,grpc_port,overwrite) VALUES("
+                    "'legacy1','https://127.0.0.1:8443','u','http','/r','/l','sid','v1',"
+                    "?,X'',X'','PAUSED',10,0,0,0)");
+            const std::string pfx(32, '\x11');
+            ins.bind(1, pfx.data(), 32);
+            ins.exec();
+        }
+
+        netdisk::repository::sqlite::DownloadRepository repo(dir,
+                                                             netdisk::repository::OpenMode::create);
+        const auto legacy = repo.load("legacy1");
+        require(legacy.protocol_ == "http" && legacy.size_ == 10, "Legacy row lost on migration");
+
+        auto rec_h3 = legacy;
+        rec_h3.task_ = "h3_task";
+        rec_h3.protocol_ = "http3";
+        repo.insert(rec_h3);
+        auto rec_auto = legacy;
+        rec_auto.task_ = "h3_auto_task";
+        rec_auto.protocol_ = "http3-auto";
+        repo.insert(rec_auto);
+        require(repo.load("h3_task").protocol_ == "http3", "http3 insert after migration failed");
+        require(repo.load("h3_auto_task").protocol_ == "http3-auto",
+                "http3-auto insert after migration failed");
+        std::cout << "PASS legacy download_task SQLite migration\n";
+    }
+
+    auto testPhase2Primitives() -> cobalt::task<void>
+    {
+        const auto good = generateSelfSignedCert("IP:127.0.0.1");
+        const auto tmp = std::filesystem::temp_directory_path();
+        const auto ca_path = tmp / "netdisk_h3_p2_ca.pem";
+        struct Cleanup
+        {
+                std::filesystem::path a_;
+                ~Cleanup()
+                {
+                    std::error_code e;
+                    std::filesystem::remove(a_, e);
+                }
+        } cleanup{ca_path};
+        const auto trust = makeTrustStore(good.cert_pem_, ca_path);
+
+        asio::io_context io;
+        netdisk::core::work::WorkManager workers(io.get_executor(), {});
+        netdisk::core::http::Config config(8443, 1, nullptr, nullptr, nullptr, workers);
+
+        std::string server_trailer_digest;
+        std::size_t server_stream_bytes = 0UZ;
+        std::atomic_bool drain_handler_finished{false};
+
+        h3::Server server(io.get_executor(), config,
+                          {.max_udp_payload_ = 1452UZ, .uso_mode_ = "auto", .uso_latch_ = true});
+        server.setAuthorizationHandler(
+            [](const h3::Request& req, netdisk::core::http::Config&, std::int64_t& owner)
+            {
+                owner = 7;
+                return req.header("x-test-auth") == "ok";
+            });
+        // Streaming 18 MiB upload (> 4 MiB backpressure & > 16 MiB flow control window) + trailer
+        // + 100-continue.
+        server.addHandler(
+            "POST", "/stream-upload",
+            [&](h3::ResponseStream& resp, const h3::Request& req, const boost::urls::matches&,
+                netdisk::core::http::Config&, std::uint64_t) -> cobalt::task<void>
+            {
+                if (req.header("x-reject") == "1")
+                {
+                    resp.errorReply(403U, "rejected-early");
+                    co_return;
+                }
+                if (req.header("expect") == "100-continue")
+                    require(resp.sendInterim(100U), "sendInterim(100) failed");
+                std::array<char, 64UZ * 1024UZ> buf{};
+                std::size_t total = 0UZ;
+                while (const std::size_t n = co_await resp.readBody(buf))
+                    total += n;
+                server_stream_bytes = total;
+                server_trailer_digest =
+                    std::string(resp.bodyTrailers().empty() ? std::string_view{}
+                                                            : resp.bodyTrailers().front().second);
+                resp.sendStaticBody(200U, "text/plain",
+                                    std::to_string(total) + "|" + server_trailer_digest);
+            },
+            h3::RouteOptions{.body_limit_ = 0UZ, .streaming_request_ = true});
+        // Full-duplex echo: sends ACK line for each 64 KiB chunk while still reading body.
+        server.addHandler("POST", "/duplex",
+                          [](h3::ResponseStream& resp, const h3::Request&,
+                             const boost::urls::matches&, netdisk::core::http::Config&,
+                             std::uint64_t) -> cobalt::task<void>
+                          {
+                              require(resp.openStreamResponse(200U, "application/x-ndjson"),
+                                      "openStreamResponse failed");
+                              std::array<char, 64UZ * 1024UZ> buf{};
+                              std::size_t total = 0UZ;
+                              while (const std::size_t n = co_await resp.readBody(buf))
+                              {
+                                  total += n;
+                                  const std::string line = std::to_string(total) + "\n";
+                                  co_await resp.writeStreamData(line, false);
+                              }
+                              co_await resp.writeStreamData({}, true);
+                              resp.finishStreamResponse();
+                          },
+                          h3::RouteOptions{.body_limit_ = 0UZ, .streaming_request_ = true});
+        // Slow handler to verify graceful drain waits instead of dropping immediately.
+        server.addHandler("GET", "/slow",
+                          [&](h3::ResponseStream& resp, const h3::Request&,
+                              const boost::urls::matches&, netdisk::core::http::Config&,
+                              std::uint64_t) -> cobalt::task<void>
+                          {
+                              asio::steady_timer t(co_await cobalt::this_coro::executor);
+                              t.expires_after(std::chrono::milliseconds(150));
+                              co_await t.async_wait(cobalt::use_op);
+                              drain_handler_finished.store(true);
+                              resp.sendStaticBody(200U, "text/plain", "drained-ok");
+                          });
+
+        server.initSSL(good.cert_pem_, good.key_pem_);
+        server.prepare({asio::ip::make_address("127.0.0.1"), 0});
+        const std::uint16_t port = server.port();
+        server.start([](std::exception_ptr) {});
+        std::jthread server_thread([&] { io.run(); });
+        std::shared_ptr<h3::ClientSession> session;
+        const boost::scope::scope_exit stop_p2(
+            [&]
+            {
+                if (session)
+                    session->close();
+                server.requestStop(std::chrono::steady_clock::now() + std::chrono::seconds(2));
+                workers.requestStop();
+                if (server_thread.joinable())
+                    server_thread.join();
+                workers.join();
+            });
+
+        const asio::ip::udp::endpoint ep(asio::ip::make_address("127.0.0.1"), port);
+        const auto ex = co_await cobalt::this_coro::executor;
+        h3::ClientTlsOptions tls_opts{.verify_peer_ = true, .trust_ = trust};
+        session = co_await h3::ClientSession::connect(ex, ep, "127.0.0.1", tls_opts,
+                                                      std::chrono::seconds(5));
+
+        // 1. Early 403 rejection before sending body.
+        {
+            const std::vector<std::pair<std::string, std::string>> hdrs{
+                {"x-test-auth",           "ok"},
+                {   "x-reject",            "1"},
+                {     "expect", "100-continue"},
+            };
+            auto st = session->openStreamingStream("POST", "127.0.0.1", "/stream-upload", hdrs);
+            const unsigned interim = co_await st->asyncReadInterim();
+            require(interim == 403U, "Expected early 403 from asyncReadInterim");
+            const auto resp = co_await st->asyncReadHeaders();
+            require(resp.status_code_ == 403U && co_await readAll(st) == "rejected-early",
+                    "Early 403 response mismatch");
+        }
+
+        // 2. 18 MiB streaming upload + 100-continue + Content-Digest trailer.
+        {
+            const std::size_t total_len = 18UZ * 1024UZ * 1024UZ + 123UZ;
+            std::string payload(total_len, 'Z');
+            const std::string expected_digest =
+                netdisk::service::http::contentDigest(sha256Raw(payload));
+            const std::vector<std::pair<std::string, std::string>> hdrs{
+                {"x-test-auth",             "ok"},
+                {     "expect",   "100-continue"},
+                {    "trailer", "content-digest"},
+            };
+            auto st =
+                session->openStreamingStream("POST", "127.0.0.1", "/stream-upload", hdrs, true);
+            require((co_await st->asyncReadInterim()) == 100U, "Expected 100 Continue");
+            for (std::size_t off = 0UZ; off < total_len; off += 256UZ * 1024UZ)
+            {
+                const std::size_t n = std::min(256UZ * 1024UZ, total_len - off);
+                co_await st->asyncWriteData(
+                    std::span(reinterpret_cast<const std::byte*>(payload.data() + off), n), false);
+            }
+            co_await st->asyncWriteData({}, true);
+            const std::vector<std::pair<std::string, std::string>> tr{
+                {"content-digest", expected_digest},
+            };
+            st->submitTrailers(tr);
+            const auto resp = co_await st->asyncReadHeaders();
+            require(resp.status_code_ == 200U, "Streaming upload status mismatch");
+            const auto body = co_await readAll(st);
+            require(body == std::to_string(total_len) + "|" + expected_digest,
+                    "Streaming upload body/trailer mismatch");
+            require(server_stream_bytes == total_len && server_trailer_digest == expected_digest,
+                    "Server streaming upload check failed");
+        }
+
+        // 3. Full-duplex NDJSON ACKs while uploading.
+        {
+            const std::vector<std::pair<std::string, std::string>> hdrs{
+                {"x-test-auth", "ok"},
+            };
+            auto st = session->openStreamingStream("POST", "127.0.0.1", "/duplex", hdrs, false);
+            const std::string chunk(64UZ * 1024UZ, 'D');
+            std::string acks;
+            auto writer = [&]() -> cobalt::task<void>
+            {
+                for (int i = 0; i < 4; ++i)
+                {
+                    co_await st->asyncWriteData(
+                        std::span(reinterpret_cast<const std::byte*>(chunk.data()), chunk.size()),
+                        i == 3);
+                }
+            };
+            auto reader = [&]() -> cobalt::task<void>
+            {
+                const auto resp = co_await st->asyncReadHeaders();
+                require(resp.status_code_ == 200U, "Duplex status mismatch");
+                acks = co_await readAll(st);
+            };
+            co_await cobalt::join(writer(), reader());
+            require(acks.find("262144\n") != std::string::npos, "Duplex final ACK missing");
+        }
+
+        // 4. Stats check + graceful drain waiting for in-flight handler.
+        const auto cstats = session->stats();
+        const auto sstats = server.stats();
+        require(cstats.pkt_sent_ > 0ULL && sstats.pkt_sent_ > 0ULL,
+                "ConnectionStats pkt_sent == 0");
+        {
+            const std::vector<std::pair<std::string, std::string>> hdrs{
+                {"x-test-auth", "ok"},
+            };
+            auto slow = session->openStream("GET", "127.0.0.1", "/slow", hdrs);
+            asio::steady_timer trigger(ex);
+            trigger.expires_after(std::chrono::milliseconds(30));
+            co_await trigger.async_wait(cobalt::use_op);
+            server.requestStop(std::chrono::steady_clock::now() + std::chrono::seconds(3));
+            const auto resp = co_await slow->asyncReadHeaders();
+            require(resp.status_code_ == 200U && co_await readAll(slow) == "drained-ok",
+                    "Graceful drain failed to complete in-flight handler");
+            require(drain_handler_finished.load(), "Drain finished before handler");
+        }
+        session->close();
+        session.reset();
+        std::cout << "PASS Phase 2 core/http3 streaming, backpressure, trailers, 100-continue, "
+                     "duplex, stats, graceful drain\n";
+    }
+
+    auto testPhase2Routes() -> cobalt::task<void>
+    {
+        namespace json = boost::json;
+        const auto good = generateSelfSignedCert("IP:127.0.0.1");
+        const auto root = std::filesystem::temp_directory_path() / "netdisk_h3_p2_routes";
+        std::error_code ec;
+        std::filesystem::remove_all(root, ec);
+        std::filesystem::create_directories(root / "files");
+        std::filesystem::create_directories(root / "extract_ok");
+        std::filesystem::create_directories(root / "extract_bad");
+        struct Cleanup
+        {
+                std::filesystem::path p_;
+                ~Cleanup()
+                {
+                    std::error_code e;
+                    std::filesystem::remove_all(p_, e);
+                }
+        } cleanup{root};
+
+        const auto ca_path = root / "ca.pem";
+        const auto trust = makeTrustStore(good.cert_pem_, ca_path);
+        const auto sample = root / "files" / "sample.txt";
+        {
+            std::ofstream out(sample, std::ios::binary);
+            out << "phase2-route-payload";
+        }
+
+        asio::io_context io;
+        netdisk::core::work::WorkManager workers(io.get_executor(), {});
+        TestUserStore raw_store;
+        raw_store.user_.setId(1);
+        raw_store.user_.setUsername("alice");
+        raw_store.user_.setPassword("secret123");
+        raw_store.user_.setAuth(netdisk::data::User::Auth::administrator);
+        auto user_store = netdisk::repository::UserStore(&raw_store);
+        netdisk::controller::security::UserAuthenticator auth;
+        netdisk::controller::http::security::AuthorizationManager auth_mgr;
+        using enum boost::beast::http::verb;
+        auth_mgr.addAuthorizationHandler(
+            head, "/service/file/batchDownload/item/{name}",
+            netdisk::controller::http::security::authorization_rules::serviceGet);
+        auth_mgr.addAuthorizationHandler(
+            get, "/service/{path+}",
+            netdisk::controller::http::security::authorization_rules::serviceGet);
+        auth_mgr.addAuthorizationHandler(
+            post, "/service/{path+}",
+            netdisk::controller::http::security::authorization_rules::servicePost);
+
+        netdisk::core::http::Config config(8443, 1, &user_store, &auth, &auth_mgr, workers);
+        config.searches_ = std::make_shared<netdisk::service::files::SearchBudget>();
+        netdisk::service::transfer::BatchDownloadService batches(
+            [&auth](std::string_view name, std::string_view digest)
+            {
+                if (auto tokens = auth.getTokens(std::string(name)))
+                    for (const auto& t : *tokens)
+                        if (sha256Raw(t) == digest)
+                            return true;
+                return false;
+            },
+            workers.drainToken());
+        config.batches_ = &batches;
+        netdisk::service::session::SessionService sessions(
+            workers, user_store,
+            [&auth](std::int64_t owner, const std::string& token,
+                    const std::optional<std::string>& verified)
+            { return auth.revoke(owner, token, verified); });
+        config.sessions_ = &sessions;
+        auto files = std::make_shared<netdisk::service::http::FileDownloads>(io.get_executor(),
+                                                                             workers.drainToken());
+        auto tickets = std::make_shared<netdisk::service::http::ArchiveTickets>(
+            io.get_executor(), workers.drainToken());
+        auto receipts =
+            std::make_shared<netdisk::service::http::BatchUploadReceipts>(io.get_executor());
+        netdisk::core::http::config::CORSRegistration cors;
+        cors.setAllowHeaders(boost::beast::http::field::unknown);
+        cors.setAllowMethods(get, post, delete_, put, options);
+        cors.setAllowOrigin("*");
+        cors.setMaxAge(3600);
+        config.getCORS().addMapping("/{path+}", std::move(cors));
+
+        h3::Server server(io.get_executor(), config,
+                          {.max_udp_payload_ = 1452UZ, .uso_mode_ = "auto", .uso_latch_ = true});
+        netdisk::controller::http3::registerAll(server, receipts,
+                                                {.files_ = files, .tickets_ = tickets});
+        server.initSSL(good.cert_pem_, good.key_pem_);
+        server.prepare({asio::ip::make_address("127.0.0.1"), 0});
+        const std::uint16_t port = server.port();
+        config.http3_port_ = port;
+        server.start([](std::exception_ptr) {});
+        workers.start();
+        std::jthread server_thread([&] { io.run(); });
+        std::shared_ptr<h3::ClientSession> session;
+        const boost::scope::scope_exit stop_routes(
+            [&]
+            {
+                if (session)
+                    session->close();
+                server.requestStop(std::chrono::steady_clock::now() + std::chrono::seconds(2));
+                workers.requestStop();
+                if (server_thread.joinable())
+                    server_thread.join();
+                workers.join();
+            });
+
+        const asio::ip::udp::endpoint ep(asio::ip::make_address("127.0.0.1"), port);
+        const std::string authority = "127.0.0.1:" + std::to_string(port);
+        const auto ex = co_await cobalt::this_coro::executor;
+        session = co_await h3::ClientSession::connect(
+            ex, ep, "127.0.0.1", {.verify_peer_ = true, .trust_ = trust}, std::chrono::seconds(5));
+
+        auto doReq =
+            [&](std::string_view method, std::string_view path, const h3::Headers& hdrs,
+                std::string body = {}) -> cobalt::task<std::pair<h3::ResponseHeaders, std::string>>
+        {
+            auto st = session->openStream(method, authority, path, hdrs, std::move(body));
+            auto rh = co_await st->asyncReadHeaders();
+            auto rb = co_await readAll(st);
+            co_return {std::move(rh), std::move(rb)};
+        };
+
+        // 1. OPTIONS CORS preflight
+        {
+            const auto [rh, rb] = co_await doReq(
+                "OPTIONS", "/service/capabilities",
+                {
+                    {                       "origin", "https://" + authority},
+                    {"access-control-request-method",                  "GET"}
+            });
+            require(rh.status_code_ == 204U && rh.header("access-control-allow-origin") == "*",
+                    "OPTIONS CORS preflight failed");
+        }
+        // 2. POST /login over HTTP/3
+        std::string token;
+        {
+            const std::string body = R"({"username":"alice","password":"secret123"})";
+            const auto [rh, rb] = co_await doReq("POST", "/login",
+                                                 {
+                                                     {"content-type", "application/json"}
+            },
+                                                 body);
+            require(rh.status_code_ == 200U, "POST /login failed");
+            const auto doc = json::parse(rb);
+            require(doc.at("loginStatus") == "success", "loginStatus != success");
+            token = std::string(doc.at("Token").as_string());
+        }
+        const h3::Headers auth_hdr{
+            {"username", "alice"},
+            {   "token",   token}
+        };
+        const h3::Headers auth_json{
+            {    "username",                "alice"},
+            {       "token",                  token},
+            {"content-type",     "application/json"},
+            {      "origin", "https://" + authority},
+        };
+
+        // 3. GET /service/capabilities verifies http3.upload == true
+        {
+            const auto [rh, rb] = co_await doReq("GET", "/service/capabilities", auth_hdr);
+            require(rh.status_code_ == 200U, "capabilities failed");
+            const auto doc = json::parse(rb);
+            require(doc.at("http3").at("upload") == true && doc.at("http3").at("download") == true,
+                    "capabilities.http3 flags mismatch");
+        }
+
+        // 4. Archive upload: reject Transfer-Encoding: chunked (RFC 9114), reject bad digest,
+        //    accept valid Content-Digest trailer.
+        const std::string tar_bytes = makeSingleFileTar("hello.txt", "h3-archive-ok");
+        const std::string tar_digest = netdisk::service::http::contentDigest(sha256Raw(tar_bytes));
+        {
+            h3::Headers bad_te = auth_hdr;
+            bad_te.emplace_back("content-type", "application/octet-stream");
+            bad_te.emplace_back("transfer-encoding", "chunked");
+            bad_te.emplace_back("trailer", "content-digest");
+            bad_te.emplace_back(
+                "netdisk-archive-directory",
+                netdisk::utils::url::encodeBase64((root / "extract_bad").string()).value());
+            bad_te.emplace_back("netdisk-archive-method", "tar");
+            bool rejected = false;
+            try
+            {
+                auto te_session = co_await h3::ClientSession::connect(
+                    ex, ep, "127.0.0.1", {.verify_peer_ = true, .trust_ = trust},
+                    std::chrono::seconds(5));
+                auto st = te_session->openStreamingStream(
+                    "POST", authority, "/service/file/upload/archive", bad_te, true);
+                const auto resp = co_await st->asyncReadHeaders();
+                rejected = (resp.status_code_ == 400U);
+                te_session->close();
+            }
+            catch (const std::exception&)
+            {
+                rejected = true;
+            }
+            require(
+                rejected,
+                "HTTP/3 archive upload must reject Transfer-Encoding: chunked (400 or H3 error)");
+        }
+        {
+            h3::Headers hdrs = auth_hdr;
+            hdrs.emplace_back("content-type", "application/octet-stream");
+            hdrs.emplace_back("trailer", "content-digest");
+            hdrs.emplace_back(
+                "netdisk-archive-directory",
+                netdisk::utils::url::encodeBase64((root / "extract_bad").string()).value());
+            hdrs.emplace_back("netdisk-archive-method", "tar");
+            auto st = session->openStreamingStream("POST", authority,
+                                                   "/service/file/upload/archive", hdrs, true);
+            co_await st->asyncWriteData(
+                std::span(reinterpret_cast<const std::byte*>(tar_bytes.data()), tar_bytes.size()),
+                true);
+            const std::string bad_digest =
+                netdisk::service::http::contentDigest(std::string(32, '\xAA'));
+            const std::vector<std::pair<std::string, std::string>> tr{
+                {"content-digest", bad_digest},
+            };
+            st->submitTrailers(tr);
+            const auto resp = co_await st->asyncReadHeaders();
+            require(resp.status_code_ == 422U, "Tampered Content-Digest trailer must return 422");
+        }
+        {
+            h3::Headers hdrs = auth_hdr;
+            hdrs.emplace_back("content-type", "application/octet-stream");
+            hdrs.emplace_back("trailer", "content-digest");
+            hdrs.emplace_back(
+                "netdisk-archive-directory",
+                netdisk::utils::url::encodeBase64((root / "extract_ok").string()).value());
+            hdrs.emplace_back("netdisk-archive-method", "tar");
+            auto st = session->openStreamingStream("POST", authority,
+                                                   "/service/file/upload/archive", hdrs, true);
+            co_await st->asyncWriteData(
+                std::span(reinterpret_cast<const std::byte*>(tar_bytes.data()), tar_bytes.size()),
+                true);
+            const std::vector<std::pair<std::string, std::string>> tr{
+                {"content-digest", tar_digest},
+            };
+            st->submitTrailers(tr);
+            const auto resp = co_await st->asyncReadHeaders();
+            require(resp.status_code_ == 200U, "Valid HTTP/3 archive upload must return 200");
+            const auto body = co_await readAll(st);
+            require(json::parse(body).at("state") == "COMMITTED", "Archive receipt not COMMITTED");
+            std::ifstream check(root / "extract_ok" / "hello.txt", std::ios::binary);
+            std::string extracted((std::istreambuf_iterator<char>(check)), {});
+            require(extracted == "h3-archive-ok", "Extracted file content mismatch");
+        }
+
+        // 5. File query / info / listFiles / checkFileExists / search
+        {
+            const std::string pjson = json::serialize(json::object{
+                {"path", (root / "files").string()}
+            });
+            const auto [lr, lb] = co_await doReq("POST", "/service/file/list", auth_json, pjson);
+            require(lr.status_code_ == 200U && lb.find("sample.txt") != std::string::npos,
+                    "POST /service/file/list failed");
+            const std::string ijson = json::serialize(json::object{
+                {"path", sample.string()}
+            });
+            const auto [ir, ib] = co_await doReq("POST", "/service/file/info", auth_json, ijson);
+            require(ir.status_code_ == 200U && ib.find("sample.txt") != std::string::npos,
+                    "POST /service/file/info failed");
+            const auto [cr, cb] =
+                co_await doReq("POST", "/service/file/checkFileExists", auth_json, ijson);
+            require(cr.status_code_ == 200U && cb == "true", "checkFileExists failed");
+            const auto [lfr, lfb] =
+                co_await doReq("POST", "/service/file/listFiles", auth_json, pjson);
+            require(lfr.status_code_ == 200U && lfb.find("sample.txt") != std::string::npos,
+                    "listFiles failed");
+            const std::string sjson = json::serialize(json::object{
+                {"path", (root / "files").string()},
+                {"name",                  "sample"}
+            });
+            const auto [sr, sb] = co_await doReq("POST", "/service/file/search", auth_json, sjson);
+            require(sr.status_code_ == 200U && sb.find("sample.txt") != std::string::npos,
+                    "search failed");
+        }
+
+        // 6. Batch download create/list/item(GET+HEAD)/revoke
+        {
+            const std::string bjson = json::serialize(json::object{
+                {"path", (root / "files").string()}
+            });
+            const auto [cr, cb] =
+                co_await doReq("POST", "/service/file/batchDownload/create", auth_json, bjson);
+            require(cr.status_code_ == 200U, "batchDownload/create failed");
+            const auto created = json::parse(cb);
+            const std::string batch_id(created.at("batchId").as_string());
+            const auto& first_item = created.at("items").as_array().at(0);
+            const std::string item_path = "/service/file/batchDownload/item/" +
+                                          std::string(first_item.at("name").as_string()) +
+                                          "?key=" + std::string(first_item.at("key").as_string());
+            const auto [hr, hb] = co_await doReq("HEAD", item_path, {});
+            require(hr.status_code_ == 200U && hb.empty(), "batchDownload HEAD failed");
+            const auto [gr, gb] = co_await doReq("GET", item_path, {});
+            require(gr.status_code_ == 200U && !gb.empty(), "batchDownload GET failed");
+            const auto [lr, lb] =
+                co_await doReq("POST", "/service/file/batchDownload/list", auth_json, "{}");
+            require(lr.status_code_ == 200U && lb.find(batch_id) != std::string::npos,
+                    "batchDownload/list failed");
+            const auto [rr, rb] =
+                co_await doReq("POST", "/service/file/batchDownload/revoke", auth_json,
+                               json::serialize(json::object{
+                                   {"batchId", batch_id}
+            }));
+            require(rr.status_code_ == 200U, "batchDownload/revoke failed");
+        }
+
+        // 7. Browser download ticket prepare -> save (shared FileDownloads / ArchiveTickets)
+        {
+            const std::string fjson = json::serialize(json::object{
+                {"path", sample.string()}
+            });
+            const auto [pr, pb] =
+                co_await doReq("POST", "/service/file/download/prepare", auth_json, fjson);
+            require(pr.status_code_ == 200U, "file/download/prepare failed");
+            const std::string id(json::parse(pb).at("downloadId").as_string());
+            const std::string set_cookie(pr.header("set-cookie"));
+            const std::string cookie = set_cookie.substr(0, set_cookie.find(';'));
+            const auto [sr, sb] = co_await doReq("GET", "/service/file/download/save/" + id,
+                                                 {
+                                                     {"cookie", cookie}
+            });
+            require(sr.status_code_ == 200U && sb == "phase2-route-payload",
+                    "file/download/save over H3 failed");
+        }
+        {
+            const std::string ajson = json::serialize(json::object{
+                { "paths", json::array{sample.string()}},
+                {"method",                        "tar"}
+            });
+            const auto [pr, pb] =
+                co_await doReq("POST", "/service/file/download/archive/prepare", auth_json, ajson);
+            require(pr.status_code_ == 200U, "archive/prepare failed");
+            const std::string id(json::parse(pb).at("downloadId").as_string());
+            const std::string set_cookie(pr.header("set-cookie"));
+            const std::string cookie = set_cookie.substr(0, set_cookie.find(';'));
+            const auto [sr, sb] =
+                co_await doReq("POST", "/service/file/download/archive/save?id=" + id,
+                               {
+                                   {"cookie",                 cookie},
+                                   {"origin", "https://" + authority}
+            });
+            require(sr.status_code_ == 200U && sb.find("phase2-route-payload") != std::string::npos,
+                    "archive/save over H3 failed");
+        }
+
+        // 8. WebSocket ticket, sockjs info, server/status (503 without tasks), logout
+        {
+            const auto [wr, wb] =
+                co_await doReq("POST", "/service/websocket/ticket", auth_json, "{}");
+            require(wr.status_code_ == 200U, "websocket/ticket failed");
+            const auto [ir, ib] =
+                co_await doReq("GET", "/webSocket/downloadAndExtract/info", auth_hdr);
+            require(ir.status_code_ == 200U && ib.find("websocket") != std::string::npos,
+                    "sockjsInfo failed");
+            const auto [ssr, ssb] = co_await doReq("GET", "/service/server/status", auth_hdr);
+            require(ssr.status_code_ == 503U, "server/status without monitor should be 503");
+            const auto [lor, lob] =
+                co_await doReq("POST", "/service/session/logout", auth_json, "{}");
+            require(lor.status_code_ == 200U && json::parse(lob).at("logoutStatus") == "success",
+                    "session/logout over H3 failed");
+        }
+
+        session->close();
+        session.reset();
+        std::cout
+            << "PASS Phase 2B HTTP/3 routes, CORS, archive trailer/TE checks, shared tickets\n";
+    }
 } // namespace
 
 auto main() -> int
@@ -394,7 +1133,10 @@ auto main() -> int
         testByteRingBuffer();
         testStreamSendRing();
         testUsoState();
+        testLegacyDownloadSchemaMigration();
         cobalt::run(testLoopbackRoundTrip());
+        cobalt::run(testPhase2Primitives());
+        cobalt::run(testPhase2Routes());
         std::cout << "All HTTP/3 unit tests passed\n";
         return 0;
     }

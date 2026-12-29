@@ -83,7 +83,7 @@ namespace netdisk::service::transfer
         auto field = [&](const char* name) { return std::string(data.at(name).as_string()); };
         const auto mode = field("protocol");
         if (data.at("version") != 1 || field("requestId") != key ||
-            (mode != "http" && mode != "grpc"))
+            (mode != "http" && mode != "grpc" && mode != "http3" && mode != "http3-auto"))
             throw std::runtime_error("Invalid task metadata");
         LocalUpload t;
         t.task_ = key;
@@ -98,7 +98,10 @@ namespace netdisk::service::transfer
         t.confirmed_ = data.at("confirmed").as_bool();
         if (data.try_at("delta"))
             t.delta_ = data.at("delta").as_bool();
-        t.protocol_ = mode == "grpc" ? client::Protocol::grpc : client::Protocol::http;
+        t.protocol_ = mode == "grpc"         ? client::Protocol::grpc
+                      : mode == "http3"      ? client::Protocol::http3
+                      : mode == "http3-auto" ? client::Protocol::http3_auto
+                                             : client::Protocol::http;
         t.grpc_port_ = data.at("grpcPort").to_number<std::uint16_t>();
         t.directory_ = field("directory");
         t.name_ = field("fileName");
@@ -140,23 +143,26 @@ namespace netdisk::service::transfer
         const auto paths = snapshots(path(t.task_));
         const auto& dest = !t.digest_.empty() ? paths[2] : !t.id_.empty() ? paths[1] : paths[0];
         auto text = json::serialize(json::object{
-            {"limitBytesPerSecond",                                                t.limit_},
-            {            "version",                                                       1},
-            {          "requestId",                                                 t.task_},
-            {           "uploadId",                                              hex(t.id_)},
-            {             "server",                                               t.server_},
-            {           "username",                                             t.username_},
-            {           "protocol", t.protocol_ == client::Protocol::grpc ? "grpc" : "http"},
-            {           "grpcPort",                                            t.grpc_port_},
-            {          "directory",                                            t.directory_},
-            {           "fileName",                                                 t.name_},
-            {             "source",                                               t.source_},
-            {           "fileSize",                                                 t.size_},
-            {           "identity",                                             t.identity_},
-            {              "delta",                                                t.delta_},
-            {          "confirmed",                                            t.confirmed_},
-            {             "sha256",                                          hex(t.digest_)},
-            {         "digestMode",                                             "STREAMING"}
+            {"limitBytesPerSecond",                                                                       t.limit_},
+            {            "version",                                                                              1},
+            {          "requestId",                                                                        t.task_},
+            {           "uploadId",                                                                     hex(t.id_)},
+            {             "server",                                                                      t.server_},
+            {           "username",                                                                    t.username_},
+            {           "protocol", t.protocol_ == client::Protocol::grpc         ? "grpc"
+ : t.protocol_ == client::Protocol::http3      ? "http3"
+ : t.protocol_ == client::Protocol::http3_auto ? "http3-auto"
+ : "http"                                                                      },
+            {           "grpcPort",                                                                   t.grpc_port_},
+            {          "directory",                                                                   t.directory_},
+            {           "fileName",                                                                        t.name_},
+            {             "source",                                                                      t.source_},
+            {           "fileSize",                                                                        t.size_},
+            {           "identity",                                                                    t.identity_},
+            {              "delta",                                                                       t.delta_},
+            {          "confirmed",                                                                   t.confirmed_},
+            {             "sha256",                                                                 hex(t.digest_)},
+            {         "digestMode",                                                                    "STREAMING"}
         });
         if (text.size() > 512 * 1024)
             throw std::runtime_error("Task metadata too large");

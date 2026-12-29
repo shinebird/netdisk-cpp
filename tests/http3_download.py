@@ -182,7 +182,7 @@ def test_enabled(cli, bsdtar, root):
             assert resp.status == 200
             alt = resp.getheader("Alt-Svc")
             assert alt and f'h3=":{f.h3_port}"' in alt, alt
-            assert body["http3"] == {"version": 1, "port": f.h3_port, "download": True}, body.get("http3")
+            assert body["http3"] == {"version": 1, "port": f.h3_port, "download": True, "upload": True}, body.get("http3")
         print("PASS capabilities.http3 and Alt-Svc header")
 
         # 2. Auth and bad CA rejection

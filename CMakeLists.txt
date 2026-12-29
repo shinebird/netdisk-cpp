@@ -60,7 +60,8 @@ if(NETDISK_ENABLE_HTTP3)
     add_subdirectory(lib/controller/http3)
 
     add_executable(netdisk-http3-test EXCLUDE_FROM_ALL tests/Http3.cpp)
-    target_link_libraries(netdisk-http3-test PRIVATE Netdisk::Core::HTTP3 Netdisk::Utils)
+    target_link_libraries(netdisk-http3-test PRIVATE Netdisk::Core::HTTP3 Netdisk::Controller::HTTP3
+        Netdisk::Service::Generic Netdisk::Service::HTTP Netdisk::Repository::SQLite Netdisk::Utils)
 endif()
 
 add_subdirectory(lib/client)

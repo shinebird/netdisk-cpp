@@ -41,17 +41,20 @@ namespace
                        const client::ArchiveUploadRequest& req, Protocol protocol)
     {
         json::object doc{
-            {         "state",                                  "COMMITTED"},
-            {      "protocol", protocol == Protocol::grpc ? "grpc" : "http"},
-            {     "directory",                               req.directory_},
-            {        "method",                                    r.method_},
-            {         "codec",                                     r.codec_},
-            {         "level",                                     r.level_},
-            {   "archiveSize",              std::to_string(r.archive_size_)},
-            { "extractedSize",            std::to_string(r.extracted_size_)},
-            {     "fileCount",                     std::to_string(r.files_)},
-            {"directoryCount",               std::to_string(r.directories_)},
-            {        "sha256",                                    r.sha256_}
+            {         "state",                                                         "COMMITTED"},
+            {      "protocol", protocol == Protocol::grpc         ? "grpc"
+ : protocol == Protocol::http3      ? "http3"
+ : protocol == Protocol::http3_auto ? "http3-auto"
+ : "http"                                                           },
+            {     "directory",                                                      req.directory_},
+            {        "method",                                                           r.method_},
+            {         "codec",                                                            r.codec_},
+            {         "level",                                                            r.level_},
+            {   "archiveSize",                                     std::to_string(r.archive_size_)},
+            { "extractedSize",                                   std::to_string(r.extracted_size_)},
+            {     "fileCount",                                            std::to_string(r.files_)},
+            {"directoryCount",                                      std::to_string(r.directories_)},
+            {        "sha256",                                                           r.sha256_}
         };
         netdisk::service::http::linkwire::describe(doc, r.links_);
         netdisk::service::http::skipwire::describe(doc, r.skipped_);
@@ -142,6 +145,8 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
     client::ArchiveUploadRequest archive;
     int level{};
     unsigned port = 0;
+    unsigned http3_port = 0;
+    std::size_t http3_max_packet = 1452UZ;
     std::vector<std::string> sources;
     po::options_description desc(
         legacy ? "netdisk-upload upload|resume|status|abort|list|receipt|pause [options]"
@@ -155,8 +160,11 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
         "username", po::value(&username), "Account")("password-stdin",
                                                      "Read one password line from stdin")(
         "tls-ca-file", po::value<std::string>(), "Trusted PEM certificates for HTTPS and gRPC")(
-        "protocol", po::value(&protocol),
-        "http (default) or grpc")("grpc-port", po::value(&port), "gRPC TLS port on the same host")(
+        "protocol", po::value(&protocol), "http (default), grpc, http3 or http3-auto")(
+        "grpc-port", po::value(&port), "gRPC TLS port on the same host")(
+        "http3-port", po::value(&http3_port), "Explicit HTTP/3 UDP port on the same host")(
+        "http3-max-packet", po::value(&http3_max_packet),
+        "HTTP/3 max TX UDP payload size (1200-16384, default 1452)")(
         "source", po::value(&sources)->composing(),
         "Local file or archive source, repeat for multiple paths")(
         "destination", po::value(&directory), "Remote absolute directory")(
@@ -322,7 +330,10 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
             if (server != local.server_ || username != local.username_)
                 throw std::invalid_argument("Task belongs to a different account or server");
             if (protocol.empty())
-                protocol = local.protocol_ == Protocol::grpc ? "grpc" : "http";
+                protocol = local.protocol_ == Protocol::grpc         ? "grpc"
+                           : local.protocol_ == Protocol::http3      ? "http3"
+                           : local.protocol_ == Protocol::http3_auto ? "http3-auto"
+                                                                     : "http";
             if (!port)
                 port = local.grpc_port_;
         }
@@ -338,6 +349,10 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
     }
     if (protocol == "grpc")
         options.protocol_ = Protocol::grpc;
+    else if (protocol == "http3")
+        options.protocol_ = Protocol::http3;
+    else if (protocol == "http3-auto")
+        options.protocol_ = Protocol::http3_auto;
     else if (!protocol.empty() && protocol != "http")
         throw std::invalid_argument("Invalid protocol");
     if (resume == "required")
@@ -346,11 +361,14 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
         options.mode_ = ResumeMode::off;
     else if (resume != "auto")
         throw std::invalid_argument("Invalid resume mode");
-    if (server.empty() || username.empty() || port > 65535 || (vm.count("grpc-port") && !port))
-        throw std::invalid_argument("Check --server, --username and --grpc-port");
+    if (server.empty() || username.empty() || port > 65535 || (vm.count("grpc-port") && !port) ||
+        http3_port > 65535 || (vm.count("http3-port") && !http3_port))
+        throw std::invalid_argument("Check --server, --username, --grpc-port and --http3-port");
     options.server_ = server;
     options.username_ = username;
     options.grpc_port_ = static_cast<std::uint16_t>(port);
+    options.http3_port_ = static_cast<std::uint16_t>(http3_port);
+    options.http3_max_packet_ = http3_max_packet;
     Display display;
     options.progress_ = std::ref(display);
     netdisk::tools::readNetworkOptions(options, vm);

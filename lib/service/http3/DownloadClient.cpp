@@ -4,6 +4,7 @@
 #include "netdisk-cpp/core/http3/ClientSession.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/http/DownloadClient.hpp"
+#include "netdisk-cpp/service/http/FileDelta.hpp"
 #include "netdisk-cpp/utils/string/StringUtils.hpp"
 #include "netdisk-cpp/utils/url/HTTPParamEncodings.hpp"
 
@@ -85,7 +86,74 @@ namespace netdisk::service::http3
                 auto plan(tx::DownloadTransfer& x, const tx::FileDeltaQuery& query)
                     -> cobalt::task<tx::FileDeltaReply>
                 {
-                    return service::http::inspectFilePlan(x.options_, token_, query);
+                    namespace delta = service::http::delta;
+                    const auto origin = boost::urls::parse_uri(x.options_.server_).value();
+                    std::vector<std::pair<std::string, std::string>> headers{
+                        {"username", x.options_.username_},
+                        {   "token",               token_},
+                    };
+                    try
+                    {
+                        auto conn = co_await session_->ensureConnected(x.options_, port_);
+                        auto read_all = [&](core::http3::ClientStreamHandle& st,
+                                            std::size_t limit) -> cobalt::task<std::string>
+                        {
+                            std::string out;
+                            std::array<std::byte, 64UZ * 1024UZ> buf{};
+                            while (true)
+                            {
+                                const std::size_t got =
+                                    co_await st.asyncReadData(buf, x.options_.stop_);
+                                if (got == 0UZ)
+                                    break;
+                                if (out.size() + got > limit)
+                                    throw std::runtime_error("HTTP/3 delta response too large");
+                                out.append(reinterpret_cast<const char*>(buf.data()), got);
+                            }
+                            co_return out;
+                        };
+                        auto caps_stream = conn->openStream("GET", origin.encoded_authority(),
+                                                            "/service/capabilities", headers);
+                        const auto caps_resp =
+                            co_await caps_stream->asyncReadHeaders(x.options_.stop_);
+                        const auto caps_body = co_await read_all(*caps_stream, 512UZ * 1024UZ);
+                        caps_stream->close();
+                        if (caps_resp.status_code_ == 409U)
+                            throw tx::FileChanged{};
+                        if (caps_resp.status_code_ != 200U)
+                            throw std::runtime_error("HTTP/3 file delta unavailable");
+                        const auto info = boost::json::parse(caps_body);
+                        const auto d = info.try_at("fileDelta");
+                        if (!d || d->at("version") != 1 || d->at("download") != true ||
+                            d->at("strongAlgorithm") != "sha256" ||
+                            d->at("weakAlgorithm") != "rollsum32")
+                            throw std::runtime_error("File delta unavailable");
+
+                        std::string body = delta::encode(query);
+                        auto plan_headers = headers;
+                        plan_headers.emplace_back("content-type", "application/octet-stream");
+                        plan_headers.emplace_back("content-length", std::to_string(body.size()));
+                        auto stream = conn->openStream("POST", origin.encoded_authority(),
+                                                       "/service/file/download/delta/plan",
+                                                       plan_headers, std::move(body));
+                        const auto resp = co_await stream->asyncReadHeaders(x.options_.stop_);
+                        const auto raw = co_await read_all(*stream, 2100UZ * 1024UZ);
+                        stream->close();
+                        if (resp.status_code_ == 409U)
+                            throw tx::FileChanged{};
+                        if (resp.status_code_ != 200U)
+                            throw std::runtime_error("HTTP/3 file delta unavailable");
+                        co_return delta::reply(raw);
+                    }
+                    catch (const tx::FileChanged&)
+                    {
+                        throw;
+                    }
+                    catch (const boost::system::system_error&)
+                    {
+                        session_->reset();
+                        throw tx::DownloadRetryable("Interrupted HTTP/3 delta plan");
+                    }
                 }
 
                 auto receive(tx::DownloadTransfer& x) -> cobalt::task<void>

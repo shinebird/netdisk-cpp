@@ -5,12 +5,17 @@
 #include "netdisk-cpp/service/generic/transfer/ArchiveReceipt.hpp"
 
 #include <memory>
+#include <optional>
 
 namespace netdisk::service::http
 {
     struct UploadSession;
 }
 namespace netdisk::service::grpc
+{
+    struct UploadSession;
+}
+namespace netdisk::service::http3
 {
     struct UploadSession;
 }
@@ -25,6 +30,9 @@ namespace netdisk::client
             std::string token_;
             std::shared_ptr<service::grpc::UploadSession> grpc_;
             std::shared_ptr<service::http::UploadSession> http_;
+            std::shared_ptr<service::http3::UploadSession> http3_;
+            std::optional<std::uint16_t> http3_port_cache_;
+            bool http3_probed_{false};
             FileReuse reuse_;
             bool busy_{};
 

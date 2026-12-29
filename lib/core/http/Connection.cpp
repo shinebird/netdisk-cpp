@@ -36,7 +36,7 @@ namespace netdisk::core::http
 #define COMMON_SHUTDOWN_SSL                                                                        \
     if (!request_->keep_alive())                                                                   \
     {                                                                                              \
-        co_await socket_.async_shutdown(                                                           \
+        co_await socket_->async_shutdown(                                                          \
             boost::asio::redirect_error(boost::cobalt::use_op, error_code_));                      \
         if (error_code_)                                                                           \
         {                                                                                          \
@@ -49,6 +49,20 @@ namespace netdisk::core::http
         };                                                                                         \
     }
 
+    namespace
+    {
+        template <class Response>
+        void addAltSvc(Response& res, Request& request, const Config& config)
+        {
+            if (config.http3_port_ != 0 && request->method() != boost::beast::http::verb::options &&
+                res.find(boost::beast::http::field::alt_svc) == res.end())
+            {
+                res.set(boost::beast::http::field::alt_svc,
+                        "h3=\":" + std::to_string(config.http3_port_) + "\"; ma=86400");
+            }
+        }
+    } // namespace
+
     void Connection::setRequestProxy(Request req) { request_ = std::move(req); }
 
     auto Connection::getRequestProxy() -> Request& { return request_; }
@@ -58,6 +72,9 @@ namespace netdisk::core::http
                                  Config& config, const boost::beast::http::fields& fields,
                                  bool large_chunked) -> boost::cobalt::task<void>
     {
+        if (backend_)
+            co_return co_await backend_->streamReply(status, std::move(source), length, mime_type,
+                                                     config, fields);
         namespace http = boost::beast::http;
         http::response<http::empty_body> res{status, request_->version()};
         for (const auto& field : fields)
@@ -67,6 +84,7 @@ namespace netdisk::core::http
         res.set(http::field::server, BOOST_BEAST_VERSION_STRING);
         res.set(http::field::content_type, mime_type);
         res.keep_alive(request_->keep_alive());
+        addAltSvc(res, request_, config);
         std::error_code error_code;
         ADD_CORS_HEADERS(request_, res, error_code)
         if (request_->method() == http::verb::head)
@@ -75,17 +93,17 @@ namespace netdisk::core::http
                 res.content_length(*length);
             http::response_serializer<http::empty_body> serializer(res);
             response_started_ = true;
-            co_await http::async_write_header(socket_, serializer, boost::cobalt::use_op);
+            co_await http::async_write_header(*socket_, serializer, boost::cobalt::use_op);
         }
         else
-            co_await detail::writeStream(socket_, res, source, length, response_started_,
+            co_await detail::writeStream(*socket_, res, source, length, response_started_,
                                          large_chunked);
         if (!res.keep_alive())
         {
             boost::system::error_code ignored;
-            co_await socket_.async_shutdown(
+            co_await socket_->async_shutdown(
                 boost::asio::redirect_error(boost::cobalt::use_op, ignored));
-            socket_.lowest_layer().close(ignored);
+            socket_->lowest_layer().close(ignored);
         }
     }
 
@@ -94,6 +112,9 @@ namespace netdisk::core::http
                                      Config& config, const boost::beast::http::fields& extra_fields)
         -> boost::cobalt::task<void>
     {
+        if (backend_)
+            co_return co_await backend_->staticBodyReply(status, msg, msg_size, mime_type, config,
+                                                         extra_fields);
         boost::beast::http::response<boost::beast::http::buffer_body> res{status,
                                                                           request_->version()};
         res.set(boost::beast::http::field::server, BOOST_BEAST_VERSION_STRING);
@@ -103,6 +124,7 @@ namespace netdisk::core::http
         {
             res.insert(item.name_string(), item.value());
         }
+        addAltSvc(res, request_, config);
         std::error_code error_code;
         ADD_CORS_HEADERS(request_, res, error_code)
         if (msg_size > msg.size())
@@ -112,7 +134,8 @@ namespace netdisk::core::http
         res.content_length(msg_size);
         boost::beast::http::response_serializer<boost::beast::http::buffer_body> serializer(res);
         response_started_ = true;
-        co_await boost::beast::http::async_write_header(socket_, serializer, boost::cobalt::use_op);
+        co_await boost::beast::http::async_write_header(*socket_, serializer,
+                                                        boost::cobalt::use_op);
         if (request_->method() == boost::beast::http::verb::head)
         {
             COMMON_SHUTDOWN_SSL
@@ -127,7 +150,7 @@ namespace netdisk::core::http
             res.body().data = (void*)(msg.data() + offset);
             res.body().size = current_chunk_size;
             res.body().more = (offset + current_chunk_size < msg_size);
-            co_await boost::beast::http::async_write(socket_, serializer,
+            co_await boost::beast::http::async_write(*socket_, serializer,
                                                      boost::asio::redirect_error(ec));
             if (ec == boost::beast::http::error::need_buffer || (!ec))
             {
@@ -142,7 +165,7 @@ namespace netdisk::core::http
         res.body().data = nullptr;
         res.body().size = 0;
         res.body().more = false;
-        co_await boost::beast::http::async_write(socket_, serializer);
+        co_await boost::beast::http::async_write(*socket_, serializer);
         COMMON_SHUTDOWN_SSL
     }
 
@@ -194,15 +217,17 @@ namespace netdisk::core::http
         {
             res.chunked(true);
         }
+        addAltSvc(res, request_, config);
         std::error_code error_code;
         ADD_CORS_HEADERS(request_, res, error_code)
         boost::beast::http::response_serializer<boost::beast::http::buffer_body> serializer(res);
         response_started_ = true;
-        co_await boost::beast::http::async_write_header(socket_, serializer, boost::cobalt::use_op);
+        co_await boost::beast::http::async_write_header(*socket_, serializer,
+                                                        boost::cobalt::use_op);
         boost::beast::error_code ec;
         while (co_await multipart_context.fillBuffer(res.body()))
         {
-            co_await boost::beast::http::async_write(socket_, serializer,
+            co_await boost::beast::http::async_write(*socket_, serializer,
                                                      boost::asio::redirect_error(ec));
             if (ec == boost::beast::http::error::need_buffer || (!ec))
             {
@@ -216,7 +241,7 @@ namespace netdisk::core::http
         res.body().data = nullptr;
         res.body().size = 0;
         res.body().more = false;
-        co_await boost::beast::http::async_write(socket_, serializer);
+        co_await boost::beast::http::async_write(*socket_, serializer);
         COMMON_SHUTDOWN_SSL
     }
 
@@ -248,10 +273,11 @@ namespace netdisk::core::http
                       .begin()));
         res.content_length(size);
         res.keep_alive(request_->keep_alive());
+        addAltSvc(res, request_, config);
         std::error_code error_code;
         ADD_CORS_HEADERS(request_, res, error_code)
         response_started_ = true;
-        co_await boost::beast::http::async_write(socket_, res);
+        co_await boost::beast::http::async_write(*socket_, res);
         COMMON_SHUTDOWN_SSL
     }
 
@@ -278,10 +304,11 @@ namespace netdisk::core::http
         res.body() = "";
         res.prepare_payload();
         res.keep_alive(request_->keep_alive());
+        addAltSvc(res, request_, config);
         std::error_code error_code;
         ADD_CORS_HEADERS(request_, res, error_code)
         response_started_ = true;
-        co_await boost::beast::http::async_write(socket_, res);
+        co_await boost::beast::http::async_write(*socket_, res);
         COMMON_SHUTDOWN_SSL
     }
 } // namespace netdisk::core::http

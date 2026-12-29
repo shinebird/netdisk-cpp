@@ -1,21 +1,16 @@
 #include "netdisk-cpp/controller/http/Common.hpp"
 #include "netdisk-cpp/controller/http/FileController.hpp"
+#include "netdisk-cpp/controller/http/UploadParser.hpp"
 #include "netdisk-cpp/controller/http/security/VerifyUserToken.hpp"
 #include "netdisk-cpp/data/User.hpp"
 #include "netdisk-cpp/service/http/BatchUploadReceipts.hpp"
 #include "netdisk-cpp/service/http/TransferFlow.hpp"
 #include "netdisk-cpp/service/http/Upload.hpp"
-#include "netdisk-cpp/utils/filesystem/TemporaryUpload.hpp"
 #include "netdisk-cpp/utils/ssl/TlsBuffer.hpp"
 #include "netdisk-cpp/utils/string/StringUtils.hpp"
-#include "netdisk-cpp/utils/url/HTTPParamEncodings.hpp"
 
-#include <algorithm>
 #include <charconv>
-#include <limits>
 
-#include <boost/beast/core/string.hpp>
-#include <boost/json.hpp>
 #include <boost/scope/scope_exit.hpp>
 
 namespace netdisk::controller::http
@@ -23,115 +18,6 @@ namespace netdisk::controller::http
     namespace
     {
         namespace http = boost::beast::http;
-        namespace fs = std::filesystem;
-
-        [[noreturn]] void invalidInfo()
-        {
-            throw boost::system::system_error(http::error::bad_value);
-        }
-
-        auto decodePath(std::string encoded, bool restore_plus) -> fs::path
-        {
-            if (restore_plus)
-            {
-                std::ranges::replace(encoded, ' ', '+');
-            }
-            const auto decoded = utils::url::decodeBase64(encoded, true);
-            if (!decoded || decoded->empty() || decoded->contains('\0'))
-            {
-                invalidInfo();
-            }
-            try
-            {
-                return std::u8string(decoded->begin(), decoded->end());
-            }
-            catch (const fs::filesystem_error&)
-            {
-                invalidInfo();
-            }
-        }
-
-        auto decodePath(const boost::json::value& info, std::string_view key) -> fs::path
-        {
-            const auto* field = findStringField(info, key);
-            if (field == nullptr)
-            {
-                invalidInfo();
-            }
-            return decodePath(std::string(field->data(), field->size()), key == "path");
-        }
-
-        auto parseUploadInfo(std::string_view raw) -> service::http::UploadOptions
-        {
-            boost::system::error_code error;
-            auto info = boost::json::parse(raw, error);
-            if (error)
-            {
-                invalidInfo();
-            }
-            auto directory = decodePath(info, "path");
-            const auto name = decodePath(info, "fileName");
-            if (!utils::filesystem::validUploadFileName(name))
-            {
-                invalidInfo();
-            }
-#ifdef _WIN32
-            if (directory.has_root_name() && directory == directory.root_name())
-            {
-                directory += L"/";
-            }
-#endif
-            const auto size = info.try_at("size");
-            const auto confirmed = info.try_at("confirmed");
-            if (!size || !confirmed)
-            {
-                invalidInfo();
-            }
-            std::uint64_t bytes{};
-            if (const auto* number = size->if_string())
-            {
-                const auto* end = std::to_address(number->end());
-                const auto result = std::from_chars(number->data(), end, bytes);
-                if (result.ec != std::errc{} || result.ptr != end)
-                {
-                    invalidInfo();
-                }
-            }
-            else if (size->is_uint64())
-            {
-                bytes = size->as_uint64();
-            }
-            else if (size->is_int64() && size->as_int64() >= 0)
-            {
-                bytes = static_cast<std::uint64_t>(size->as_int64());
-            }
-            else
-            {
-                invalidInfo();
-            }
-            if (bytes > std::numeric_limits<std::int64_t>::max())
-            {
-                invalidInfo();
-            }
-            bool replace{};
-            if (confirmed->is_bool())
-            {
-                replace = confirmed->as_bool();
-            }
-            else if (const auto* value = confirmed->if_string())
-            {
-                replace = utils::string::iequalsAscii(*value, "true");
-                if (!replace && !utils::string::iequalsAscii(*value, "false"))
-                {
-                    invalidInfo();
-                }
-            }
-            else
-            {
-                invalidInfo();
-            }
-            return {.target_ = directory / name, .size_ = bytes, .confirmed_ = replace};
-        }
     } // namespace
 
     namespace request
@@ -139,11 +25,12 @@ namespace netdisk::controller::http
         NETDISK_CONTROLLER_REQUEST(batchUploadFiles,
                                    std::shared_ptr<service::http::BatchUploadReceipts> receipts)
         {
-            auto destination = decodePath(std::string(parser.get()["targetPath"]), true);
+            auto destination =
+                detail::decodeUploadPath(std::string(parser.get()["targetPath"]), true);
             auto method = std::string(parser.get()["method"]);
             if (utils::compression::findProfile(method, {}) == nullptr)
             {
-                invalidInfo();
+                detail::invalidUploadInfo();
             }
             auto flow =
                 service::http::bodyFlow(config.workers(), std::any_cast<std::int64_t>(extra_data),
@@ -193,7 +80,7 @@ namespace netdisk::controller::http
 
         NETDISK_CONTROLLER_REQUEST(upload)
         {
-            const auto options = parseUploadInfo(parser.get()["info"]);
+            const auto options = detail::parseUploadInfo(parser.get()["info"]);
             auto [request, stored] = co_await service::http::uploadFile(
                 options, parser, stream, buffer, config.workers(),
                 std::any_cast<std::int64_t>(extra_data));

@@ -214,8 +214,9 @@ namespace netdisk::service::transfer
             co_return result(t, response);
         }
         require(caps.checkpoint_ && caps.chunk_, "Resumable uploads unavailable");
-        require(t.protocol_ == options.protocol_ || caps.cross_,
-                "Cross-protocol resume not enabled");
+        const bool same_family = (t.protocol_ == client::Protocol::grpc) ==
+                                 (options.protocol_ == client::Protocol::grpc);
+        require(same_family || caps.cross_, "Cross-protocol resume not enabled");
         x.chunk_ = std::min(chunk_bytes, caps.chunk_);
         x.stream_chunk_ =
             caps.stream_chunk_ ? std::min(stream_chunk_bytes, caps.stream_chunk_) : x.chunk_;

@@ -19,7 +19,8 @@
 namespace netdisk::controller::http
 {
     void registerAll(core::http::Server& server,
-                     const std::shared_ptr<service::http::BatchUploadReceipts>& receipts)
+                     const std::shared_ptr<service::http::BatchUploadReceipts>& receipts,
+                     SharedDownloads shared)
     {
         using enum boost::beast::http::verb;
         server.addRequestHandler(post, "/service/websocket/ticket", request::transferJson);
@@ -125,16 +126,20 @@ namespace netdisk::controller::http
                                  service::http::ArchiveTickets::request_limit);
         server.addResponseHandler(post, "/service/file/download/archive",
                                   response::downloadArchive);
-        const auto files = std::make_shared<service::http::FileDownloads>(
-            server.getExecutor(), server.getConfig().workers().drainToken());
+        const auto files =
+            shared.files_ ? std::move(shared.files_)
+                          : std::make_shared<service::http::FileDownloads>(
+                                server.getExecutor(), server.getConfig().workers().drainToken());
         server.addRequestHandler(post, security::file_prepare, request::browserDownload,
                                  256U * 1024U);
         server.addResponseHandler(post, security::file_prepare, response::browserFile(files, true));
         constexpr auto save = "/service/file/download/save/{id}";
         server.addRequestHandler(get, save, request::saveFile, 0);
         server.addResponseHandler(get, save, response::browserFile(files, false));
-        const auto tickets = std::make_shared<service::http::ArchiveTickets>(
-            server.getExecutor(), server.getConfig().workers().drainToken());
+        const auto tickets =
+            shared.tickets_ ? std::move(shared.tickets_)
+                            : std::make_shared<service::http::ArchiveTickets>(
+                                  server.getExecutor(), server.getConfig().workers().drainToken());
         if (auto* sessions = server.getConfig().sessions_)
             sessions->onRevoke(
                 [files, tickets](std::int64_t owner, std::string_view digest)

@@ -25,13 +25,32 @@ namespace netdisk::core::http
     class Connection
     {
         public:
+            class Backend
+            {
+                public:
+                    virtual ~Backend() = default;
+                    [[nodiscard]] virtual auto responseStarted() const noexcept -> bool = 0;
+                    virtual void interruptStream() = 0;
+                    virtual auto streamReply(boost::beast::http::status status, StreamSource source,
+                                             std::optional<std::uint64_t> length,
+                                             std::string_view mime_type, Config& config,
+                                             const boost::beast::http::fields& fields)
+                        -> boost::cobalt::task<void> = 0;
+                    virtual auto staticBodyReply(boost::beast::http::status status,
+                                                 std::string_view msg, std::size_t msg_size,
+                                                 std::string_view mime_type, Config& config,
+                                                 const boost::beast::http::fields& extra_fields)
+                        -> boost::cobalt::task<void> = 0;
+            };
+
             std::int64_t user_id_{std::numeric_limits<std::int64_t>::max()};
-            Connection(SSLSocketType& socket) : socket_(socket) {}
+            explicit Connection(SSLSocketType& socket) : socket_(&socket) {}
+            explicit Connection(Backend& backend) noexcept : backend_(&backend) {}
             Connection(const Connection&) = delete;
             auto operator=(const Connection&) -> Connection& = delete;
             [[nodiscard]] auto responseStarted() const noexcept -> bool
             {
-                return response_started_;
+                return backend_ ? backend_->responseStarted() : response_started_;
             }
 
             auto stringReply(std::string_view msg, Config& config) -> boost::cobalt::task<void>;
@@ -41,8 +60,13 @@ namespace netdisk::core::http
             // Called on the connection strand only while a streaming response owns the socket.
             void interruptStream()
             {
+                if (backend_)
+                {
+                    backend_->interruptStream();
+                    return;
+                }
                 boost::system::error_code ignored;
-                socket_.lowest_layer().close(ignored);
+                socket_->lowest_layer().close(ignored);
             }
             auto streamReply(boost::beast::http::status status, StreamSource source,
                              std::optional<std::uint64_t> length, std::string_view mime_type,
@@ -82,7 +106,8 @@ namespace netdisk::core::http
 
         private:
             boost::beast::error_code error_code_;
-            SSLSocketType& socket_;
+            SSLSocketType* socket_{nullptr};
+            Backend* backend_{nullptr};
             Request request_;
             bool response_started_{};
     };

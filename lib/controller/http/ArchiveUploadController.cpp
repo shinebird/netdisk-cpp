@@ -1,4 +1,5 @@
 #include "netdisk-cpp/controller/http/FileController.hpp"
+#include "netdisk-cpp/controller/http/UploadParser.hpp"
 #include "netdisk-cpp/core/http/StreamSource.hpp"
 #include "netdisk-cpp/service/generic/transfer/ArchiveUpload.hpp"
 #include "netdisk-cpp/service/generic/transfer/TransferTaskService.hpp"
@@ -79,97 +80,8 @@ namespace netdisk::controller::http
         auto fields(const Parser& body, tx::TransferTaskService* tasks, std::int64_t owner)
             -> tx::ArchiveUploadHeader
         {
-            const auto& req = body.get();
-            auto one = [&](boost::beast::string_view key) -> std::string_view
-            {
-                require(req.count(key) == 1);
-                return req[key];
-            };
-            require(req.version() == 11 && body.chunked() && !req.count(Field::content_length) &&
-                    !req.count(Field::content_encoding) && !req.count(Field::content_digest) &&
-                    utils::string::iequalsAscii(one("Transfer-Encoding"), "chunked") &&
-                    utils::string::iequalsAscii(one("Trailer"), "Content-Digest") &&
-                    utils::string::iequalsAscii(one("Content-Type"), "application/octet-stream"));
-            if (req.count(Field::expect))
-                require(utils::string::iequalsAscii(one("Expect"), "100-continue"));
-            tx::ArchiveUploadHeader h;
-            using Mode = utils::compression::ArchiveLinks;
-            if (req.count("Netdisk-Archive-Links"))
-            {
-                require(one("Netdisk-Archive-Links") == "1" &&
-                        !req.count("Netdisk-Archive-Directory"));
-                const auto fallback = one("Netdisk-Archive-Link-Fallback");
-                require(fallback == "copy" || fallback == "error");
-                h.links_ = fallback == "copy" ? Mode::copy : Mode::strict;
-            }
-            else
-                require(!req.count("Netdisk-Archive-Linked-Directory") &&
-                        !req.count("Netdisk-Archive-Link-Fallback"));
-            constexpr auto existing = "Netdisk-Archive-Skip-Existing-Directory";
-            constexpr auto identical = "Netdisk-Archive-Skip-Identical-Directory";
-            constexpr auto different = "Netdisk-Archive-Overwrite-If-Different-Directory";
-            constexpr auto directory = "Netdisk-Archive-Directory";
-            constexpr auto linked = "Netdisk-Archive-Linked-Directory";
-            require(req.count(existing) + req.count(identical) + req.count(different) +
-                        req.count(directory) + req.count(linked) +
-                        req.count("Netdisk-Archive-Incremental") ==
-                    1);
-            using Policy = utils::compression::ArchiveConflictPolicy;
-            const char* field = h.links_ == Mode::off ? directory : linked;
-            if (req.count(existing))
-            {
-                field = existing;
-                h.conflict_ = Policy::skip;
-            }
-            if (req.count(identical))
-            {
-                field = identical;
-                h.conflict_ = Policy::skip_identical;
-            }
-            if (req.count(different))
-            {
-                field = different;
-                h.conflict_ = Policy::overwrite_if_different;
-            }
-            require(utils::compression::validConflictPolicy(h.conflict_, h.links_));
-
-            if (req.count("Netdisk-Archive-Incremental"))
-            {
-                require(tasks && h.links_ == Mode::off);
-                auto key = service::http::decodeTicket(
-                    json::parse(one("Netdisk-Archive-Incremental")).as_object());
-                h.plan_ = tasks->incremental_.consume(owner, key, false);
-                h.directory_ = h.plan_->target_.directory_;
-                h.conflict_ = h.plan_->target_.conflict_;
-            }
-            else
-            {
-                auto dest = utils::url::decodeBase64(one(field));
-                require(dest.has_value());
-                h.directory_ = std::move(*dest);
-            }
-            h.method_ = one("Netdisk-Archive-Method");
-            if (req.count("Netdisk-Archive-Codec"))
-                h.codec_ = one("Netdisk-Archive-Codec");
-            if (req.count("Netdisk-Archive-Level"))
-            {
-                auto value = one("Netdisk-Archive-Level");
-                int level{};
-                auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(), level);
-                require(ec == std::errc{} && end == value.data() + value.size());
-                h.level_ = level;
-            }
-            if (req.count("Netdisk-Archive-Confirmed"))
-            {
-                auto flag = one("Netdisk-Archive-Confirmed");
-                require(flag == "true" || flag == "false");
-                require(!skipsExisting(h.conflict_) || flag == "false");
-                if (flag == "true")
-                    h.conflict_ = Policy::overwrite;
-            }
-            if (req.count("Netdisk-Archive-Receipt-Id"))
-                h.receipt_id_ = tx::binary(one("Netdisk-Archive-Receipt-Id"), 16);
-            return h;
+            return detail::parseArchiveUploadHeader(body.get(), body.chunked(), tasks, owner,
+                                                    /*http3=*/false);
         }
 
         struct Source

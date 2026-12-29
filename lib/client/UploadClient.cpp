@@ -2,9 +2,13 @@
 #include "ClientValidation.hpp"
 #include "netdisk-cpp/client/ArchivePreflight.hpp"
 #include "netdisk-cpp/service/generic/transfer/TransferResourceManager.hpp"
+#include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/http/UploadClient.hpp"
 #ifdef NETDISK_ENABLE_GRPC
     #include "netdisk-cpp/service/grpc/UploadClient.hpp"
+#endif
+#ifdef NETDISK_ENABLE_HTTP3
+    #include "netdisk-cpp/service/http3/UploadClient.hpp"
 #endif
 
 #include <stdexcept>
@@ -46,6 +50,9 @@ namespace netdisk::client
         boost::scope::scope_exit release([&] { busy_ = false; });
         grpc_.reset();
         http_.reset();
+        http3_.reset();
+        http3_port_cache_.reset();
+        http3_probed_ = false;
         token_.clear();
         token_ = co_await service::http::login(options_, password);
     }
@@ -64,6 +71,39 @@ namespace netdisk::client
             co_return co_await service::grpc::uploadArchive(options_, workers_, request, token_,
                                                             grpc_);
 #endif
+#ifdef NETDISK_ENABLE_HTTP3
+        if (options_.protocol_ == Protocol::http3 || options_.protocol_ == Protocol::http3_auto)
+        {
+            const bool auto_mode = options_.protocol_ == Protocol::http3_auto;
+            if (!http3_probed_)
+            {
+                http3_port_cache_ = co_await service::http3::discoverUploadPort(options_, token_);
+                http3_probed_ = true;
+            }
+            if (!http3_port_cache_)
+            {
+                if (!auto_mode)
+                    throw std::runtime_error("Server does not advertise HTTP/3 upload support");
+            }
+            else
+            {
+                bool body_started = false;
+                try
+                {
+                    co_return co_await service::http3::uploadArchive(
+                        options_, workers_, request, token_, http3_, *http3_port_cache_,
+                        &body_started);
+                }
+                catch (const std::exception&)
+                {
+                    http3_.reset();
+                    if (!auto_mode || body_started || options_.stop_.stop_requested())
+                        throw;
+                    http3_port_cache_.reset();
+                }
+            }
+        }
+#endif
         co_return co_await service::http::uploadArchive(options_, workers_, request, token_);
     }
     auto UploadClient::receipt(std::string id)
@@ -77,6 +117,37 @@ namespace netdisk::client
 #ifdef NETDISK_ENABLE_GRPC
         if (options_.protocol_ == Protocol::grpc)
             co_return co_await service::grpc::lookupArchive(options_, token_, id);
+#endif
+#ifdef NETDISK_ENABLE_HTTP3
+        if (options_.protocol_ == Protocol::http3 || options_.protocol_ == Protocol::http3_auto)
+        {
+            const bool auto_mode = options_.protocol_ == Protocol::http3_auto;
+            if (!http3_probed_)
+            {
+                http3_port_cache_ = co_await service::http3::discoverUploadPort(options_, token_);
+                http3_probed_ = true;
+            }
+            if (!http3_port_cache_)
+            {
+                if (!auto_mode)
+                    throw std::runtime_error("Server does not advertise HTTP/3 upload support");
+            }
+            else
+            {
+                try
+                {
+                    co_return co_await service::http3::lookupArchive(options_, token_, id, http3_,
+                                                                     *http3_port_cache_);
+                }
+                catch (const std::exception&)
+                {
+                    http3_.reset();
+                    if (!auto_mode || options_.stop_.stop_requested())
+                        throw;
+                    http3_port_cache_.reset();
+                }
+            }
+        }
 #endif
         co_return co_await service::http::lookupArchive(options_, token_, id);
     }
@@ -103,6 +174,51 @@ namespace netdisk::client
                  (reuse_.resumable_ && result.state_ == "COMMITTED")))
                 grpc_ = std::move(current);
             co_return result;
+        }
+#endif
+#ifdef NETDISK_ENABLE_HTTP3
+        if (options_.protocol_ == Protocol::http3 || options_.protocol_ == Protocol::http3_auto)
+        {
+            const bool auto_mode = options_.protocol_ == Protocol::http3_auto;
+            if (!http3_probed_)
+            {
+                http3_port_cache_ = co_await service::http3::discoverUploadPort(options_, token_);
+                http3_probed_ = true;
+            }
+            if (!http3_port_cache_)
+            {
+                if (!auto_mode)
+                    throw std::runtime_error("Server does not advertise HTTP/3 upload support");
+            }
+            else
+            {
+                auto current = std::move(http3_);
+                if (!files)
+                    current.reset();
+                try
+                {
+                    auto result = co_await service::http3::upload(transfer, request, token_,
+                                                                  current, *http3_port_cache_);
+                    if (files && !options_.stop_.stop_requested() &&
+                        ((reuse_.ordinary_ && result.state_ == "UPLOADED") ||
+                         (reuse_.resumable_ && result.state_ == "COMMITTED")))
+                        http3_ = std::move(current);
+                    co_return result;
+                }
+                catch (const service::transfer::UploadError&)
+                {
+                    current.reset();
+                    throw;
+                }
+                catch (const std::exception&)
+                {
+                    current.reset();
+                    if (!auto_mode || !transfer.task_.id_.empty() ||
+                        options_.stop_.stop_requested())
+                        throw;
+                    http3_port_cache_.reset();
+                }
+            }
         }
 #endif
         auto current = std::move(http_);
