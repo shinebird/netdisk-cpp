@@ -46,7 +46,6 @@ namespace netdisk::core::http3::detail
     inline constexpr std::size_t recv_batch_size = 256UZ;
     inline constexpr std::size_t quic_ack_thresh = 32UZ;
     inline constexpr ngtcp2_duration quic_max_ack_delay_ns = 10ULL * NGTCP2_MILLISECONDS;
-    inline constexpr ngtcp2_duration quic_min_ack_defer_ns = 1ULL * NGTCP2_MILLISECONDS;
     inline constexpr ngtcp2_duration loopback_initial_rtt_ns = 50ULL * NGTCP2_MILLISECONDS;
     inline constexpr std::uint64_t uso_min_acked_bytes = 65536ULL;
     inline constexpr std::uint64_t conn_rx_window = 32ULL * 1024ULL * 1024ULL;
