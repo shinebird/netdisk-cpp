@@ -871,6 +871,16 @@ namespace netdisk::core::http3
                 return !closed_;
             }
 
+            auto extendConnCredit(std::uint64_t bytes) noexcept -> void
+            {
+                if (closed_ || !conn_ || bytes == 0ULL)
+                    return;
+                if (in_rx_burst_)
+                    pending_conn_credit_ += bytes;
+                else
+                    ::ngtcp2_conn_extend_max_offset(conn_, bytes);
+            }
+
             auto extendRxCredit(std::int64_t sid, std::uint64_t bytes) noexcept -> void
             {
                 if (closed_ || !conn_ || bytes == 0ULL)
@@ -1499,6 +1509,11 @@ namespace netdisk::core::http3
                     st->error_ = std::make_exception_ptr(std::runtime_error(msg));
                 }
                 st->eof_ = true;
+                // The stream is already erased from streams_, so return any held credit
+                // to the connection window once pending data is at or below the threshold.
+                if (st->held_rx_credit_ > 0ULL &&
+                    st->pendingSize() <= max_stream_pending_bytes / 2UZ)
+                    self->extendConnCredit(std::exchange(st->held_rx_credit_, 0ULL));
                 if (st->send_ring_)
                     st->send_ring_->markClosed(self->pending_data_wakes_);
                 st->interim_signal_.notify();
@@ -1735,15 +1750,30 @@ namespace netdisk::core::http3
             throw boost::system::system_error(asio::error::operation_aborted);
         if (out.empty())
             co_return 0UZ;
+        auto release_drained_credit = [&]() noexcept -> void
+        {
+            if (state_->eof_)
+            {
+                if (state_->held_rx_credit_ > 0ULL &&
+                    state_->pendingSize() <= max_stream_pending_bytes / 2UZ)
+                    session_->releaseClosedStreamCredit(
+                        std::exchange(state_->held_rx_credit_, 0ULL));
+                return;
+            }
+            session_->onStreamDrained(state_->stream_id_);
+        };
         if (const std::size_t drained = state_->drainPending(out); drained > 0UZ)
         {
-            session_->onStreamDrained(state_->stream_id_);
+            release_drained_credit();
             co_return drained;
         }
         if (state_->error_)
             std::rethrow_exception(state_->error_);
         if (state_->eof_)
+        {
+            release_drained_credit();
             co_return 0UZ;
+        }
 
         struct DirectGuard
         {
@@ -1781,16 +1811,17 @@ namespace netdisk::core::http3
         {
             const std::size_t got = state_->direct_written_;
             state_->direct_written_ = 0UZ;
-            session_->onStreamDrained(state_->stream_id_);
+            release_drained_credit();
             co_return got;
         }
         if (const std::size_t drained = state_->drainPending(out); drained > 0UZ)
         {
-            session_->onStreamDrained(state_->stream_id_);
+            release_drained_credit();
             co_return drained;
         }
         if (state_->error_)
             std::rethrow_exception(state_->error_);
+        release_drained_credit();
         co_return 0UZ;
     }
 
