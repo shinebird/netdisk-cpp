@@ -118,6 +118,10 @@ namespace netdisk::core::http3
             auto operator=(const ClientSession&) -> ClientSession& = delete;
 
             [[nodiscard]] auto isAlive() const noexcept -> bool;
+            [[nodiscard]] auto accepting() const noexcept -> bool;
+            void retire() noexcept;
+            auto waitForDrain(std::stop_token stop) -> boost::cobalt::promise<void>;
+            auto waitForStreamCredit(std::stop_token stop = {}) -> boost::cobalt::promise<void>;
             [[nodiscard]] auto canAcceptNewStream() const noexcept -> bool;
             [[nodiscard]] auto sessionReused() const noexcept -> bool;
             [[nodiscard]] auto stats() const noexcept -> ConnectionStats;

@@ -1,5 +1,7 @@
 # netdisk-cpp
 
+[原生 HTTP/3 传输](docs/http3.md) 说明如何配置 QUIC 监听、选择 `http3` 或 `http3-auto`，以及上传回执丢失和多流中断时如何恢复。
+
 [服务器状态](docs/server-status.md) 说明管理员如何用网页账号菜单或 `netdisk status` 查看整机 CPU、五个工作池的积压及传输配额，支持 HTTPS、gRPC 查询和 WSS 实时观察。
 
 [独立文件及目录完整性核验](docs/integrity-verification.md) 提供只读的 `netdisk verify` 和网页核验入口，可比较 SHA-256、目录结构及软硬链接，支持本机、HTTPS、gRPC 和两台网盘之间的核验。
@@ -31,6 +33,7 @@ netdisk --database-path users.db --listen-address 127.0.0.1 --http-port 8443 --g
 | 参数 | 行为 |
 | --- | --- |
 | `--listen-address`、`--http-port` | HTTPS/WSS 默认监听 `::`，必须指定端口 |
+| `--http3-listen-address`、`--http3-port` | HTTP/3 使用 UDP，地址默认沿用 `--listen-address`，需在编译时启用 `NETDISK_ENABLE_HTTP3` 并在启动时指定 UDP 端口 |
 | `--grpc-listen-address`、`--grpc-port` | gRPC 默认地址为 `127.0.0.1`，启用后端口必须与 HTTPS 不同 |
 | `--resumable-upload` | 普通文件断点续传与回执。默认 `off`，可选 `http`、`grpc`、`both`。选择 `grpc` 或 `both` 时还需 `--grpc-port` |
 | `--archive-receipts` | 接收端归档回执默认保存在 `memory`。选择 `sqlite` 可在重启后查询，两个协议共用可执行文件同目录的 `uploads.db`，独立于普通文件续传 |

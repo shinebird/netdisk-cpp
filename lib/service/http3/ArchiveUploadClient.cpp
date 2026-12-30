@@ -1,5 +1,7 @@
 #include "UploadSession.hpp"
 #include "netdisk-cpp/core/http3/ClientSession.hpp"
+#include "netdisk-cpp/core/http3/Failure.hpp"
+#include "netdisk-cpp/service/generic/transfer/ArchiveUploadTask.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/http/ArchiveConflict.hpp"
 #include "netdisk-cpp/service/http/ArchiveDigest.hpp"
@@ -109,8 +111,8 @@ namespace netdisk::service::http3
         }
 
         auto checkArchivePeer(tx::ArchiveUploadTransfer& x, const std::string& token,
-                              std::shared_ptr<UploadSession>& session, std::uint16_t port)
-            -> cobalt::task<void>
+                              std::shared_ptr<UploadSession>& session, std::uint16_t port,
+                              Attempt& attempt) -> cobalt::task<void>
         {
             auto conn = co_await session->ensureConnected(x.options_, port);
             const auto url = boost::urls::parse_uri(x.options_.server_).value();
@@ -121,6 +123,8 @@ namespace netdisk::service::http3
             auto stream =
                 conn->openStream("GET", url.encoded_authority(), "/service/capabilities", headers);
             const auto resp = co_await stream->asyncReadHeaders(x.options_.stop_);
+            if (resp.status_code_ != 200U)
+                attempt.response_started_ = true;
             const auto body = co_await readAll(*stream, 512UZ * 1024UZ, x.options_.stop_);
             stream->close();
             if (resp.status_code_ != 200U)
@@ -179,11 +183,11 @@ namespace netdisk::service::http3
                 const std::string& token_;
                 std::shared_ptr<UploadSession>& session_;
                 std::uint16_t port_;
-                bool* body_started_{nullptr};
+                Attempt& attempt_;
 
                 auto send(tx::ArchiveUploadTransfer& x) -> cobalt::task<tx::ArchiveReceipt>
                 {
-                    co_await checkArchivePeer(x, token_, session_, port_);
+                    co_await checkArchivePeer(x, token_, session_, port_, attempt_);
                     const auto executor = co_await cobalt::this_coro::executor;
                     const auto url = boost::urls::parse_uri(x.options_.server_).value();
                     const auto& profile = *x.plan_.profile_;
@@ -244,6 +248,7 @@ namespace netdisk::service::http3
                     headers.emplace_back("expect", "100-continue");
                     headers.emplace_back("trailer", "content-digest");
 
+                    attempt_.write_submitted_ = true;
                     auto stream = conn->openStreamingStream("POST", url.encoded_authority(),
                                                             "/service/file/upload/archive", headers,
                                                             /*expect_trailers=*/true);
@@ -257,8 +262,6 @@ namespace netdisk::service::http3
                     }
 
                     x.start(executor, block);
-                    if (body_started_)
-                        *body_started_ = true;
                     bool terminating = false;
                     bool response_complete = false;
                     tx::ArchiveReceipt result;
@@ -322,6 +325,11 @@ namespace netdisk::service::http3
                         {
                             std::rethrow_exception(failure);
                         }
+                        catch (const core::http3::Failure& failure_info)
+                        {
+                            lost = failure_info.unavailable() ||
+                                   failure_info.kind() == core::http3::FailureKind::stream_reset;
+                        }
                         catch (const boost::system::system_error&)
                         {
                             lost = true;
@@ -342,11 +350,11 @@ namespace netdisk::service::http3
     auto uploadArchive(const client::ClientOptions& options, core::work::WorkManager& workers,
                        const client::ArchiveUploadRequest& request, const std::string& token,
                        std::shared_ptr<UploadSession>& session, std::uint16_t port,
-                       bool* body_started) -> cobalt::task<client::ArchiveUploadResult>
+                       Attempt& attempt) -> cobalt::task<client::ArchiveUploadResult>
     {
         if (!session)
             session = std::make_shared<UploadSession>();
-        ArchivePeer peer{token, session, port, body_started};
+        ArchivePeer peer{token, session, port, attempt};
         co_return co_await tx::runArchiveUpload(
             options, workers, request, pro::make_proxy_view<tx::ArchiveUploadTransport>(peer));
     }

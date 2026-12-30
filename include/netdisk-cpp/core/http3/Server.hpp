@@ -4,7 +4,7 @@
 #include "netdisk-cpp/core/http/StreamSource.hpp"
 #include "netdisk-cpp/core/http3/Stats.hpp"
 #include "netdisk-cpp/utils/log/ExceptionReporter.hpp"
-#include "netdisk-cpp/utils/url/Router.hpp"
+#include "netdisk-cpp/utils/url/Matches.hpp"
 
 #include <chrono>
 #include <cstddef>
@@ -38,6 +38,7 @@ namespace netdisk::core::http3
             std::string uso_mode_{"auto"}; // "auto", "on", "off"
             bool uso_latch_{true};
             bool bbr_{false};
+            std::uint64_t max_request_streams_{100ULL};
     };
 
     struct RouteOptions

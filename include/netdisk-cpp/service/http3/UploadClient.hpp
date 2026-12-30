@@ -1,8 +1,9 @@
 #pragma once
 
+#include "netdisk-cpp/client/ClientOptions.hpp"
 #include "netdisk-cpp/service/generic/transfer/ArchiveReceipt.hpp"
-#include "netdisk-cpp/service/generic/transfer/ArchiveUploadTask.hpp"
-#include "netdisk-cpp/service/generic/transfer/UploadTask.hpp"
+#include "netdisk-cpp/service/generic/transfer/UploadTransport.hpp"
+#include "netdisk-cpp/service/http3/Attempt.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -24,15 +25,15 @@ namespace netdisk::service::http3
 
     auto upload(transfer::Transfer& transfer, const client::Request& request,
                 const std::string& token, std::shared_ptr<UploadSession>& session,
-                std::uint16_t port) -> boost::cobalt::task<client::Result>;
+                std::uint16_t port, Attempt& attempt) -> boost::cobalt::task<client::Result>;
 
     auto lookupArchive(const client::ClientOptions& options, const std::string& token,
                        const std::string& id, std::shared_ptr<UploadSession>& session,
-                       std::uint16_t port) -> boost::cobalt::task<transfer::ArchiveStatus>;
+                       std::uint16_t port, Attempt& attempt)
+        -> boost::cobalt::task<transfer::ArchiveStatus>;
 
     auto uploadArchive(const client::ClientOptions& options, core::work::WorkManager& workers,
                        const client::ArchiveUploadRequest& request, const std::string& token,
                        std::shared_ptr<UploadSession>& session, std::uint16_t port,
-                       bool* body_started = nullptr)
-        -> boost::cobalt::task<client::ArchiveUploadResult>;
+                       Attempt& attempt) -> boost::cobalt::task<client::ArchiveUploadResult>;
 } // namespace netdisk::service::http3

@@ -8,6 +8,7 @@
 #include <cstring>
 #include <mutex>
 #include <string_view>
+#include <tuple>
 
 #ifdef _WIN32
     #ifndef WIN32_LEAN_AND_MEAN
@@ -16,9 +17,10 @@
     #ifndef NOMINMAX
         #define NOMINMAX
     #endif
+    #include <winsock2.h>
+
     #include <mswsock.h>
     #include <timeapi.h>
-    #include <winsock2.h>
     #include <ws2tcpip.h>
     #ifndef UDP_SEND_MSG_SIZE
         #define UDP_SEND_MSG_SIZE 2
@@ -67,7 +69,6 @@ namespace netdisk::core::http3::detail
     inline constexpr std::uint64_t conn_rx_window = 32ULL * 1024ULL * 1024ULL;
     inline constexpr std::uint64_t bidi_stream_rx_window = 16ULL * 1024ULL * 1024ULL;
     inline constexpr std::uint64_t uni_stream_rx_window = 256ULL * 1024ULL;
-    inline constexpr std::uint64_t max_concurrent_bidi_streams = 100ULL;
 
     inline auto isLoopbackSockAddr(const sockaddr_storage& ss) noexcept -> bool
     {
@@ -184,9 +185,9 @@ namespace netdisk::core::http3::detail
                                  int tx_bytes) noexcept -> void
     {
         boost::system::error_code ec;
-        (void)sock.set_option(boost::asio::socket_base::receive_buffer_size(rx_bytes), ec);
+        std::ignore = sock.set_option(boost::asio::socket_base::receive_buffer_size(rx_bytes), ec);
         ec.clear();
-        (void)sock.set_option(boost::asio::socket_base::send_buffer_size(tx_bytes), ec);
+        std::ignore = sock.set_option(boost::asio::socket_base::send_buffer_size(tx_bytes), ec);
     }
 
     // Per-connection UDP Segmentation Offload backoff + latch state.

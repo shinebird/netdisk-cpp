@@ -1,11 +1,10 @@
 #pragma once
 
-#include "DownloadSession.hpp"
+#include "Session.hpp"
 
 namespace netdisk::service::http3
 {
-    struct UploadSession : DownloadSession
+    struct UploadSession final : Session
     {
-            using DownloadSession::DownloadSession;
     };
 } // namespace netdisk::service::http3

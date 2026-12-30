@@ -3,6 +3,7 @@
 #include "UdpTransport.hpp"
 #include "netdisk-cpp/core/http3/ByteRingBuffer.hpp"
 #include "netdisk-cpp/core/http3/DataSignal.hpp"
+#include "netdisk-cpp/core/http3/Failure.hpp"
 #include "netdisk-cpp/utils/Config.h"
 #include "netdisk-cpp/utils/string/StringUtils.hpp"
 
@@ -23,6 +24,7 @@
 #include <stop_token>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -55,6 +57,8 @@
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
+
+#include <boost/scope/scope_exit.hpp>
 
 namespace netdisk::core::http3
 {
@@ -278,21 +282,22 @@ namespace netdisk::core::http3
 
         struct WaitSignal
         {
-                asio::steady_timer timer_;
+                std::shared_ptr<asio::steady_timer> timer_;
                 bool notified_{false};
 
-                explicit WaitSignal(const asio::any_io_executor& ex) : timer_(ex) {}
+                explicit WaitSignal(const asio::any_io_executor& ex)
+                    : timer_(std::make_shared<asio::steady_timer>(ex))
+                {
+                }
 
                 auto notify() noexcept -> void
                 {
                     if (!notified_)
                     {
                         notified_ = true;
-                        timer_.cancel();
+                        timer_->cancel();
                     }
                 }
-
-                auto cancel() noexcept -> void { timer_.cancel(); }
 
                 auto waitUntil(std::chrono::steady_clock::time_point deadline,
                                std::stop_token stop = {}) -> cobalt::promise<void>
@@ -304,9 +309,11 @@ namespace netdisk::core::http3
                         notified_ = false;
                         co_return;
                     }
-                    std::stop_callback stop_cb(stop, [this] { timer_.cancel(); });
-                    timer_.expires_at(deadline);
-                    static_cast<void>(co_await cobalt::as_tuple(timer_.async_wait(cobalt::use_op)));
+                    std::stop_callback stop_cb(stop, [timer = timer_, ex = timer_->get_executor()]
+                                               { asio::post(ex, [timer] { timer->cancel(); }); });
+                    timer_->expires_at(deadline);
+                    static_cast<void>(
+                        co_await cobalt::as_tuple(timer_->async_wait(cobalt::use_op)));
                     if (stop.stop_requested())
                         throw boost::system::system_error(asio::error::operation_aborted);
                     notified_ = false;
@@ -318,10 +325,12 @@ namespace netdisk::core::http3
                     {
                         if (stop.stop_requested())
                             throw boost::system::system_error(asio::error::operation_aborted);
-                        std::stop_callback stop_cb(stop, [this] { timer_.cancel(); });
-                        timer_.expires_at(std::chrono::steady_clock::time_point::max());
+                        std::stop_callback stop_cb(
+                            stop, [timer = timer_, ex = timer_->get_executor()]
+                            { asio::post(ex, [timer] { timer->cancel(); }); });
+                        timer_->expires_at(std::chrono::steady_clock::time_point::max());
                         static_cast<void>(
-                            co_await cobalt::as_tuple(timer_.async_wait(cobalt::use_op)));
+                            co_await cobalt::as_tuple(timer_->async_wait(cobalt::use_op)));
                         if (stop.stop_requested())
                             throw boost::system::system_error(asio::error::operation_aborted);
                     }
@@ -487,11 +496,38 @@ namespace netdisk::core::http3
             bool closed_{false};
             bool draining_{false};
             bool goaway_received_{false};
+            bool retiring_{};
+            std::weak_ptr<ClientSession> owner_;
+            std::vector<std::shared_ptr<asio::steady_timer>> drain_waiters_;
+
+            void checkDrain() noexcept
+            {
+                if (!retiring_ || !streams_.empty() || closed_)
+                    return;
+                // Do not close the QUIC connection inside a library callback.
+                asio::post(executor_,
+                           [weak = owner_]
+                           {
+                               if (auto owner = weak.lock())
+                                   owner->close();
+                           });
+            }
             bool handshake_done_{false};
             bool session_reused_{false};
             ConnectionStats last_stats_{};
             std::exception_ptr handshake_error_;
-            std::uint64_t peer_max_streams_{d::max_concurrent_bidi_streams};
+            std::vector<std::shared_ptr<asio::steady_timer>> credit_waiters_;
+
+            void notifyCredit(std::uint64_t count = UINT64_MAX) noexcept
+            {
+                for (auto& timer : credit_waiters_)
+                {
+                    if (!count)
+                        break;
+                    if (timer->cancel())
+                        --count;
+                }
+            }
             ngtcp2_ccerr last_error_{};
 
             Impl(asio::any_io_executor ex, const asio::ip::udp::endpoint& peer,
@@ -507,13 +543,10 @@ namespace netdisk::core::http3
                 ::ngtcp2_ccerr_default(&last_error_);
 
                 boost::system::error_code ec;
-                (void)udp_sock_.open(peer_ep_.protocol(), ec);
-                if (ec)
-                    throw boost::system::system_error(ec);
-                (void)udp_sock_.connect(peer_ep_, ec);
-                if (ec)
-                    throw boost::system::system_error(ec);
-                (void)udp_sock_.non_blocking(true, ec);
+                udp_sock_.open(peer_ep_.protocol());
+                if (udp_sock_.connect(peer_ep_, ec))
+                    throw Failure(FailureKind::unavailable, ec.message(), ec.value());
+                udp_sock_.non_blocking(true);
                 d::setSocketBuffers(udp_sock_, 8 * 1024 * 1024, 8 * 1024 * 1024);
                 sender_.init(udp_sock_,
                              d::effectiveUsoMode(d::parseUsoMode(uso_mode), max_udp_payload_));
@@ -591,6 +624,7 @@ namespace netdisk::core::http3
                 cbs.delete_crypto_cipher_ctx = ngtcp2_crypto_delete_crypto_cipher_ctx_cb;
                 cbs.get_path_challenge_data = ngtcp2_crypto_get_path_challenge_data_cb;
                 cbs.stream_stop_sending = onQuicStreamStopSending;
+                cbs.recv_stop_sending = onPeerStopSending;
                 cbs.recv_rx_key = onQuicRecvRxKey;
 
                 const int rc =
@@ -680,7 +714,7 @@ namespace netdisk::core::http3
                 }
                 ssl_ctx_.reset();
                 boost::system::error_code ignored;
-                (void)udp_sock_.close(ignored);
+                std::ignore = udp_sock_.close(ignored);
             }
 
             [[nodiscard]] auto findStream(std::int64_t sid) const noexcept
@@ -709,6 +743,7 @@ namespace netdisk::core::http3
 
             auto untrackStream(std::int64_t sid) noexcept -> void
             {
+                checkDrain();
                 if (single_sid_ == sid)
                 {
                     single_sid_ = -1;
@@ -764,8 +799,15 @@ namespace netdisk::core::http3
 
             auto failAll(std::exception_ptr err) noexcept -> void
             {
+                if (closed_)
+                    return;
                 (void)snapshotStats();
                 closed_ = true;
+                boost::system::error_code ignored;
+                std::ignore = udp_sock_.close(ignored);
+                notifyCredit();
+                for (auto& timer : drain_waiters_)
+                    timer->cancel();
                 if (!handshake_done_ && !handshake_error_)
                     handshake_error_ = err;
                 for (auto& [id, st] : streams_)
@@ -860,8 +902,8 @@ namespace netdisk::core::http3
                     }
                     if (res == d::SendResult::error)
                     {
-                        failAll(
-                            std::make_exception_ptr(std::runtime_error("HTTP/3 UDP send failed")));
+                        failAll(std::make_exception_ptr(
+                            Failure(FailureKind::connection_lost, "HTTP/3 UDP send failed")));
                         return false;
                     }
                     auto done = std::move(out_dgrams_.front());
@@ -1031,8 +1073,8 @@ namespace netdisk::core::http3
                     }
                     if (res == d::SendResult::error)
                     {
-                        failAll(
-                            std::make_exception_ptr(std::runtime_error("HTTP/3 UDP send failed")));
+                        failAll(std::make_exception_ptr(
+                            Failure(FailureKind::connection_lost, "HTTP/3 UDP send failed")));
                         socket_blocked = true;
                         batch_off = 0UZ;
                         batch_seg = 0UZ;
@@ -1195,21 +1237,28 @@ namespace netdisk::core::http3
                     if (rv == NGTCP2_ERR_DRAINING || rv == NGTCP2_ERR_CLOSING)
                     {
                         draining_ = true;
-                        failAll(std::make_exception_ptr(std::runtime_error(
-                            std::string("ngtcp2 connection closed: ") + ::ngtcp2_strerror(rv))));
+                        failAll(std::make_exception_ptr(Failure(
+                            handshake_done_ ? FailureKind::connection_lost
+                                            : FailureKind::negotiation,
+                            std::string("ngtcp2 connection closed: ") + ::ngtcp2_strerror(rv),
+                            rv)));
                     }
                     else if (rv == NGTCP2_ERR_CRYPTO)
                     {
                         ::ngtcp2_ccerr_set_liberr(&last_error_, rv, nullptr, 0U);
                         auto msg = [&]() NO_INLINE
                         { return lastOpenSslError("HTTP/3 QUIC TLS handshake failed"); }();
-                        failAll(std::make_exception_ptr(std::runtime_error(msg)));
+                        failAll(std::make_exception_ptr(Failure(
+                            SSL_get_verify_result(ssl_) == X509_V_OK ? FailureKind::negotiation
+                                                                     : FailureKind::certificate,
+                            msg, rv)));
                     }
                     else
                     {
                         ::ngtcp2_ccerr_set_liberr(&last_error_, rv, nullptr, 0U);
-                        failAll(std::make_exception_ptr(std::runtime_error(
-                            std::string("ngtcp2 read error: ") + ::ngtcp2_strerror(rv))));
+                        failAll(std::make_exception_ptr(Failure(
+                            FailureKind::protocol_error,
+                            std::string("ngtcp2 read error: ") + ::ngtcp2_strerror(rv), rv)));
                     }
                     return false;
                 }
@@ -1250,7 +1299,7 @@ namespace netdisk::core::http3
                 if (!alpn || alpn_len != 2U || std::memcmp(alpn, "h3", 2U) != 0)
                 {
                     self->handshake_error_ = std::make_exception_ptr(
-                        std::runtime_error("HTTP/3 ALPN negotiation failed"));
+                        Failure(FailureKind::negotiation, "HTTP/3 ALPN negotiation failed"));
                     return NGTCP2_ERR_CALLBACK_FAILURE;
                 }
                 if (!self->initH3())
@@ -1328,7 +1377,7 @@ namespace netdisk::core::http3
                     if (rv != 0 && rv != NGHTTP3_ERR_STREAM_NOT_FOUND)
                         return NGTCP2_ERR_CALLBACK_FAILURE;
                 }
-                if (!::ngtcp2_is_bidi_stream(sid) && !::ngtcp2_conn_is_local_stream(conn, sid))
+                if (!::ngtcp2_is_bidi_stream(sid) && !::ngtcp2_conn_is_local_stream2(conn, sid))
                     ::ngtcp2_conn_extend_max_streams_uni(conn, 1U);
                 return 0;
             }
@@ -1336,8 +1385,32 @@ namespace netdisk::core::http3
             static auto onQuicStreamReset(ngtcp2_conn*, std::int64_t sid, std::uint64_t,
                                           std::uint64_t, void* ud, void*) -> int
             {
-                if (auto* self = static_cast<Impl*>(ud); self->h3_)
+                auto* self = static_cast<Impl*>(ud);
+                if (self->h3_)
                     (void)::nghttp3_conn_shutdown_stream_read(self->h3_, sid);
+                if (auto* st = self->findStream(sid))
+                {
+                    if (!st->error_ && !st->closed_by_caller_)
+                        st->error_ = std::make_exception_ptr(
+                            Failure(FailureKind::stream_reset, "HTTP/3 peer reset response"));
+                    if (st->send_ring_)
+                        st->send_ring_->markClosed(self->pending_data_wakes_);
+                    st->interim_signal_.notify();
+                    st->headers_signal_.notify();
+                    self->notifyData(*st);
+                }
+                return 0;
+            }
+
+            static auto onPeerStopSending(ngtcp2_conn*, std::int64_t sid, std::uint64_t, void* ud,
+                                          void*) -> int
+            {
+                // The response (for example a rejection) may still arrive on the read side.
+                auto* self = static_cast<Impl*>(ud);
+                if (self->h3_)
+                    (void)::nghttp3_conn_shutdown_stream_write(self->h3_, sid);
+                if (auto* st = self->findStream(sid); st && st->send_ring_)
+                    st->send_ring_->markClosed(self->pending_data_wakes_);
                 return 0;
             }
 
@@ -1357,10 +1430,10 @@ namespace netdisk::core::http3
                 return 0;
             }
 
-            static auto onQuicExtendMaxLocalStreamsBidi(ngtcp2_conn*, std::uint64_t max_streams,
-                                                        void* ud) -> int
+            static auto onQuicExtendMaxLocalStreamsBidi(ngtcp2_conn* conn, std::uint64_t, void* ud)
+                -> int
             {
-                static_cast<Impl*>(ud)->peer_max_streams_ = max_streams;
+                static_cast<Impl*>(ud)->notifyCredit(::ngtcp2_conn_get_streams_bidi_left2(conn));
                 return 0;
             }
 
@@ -1507,7 +1580,7 @@ namespace netdisk::core::http3
                     {
                         return std::format("HTTP/3 stream closed with error {:#x}", app_error_code);
                     }();
-                    st->error_ = std::make_exception_ptr(std::runtime_error(msg));
+                    st->error_ = std::make_exception_ptr(Failure(FailureKind::stream_reset, msg));
                 }
                 st->eof_ = true;
                 // The stream is already erased from streams_, so return any held credit
@@ -1549,7 +1622,8 @@ namespace netdisk::core::http3
                             return std::format("HTTP/3 stream reset with error {:#x}",
                                                app_error_code);
                         }();
-                        st->error_ = std::make_exception_ptr(std::runtime_error(msg));
+                        st->error_ =
+                            std::make_exception_ptr(Failure(FailureKind::stream_reset, msg));
                     }
                     st->eof_ = true;
                     if (st->send_ring_)
@@ -1569,37 +1643,35 @@ namespace netdisk::core::http3
             {
                 auto* self = static_cast<Impl*>(conn_ud);
                 self->goaway_received_ = true;
+                self->notifyCredit();
                 for (auto it = self->streams_.begin(); it != self->streams_.end();)
                 {
                     if (it->first >= id)
                     {
                         if (!it->second->error_ && !it->second->eof_)
-                            it->second->error_ = std::make_exception_ptr(
-                                std::runtime_error("HTTP/3 stream rejected by GOAWAY"));
+                            it->second->error_ = std::make_exception_ptr(Failure(
+                                FailureKind::stream_rejected, "HTTP/3 stream rejected by GOAWAY"));
                         it->second->eof_ = true;
                         if (it->second->send_ring_)
                             it->second->send_ring_->markClosed(self->pending_data_wakes_);
                         it->second->interim_signal_.notify();
                         it->second->headers_signal_.notify();
                         self->notifyData(*it->second);
-                        it = self->streams_.erase(it);
+                        auto sid = it->first;
+                        asio::post(self->executor_,
+                                   [weak = self->owner_, sid]
+                                   {
+                                       if (auto session = weak.lock())
+                                           session->cancelStream(sid);
+                                   });
+                        ++it;
                     }
                     else
                     {
                         ++it;
                     }
                 }
-                if (self->streams_.size() == 1UZ)
-                {
-                    auto it = self->streams_.begin();
-                    self->single_sid_ = it->first;
-                    self->single_stream_ = it->second.get();
-                }
-                else
-                {
-                    self->single_sid_ = -1;
-                    self->single_stream_ = nullptr;
-                }
+                self->checkDrain();
                 return 0;
             }
 
@@ -1615,7 +1687,8 @@ namespace netdisk::core::http3
                     if (ec)
                     {
                         if (!self->closed_)
-                            self->failAll(std::make_exception_ptr(boost::system::system_error(ec)));
+                            self->failAll(std::make_exception_ptr(
+                                Failure(FailureKind::connection_lost, ec.message(), ec.value())));
                         break;
                     }
                     if (n == 0UZ)
@@ -1663,7 +1736,8 @@ namespace netdisk::core::http3
                             asio::ip::udp::socket::wait_write, cobalt::use_op));
                         if (ec && !self->closed_)
                         {
-                            self->failAll(std::make_exception_ptr(boost::system::system_error(ec)));
+                            self->failAll(std::make_exception_ptr(
+                                Failure(FailureKind::connection_lost, ec.message(), ec.value())));
                             co_return;
                         }
                     }
@@ -1686,8 +1760,11 @@ namespace netdisk::core::http3
                         const int rv = ::ngtcp2_conn_handle_expiry(self->conn_, now);
                         if (rv != 0)
                         {
-                            self->failAll(std::make_exception_ptr(std::runtime_error(
-                                std::string("ngtcp2 expiry error: ") + ::ngtcp2_strerror(rv))));
+                            self->failAll(std::make_exception_ptr(Failure(
+                                rv == NGTCP2_ERR_HANDSHAKE_TIMEOUT ? FailureKind::handshake_timeout
+                                : rv == NGTCP2_ERR_IDLE_CLOSE      ? FailureKind::connection_lost
+                                                                   : FailureKind::protocol_error,
+                                std::string("ngtcp2 expiry error: ") + ::ngtcp2_strerror(rv), rv)));
                             break;
                         }
                     }
@@ -1729,7 +1806,8 @@ namespace netdisk::core::http3
             co_return state_->headers_.status_code_;
         if (state_->error_)
             std::rethrow_exception(state_->error_);
-        throw std::runtime_error("HTTP/3 stream closed before response headers arrived");
+        throw Failure(FailureKind::stream_reset,
+                      "HTTP/3 stream closed before response headers arrived");
     }
 
     auto ClientStreamHandle::asyncReadHeaders(std::stop_token stop)
@@ -1741,7 +1819,8 @@ namespace netdisk::core::http3
             co_return state_->headers_;
         if (state_->error_)
             std::rethrow_exception(state_->error_);
-        throw std::runtime_error("HTTP/3 stream closed before response headers arrived");
+        throw Failure(FailureKind::stream_reset,
+                      "HTTP/3 stream closed before response headers arrived");
     }
 
     auto ClientStreamHandle::asyncReadData(std::span<std::byte> out, std::stop_token stop)
@@ -1841,8 +1920,10 @@ namespace netdisk::core::http3
         {
             if (stop.stop_requested())
                 throw boost::system::system_error(asio::error::operation_aborted);
+            if (state_->error_)
+                std::rethrow_exception(state_->error_);
             if (impl->closed_ || state_->closed_by_caller_ || ring->closed())
-                throw std::runtime_error("HTTP/3 stream closed during write");
+                throw Failure(FailureKind::stream_reset, "HTTP/3 stream closed during write");
             auto span = ring->writeSpan();
             if (span.empty())
             {
@@ -1933,6 +2014,7 @@ namespace netdisk::core::http3
                                            max_udp_payload, uso_mode);
         std::shared_ptr<ClientSession> session(new ClientSession(std::move(impl)));
         auto* self = session->impl_.get();
+        self->owner_ = session;
 
         self->progressEgress();
         cobalt::spawn(self->executor_, Impl::runRecvLoop(session),
@@ -1951,7 +2033,8 @@ namespace netdisk::core::http3
                 if (std::chrono::steady_clock::now() >= deadline)
                 {
                     session->close();
-                    throw std::runtime_error("HTTP/3 QUIC handshake timed out");
+                    throw Failure(FailureKind::handshake_timeout,
+                                  "HTTP/3 QUIC handshake timed out");
                 }
                 co_await self->handshake_signal_.waitUntil(deadline, stop);
             }
@@ -1978,10 +2061,62 @@ namespace netdisk::core::http3
         return impl_ && !impl_->closed_ && impl_->handshake_done_ && impl_->h3_ != nullptr;
     }
 
+    auto ClientSession::accepting() const noexcept -> bool
+    {
+        return isAlive() && !impl_->retiring_ && !impl_->goaway_received_;
+    }
+
+    void ClientSession::retire() noexcept
+    {
+        impl_->retiring_ = true;
+        impl_->notifyCredit();
+        impl_->checkDrain();
+    }
+
+    auto ClientSession::waitForDrain(std::stop_token stop) -> cobalt::promise<void>
+    {
+        if (!isAlive())
+            co_return;
+        auto timer = std::make_shared<asio::steady_timer>(impl_->executor_,
+                                                          asio::steady_timer::time_point::max());
+        impl_->drain_waiters_.push_back(timer);
+        boost::scope::scope_exit remove([&] { std::erase(impl_->drain_waiters_, timer); });
+        std::stop_callback cancel(stop, [timer, ex = impl_->executor_]
+                                  { asio::post(ex, [timer] { timer->cancel(); }); });
+        if (!stop.stop_requested())
+            co_await cobalt::as_tuple(timer->async_wait(cobalt::use_op));
+        if (stop.stop_requested())
+            throw boost::system::system_error(asio::error::operation_aborted);
+    }
+
     auto ClientSession::canAcceptNewStream() const noexcept -> bool
     {
-        return isAlive() && !impl_->goaway_received_ &&
-               impl_->streams_.size() < impl_->peer_max_streams_;
+        return accepting() && ::ngtcp2_conn_get_streams_bidi_left2(impl_->conn_) != 0;
+    }
+
+    auto ClientSession::waitForStreamCredit(std::stop_token stop) -> cobalt::promise<void>
+    {
+        while (accepting() && !canAcceptNewStream())
+        {
+            auto timer = std::make_shared<asio::steady_timer>(
+                impl_->executor_, asio::steady_timer::time_point::max());
+            impl_->credit_waiters_.push_back(timer);
+            boost::scope::scope_exit remove(
+                [&]
+                {
+                    std::erase(impl_->credit_waiters_, timer);
+                    if (stop.stop_requested() && canAcceptNewStream())
+                        impl_->notifyCredit(1);
+                });
+            std::stop_callback cancel(stop, [timer, ex = impl_->executor_]
+                                      { asio::post(ex, [timer] { timer->cancel(); }); });
+            if (!stop.stop_requested())
+                co_await cobalt::as_tuple(timer->async_wait(cobalt::use_op));
+            if (stop.stop_requested())
+                throw boost::system::system_error(asio::error::operation_aborted);
+        }
+        if (stop.stop_requested())
+            throw boost::system::system_error(asio::error::operation_aborted);
     }
 
     auto ClientSession::sessionReused() const noexcept -> bool
@@ -2003,11 +2138,14 @@ namespace netdisk::core::http3
                                        bool expect_trailers) -> std::shared_ptr<ClientStreamHandle>
     {
         if (!canAcceptNewStream())
-            throw std::runtime_error("HTTP/3 session cannot accept new stream");
+            throw Failure(FailureKind::stream_rejected, "HTTP/3 session cannot accept new stream",
+                          accepting() ? NGTCP2_ERR_STREAM_ID_BLOCKED : 0);
         std::int64_t sid = -1;
         if (const int rc = ::ngtcp2_conn_open_bidi_stream(impl_->conn_, &sid, nullptr); rc != 0)
-            throw std::runtime_error(std::string("Failed to open HTTP/3 request stream: ") +
-                                     ::ngtcp2_strerror(rc));
+            throw Failure(
+                rc == NGTCP2_ERR_STREAM_ID_BLOCKED ? FailureKind::stream_rejected
+                                                   : FailureKind::protocol_error,
+                std::string("Failed to open HTTP/3 request stream: ") + ::ngtcp2_strerror(rc), rc);
 
         std::vector<nghttp3_nv> nva;
         nva.reserve(4UZ + headers.size());
@@ -2082,11 +2220,14 @@ namespace netdisk::core::http3
                                    std::string body) -> std::shared_ptr<ClientStreamHandle>
     {
         if (!canAcceptNewStream())
-            throw std::runtime_error("HTTP/3 session cannot accept new stream");
+            throw Failure(FailureKind::stream_rejected, "HTTP/3 session cannot accept new stream",
+                          accepting() ? NGTCP2_ERR_STREAM_ID_BLOCKED : 0);
         std::int64_t sid = -1;
         if (const int rc = ::ngtcp2_conn_open_bidi_stream(impl_->conn_, &sid, nullptr); rc != 0)
-            throw std::runtime_error(std::string("Failed to open HTTP/3 request stream: ") +
-                                     ::ngtcp2_strerror(rc));
+            throw Failure(
+                rc == NGTCP2_ERR_STREAM_ID_BLOCKED ? FailureKind::stream_rejected
+                                                   : FailureKind::protocol_error,
+                std::string("Failed to open HTTP/3 request stream: ") + ::ngtcp2_strerror(rc), rc);
 
         bool has_content_length = false;
         std::vector<nghttp3_nv> nva;
@@ -2220,8 +2361,6 @@ namespace netdisk::core::http3
         {
             impl_->sendConnectionCloseBestEffort();
             impl_->failAll(std::make_exception_ptr(std::runtime_error("HTTP/3 session closed")));
-            boost::system::error_code ignored;
-            (void)impl_->udp_sock_.close(ignored);
         }
     }
 } // namespace netdisk::core::http3

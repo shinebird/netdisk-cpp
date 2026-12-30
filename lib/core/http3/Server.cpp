@@ -4,16 +4,14 @@
 #include "netdisk-cpp/core/http/Connection.hpp"
 #include "netdisk-cpp/core/http3/ByteRingBuffer.hpp"
 #include "netdisk-cpp/core/http3/DataSignal.hpp"
-#include "netdisk-cpp/core/work/Worker.hpp"
-#include "netdisk-cpp/utils/Config.h"
 #include "netdisk-cpp/utils/string/StringUtils.hpp"
+#include "netdisk-cpp/utils/url/Router.hpp"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <cstring>
-#include <format>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -22,6 +20,7 @@
 #include <stop_token>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -292,8 +291,9 @@ namespace netdisk::core::http3
             void initServerH3(ServerConnState* conn);
             auto drainPendingTx() -> bool;
             void writeEgress(ServerConnState* conn, ngtcp2_tstamp ts);
-            void handleIncoming(const std::byte* data, std::size_t len,
-                                const sockaddr_storage& remote, int remote_len, ngtcp2_tstamp ts);
+            auto handleIncoming(const std::byte* data, std::size_t len,
+                                const sockaddr_storage& remote, int remote_len, ngtcp2_tstamp ts)
+                -> bool;
             void processDispatchQueue();
             void pumpOnce(ngtcp2_tstamp ts);
             void armTimer(ngtcp2_tstamp ts);
@@ -690,7 +690,7 @@ namespace netdisk::core::http3
         ::nghttp3_settings_default(&st);
         if (::nghttp3_conn_server_new(&sc->h3_, &cbs, &st, nullptr, sc) != 0)
             return;
-        ::nghttp3_conn_set_max_client_streams_bidi(sc->h3_, d::max_concurrent_bidi_streams);
+        ::nghttp3_conn_set_max_client_streams_bidi(sc->h3_, options_.max_request_streams_);
         std::int64_t ctrl_id = -1;
         std::int64_t qenc_id = -1;
         std::int64_t qdec_id = -1;
@@ -924,16 +924,16 @@ namespace netdisk::core::http3
         sc->need_write_ = !blocked;
     }
 
-    void Server::Impl::handleIncoming(const std::byte* data, std::size_t len,
+    auto Server::Impl::handleIncoming(const std::byte* data, std::size_t len,
                                       const sockaddr_storage& remote, int remote_len,
-                                      ngtcp2_tstamp ts)
+                                      ngtcp2_tstamp ts) -> bool
     {
         if (len == 0UZ)
-            return;
+            return false;
         const auto* udata = reinterpret_cast<const std::uint8_t*>(data);
         ngtcp2_version_cid vc{};
         if (::ngtcp2_pkt_decode_version_cid(&vc, udata, len, NGTCP2_MAX_CIDLEN) != 0)
-            return;
+            return false;
         const d::CidKey dkey = d::makeCidKey(vc.dcid, vc.dcidlen);
         ServerConnState* target = nullptr;
         if (last_conn_ && !last_conn_->closed_)
@@ -952,7 +952,8 @@ namespace netdisk::core::http3
             if (auto it = cid_map_.find(dkey); it != cid_map_.end())
                 target = it->second;
         }
-        if (!target && !draining_ && (udata[0] & 0x80U) != 0U)
+        const bool new_connection = !target && !draining_ && (udata[0] & 0x80U) != 0U;
+        if (new_connection)
         {
             auto sc = std::make_shared<ServerConnState>();
             sc->server_ = this;
@@ -990,7 +991,7 @@ namespace netdisk::core::http3
 
             ngtcp2_transport_params tp{};
             ::ngtcp2_transport_params_default(&tp);
-            tp.initial_max_streams_bidi = d::max_concurrent_bidi_streams;
+            tp.initial_max_streams_bidi = options_.max_request_streams_;
             tp.initial_max_streams_uni = 3ULL;
             tp.initial_max_stream_data_bidi_remote = d::bidi_stream_rx_window;
             tp.initial_max_stream_data_uni = d::uni_stream_rx_window;
@@ -1059,12 +1060,50 @@ namespace netdisk::core::http3
                 }
                 return 0;
             };
-            cbs.stream_close = [](ngtcp2_conn*, std::uint32_t, std::int64_t sid, std::uint64_t code,
-                                  void* ud, void* /*sud*/) -> int
+            cbs.stream_reset = [](ngtcp2_conn*, std::int64_t sid, std::uint64_t, std::uint64_t,
+                                  void* ud, void*) -> int
+            {
+                auto* c = static_cast<ServerConnState*>(ud);
+                if (c->h3_)
+                    (void)::nghttp3_conn_shutdown_stream_read(c->h3_, sid);
+                if (auto it = c->streams_.find(sid); it != c->streams_.end())
+                {
+                    auto& st = *it->second;
+                    st.stop_source_.request_stop();
+                    st.recv_signal_.notifyDeferred(c->server_->deferred_wakes_);
+                }
+                return 0;
+            };
+            cbs.recv_stop_sending = [](ngtcp2_conn*, std::int64_t sid, std::uint64_t, void* ud,
+                                       void*) -> int
+            {
+                auto* c = static_cast<ServerConnState*>(ud);
+                if (c->h3_)
+                    (void)::nghttp3_conn_shutdown_stream_write(c->h3_, sid);
+                if (auto it = c->streams_.find(sid);
+                    it != c->streams_.end() && it->second->send_ring_)
+                    it->second->send_ring_->markClosed(c->server_->deferred_wakes_);
+                return 0;
+            };
+            cbs.extend_max_remote_streams_bidi = [](ngtcp2_conn*, std::uint64_t limit,
+                                                    void* ud) -> int
+            {
+                if (auto* c = static_cast<ServerConnState*>(ud); c->h3_)
+                    ::nghttp3_conn_set_max_client_streams_bidi(c->h3_, limit);
+                return 0;
+            };
+            cbs.stream_close = [](ngtcp2_conn* conn, std::uint32_t, std::int64_t sid,
+                                  std::uint64_t code, void* ud, void* /*sud*/) -> int
             {
                 auto* c = static_cast<ServerConnState*>(ud);
                 if (c->h3_)
                     ::nghttp3_conn_close_stream(c->h3_, sid, code);
+                // MAX_STREAMS is cumulative. Only the QUIC close callback replenishes it.
+                if (::ngtcp2_is_bidi_stream(sid) && !::ngtcp2_conn_is_local_stream2(conn, sid))
+                {
+                    ::ngtcp2_conn_extend_max_streams_bidi(conn, 1UZ);
+                    c->need_write_ = true;
+                }
                 if (auto it = c->streams_.find(sid); it != c->streams_.end())
                 {
                     if (it->second->held_rx_credit_ > 0ULL)
@@ -1096,16 +1135,16 @@ namespace netdisk::core::http3
 
             if (::ngtcp2_conn_server_new(&sc->conn_, &dcid, &scid, &sc->path_, vc.version, &cbs,
                                          &st, &tp, nullptr, sc.get()) != 0)
-                return;
+                return false;
             sc->ref_.get_conn = ServerConnState::getConn;
             sc->ref_.user_data = sc.get();
             sc->ssl_ = ::SSL_new(ssl_ctx_);
             if (!sc->ssl_)
-                return;
+                return false;
             SSL_set_app_data(sc->ssl_, &sc->ref_);
             ::SSL_set_accept_state(sc->ssl_);
             if (::ngtcp2_crypto_ossl_ctx_new(&sc->ossl_ctx_, sc->ssl_) != 0)
-                return;
+                return false;
             ::ngtcp2_conn_set_tls_native_handle(sc->conn_, sc->ossl_ctx_);
             ::ngtcp2_crypto_ossl_configure_server_session(sc->ssl_);
             sc->scid_keys_.push_back(d::makeCidKey(scid.data, scid.datalen));
@@ -1116,7 +1155,7 @@ namespace netdisk::core::http3
             conns_.push_back(std::move(sc));
         }
         if (!target || target->closed_)
-            return;
+            return false;
         last_conn_ = target;
         ngtcp2_pkt_info pi{};
         const int read_rc =
@@ -1139,9 +1178,10 @@ namespace netdisk::core::http3
                     static_cast<std::size_t>(cn), static_cast<std::size_t>(cn), false, off);
             }
             target->closed_ = true;
+            return false;
         }
-        else
-            target->need_write_ = true;
+        target->need_write_ = true;
+        return new_connection;
     }
 
     auto Server::Impl::submitResponseHeaders(ServerConnState* conn, StreamContext* stream,
@@ -1328,7 +1368,10 @@ namespace netdisk::core::http3
                 d::UdpSender::recvFromNonBlocking(sock_, rx_buf_.data(), rx_buf_.size(), rem, rlen);
             if (got == 0UZ)
                 break;
-            handleIncoming(rx_buf_.data(), got, rem, rlen, ts);
+            // Give a new connection its first write turn before draining more datagrams.
+            // armRead() below covers any packets still queued on the shared socket.
+            if (handleIncoming(rx_buf_.data(), got, rem, rlen, ts))
+                break;
         }
 
         flushWakes();
@@ -1451,7 +1494,7 @@ namespace netdisk::core::http3
         boost::system::error_code ignored;
         timer_.cancel();
         write_retry_timer_.cancel();
-        (void)sock_.close(ignored);
+        std::ignore = sock_.close(ignored);
     }
 
     ResponseStream::ResponseStream(std::shared_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
@@ -1937,7 +1980,7 @@ namespace netdisk::core::http3
         impl_->sock_.open(endpoint.protocol());
         boost::system::error_code ec;
         if (endpoint.address().is_v6())
-            (void)impl_->sock_.set_option(asio::ip::v6_only(false), ec);
+            std::ignore = impl_->sock_.set_option(asio::ip::v6_only(false), ec);
         impl_->sock_.bind(endpoint);
         impl_->sock_.non_blocking(true);
         d::setSocketBuffers(impl_->sock_, 16 * 1024 * 1024, 16 * 1024 * 1024);
@@ -1971,6 +2014,13 @@ namespace netdisk::core::http3
                            self->closeAllForDrain();
                            return;
                        }
+                       for (auto& conn : self->conns_)
+                       {
+                           if (conn->h3_ && !conn->closed_ &&
+                               ::nghttp3_conn_submit_shutdown_notice(conn->h3_) == 0)
+                               conn->need_write_ = true;
+                       }
+                       self->schedulePump();
                        self->drain_done_ = [self] { self->closeAllForDrain(); };
                        self->drain_timer_armed_ = true;
                        self->drain_timer_.expires_at(deadline);

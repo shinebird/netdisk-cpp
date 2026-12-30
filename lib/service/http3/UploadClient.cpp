@@ -1,13 +1,14 @@
 #include "netdisk-cpp/service/http3/UploadClient.hpp"
 #include "UploadSession.hpp"
 #include "netdisk-cpp/core/http3/ClientSession.hpp"
+#include "netdisk-cpp/core/http3/Failure.hpp"
+#include "netdisk-cpp/service/generic/transfer/ArchiveUploadTask.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadStream.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadTask.hpp"
 #include "netdisk-cpp/service/http/ArchiveConflict.hpp"
 #include "netdisk-cpp/service/http/ArchiveLinks.hpp"
 #include "netdisk-cpp/service/http/ArchivePreflight.hpp"
-#include "netdisk-cpp/service/http/UploadClient.hpp"
 #include "netdisk-cpp/service/http3/DownloadClient.hpp"
 #include "netdisk-cpp/utils/string/StringUtils.hpp"
 #include "netdisk-cpp/utils/url/HTTPParamEncodings.hpp"
@@ -16,7 +17,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <deque>
 #include <exception>
 #include <memory>
 #include <optional>
@@ -265,11 +265,14 @@ namespace netdisk::service::http3
                 const std::string& token_;
                 std::shared_ptr<UploadSession>& session_;
                 std::uint16_t port_;
+                Attempt& attempt_;
                 std::string authority_;
 
                 UploadPeer(const client::ClientOptions& options, const std::string& token,
-                           std::shared_ptr<UploadSession>& session, std::uint16_t port)
+                           std::shared_ptr<UploadSession>& session, std::uint16_t port,
+                           Attempt& attempt)
                     : options_(options), token_(token), session_(session), port_(port),
+                      attempt_(attempt),
                       authority_(
                           boost::urls::parse_uri(options.server_).value().encoded_authority())
                 {
@@ -288,6 +291,7 @@ namespace netdisk::service::http3
                         {"upload-stream",                        "1"},
                         { "content-type", "application/octet-stream"},
                     };
+                    attempt_.write_submitted_ = true;
                     auto stream = conn->openStreamingStream(
                         "POST", authority_, "/service/file/uploads/write", headers, false);
                     tx::StreamWindow win(x);
@@ -421,9 +425,31 @@ namespace netdisk::service::http3
 
                 auto exchange(Operation op, Transfer& x) -> cobalt::task<Reply>
                 {
-                    if (op == Operation::write && !x.task_.delta_ && x.prefix_digest_ &&
-                        x.stream_upload_)
-                        co_return co_await streamUpload(x);
+                    try
+                    {
+                        if (op == Operation::write && !x.task_.delta_ && x.prefix_digest_ &&
+                            x.stream_upload_)
+                            co_return co_await streamUpload(x);
+                        co_return co_await request(op, x);
+                    }
+                    catch (const core::http3::Failure& failure)
+                    {
+                        if (options_.stop_.stop_requested() ||
+                            (!failure.unavailable() &&
+                             failure.kind() != core::http3::FailureKind::stream_reset &&
+                             failure.kind() != core::http3::FailureKind::stream_rejected))
+                            throw;
+                        if (op == Operation::ordinary && attempt_.write_submitted_)
+                            throw std::runtime_error(
+                                "Upload result uncertain; check the destination before retrying");
+                        if (op != Operation::capabilities && op != Operation::ordinary)
+                            throw tx::Retryable("Interrupted HTTP/3 exchange");
+                        throw;
+                    }
+                }
+
+                auto request(Operation op, Transfer& x) -> cobalt::task<Reply>
+                {
 
                     const auto& t = x.task_;
                     std::string method = op == Operation::capabilities ? "GET" : "POST";
@@ -520,6 +546,9 @@ namespace netdisk::service::http3
                     std::shared_ptr<core::http3::ClientStreamHandle> stream;
                     try
                     {
+                        if (op != Operation::capabilities && op != Operation::status &&
+                            op != Operation::signatures)
+                            attempt_.write_submitted_ = true;
                         if (streaming)
                         {
                             stream =
@@ -587,6 +616,8 @@ namespace netdisk::service::http3
                                                       std::move(body));
                         }
                         const auto resp = co_await stream->asyncReadHeaders(options_.stop_);
+                        if (op == Operation::capabilities && resp.status_code_ != 200U)
+                            attempt_.response_started_ = true;
                         const auto resp_body =
                             co_await readAllBody(*stream, 512UZ * 1024UZ, options_.stop_);
                         stream->close();
@@ -632,7 +663,7 @@ namespace netdisk::service::http3
                     {
                         if (stream)
                             stream->close();
-                        session_->reset(conn);
+                        session_->invalidate(conn);
                         throw;
                     }
                     catch (const std::invalid_argument&)
@@ -645,7 +676,7 @@ namespace netdisk::service::http3
                     {
                         if (stream)
                             stream->close();
-                        session_->reset(conn);
+                        session_->invalidate(conn);
                         if (options_.stop_.stop_requested() ||
                             e.code() == asio::error::operation_aborted)
                             throw;
@@ -670,17 +701,24 @@ namespace netdisk::service::http3
                             std::shared_ptr<UploadSession>& session)
         -> cobalt::task<std::optional<std::uint16_t>>
     {
+        if (!session)
+            session = std::make_shared<UploadSession>();
+        co_return co_await session->discover(options, token, true);
+    }
+
+    auto probeUploadPort(const client::ClientOptions& options, const std::string& token,
+                         Session& session) -> boost::cobalt::task<Session::Port>
+    {
         if (options.outbound_.type_ != service::generic::network::tcp::ProxyType::direct)
             co_return std::nullopt;
         const auto port = co_await discoverPort(options, token);
         if (!port)
             co_return std::nullopt;
-        if (!session)
-            session = std::make_shared<UploadSession>();
         std::shared_ptr<core::http3::ClientSession> conn;
+        bool response_started = false;
         try
         {
-            conn = co_await session->ensureConnected(options, *port);
+            conn = co_await session.ensureConnected(options, *port);
             const auto origin = boost::urls::parse_uri(options.server_).value();
             std::vector<std::pair<std::string, std::string>> headers{
                 {"username", options.username_},
@@ -689,37 +727,48 @@ namespace netdisk::service::http3
             auto stream = conn->openStream("GET", origin.encoded_authority(),
                                            "/service/capabilities", headers);
             const auto resp = co_await stream->asyncReadHeaders(options.stop_);
+            response_started = true;
             const auto body = co_await readAllBody(*stream, 512UZ * 1024UZ, options.stop_);
             stream->close();
-            if (resp.status_code_ != 200U)
+            if (resp.status_code_ == 404U)
                 co_return std::nullopt;
+            if (resp.status_code_ != 200U)
+                throw std::runtime_error("HTTP/3 discovery HTTP " +
+                                         std::to_string(resp.status_code_));
             boost::system::error_code ec;
             const auto doc = json::parse(body, ec);
             if (ec || !doc.is_object())
-                co_return std::nullopt;
+                throw std::runtime_error("Invalid HTTP/3 capability response");
             const auto* h3 = doc.as_object().if_contains("http3");
-            if (!h3 || !h3->is_object())
+            if (!h3)
                 co_return std::nullopt;
+            if (!h3->is_object())
+                throw std::runtime_error("Invalid HTTP/3 capability");
             const auto& obj = h3->as_object();
             const auto* ver = obj.if_contains("version");
             const auto* up = obj.if_contains("upload");
             const auto* p = obj.if_contains("port");
-            if (!ver || !ver->is_int64() || ver->as_int64() != 1 || !up || !up->is_bool() ||
-                !up->as_bool() || !p || !p->is_int64() || p->as_int64() <= 0 ||
-                p->as_int64() > 65535)
+            if (!ver || !ver->is_int64())
+                throw std::runtime_error("Invalid HTTP/3 version");
+            if (ver->as_int64() != 1 || !up || (up->is_bool() && !up->as_bool()))
                 co_return std::nullopt;
-            co_return static_cast<std::uint16_t>(p->as_int64());
+            if (!up->is_bool() || !p || !p->is_int64() || p->as_int64() <= 0 ||
+                p->as_int64() > 65535)
+                throw std::runtime_error("Invalid HTTP/3 upload capability");
+            co_return *port;
         }
-        catch (...)
+        catch (const core::http3::Failure& failure)
         {
-            session->reset(conn);
+            if (response_started || !failure.unavailable() || options.stop_.stop_requested() ||
+                options.protocol_ != client::Protocol::http3_auto)
+                throw;
             co_return std::nullopt;
         }
     }
 
     auto lookupArchive(const client::ClientOptions& options, const std::string& token,
                        const std::string& id, std::shared_ptr<UploadSession>& session,
-                       std::uint16_t port) -> cobalt::task<tx::ArchiveStatus>
+                       std::uint16_t port, Attempt& attempt) -> cobalt::task<tx::ArchiveStatus>
     {
         if (!session)
             session = std::make_shared<UploadSession>();
@@ -738,6 +787,7 @@ namespace netdisk::service::http3
             conn->openStream("POST", origin.encoded_authority(),
                              "/service/file/upload/archive/receipt", headers, std::move(body));
         const auto resp = co_await stream->asyncReadHeaders(options.stop_);
+        attempt.response_started_ = true;
         const auto resp_body = co_await readAllBody(*stream, 512UZ * 1024UZ, options.stop_);
         stream->close();
         const unsigned code = resp.status_code_;
@@ -749,16 +799,14 @@ namespace netdisk::service::http3
     }
 
     auto upload(Transfer& transfer, const client::Request& request, const std::string& token,
-                std::shared_ptr<UploadSession>& session, std::uint16_t port)
+                std::shared_ptr<UploadSession>& session, std::uint16_t port, Attempt& attempt)
         -> cobalt::task<client::Result>
     {
         if (!session)
             session = std::make_shared<UploadSession>();
-        UploadPeer peer(transfer.options_, token, session, port);
+        UploadPeer peer(transfer.options_, token, session, port, attempt);
         auto result = co_await tx::runUpload(pro::make_proxy_view<tx::UploadTransport>(peer),
                                              transfer, request);
-        if (session->conn_ && !session->conn_->isAlive())
-            session->reset(session->conn_);
         co_return result;
     }
 } // namespace netdisk::service::http3

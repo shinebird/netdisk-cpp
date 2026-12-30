@@ -24,7 +24,7 @@ if(NETDISK_ENABLE_GRPC)
     target_link_libraries(netdisk-grpc-capabilities-test PRIVATE Netdisk::Controller::GRPC Netdisk::Utils)
 endif()
 
-option(NETDISK_ENABLE_HTTP3 "Build HTTP/3 (QUIC) download support via ngtcp2, OpenSSL and nghttp3" OFF)
+option(NETDISK_ENABLE_HTTP3 "Build HTTP/3 (QUIC) transfer support via ngtcp2, OpenSSL and nghttp3" OFF)
 set(NETDISK_NGHTTP3_ROOT "" CACHE PATH "Path to nghttp3 install prefix")
 set(NETDISK_NGTCP2_ROOT "" CACHE PATH "Path to ngtcp2 install prefix")
 if(NETDISK_ENABLE_HTTP3)
@@ -59,7 +59,7 @@ if(NETDISK_ENABLE_HTTP3)
     add_subdirectory(lib/service/http3)
     add_subdirectory(lib/controller/http3)
 
-    add_executable(netdisk-http3-test EXCLUDE_FROM_ALL tests/Http3.cpp)
+    add_executable(netdisk-http3-test EXCLUDE_FROM_ALL tests/Http3.cpp tests/Http3Lifecycle.cpp)
     target_link_libraries(netdisk-http3-test PRIVATE Netdisk::Core::HTTP3 Netdisk::Controller::HTTP3
         Netdisk::Service::Generic Netdisk::Service::HTTP Netdisk::Repository::SQLite Netdisk::Utils)
 endif()

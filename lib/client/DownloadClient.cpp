@@ -10,6 +10,7 @@
     #include "netdisk-cpp/service/grpc/DownloadClient.hpp"
 #endif
 #ifdef NETDISK_ENABLE_HTTP3
+    #include "Http3Policy.hpp"
     #include "netdisk-cpp/service/http3/ArchiveClient.hpp"
     #include "netdisk-cpp/service/http3/DownloadClient.hpp"
 #endif
@@ -107,7 +108,8 @@ namespace netdisk::client
             const bool auto_mode = options_.protocol_ == Protocol::http3_auto;
             if (!http3_probed_)
             {
-                http3_port_cache_ = co_await service::http3::discoverPort(options_, token_);
+                http3_port_cache_ =
+                    co_await service::http3::discoverDownloadPort(options_, token_, http3_);
                 http3_probed_ = true;
             }
             if (!http3_port_cache_)
@@ -117,18 +119,21 @@ namespace netdisk::client
             }
             else
             {
+                service::http3::Attempt attempt;
                 try
                 {
                     co_return co_await service::http3::extractArchive(archive, token_, http3_,
-                                                                      *http3_port_cache_);
+                                                                      *http3_port_cache_, attempt);
                 }
-                catch (const std::exception&)
+                catch (const core::http3::Failure& failure)
                 {
                     http3_.reset();
-                    if (!auto_mode || archive.received() != 0 || options_.stop_.stop_requested())
+                    if (!tryHttpFallback(options_, attempt, failure))
                         throw;
                     http3_port_cache_.reset();
                 }
+                service::transfer::ArchiveTransfer fresh(options_, workers_, request);
+                co_return co_await service::http::extractArchive(fresh, token_);
             }
         }
 #endif
@@ -157,7 +162,8 @@ namespace netdisk::client
                 const bool auto_mode = options_.protocol_ == Protocol::http3_auto;
                 if (!http3_probed_)
                 {
-                    http3_port_cache_ = co_await service::http3::discoverPort(options_, token_);
+                    http3_port_cache_ =
+                        co_await service::http3::discoverDownloadPort(options_, token_, http3_);
                     http3_probed_ = true;
                 }
                 if (!http3_port_cache_)
@@ -167,19 +173,21 @@ namespace netdisk::client
                 }
                 else
                 {
+                    service::http3::Attempt attempt;
                     try
                     {
-                        co_return co_await service::http3::downloadArchive(archive, token_, http3_,
-                                                                           *http3_port_cache_);
+                        co_return co_await service::http3::downloadArchive(
+                            archive, token_, http3_, *http3_port_cache_, attempt);
                     }
-                    catch (const std::exception&)
+                    catch (const core::http3::Failure& failure)
                     {
                         http3_.reset();
-                        if (!auto_mode || archive.received() != 0 ||
-                            options_.stop_.stop_requested())
+                        if (!tryHttpFallback(options_, attempt, failure))
                             throw;
                         http3_port_cache_.reset();
                     }
+                    service::transfer::ArchiveTransfer fresh(options_, workers_, request);
+                    co_return co_await service::http::downloadArchive(fresh, token_);
                 }
             }
 #endif
@@ -195,51 +203,6 @@ namespace netdisk::client
 #ifdef NETDISK_ENABLE_GRPC
         if (options_.protocol_ == Protocol::grpc)
         {
-    #ifdef NETDISK_ENABLE_HTTP3
-            if (options_.protocol_ == Protocol::http3 || options_.protocol_ == Protocol::http3_auto)
-            {
-                const bool auto_mode = options_.protocol_ == Protocol::http3_auto;
-                if (!http3_probed_)
-                {
-                    http3_port_cache_ = co_await service::http3::discoverPort(options_, token_);
-                    http3_probed_ = true;
-                }
-                if (!http3_port_cache_)
-                {
-                    if (!auto_mode)
-                        throw std::runtime_error("Server does not advertise HTTP/3 support");
-                }
-                else
-                {
-                    const bool reuse = reuse_.enabled() && request.task_.empty() && !request.delta_;
-                    auto current = std::move(http3_);
-                    if (!reuse)
-                        current.reset();
-                    try
-                    {
-                        auto result = co_await service::http3::download(transfer, token_, current,
-                                                                        reuse, *http3_port_cache_);
-                        const bool resumed =
-                            options_.mode_ != ResumeMode::off && !result.version_.empty();
-                        if (reuse && (resumed ? reuse_.resumable_ : reuse_.ordinary_) &&
-                            !options_.stop_.stop_requested())
-                            http3_ = std::move(current);
-                        co_return result;
-                    }
-                    catch (const service::transfer::FileChanged&)
-                    {
-                        throw;
-                    }
-                    catch (const std::exception&)
-                    {
-                        current.reset();
-                        if (!auto_mode || transfer.header_ || options_.stop_.stop_requested())
-                            throw;
-                        http3_port_cache_.reset();
-                    }
-                }
-            }
-    #endif
             const bool reuse = reuse_.enabled() && request.task_.empty() && !request.delta_;
             auto current = std::move(grpc_);
             if (!reuse)
@@ -258,7 +221,8 @@ namespace netdisk::client
             const bool auto_mode = options_.protocol_ == Protocol::http3_auto;
             if (!http3_probed_)
             {
-                http3_port_cache_ = co_await service::http3::discoverPort(options_, token_);
+                http3_port_cache_ =
+                    co_await service::http3::discoverDownloadPort(options_, token_, http3_);
                 http3_probed_ = true;
             }
             if (!http3_port_cache_)
@@ -272,10 +236,11 @@ namespace netdisk::client
                 auto current = reuse ? http3_ : std::shared_ptr<service::http3::DownloadSession>{};
                 if (reuse && !current)
                     current = http3_ = service::http3::makeDownloadSession();
+                service::http3::Attempt attempt;
                 try
                 {
-                    auto result = co_await service::http3::download(transfer, token_, current,
-                                                                    reuse, *http3_port_cache_);
+                    auto result = co_await service::http3::download(
+                        transfer, token_, current, reuse, *http3_port_cache_, attempt);
                     const bool resumed =
                         options_.mode_ != ResumeMode::off && !result.version_.empty();
                     if (reuse && (resumed ? reuse_.resumable_ : reuse_.ordinary_) &&
@@ -287,10 +252,11 @@ namespace netdisk::client
                 {
                     throw;
                 }
-                catch (const std::exception&)
+                catch (const core::http3::Failure& failure)
                 {
                     current.reset();
-                    if (!auto_mode || transfer.header_ || options_.stop_.stop_requested())
+                    attempt.local_effect_ = transfer.header_ || transfer.sink_.received() != 0;
+                    if (!tryHttpFallback(options_, attempt, failure))
                         throw;
                     http3_port_cache_.reset();
                 }

@@ -84,6 +84,7 @@ namespace netdisk::service::http3
                 const std::string& token_;
                 std::shared_ptr<DownloadSession>& session_;
                 std::uint16_t port_;
+                Attempt& attempt_;
 
                 auto receive(tx::ArchiveTransfer& x) -> cobalt::task<void>
                 {
@@ -100,6 +101,7 @@ namespace netdisk::service::http3
                                                    "/service/file/download/archive", headers,
                                                    std::move(body));
                     const auto response = co_await stream->asyncReadHeaders(x.stop());
+                    attempt_.response_started_ = true;
                     validateArchiveHeaders(response, x);
                     std::vector<char> block(tx::chunk_bytes);
                     while (true)
@@ -117,22 +119,22 @@ namespace netdisk::service::http3
     } // namespace
 
     auto extractArchive(tx::ArchiveTransfer& x, const std::string& token,
-                        std::shared_ptr<DownloadSession>& session, std::uint16_t port)
-        -> cobalt::task<client::ExtractionResult>
+                        std::shared_ptr<DownloadSession>& session, std::uint16_t port,
+                        Attempt& attempt) -> cobalt::task<client::ExtractionResult>
     {
         if (!session)
             session = std::make_shared<DownloadSession>();
-        ArchivePeer peer{token, session, port};
+        ArchivePeer peer{token, session, port, attempt};
         co_return co_await tx::runExtraction(pro::make_proxy_view<tx::ArchiveTransport>(peer), x);
     }
 
     auto downloadArchive(tx::ArchiveTransfer& x, const std::string& token,
-                         std::shared_ptr<DownloadSession>& session, std::uint16_t port)
-        -> cobalt::task<client::DownloadResult>
+                         std::shared_ptr<DownloadSession>& session, std::uint16_t port,
+                         Attempt& attempt) -> cobalt::task<client::DownloadResult>
     {
         if (!session)
             session = std::make_shared<DownloadSession>();
-        ArchivePeer peer{token, session, port};
+        ArchivePeer peer{token, session, port, attempt};
         co_return co_await tx::runArchive(pro::make_proxy_view<tx::ArchiveTransport>(peer), x);
     }
 } // namespace netdisk::service::http3

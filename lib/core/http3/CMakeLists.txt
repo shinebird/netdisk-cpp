@@ -1,7 +1,7 @@
 find_package(Boost CONFIG REQUIRED COMPONENTS cobalt url)
 find_package(OpenSSL COMPONENTS Crypto SSL REQUIRED)
 
-add_library(NetdiskCoreHTTP3 STATIC Server.cpp ClientSession.cpp)
+add_library(NetdiskCoreHTTP3 STATIC Server.cpp ClientSession.cpp Failure.cpp)
 add_library(Netdisk::Core::HTTP3 ALIAS NetdiskCoreHTTP3)
 target_include_directories(NetdiskCoreHTTP3 PUBLIC "${CMAKE_SOURCE_DIR}/include" ${Boost_INCLUDE_DIRS})
 target_link_libraries(NetdiskCoreHTTP3 PUBLIC Boost::cobalt Boost::url OpenSSL::SSL OpenSSL::Crypto

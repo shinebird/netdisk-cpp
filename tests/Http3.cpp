@@ -1,5 +1,6 @@
 #include "../lib/core/http3/StreamBuffer.hpp"
 #include "../lib/core/http3/UdpTransport.hpp"
+#include "Http3Lifecycle.hpp"
 #include "netdisk-cpp/controller/generic/security/UserAuthenticator.hpp"
 #include "netdisk-cpp/controller/http/security/AuthorizationManager.hpp"
 #include "netdisk-cpp/controller/http/security/AuthorizationRules.hpp"
@@ -743,6 +744,14 @@ namespace
             trigger.expires_after(std::chrono::milliseconds(30));
             co_await trigger.async_wait(cobalt::use_op);
             server.requestStop(std::chrono::steady_clock::now() + std::chrono::seconds(3));
+            // Observe the peer's actual GOAWAY before the in-flight response finishes.
+            for (unsigned i = 0; i < 100 && session->accepting(); ++i)
+            {
+                trigger.expires_after(std::chrono::milliseconds(2));
+                co_await trigger.async_wait(cobalt::use_op);
+            }
+            require(session->isAlive() && !session->accepting(),
+                    "GOAWAY not observed during drain");
             const auto resp = co_await slow->asyncReadHeaders();
             require(resp.status_code_ == 200U && co_await readAll(slow) == "drained-ok",
                     "Graceful drain failed to complete in-flight handler");
@@ -1211,10 +1220,32 @@ namespace
     }
 } // namespace
 
-auto main() -> int
+auto main(int argc, char** argv) -> int
 {
     try
     {
+        if (argc == 5 && std::string_view(argv[1]) == "--fault")
+            return runHttp3FaultServer(argv[2], argv[3], argv[4]);
+        const bool soak = argc == 2 && std::string_view(argv[1]) == "--soak";
+        const auto cert = generateSelfSignedCert("IP:127.0.0.1");
+        const auto ca =
+            std::filesystem::temp_directory_path() /
+            ("netdisk-h3-lifecycle-" +
+             std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".pem");
+        boost::scope::scope_exit cleanup(
+            [&]
+            {
+                std::error_code ec;
+                std::filesystem::remove(ca, ec);
+            });
+        const auto trust = makeTrustStore(cert.cert_pem_, ca);
+        if (soak)
+        {
+            cobalt::run(testHttp3Lifecycle(cert.cert_pem_, cert.key_pem_, trust, 4, true));
+            return 0;
+        }
+        for (unsigned limit : {1U, 2U, 4U, 8U})
+            cobalt::run(testHttp3Lifecycle(cert.cert_pem_, cert.key_pem_, trust, limit, false));
         testStringUtils();
         testAltSvcParser();
         testByteRingBuffer();

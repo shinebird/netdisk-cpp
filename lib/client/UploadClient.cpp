@@ -8,6 +8,7 @@
     #include "netdisk-cpp/service/grpc/UploadClient.hpp"
 #endif
 #ifdef NETDISK_ENABLE_HTTP3
+    #include "Http3Policy.hpp"
     #include "netdisk-cpp/service/http3/UploadClient.hpp"
 #endif
 
@@ -100,17 +101,16 @@ namespace netdisk::client
             }
             else
             {
-                bool body_started = false;
+                service::http3::Attempt attempt;
                 try
                 {
                     co_return co_await service::http3::uploadArchive(
-                        options_, workers_, request, token_, http3_, *http3_port_cache_,
-                        &body_started);
+                        options_, workers_, request, token_, http3_, *http3_port_cache_, attempt);
                 }
-                catch (const std::exception&)
+                catch (const core::http3::Failure& failure)
                 {
                     http3_.reset();
-                    if (!auto_mode || body_started || options_.stop_.stop_requested())
+                    if (!tryHttpFallback(options_, attempt, failure))
                         throw;
                     http3_port_cache_.reset();
                 }
@@ -149,15 +149,16 @@ namespace netdisk::client
             }
             else
             {
+                service::http3::Attempt attempt;
                 try
                 {
                     co_return co_await service::http3::lookupArchive(options_, token_, id, http3_,
-                                                                     *http3_port_cache_);
+                                                                     *http3_port_cache_, attempt);
                 }
-                catch (const std::exception&)
+                catch (const core::http3::Failure& failure)
                 {
                     http3_.reset();
-                    if (!auto_mode || options_.stop_.stop_requested())
+                    if (!tryHttpFallback(options_, attempt, failure))
                         throw;
                     http3_port_cache_.reset();
                 }
@@ -215,10 +216,11 @@ namespace netdisk::client
             }
             else
             {
+                service::http3::Attempt attempt;
                 try
                 {
-                    auto result = co_await service::http3::upload(transfer, request, token_,
-                                                                  current, *http3_port_cache_);
+                    auto result = co_await service::http3::upload(
+                        transfer, request, token_, current, *http3_port_cache_, attempt);
                     if (reuse && !options_.stop_.stop_requested() &&
                         ((reuse_.ordinary_ && result.state_ == "UPLOADED") ||
                          (reuse_.resumable_ && result.state_ == "COMMITTED")))
@@ -230,11 +232,12 @@ namespace netdisk::client
                     current.reset();
                     throw;
                 }
-                catch (const std::exception&)
+                catch (const core::http3::Failure& failure)
                 {
                     current.reset();
-                    if (!auto_mode || !transfer.task_.id_.empty() ||
-                        options_.stop_.stop_requested())
+                    attempt.local_effect_ =
+                        !transfer.task_.task_.empty() || !transfer.task_.id_.empty();
+                    if (!tryHttpFallback(options_, attempt, failure))
                         throw;
                     http3_port_cache_.reset();
                 }

@@ -2,15 +2,14 @@
 #include "../http/TransferConnection.hpp"
 #include "DownloadSession.hpp"
 #include "netdisk-cpp/core/http3/ClientSession.hpp"
+#include "netdisk-cpp/core/http3/Failure.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
-#include "netdisk-cpp/service/http/DownloadClient.hpp"
 #include "netdisk-cpp/service/http/FileDelta.hpp"
 #include "netdisk-cpp/utils/string/StringUtils.hpp"
 #include "netdisk-cpp/utils/url/HTTPParamEncodings.hpp"
 
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -31,7 +30,6 @@ namespace netdisk::service::http3
     namespace
     {
         namespace tx = service::transfer;
-        namespace asio = boost::asio;
         namespace wire = boost::beast::http;
         namespace cobalt = boost::cobalt;
 
@@ -82,6 +80,7 @@ namespace netdisk::service::http3
                 std::shared_ptr<DownloadSession>& session_;
                 std::uint16_t port_;
                 bool reuse_;
+                Attempt& attempt_;
 
                 auto plan(tx::DownloadTransfer& x, const tx::FileDeltaQuery& query)
                     -> cobalt::task<tx::FileDeltaReply>
@@ -117,6 +116,8 @@ namespace netdisk::service::http3
                                                             "/service/capabilities", headers);
                         const auto caps_resp =
                             co_await caps_stream->asyncReadHeaders(x.options_.stop_);
+                        if (caps_resp.status_code_ != 200U)
+                            attempt_.response_started_ = true;
                         const auto caps_body = co_await read_all(*caps_stream, 512UZ * 1024UZ);
                         caps_stream->close();
                         if (caps_resp.status_code_ == 409U)
@@ -134,10 +135,12 @@ namespace netdisk::service::http3
                         auto plan_headers = headers;
                         plan_headers.emplace_back("content-type", "application/octet-stream");
                         plan_headers.emplace_back("content-length", std::to_string(body.size()));
+                        conn = co_await session_->ensureConnected(x.options_, port_);
                         auto stream = conn->openStream("POST", origin.encoded_authority(),
                                                        "/service/file/download/delta/plan",
                                                        plan_headers, std::move(body));
                         const auto resp = co_await stream->asyncReadHeaders(x.options_.stop_);
+                        attempt_.response_started_ = true;
                         const auto raw = co_await read_all(*stream, 2100UZ * 1024UZ);
                         stream->close();
                         if (resp.status_code_ == 409U)
@@ -150,10 +153,11 @@ namespace netdisk::service::http3
                     {
                         throw;
                     }
-                    catch (const boost::system::system_error&)
+                    catch (const core::http3::Failure& failure)
                     {
-                        session_->reset(conn);
-                        throw tx::DownloadRetryable("Interrupted HTTP/3 delta plan");
+                        if (failure.unavailable() && attempt_.response_started_)
+                            throw tx::DownloadRetryable("Interrupted HTTP/3 delta plan");
+                        throw;
                     }
                 }
 
@@ -181,8 +185,7 @@ namespace netdisk::service::http3
 
                     for (bool retry = true;; retry = false)
                     {
-                        bool reused =
-                            session_->conn_ != nullptr && session_->conn_->canAcceptNewStream();
+                        bool reused = session_->reusable();
                         bool headers_received = false;
                         std::shared_ptr<core::http3::ClientSession> conn;
                         try
@@ -193,6 +196,7 @@ namespace netdisk::service::http3
                             const auto response =
                                 co_await stream->asyncReadHeaders(x.options_.stop_);
                             headers_received = true;
+                            attempt_.response_started_ = true;
                             const auto [first, length] =
                                 validateHeaders(response, record, x.range_start_, x.range_end_);
                             const std::string version(response.header("netdisk-file-version"));
@@ -253,37 +257,23 @@ namespace netdisk::service::http3
                             }
                             stream->close();
                             if (!reuse_ || x.options_.stop_.stop_requested() || !conn->isAlive())
-                                session_->reset(conn);
+                                session_->invalidate(conn);
                             co_return;
                         }
-                        catch (const tx::FileChanged&)
+                        catch (const core::http3::Failure& failure)
                         {
-                            throw;
-                        }
-                        catch (const tx::DownloadRetryable&)
-                        {
-                            session_->reset(conn);
-                            throw;
-                        }
-                        catch (const std::invalid_argument&)
-                        {
-                            throw;
-                        }
-                        catch (const boost::system::system_error& e)
-                        {
-                            session_->reset(conn);
-                            if (x.options_.stop_.stop_requested() ||
-                                e.code() == asio::error::operation_aborted)
+                            if (x.options_.stop_.stop_requested())
                                 throw;
-                            if (retry && reused && !headers_received)
+                            if (failure.scope() == core::http3::FailureScope::connection)
+                                session_->invalidate(conn);
+                            if (retry && !headers_received &&
+                                (failure.kind() == core::http3::FailureKind::stream_rejected ||
+                                 (reused && failure.unavailable())))
                                 continue;
-                            throw tx::DownloadRetryable("Interrupted HTTP/3 download");
-                        }
-                        catch (const std::runtime_error&)
-                        {
-                            session_->reset(conn);
-                            if (retry && reused && !headers_received)
-                                continue;
+                            if (attempt_.response_started_ &&
+                                (failure.unavailable() ||
+                                 failure.kind() == core::http3::FailureKind::stream_reset))
+                                throw tx::DownloadRetryable("Interrupted HTTP/3 download");
                             throw;
                         }
                     }
@@ -296,82 +286,85 @@ namespace netdisk::service::http3
         return std::make_shared<DownloadSession>();
     }
 
+    auto discoverDownloadPort(const client::ClientOptions& options, const std::string& token,
+                              std::shared_ptr<DownloadSession>& session)
+        -> cobalt::task<std::optional<std::uint16_t>>
+    {
+        if (!session)
+            session = std::make_shared<DownloadSession>();
+        co_return co_await session->discover(options, token, false);
+    }
+
     auto discoverPort(const client::ClientOptions& options, const std::string& token)
         -> cobalt::task<std::optional<std::uint16_t>>
     {
-        if (options.http3_port_ != 0)
-            co_return options.http3_port_;
         if (options.outbound_.type_ != service::generic::network::tcp::ProxyType::direct)
             co_return std::nullopt;
+        if (options.http3_port_ != 0)
+            co_return options.http3_port_;
         const auto ex = co_await cobalt::this_coro::executor;
         const auto origin = boost::urls::parse_uri(options.server_).value();
         const std::uint16_t origin_port =
             origin.has_port() ? origin.port_number() : static_cast<std::uint16_t>(443);
-        try
-        {
-            utils::ssl::ClientTLS tls(true, options.trust_);
-            service::http::TransferConnection link(ex, tls, origin.authority(), options.stop_);
-            co_await link.connect(true, options.outbound_);
-            wire::request<wire::empty_body> req(wire::verb::get, "/service/capabilities", 11);
-            req.set(wire::field::host, origin.encoded_authority());
-            req.set("username", options.username_);
-            req.set("Token", token);
-            co_await wire::async_write(link.stream(), req, cobalt::use_op);
-            boost::beast::flat_buffer input;
-            wire::response_parser<wire::string_body> parser;
-            parser.body_limit(512U * 1024U);
-            co_await wire::async_read(link.stream(), input, parser, cobalt::use_op);
-            if (parser.get().result_int() != 200U)
-                co_return std::nullopt;
-            if (const auto alt = parser.get()[wire::field::alt_svc]; !alt.empty())
-            {
-                if (const auto hint = core::http3::parseAltSvcH3(alt, origin_port);
-                    hint && !hint->clear_ && hint->port_ != 0)
-                    co_return hint->port_;
-            }
-            boost::system::error_code ec;
-            const auto json = boost::json::parse(parser.get().body(), ec);
-            if (ec || !json.is_object())
-                co_return std::nullopt;
-            const auto* h3 = json.as_object().if_contains("http3");
-            if (!h3 || !h3->is_object())
-                co_return std::nullopt;
-            const auto& obj = h3->as_object();
-            const auto* ver = obj.if_contains("version");
-            const auto* dl = obj.if_contains("download");
-            const auto* port = obj.if_contains("port");
-            if (!ver || !ver->is_int64() || ver->as_int64() != 1 || !dl || !dl->is_bool() ||
-                !dl->as_bool() || !port || !port->is_int64())
-                co_return std::nullopt;
-            const auto pv = port->as_int64();
-            if (pv <= 0 || pv > 65535)
-                co_return std::nullopt;
-            co_return static_cast<std::uint16_t>(pv);
-        }
-        catch (...)
-        {
+        utils::ssl::ClientTLS tls(true, options.trust_);
+        service::http::TransferConnection link(ex, tls, origin.authority(), options.stop_);
+        co_await link.connect(true, options.outbound_);
+        wire::request<wire::empty_body> req(wire::verb::get, "/service/capabilities", 11);
+        req.set(wire::field::host, origin.encoded_authority());
+        req.set("username", options.username_);
+        req.set("Token", token);
+        co_await wire::async_write(link.stream(), req, cobalt::use_op);
+        boost::beast::flat_buffer input;
+        wire::response_parser<wire::string_body> parser;
+        parser.body_limit(512U * 1024U);
+        co_await wire::async_read(link.stream(), input, parser, cobalt::use_op);
+        if (parser.get().result_int() == 404U)
             co_return std::nullopt;
+        if (parser.get().result_int() != 200U)
+            throw std::runtime_error("HTTP/3 discovery HTTP " +
+                                     std::to_string(parser.get().result_int()));
+        if (const auto alt = parser.get()[wire::field::alt_svc]; !alt.empty())
+        {
+            if (const auto hint = core::http3::parseAltSvcH3(alt, origin_port);
+                hint && !hint->clear_ && hint->port_ != 0)
+                co_return hint->port_;
         }
+        boost::system::error_code ec;
+        const auto json = boost::json::parse(parser.get().body(), ec);
+        if (ec || !json.is_object())
+            throw std::runtime_error("Invalid discovery response");
+        const auto* h3 = json.as_object().if_contains("http3");
+        if (!h3)
+            co_return std::nullopt;
+        if (!h3->is_object())
+            throw std::runtime_error("Invalid HTTP/3 capability");
+        const auto& obj = h3->as_object();
+        const auto* ver = obj.if_contains("version");
+        const auto* dl = obj.if_contains("download");
+        const auto* port = obj.if_contains("port");
+        if (!ver || !ver->is_int64())
+            throw std::runtime_error("Invalid HTTP/3 version");
+        if (ver->as_int64() != 1 || !dl || (dl->is_bool() && !dl->as_bool()))
+            co_return std::nullopt;
+        if (!dl->is_bool() || !port || !port->is_int64())
+            throw std::runtime_error("Invalid HTTP/3 download capability");
+        const auto pv = port->as_int64();
+        if (pv <= 0 || pv > 65535)
+            throw std::runtime_error("Invalid HTTP/3 port");
+        co_return static_cast<std::uint16_t>(pv);
     }
 
     auto download(tx::DownloadTransfer& x, const std::string& token,
-                  std::shared_ptr<DownloadSession>& session, bool reuse, std::uint16_t port)
-        -> cobalt::task<client::DownloadResult>
+                  std::shared_ptr<DownloadSession>& session, bool reuse, std::uint16_t port,
+                  Attempt& attempt) -> cobalt::task<client::DownloadResult>
     {
         if (!session)
             session = std::make_shared<DownloadSession>();
-        DownloadPeer peer{token, session, port, reuse};
+        DownloadPeer peer{token, session, port, reuse, attempt};
         auto result =
             co_await tx::runDownload(pro::make_proxy_view<tx::DownloadTransport>(peer), x);
         if (!reuse)
-        {
-            session->reset();
             session.reset();
-        }
-        else if (session->conn_ && !session->conn_->isAlive())
-        {
-            session->reset(session->conn_);
-        }
         co_return result;
     }
 } // namespace netdisk::service::http3
