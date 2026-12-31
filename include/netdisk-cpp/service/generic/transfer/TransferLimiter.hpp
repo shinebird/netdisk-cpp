@@ -1,8 +1,7 @@
 #pragma once
 
-#include <cstdint>
-
 #include <atomic>
+#include <cstdint>
 #include <memory>
 #include <stop_token>
 
@@ -19,8 +18,13 @@ namespace netdisk::service::transfer
     struct RatePolicy
     {
             std::atomic_uint64_t rate_{}, wait_ms_{}, ceiling_{};
-            std::atomic_bool waiting_{};
+            // Different limiter strands may queue requests for the same task.
+            std::atomic_uint64_t pending_{};
             explicit RatePolicy(std::uint64_t rate = 0) : rate_(rate) {}
+            [[nodiscard]] auto waiting() const noexcept -> bool
+            {
+                return pending_.load(std::memory_order_relaxed) != 0;
+            }
     };
     class RateGrant
     {

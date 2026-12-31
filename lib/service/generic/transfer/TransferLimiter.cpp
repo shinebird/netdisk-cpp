@@ -3,6 +3,7 @@
 #include "netdisk-cpp/service/generic/transfer/TransferLimits.hpp"
 
 #include <algorithm>
+#include <cassert>
 #include <deque>
 #include <map>
 #include <stdexcept>
@@ -139,10 +140,13 @@ namespace netdisk::service::transfer
                         }
                         if (auto& p = flow.policy_)
                         {
-                            p->waiting_ = false;
                             p->wait_ms_ += std::chrono::duration_cast<std::chrono::milliseconds>(
                                                now - item->since_)
                                                .count();
+                            // Grants and cancellations both retire exactly one queued request.
+                            [[maybe_unused]] const auto previous =
+                                p->pending_.fetch_sub(1, std::memory_order_relaxed);
+                            assert(previous != 0);
                         }
                         item->ready_.try_send(boost::system::error_code{}, grant);
                     }
@@ -218,9 +222,9 @@ namespace netdisk::service::transfer
         asio::post(state->strand_,
                    [state, pending]
                    {
-                       if (auto& p = pending->stream_->policy_)
-                           p->waiting_ = true;
                        state->pending_.push_back(pending);
+                       if (auto& p = pending->stream_->policy_)
+                           p->pending_.fetch_add(1, std::memory_order_relaxed);
                        state->pump();
                    });
         auto [ec, n] = co_await pending->ready_.async_receive(asio::as_tuple(cobalt::use_op));

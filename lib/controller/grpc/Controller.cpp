@@ -447,7 +447,8 @@ namespace netdisk::controller::grpc
                 call.check(stop);
                 return file->open(request, *message.mutable_header());
             };
-            auto status = co_await work::run(call.workers_, work::WorkKind::file, open, stop);
+            auto status = co_await work::run(call.workers_, work::WorkKind::file, open, stop,
+                                             work::WorkPolicy::admitted_transfer);
             if (!status.ok())
                 co_return status;
 
@@ -497,7 +498,8 @@ namespace netdisk::controller::grpc
                 call.check(stop);
                 return file->verify();
             };
-            co_return co_await work::run(call.workers_, work::WorkKind::file, verify, stop);
+            co_return co_await work::run(call.workers_, work::WorkKind::file, verify, stop,
+                                         work::WorkPolicy::admitted_transfer);
         }
 
         using ArchiveUploadReader = agrpc::ServerReadReactor<v1::UploadArchiveRequest>;
@@ -658,7 +660,8 @@ namespace netdisk::controller::grpc
                 call.check(stop);
                 return upload.emplace().open(message.header(), executor);
             };
-            auto status = co_await work::run(call.workers_, work::WorkKind::file, open, stop);
+            auto status = co_await work::run(call.workers_, work::WorkKind::file, open, stop,
+                                             work::WorkPolicy::admitted_transfer);
             if (!status.ok())
                 co_return status;
 
@@ -702,7 +705,8 @@ namespace netdisk::controller::grpc
                     return {::grpc::DEADLINE_EXCEEDED, "Upload deadline exceeded"};
                 return upload->publish(response);
             };
-            co_return co_await work::run(call.workers_, work::WorkKind::file, finish);
+            co_return co_await work::run(call.workers_, work::WorkKind::file, finish, {},
+                                         work::WorkPolicy::admitted_transfer);
         }
 
         // asio-grpc signals the finish event from OnCancel as well as OnDone. Register

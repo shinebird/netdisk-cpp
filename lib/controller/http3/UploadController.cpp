@@ -1,6 +1,5 @@
 #include "netdisk-cpp/controller/http/UploadParser.hpp"
 #include "netdisk-cpp/controller/http/security/VerifyUserToken.hpp"
-#include "netdisk-cpp/core/http/Connection.hpp"
 #include "netdisk-cpp/core/http3/Server.hpp"
 #include "netdisk-cpp/core/work/Worker.hpp"
 #include "netdisk-cpp/data/User.hpp"
@@ -387,7 +386,8 @@ namespace netdisk::controller::http3::detail
         };
         try
         {
-            co_await work::run(config.workers(), work::WorkKind::file, open, stop);
+            co_await work::run(config.workers(), work::WorkKind::file, open, stop,
+                               work::WorkPolicy::admitted_transfer);
         }
         catch (const std::system_error& e)
         {
@@ -442,7 +442,8 @@ namespace netdisk::controller::http3::detail
                 if (!failure && !stop.stop_requested())
                     stored = temporary->publish(options.target_, options.confirmed_);
             };
-            co_await work::run(config.workers(), work::WorkKind::file, finish);
+            co_await work::run(config.workers(), work::WorkKind::file, finish, {},
+                               work::WorkPolicy::admitted_transfer);
         }
         if (failure)
         {

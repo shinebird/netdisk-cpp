@@ -32,6 +32,28 @@ def timed(f, operation, *flags, protocol):
     return elapsed, rows
 
 
+def file_lanes(f, modes):
+    paths = [f.root / f"并发-{i}.bin" for i in range(16)]
+    for i, path in enumerate(paths):
+        path.write_bytes(os.urandom(0 if not i else i * 16384 + 377))
+    for protocol in modes:
+        for operation in ("upload", "download"):
+            for jobs in (12, 13, 16):
+                dest = f.output(f"{protocol}-{operation}-{jobs}")
+                flags = [arg for path in paths for arg in ("--source", path)]
+                rows = f.call(operation, *flags, "--jobs", str(jobs), "--resume-mode", "off",
+                              protocol=protocol)
+                expected = {path.name: path for path in paths}
+                assert len(rows) == len(paths)
+                for item in rows:
+                    name = item["fileName"] if operation == "upload" else Path(item["path"]).name
+                    src = expected.pop(name)
+                    assert int(item["fileSize"]) == src.stat().st_size
+                    assert item["state"] == ("UPLOADED" if operation == "upload" else "DOWNLOADED")
+                    assert sha(dest / name) == sha(src)
+            print("PASS ordinary file lanes 12/13/16", protocol, operation)
+
+
 def native(f, modes):
     files = [f.root / ("data%d.bin" % i) for i in range(2)]
     for path in files:
@@ -42,6 +64,7 @@ def native(f, modes):
             f.call("upload", "--source", files[0], "--jobs", bad, error=True)
         f.call("upload", "--source", files[0], "--source", files[0], "--jobs", "2", error=True)
         f.call("upload", "--source", files[0], "--limit-rate", "-1", error=True)
+        file_lanes(f, modes)
         for mode in modes:
             for op in ("upload", "download"):
                 dest = f.output(mode + op)
@@ -246,6 +269,7 @@ def live(f, modes, browser=False):
                 assert final["limitVersion"] == row["limitVersion"] + 2
                 done = wait(f, auth, key)
                 assert done["limitBytesPerSecond"] == 1048576 and (dest / "test").read_bytes() == value
+                assert not done["rateLimited"] and int(done["throttleWaitMs"]) == 0
                 post(f, auth, "limit", dict(old, limitVersion=done["limitVersion"]), 409)
             if browser and store == "memory":
                 output = f.output("web")
@@ -261,6 +285,7 @@ def live(f, modes, browser=False):
                 item = post(f, f.login(), "status", {"taskId": key})
                 assert item["limitVersion"] == done["limitVersion"]
                 assert item["limitBytesPerSecond"] == 1048576
+                assert not item["rateLimited"] and int(item["throttleWaitMs"]) == 0
         print("PASS live task rate", store, flush=True)
 
 

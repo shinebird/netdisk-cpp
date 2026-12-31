@@ -4,6 +4,7 @@
 #include "netdisk-cpp/utils/ssl/HelloRecord.hpp"
 #include "netdisk-cpp/utils/string/StringUtils.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
@@ -222,10 +223,22 @@ namespace netdisk::tools
             info["etaSeconds"] = (p.size_ - p.sent_) / rate;
         std::cerr << json::serialize(info) << '\n';
     }
+    namespace
+    {
+        auto transferWorkers(const std::string& mode, unsigned jobs) -> work::WorkOptions
+        {
+            work::WorkOptions options{.mode_ = work::parseWorkMode(mode)};
+            // All lanes can submit their first file operation before any lane resumes.
+            if (jobs > options.general_capacity_)
+                options.general_waiting_ =
+                    std::max(options.general_waiting_, jobs - options.general_capacity_);
+            return options;
+        }
+    } // namespace
+
     TransferRuntime::TransferRuntime(client::ClientOptions& options, const std::string& mode,
-                                     bool download)
-        : options_(options),
-          workers_(io_.get_executor(), work::WorkOptions{.mode_ = work::parseWorkMode(mode)})
+                                     bool download, unsigned jobs)
+        : options_(options), workers_(io_.get_executor(), transferWorkers(mode, jobs))
     {
         options.stop_ = stop_.get_token();
         if (auto rate = options.limit_.value_or(0))

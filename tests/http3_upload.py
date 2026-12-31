@@ -122,10 +122,10 @@ def test_enabled(cli, root):
     mid = f.root / "multi_ckpt_up.bin"
     mid_data = secrets.token_bytes(2 * CHECKPOINT + 377)
     mid.write_bytes(mid_data)
-    batch_dir = f.root / "batch_up8"
+    batch_dir = f.root / "batch_up16"
     batch_dir.mkdir()
     batch_files = []
-    for i in range(8):
+    for i in range(16):
         p = batch_dir / f"u{i}.bin"
         p.write_bytes(secrets.token_bytes(2 * MIB + i * 19))
         batch_files.append(p)
@@ -178,18 +178,20 @@ def test_enabled(cli, root):
         (f.destination / mid.name).unlink()
         print("PASS delta resumable upload over http3")
 
-        # 5. Concurrent multi-file upload (--jobs 4)
-        src_args = []
-        for p in batch_files:
-            src_args.extend(["--source", p])
-        rows = f.run_upload("upload", *src_args, "--jobs", "4", "--resume-mode", "off",
-                            protocol="http3")
-        assert len(rows) == len(batch_files)
-        for p in batch_files:
-            dst = f.destination / p.name
-            assert dst.read_bytes() == p.read_bytes()
-            dst.unlink()
-        print("PASS concurrent 8-file upload (--jobs 4) over http3")
+        # 5. Reuse lanes, then start all 16 file operations together.
+        for jobs, files in ((4, batch_files[:8]), (16, batch_files)):
+            src_args = [arg for path in files for arg in ("--source", path)]
+            rows = f.run_upload("upload", *src_args, "--jobs", str(jobs), "--resume-mode", "off",
+                                protocol="http3")
+            assert len(rows) == len(files)
+            assert {r["fileName"] for r in rows} == {path.name for path in files}
+            assert all(r["state"] == "UPLOADED" and r["committedOffset"] == r["fileSize"]
+                       for r in rows)
+            for path in files:
+                dst = f.destination / path.name
+                assert dst.read_bytes() == path.read_bytes()
+                dst.unlink()
+            print("PASS concurrent HTTP/3 upload", jobs)
 
         # 6. Cross-protocol upload resume: H3 -> H1.1 and H1.1 -> H3
         large = f.root / "resume_cross_up.bin"

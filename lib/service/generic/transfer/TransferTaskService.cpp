@@ -128,7 +128,7 @@ namespace netdisk::service::transfer
         if (!record.session_)
             return;
         auto& in = *record.session_;
-        record.info_.rate_limited_ = in.policy_->waiting_;
+        record.info_.rate_limited_ = in.policy_->waiting();
         record.info_.throttle_wait_ms_ = in.policy_->wait_ms_;
         record.info_.effective_limit_ = in.policy_->ceiling_;
         auto& out = record.info_;

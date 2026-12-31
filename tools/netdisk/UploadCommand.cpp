@@ -392,7 +392,7 @@ auto netdisk::tools::runUpload(std::vector<std::string> args, bool legacy) -> in
         vm, !batch && command == "upload" && !vm.count("preflight"), sources);
     if (vm.count("limit-rate"))
         options.limit_ = tx::parseRate(vm.at("limit-rate").as<std::string>());
-    TransferRuntime runtime(options, mode);
+    TransferRuntime runtime(options, mode, false, jobs);
     if (auto rc = recovery.start(options, runtime, vm))
         return *rc;
     if (vm.count("preflight"))

@@ -155,10 +155,10 @@ def test_enabled(cli, bsdtar, root):
     mid = f.root / "multi_ckpt.bin"
     mid_data = secrets.token_bytes(2 * CHECKPOINT + 377)
     mid.write_bytes(mid_data)
-    batch_dir = f.root / "batch8"
+    batch_dir = f.root / "batch16"
     batch_dir.mkdir()
     batch_files = []
-    for i in range(8):
+    for i in range(16):
         p = batch_dir / f"f{i}.bin"
         p.write_bytes(secrets.token_bytes(2 * MIB + i * 17))
         batch_files.append(p)
@@ -204,18 +204,19 @@ def test_enabled(cli, bsdtar, root):
             (f.destination / mid.name).unlink()
         print("PASS empty, 377B, 16MiB+377B off/required over http3 and http3-auto")
 
-        # 4. Concurrent multi-file download (--jobs 4)
-        src_args = []
-        for p in batch_files:
-            src_args.extend(["--source", p])
-        rows = f.run_cli("download", *src_args, "--jobs", "4", "--resume-mode", "off",
-                         protocol="http3")
-        assert len(rows) == len(batch_files)
-        for p in batch_files:
-            dst = f.destination / p.name
-            assert dst.read_bytes() == p.read_bytes()
-            dst.unlink()
-        print("PASS concurrent 8-file download (--jobs 4) over http3")
+        # 4. Reuse lanes, then start all 16 file operations together.
+        for jobs, files in ((4, batch_files[:8]), (16, batch_files)):
+            src_args = [arg for path in files for arg in ("--source", path)]
+            rows = f.run_cli("download", *src_args, "--jobs", str(jobs), "--resume-mode", "off",
+                             protocol="http3")
+            assert len(rows) == len(files)
+            assert {Path(r["path"]).name for r in rows} == {path.name for path in files}
+            assert all(r["state"] == "DOWNLOADED" and r["protocol"] == "http3" for r in rows)
+            for path in files:
+                dst = f.destination / path.name
+                assert dst.read_bytes() == path.read_bytes()
+                dst.unlink()
+            print("PASS concurrent HTTP/3 download", jobs)
 
         # 5. Cross-protocol resume: H3 -> H1.1 and H1.1 -> H3
         large = f.root / "resume_cross.bin"

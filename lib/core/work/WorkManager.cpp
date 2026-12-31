@@ -64,7 +64,8 @@ namespace netdisk::core::work
     {
         (void)modeName(mode_);
         constexpr auto limit = std::numeric_limits<unsigned>::max() - 16;
-        if (general_capacity_ > limit || archive_threads_ > limit || upload_threads_ > limit ||
+        if (general_waiting_ > std::numeric_limits<unsigned>::max() - general_capacity_ ||
+            general_capacity_ > limit || archive_threads_ > limit || upload_threads_ > limit ||
             extraction_threads_ > limit)
             throw std::invalid_argument("Worker capacity overflow");
         if (general_capacity_ < 2 || !archive_threads_ || !upload_threads_ ||
@@ -228,7 +229,8 @@ namespace netdisk::core::work
                 std::function<void(const WorkStatistics&)> observer_;
 
                 Scheduler(asio::any_io_executor executor, const WorkOptions& options)
-                    : executor_(std::move(executor)), general_(1, options.general_capacity_, 8),
+                    : executor_(std::move(executor)),
+                      general_(1, options.general_capacity_, options.general_waiting_),
                       archive_(options.archive_threads_, options.archive_threads_, 8),
                       upload_(options.upload_threads_, options.upload_threads_, 4),
                       extraction_(options.extraction_threads_, options.extraction_threads_, 4),
@@ -534,7 +536,12 @@ namespace netdisk::core::work
                 throw WorkException(Clock::now() >= scheduler->deadline_ ? WorkError::timed_out
                                                                          : WorkError::stopping);
             }
-            if (scheduler->stopping_ || lane.queue_.size() + lane.stats_.running_ >= lane.limit_)
+            // A whole 16-file batch can reach open or publish in one network turn.
+            // Keep the ordinary admission limit for control requests and every other pool.
+            const auto limit = kind == WorkKind::file && policy == WorkPolicy::admitted_transfer
+                                   ? std::max(lane.limit_, 16U)
+                                   : lane.limit_;
+            if (scheduler->stopping_ || lane.queue_.size() + lane.stats_.running_ >= limit)
             {
                 ++lane.stats_.rejected_;
                 throw WorkException(scheduler->stopping_ ? WorkError::stopping : WorkError::busy);

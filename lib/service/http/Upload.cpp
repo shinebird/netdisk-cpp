@@ -79,7 +79,8 @@ namespace netdisk::service::http
             if (options.confirmed_ || !fs::is_regular_file(options.target_))
                 temporary.emplace(options.target_.parent_path(), executor);
         };
-        co_await core::work::run(workers, core::work::WorkKind::file, open, stop);
+        co_await core::work::run(workers, core::work::WorkKind::file, open, stop,
+                                 core::work::WorkPolicy::admitted_transfer);
         // Do not hold a general worker or a permit while a slow peer supplies the body.
         std::exception_ptr failure;
         try
@@ -149,7 +150,8 @@ namespace netdisk::service::http
                 if (!failure && !stop.stop_requested())
                     stored = temporary->publish(options.target_, options.confirmed_);
             };
-            co_await core::work::run(workers, core::work::WorkKind::file, finish);
+            co_await core::work::run(workers, core::work::WorkKind::file, finish, {},
+                                     core::work::WorkPolicy::admitted_transfer);
         }
         if (failure)
             std::rethrow_exception(failure);

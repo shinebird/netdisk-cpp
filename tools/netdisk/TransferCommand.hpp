@@ -60,7 +60,7 @@ namespace netdisk::tools
         public:
             core::work::WorkManager workers_;
             TransferRuntime(client::ClientOptions& options, const std::string& mode,
-                            bool download = false);
+                            bool download = false, unsigned jobs = 1);
             ~TransferRuntime();
             auto run(boost::cobalt::task<void> task) -> int;
             auto runJobs(unsigned count, std::size_t size,

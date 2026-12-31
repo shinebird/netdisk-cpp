@@ -2,6 +2,7 @@
 #include "netdisk-cpp/core/work/Worker.hpp"
 
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -42,10 +43,11 @@ namespace
             std::rethrow_exception(error);
     }
 
-    void admission()
+    void admission(WorkOptions options = {})
     {
         asio::io_context io;
-        WorkManager manager(io.get_executor());
+        WorkManager manager(io.get_executor(), options);
+        const auto limit = options.general_capacity_ + options.general_waiting_;
         const auto strand = asio::make_strand(io);
         std::vector<WorkPermit> held;
         std::stop_source stop;
@@ -73,18 +75,20 @@ namespace
                     throw;
             }
         };
-        for (unsigned i = 0; i < 13; ++i)
+        for (unsigned i = 0; i <= limit; ++i)
             cobalt::spawn(strand, request(i), finish);
         io.poll();
         auto s = manager.statistics().general_;
-        require(s.running_ == 2 && s.queued_ == 2 && s.waiting_ == 8 && rejected == 1, "capacity");
+        require(s.running_ == 2 && s.queued_ == 2 && s.waiting_ == options.general_waiting_ &&
+                    s.submitted_ == limit && s.rejected_ == 1 && rejected == 1,
+                "capacity");
         std::jthread cancel([&] { stop.request_stop(); });
         cancel.join();
         io.poll();
         require(cancelled == 2, "queue cancellation");
         held.pop_back();
         io.poll();
-        require(manager.statistics().general_.completed_ == 9, "resume queue");
+        require(manager.statistics().general_.completed_ == limit - 3, "resume queue");
         for (unsigned i = 0; i < 3; ++i)
             cobalt::spawn(strand, request(i + 3), finish);
         io.poll_one();
@@ -94,6 +98,66 @@ namespace
         s = manager.statistics().general_;
         require(!s.running_ && !s.waiting_ && !s.queued_ && stopped > 0, "shutdown");
         require(s.submitted_ == s.completed_ + s.cancelled_ + s.failed_, "lease accounting");
+    }
+
+    void admissionLimits()
+    {
+        admission();
+        admission({.general_waiting_ = 9});
+        admission({.general_waiting_ = 12});
+        try
+        {
+            WorkOptions{.general_waiting_ = std::numeric_limits<unsigned>::max()}.validate();
+        }
+        catch (const std::invalid_argument&)
+        {
+            return;
+        }
+        throw std::runtime_error("worker waiting capacity overflow");
+    }
+
+    void admittedFiles()
+    {
+        asio::io_context io;
+        WorkManager manager(io.get_executor());
+        std::vector<WorkPermit> held;
+        unsigned busy{};
+        bool hold = true;
+        auto request = [&](WorkKind kind, WorkPolicy policy) -> cobalt::task<void>
+        {
+            try
+            {
+                auto permit = co_await manager.acquire(kind, {}, policy);
+                if (hold)
+                    held.push_back(std::move(permit));
+            }
+            catch (const WorkException& e)
+            {
+                require(e.code() == WorkError::busy, "unexpected admission error");
+                ++busy;
+            }
+        };
+        for (unsigned i = 0; i < 12; ++i)
+            cobalt::spawn(io, request(WorkKind::file, WorkPolicy::requires_worker), finish);
+        io.poll();
+        cobalt::spawn(io, request(WorkKind::file, WorkPolicy::requires_worker), finish);
+        cobalt::spawn(io, request(WorkKind::compute, WorkPolicy::admitted_transfer), finish);
+        io.poll();
+        require(busy == 2, "transfer tail accepted unrelated work");
+        for (unsigned i = 0; i < 5; ++i)
+            cobalt::spawn(io, request(WorkKind::file, WorkPolicy::admitted_transfer), finish);
+        io.poll();
+        const auto peak = manager.statistics().general_;
+        require(busy == 3 && peak.submitted_ == 16 && peak.waiting_ == 12 && peak.running_ == 2 &&
+                    peak.queued_ == 2,
+                "admitted transfer bound");
+        hold = false;
+        held.clear();
+        io.run();
+        const auto done = manager.statistics().general_;
+        require(done.completed_ == 16 && done.rejected_ == 3 && !done.waiting_ && !done.queued_ &&
+                    !done.running_,
+                "transfer tail did not drain");
     }
 
     void load()
@@ -258,7 +322,9 @@ namespace
         for (int round = 0; round < 30; ++round)
         {
             asio::io_context io;
-            WorkManager manager(io.get_executor(), {.mode_ = WorkMode::compact});
+            const unsigned count = round % 2 == 0 ? 12 : 16;
+            WorkManager manager(io.get_executor(),
+                                {.mode_ = WorkMode::compact, .general_waiting_ = count - 4});
             std::vector<WorkPermit> held;
             std::stop_source stop;
             std::atomic_uint completed{};
@@ -277,7 +343,7 @@ namespace
                 }
                 ++completed;
             };
-            for (unsigned i = 0; i < 12; ++i)
+            for (unsigned i = 0; i < count; ++i)
                 cobalt::spawn(io, wait(i), finish);
             io.poll();
             {
@@ -287,7 +353,7 @@ namespace
                 io.run();
             }
             auto s = manager.statistics().general_;
-            require(completed == 12 && s.completed_ + s.cancelled_ == 12 && !s.running_ &&
+            require(completed == count && s.completed_ + s.cancelled_ == count && !s.running_ &&
                         !s.queued_ && !s.waiting_,
                     "completion count");
         }
@@ -372,7 +438,8 @@ auto main() -> int
     {
         load();
         modes();
-        admission();
+        admissionLimits();
+        admittedFiles();
         resume();
         cancelSlot();
         fairArchive();

@@ -189,7 +189,10 @@ namespace netdisk::service::http3
                 regular = fs::is_regular_file(status);
             }
         };
-        co_await core::work::run(config.workers(), core::work::WorkKind::file, inspect, stop);
+        const auto file_policy = options.profile_ ? core::work::WorkPolicy::requires_worker
+                                                  : core::work::WorkPolicy::admitted_transfer;
+        co_await core::work::run(config.workers(), core::work::WorkKind::file, inspect, stop,
+                                 file_policy);
         if (error)
         {
             response.errorReply(error == std::errc::permission_denied ? 403U : 404U,
@@ -239,8 +242,8 @@ namespace netdisk::service::http3
             initial = transfer::snapshot(file);
             return initial.size_;
         };
-        const auto size =
-            co_await core::work::run(config.workers(), core::work::WorkKind::file, open, stop);
+        const auto size = co_await core::work::run(config.workers(), core::work::WorkKind::file,
+                                                   open, stop, file_policy);
         if (ec)
         {
             response.errorReply(ec == boost::system::errc::permission_denied ? 403U : 404U,
@@ -297,12 +300,13 @@ namespace netdisk::service::http3
                 remaining -= n;
                 if (!remaining &&
                     !co_await core::work::run(config.workers(), core::work::WorkKind::file,
-                                              unchanged, stop))
+                                              unchanged, stop, file_policy))
                     throw std::runtime_error("File changed during download");
                 co_return n;
             };
-            if (!remaining && !co_await core::work::run(
-                                  config.workers(), core::work::WorkKind::file, unchanged, stop))
+            if (!remaining &&
+                !co_await core::work::run(config.workers(), core::work::WorkKind::file, unchanged,
+                                          stop, file_policy))
             {
                 response.errorReply(412U, "File version mismatch");
                 co_return;

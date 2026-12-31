@@ -417,7 +417,7 @@ auto netdisk::tools::runDownload(std::vector<std::string> args) -> int
         vm, !batch && command == "download" && !vm.count("preflight"), sources);
     if (vm.count("limit-rate"))
         options.limit_ = tx::parseRate(vm.at("limit-rate").as<std::string>());
-    TransferRuntime runtime(options, mode, true);
+    TransferRuntime runtime(options, mode, true, jobs);
     if (auto rc = recovery.start(options, runtime, vm))
         return *rc;
     if (vm.count("preflight"))

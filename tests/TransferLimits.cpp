@@ -1,8 +1,13 @@
 #include "netdisk-cpp/service/generic/transfer/TransferResourceManager.hpp"
 
 #include <array>
+#include <atomic>
+#include <chrono>
+#include <future>
 #include <iostream>
+#include <memory>
 #include <stdexcept>
+#include <stop_token>
 
 #include <boost/asio/io_context.hpp>
 #include <boost/cobalt/spawn.hpp>
@@ -15,8 +20,105 @@ void check(bool ok)
     if (!ok)
         throw std::runtime_error("Transfer limits check failed");
 }
+
+namespace
+{
+    namespace asio = boost::asio;
+    namespace cobalt = boost::cobalt;
+
+    void sharedPolicy(bool split, bool shutdown)
+    {
+        constexpr unsigned count = 64;
+        asio::io_context io;
+        std::stop_source stop;
+        tx::TransferResourceManager first(io.get_executor(), {}, stop.get_token());
+        tx::TransferResourceManager second(io.get_executor(), {}, stop.get_token());
+        auto policy = std::make_shared<tx::RatePolicy>(1);
+        auto other = std::make_shared<tx::RatePolicy>(1);
+        std::stop_source separate;
+        std::array<std::stop_source, count> cancel{};
+        std::atomic_uint cancelled{}, completed{};
+        auto run = [&](unsigned i) -> cobalt::task<void>
+        {
+            auto& manager = split && i % 2 ? second : first;
+            auto flow = manager.open(i + 1, tx::Direction::send, policy);
+            check(flow.has_value());
+            auto initial = co_await flow->acquire(1);
+            initial.commit(1);
+            try
+            {
+                auto grant = co_await flow->acquire(65536, cancel[i].get_token());
+                check(!shutdown && i == count - 1 && grant.size() == 65536);
+                grant.commit(377);
+                ++completed;
+            }
+            catch (const boost::system::system_error& e)
+            {
+                check(e.code() == asio::error::operation_aborted &&
+                      (cancel[i].stop_requested() || stop.stop_requested()));
+                ++cancelled;
+            }
+        };
+        auto finish = [](std::exception_ptr error)
+        {
+            if (error)
+                std::rethrow_exception(error);
+        };
+        auto independent = [&]() -> cobalt::task<void>
+        {
+            auto flow = first.open(count + 1, tx::Direction::send, other);
+            check(flow.has_value());
+            try
+            {
+                co_await flow->consume(2, separate.get_token());
+                check(false);
+            }
+            catch (const boost::system::system_error& e)
+            {
+                check(e.code() == asio::error::operation_aborted && separate.stop_requested());
+            }
+        };
+        for (unsigned i = 0; i < count; ++i)
+            cobalt::spawn(io, run(i), finish);
+        io.poll();
+        check(policy->pending_ == count && policy->waiting() && !other->waiting());
+        cobalt::spawn(io, independent(), finish);
+        io.poll();
+        check(other->waiting() && other->pending_ == 1 && policy->pending_ == count);
+        separate.request_stop();
+        auto cancelTo = [&](unsigned begin, unsigned end)
+        {
+            for (auto i = begin; i < end; ++i)
+                cancel[i].request_stop();
+            std::future<void> worker;
+            if (split)
+                worker = std::async(std::launch::async, [&] { io.run_for(30ms); });
+            const auto deadline = std::chrono::steady_clock::now() + 500ms;
+            while ((cancelled != end || other->waiting()) && io.run_one_until(deadline))
+                continue;
+            if (worker.valid())
+                worker.get();
+            check(cancelled == end && policy->pending_ == count - end && policy->waiting());
+            check(!other->waiting());
+        };
+        cancelTo(0, count / 2);
+        cancelTo(count / 2, count - 1);
+        if (shutdown)
+            stop.request_stop();
+        else
+            policy->rate_ = 0;
+        io.run_for(500ms);
+        check(io.stopped() && !policy->waiting() && policy->pending_ == 0);
+        check(completed == (shutdown ? 0U : 1U) && completed + cancelled == count);
+        check(!first.statistics().sending_ && !second.statistics().sending_);
+    }
+} // namespace
+
 int main(int argc, char** argv)
 {
+    sharedPolicy(false, false);
+    sharedPolicy(true, false);
+    sharedPolicy(true, true);
     check(tx::parseRate("100Mbps") == 12500000 && tx::parseRate("1MiB/s") == 1048576 &&
           tx::parseRate("512K") == 524288);
     for (auto bad : {"-1", "18446744073709551615G", "1MBPS", "1.2M", ""})

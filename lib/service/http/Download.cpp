@@ -193,7 +193,12 @@ namespace netdisk::service::http
                 regular = fs::is_regular_file(status);
             }
         };
-        co_await core::work::run(config.workers(), core::work::WorkKind::file, inspect, stop);
+        const auto file_policy = connection.getRequestProxy()->method() == http::verb::head ||
+                                         options.batch_ || options.profile_
+                                     ? core::work::WorkPolicy::requires_worker
+                                     : core::work::WorkPolicy::admitted_transfer;
+        co_await core::work::run(config.workers(), core::work::WorkKind::file, inspect, stop,
+                                 file_policy);
         if (error)
         {
             const auto status = error == std::errc::permission_denied ? http::status::forbidden
@@ -256,8 +261,8 @@ namespace netdisk::service::http
             initial = transfer::snapshot(file);
             return initial.size_;
         };
-        const auto size =
-            co_await core::work::run(config.workers(), core::work::WorkKind::file, open, stop);
+        const auto size = co_await core::work::run(config.workers(), core::work::WorkKind::file,
+                                                   open, stop, file_policy);
         if (ec)
         {
             co_return co_await connection.errorReply(ec == boost::system::errc::permission_denied
@@ -340,12 +345,13 @@ namespace netdisk::service::http
                 remaining -= n;
                 if (!remaining &&
                     !co_await core::work::run(config.workers(), core::work::WorkKind::file,
-                                              unchanged, stop))
+                                              unchanged, stop, file_policy))
                     throw std::runtime_error("File changed during download");
                 co_return n;
             };
-            if (!remaining && !co_await core::work::run(
-                                  config.workers(), core::work::WorkKind::file, unchanged, stop))
+            if (!remaining &&
+                !co_await core::work::run(config.workers(), core::work::WorkKind::file, unchanged,
+                                          stop, file_policy))
                 co_return co_await connection.errorReply(http::status::precondition_failed,
                                                          "File version mismatch", config);
             try

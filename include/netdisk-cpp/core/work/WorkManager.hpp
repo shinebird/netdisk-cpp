@@ -37,7 +37,9 @@ namespace netdisk::core::work
     enum class WorkPolicy : std::uint8_t
     {
         requires_worker,
-        shareable
+        shareable,
+        // File operations after transfer admission may wait in the bounded FIFO tail.
+        admitted_transfer
     };
     auto parseWorkMode(std::string_view name) -> WorkMode;
     auto modeName(WorkMode mode) -> std::string_view;
@@ -76,6 +78,7 @@ namespace netdisk::core::work
     {
             WorkMode mode_ = WorkMode::automatic;
             unsigned general_capacity_ = 4;
+            unsigned general_waiting_ = 8;
             unsigned archive_threads_ = 4;
             unsigned upload_threads_ = 2;
             unsigned extraction_threads_ = 2;
