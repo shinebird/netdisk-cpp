@@ -22,11 +22,12 @@ namespace
         }
     }
 
-    auto decode(std::string_view wire, std::size_t step, std::string& out,
+    auto decode(std::string_view wire, std::size_t step, std::string& out, std::string& trailer_out,
                 std::size_t& trailing_bytes) -> boost::system::error_code
     {
         ChunkedDecoder decoder;
         out.clear();
+        trailer_out.clear();
         trailing_bytes = 0;
         std::size_t offset = 0;
         while (offset < wire.size() && !decoder.isDone())
@@ -39,6 +40,8 @@ namespace
                 pos += res.consumed_;
                 if (res.error_)
                     return res.error_;
+                if (!res.trailer_.empty())
+                    trailer_out.append(res.trailer_);
                 if (!res.payload_.empty())
                     out.append(res.payload_);
                 require(res.consumed_ > 0U, "decoder stalled");
@@ -52,15 +55,17 @@ namespace
     }
 
     void testValid(std::string_view wire, std::string_view expected,
-                   std::size_t expected_trailing = 0)
+                   std::string_view expected_trailer = "\r\n", std::size_t expected_trailing = 0)
     {
         for (const std::size_t step : {1UZ, 2UZ, 3UZ, 7UZ, 16UZ, wire.size() + 1UZ})
         {
             std::string out;
+            std::string trailer;
             std::size_t trailing = 0;
-            const auto ec = decode(wire, step, out, trailing);
+            const auto ec = decode(wire, step, out, trailer, trailing);
             require(!ec, "expected valid chunked stream");
             require(out == expected, "decoded payload mismatch");
+            require(trailer == expected_trailer, "decoded trailer mismatch");
             require(trailing == expected_trailing, "trailing byte count mismatch");
         }
     }
@@ -70,8 +75,9 @@ namespace
         for (const std::size_t step : {1UZ, 5UZ, wire.size() + 1UZ})
         {
             std::string out;
+            std::string trailer;
             std::size_t trailing = 0;
-            const auto ec = decode(wire, step, out, trailing);
+            const auto ec = decode(wire, step, out, trailer, trailing);
             require(static_cast<bool>(ec), "expected invalid chunked stream to fail");
         }
     }
@@ -82,27 +88,34 @@ auto main() -> int
     testValid("0\r\n\r\n", "");
     testValid("0000\r\n\r\n", "");
     testValid("0;last=1\r\n\r\n", "");
-    testValid("0 \t ; ext=abc\r\nX-Tail: ok\r\nX-Empty:\r\n\r\n", "");
-    testValid("1\r\na\r\n5;ext=abc\r\nhello\r\n0\r\nX-Tail: ok\r\n\r\n", "ahello");
+    testValid("0 \t ; ext=abc\r\nX-Tail: ok\r\nX-Empty:\r\n\r\n", "",
+              "X-Tail: ok\r\nX-Empty:\r\n\r\n");
+    testValid("1\r\na\r\n5;ext=abc\r\nhello\r\n0\r\nX-Tail: ok\r\n\r\n", "ahello",
+              "X-Tail: ok\r\n\r\n");
     testValid("000A \t;k=v\r\n0123456789\r\n0\r\n\r\n", "0123456789");
-    testValid("3\r\nabc\r\n0\r\n\r\nEXTRA", "abc", 5);
+    testValid("3\r\nabc\r\n0\r\n\r\nEXTRA", "abc", "\r\n", 5);
     testValid("10\r\n0123456789abcdef\r\n0\r\n\r\n", "0123456789abcdef");
 
-    // Trailing bytes returned zero-copy in one call must match slice boundaries.
+    // Trailing bytes and trailers returned zero-copy in one call must match slice boundaries.
     {
         ChunkedDecoder decoder;
-        const std::string wire = "4\r\nWXYZ\r\n0\r\n\r\n";
+        const std::string wire = "4\r\nWXYZ\r\n0\r\nContent-Digest: sha-256=:abc=:\r\n\r\nEXTRA";
         std::size_t pos = 0;
         const auto r1 = decoder.consume(wire);
-        require(!r1.error_ && r1.payload_.empty() && decoder.inBody(), "header state");
+        require(!r1.error_ && r1.payload_.empty() && r1.trailer_.empty() && decoder.inBody(),
+                "header state");
         pos += r1.consumed_;
         const auto r2 = decoder.consume(std::string_view(wire).substr(pos));
-        require(!r2.error_ && r2.payload_ == "WXYZ" && r2.payload_.data() == wire.data() + pos,
+        require(!r2.error_ && r2.payload_ == "WXYZ" && r2.payload_.data() == wire.data() + pos &&
+                    r2.trailer_.empty(),
                 "zero-copy payload slice");
         pos += r2.consumed_;
         const auto r3 = decoder.consume(std::string_view(wire).substr(pos));
-        require(!r3.error_ && decoder.isDone() && pos + r3.consumed_ == wire.size(),
-                "terminal chunk");
+        const std::string_view expected_trailer = "Content-Digest: sha-256=:abc=:\r\n\r\n";
+        require(!r3.error_ && decoder.isDone() && r3.trailer_ == expected_trailer &&
+                    r3.trailer_.data() == wire.data() + pos + 5U &&
+                    wire.size() - (pos + r3.consumed_) == 5U,
+                "zero-copy trailer slice");
     }
 
     // Malformed streams.

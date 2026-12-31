@@ -1300,4 +1300,31 @@ F 与 CT 均通过分拆块头、块扩展、连续多块、尾字段、定长�
 | 256 KiB / 默认 | 1,674 | 306 | +0u / +469k | +16u / +125k | +0u / +31k | +0u / +62k |
 | 256 KiB / 1,024 KiB | 1,608 | 318 | +0u / +47k | +78u / +172k | +16u / +31k | +0u / +47k |
 
-**结论**　保留当前 **`ZH-256`** 实现（`DirectTlsLease(256 KiB)` + 零额外拷贝 `ChunkedDecoder` + 256 B `hdr_buf` 对齐写）。`netdisk-cpp` 单路 `x1_1024`（`300–308 MiB/s`）已触及宿主原生明文 TCP 回环上限（`300–318 MiB/s`）；超过 64 KiB 的 `WSARecv` 在当前 WFP 过滤栈下更易把内核成本记账到客户端 `ck`，而非真实用户态回归。`NB`/`NULLBUF` 仍会触发同一内核尖峰且让切换翻倍、`dec_Mcyc` 升高 +85%；`SO_RCVBUF` 硬编码会关闭 Windows 接收窗口自动调优并损害高 BDP 公网吞吐，均不合入。真实性能验证待退出 `Adguard` 或双机网卡环境进行。本机明细见 `build/p92/`；尚未提交。
+**结论**　保留当前 **`ZH-256`** 实现（`DirectTlsLease(256 KiB)` + 零额外拷贝 `ChunkedDecoder` + 256 B `hdr_buf` 对齐写）。`netdisk-cpp` 单路 `x1_1024`（`300–308 MiB/s`）已触及宿主原生明文 TCP 回环上限（`300–318 MiB/s`）；超过 64 KiB 的 `WSARecv` 在当前 WFP 过滤栈下更易把内核成本记账到客户端 `ck`，而非真实用户态回归。`NB`/`NULLBUF` 仍会触发同一内核尖峰且让切换翻倍、`dec_Mcyc` 升高 +85%；`SO_RCVBUF` 硬编码会关闭 Windows 接收窗口自动调优并损害高 BDP 公网吞吐，均不合入。真实性能验证待退出 `Adguard` 或双机网卡环境进行。本机明细见 `build/p92/`。
+
+## P93　服务端归档上传接入 `ChunkedDecoder` + `ZH-256`（ZU）
+
+为 `include/netdisk-cpp/core/http/detail/ChunkedDecoder.hpp` 的 `Result` 增加零拷贝 `trailer_` 切片与 `inTrailer()`（不改变 `State::data` 热路径、无堆分配、受既有 `max_trailer_bytes = 16 KiB` 约束）。在 `lib/controller/http/ArchiveUploadController.cpp` 的 `if (lease)` 分支切为单 `256 KiB` `block` + 256 B 栈上 `hdr_buf` + `lease->readExact`（限速退回 `readSome` 并关闭跨块攒包），并使用既有 EVE 向量化的 `utils::string::iequalsAscii` 与 `utils::string::trimAsciiOws` 直接提取唯一 `Content-Digest` trailer（去掉 `256 KiB` `flat_buffer` 预留、Beast `body_.put()`、`memcpy` 及 `http::fields` 堆分配）。`tests/ChunkedDecoder.cpp` 补充分片与单次零拷贝 `trailer_` 断言。
+
+- **验证**：`clang-format` 与 `clangd --check` 零编译错误/警告（`ArchiveUploadController.cpp` 仅触发 `clangd` 自带 2 条 `ExtractFunction` tweak 提示）；Release 构建与 `netdisk-chunked-decoder-test.exe` 通过；`build/p93/verify.py` 9/9 通过（分片扩展/trailer、预读 `flat_buffer` 排空、逐字节 trailer、缺失与混合大小写重复 `Content-Digest`、错误摘要 422、非法分块/trailer/截断 TCP FIN 400）；`tests/native_archive_upload.py` HTTPS 契约通过（gRPC 阶段卡在既有 `.part` 断言，与 P86.5 一致）；`tests/archive_receipts.py --grpc` 与 `tests/archive_links.py` 全部通过。
+- **基准**（8 组，`ZH` `52a4a84` 服务端 vs `ZU` 服务端，固定 `ZH` 客户端，`build/p93/bench.py`）：
+
+| 场景 | ZH MiB/s | ZU MiB/s | 吞吐变化 | ZH CPU | ZU CPU | CPU 变化 | P83 | 留一 /8 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | :---: | ---: |
+| 单路 tar 上传 256 MiB | 266.37 | 275.00 | +3.24% | 2.248 | 1.986 | −11.65% | 通过 | 8/8 |
+| 单路 tar 上传 512 MiB | 274.29 | 263.24 | −4.03% | 2.052 | 2.063 | +0.53% | 未过 | 1/8 |
+| 四路 tar 上传 512 MiB | 550.93 | 573.38 | +4.07% | 3.001 | 2.954 | −1.58% | 通过 | 8/8 |
+| 四路上传＋固定节奏 512 MiB | 546.65 | 587.77 | +7.52% | 3.445 | 3.580 | +3.91% | 通过 | 8/8 |
+| 四路上传＋固定突发 512 MiB | 545.68 | 558.93 | +2.43% | 3.867 | 4.198 | +8.56% | 通过 | 7/8 |
+| 单路 tar 保存对照 512 MiB | 266.07 | 263.92 | −0.81% | 1.575 | 1.655 | +5.08% | 未过 | 1/8 |
+
+| 场景 | 档 | 客周期/B | 服周期/B | 客切/GB | 服切/GB | HTTPS P99 ms | WSS P99 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 单路 tar 上传 256 MiB | ZH / ZU | 4.911 / 4.857 | 4.913 / 4.693 | 2,372 / 2,329 | 12,367 / 12,278 | — | — |
+| 单路 tar 上传 512 MiB | ZH / ZU | 4.162 / 4.162 | 4.738 / 4.692 | 2,199 / 2,203 | 12,239 / 12,222 | — | — |
+| 四路 tar 上传 512 MiB | ZH / ZU | 6.747 / 6.969 | 5.864 / 5.811 | 3,175 / 3,237 | 12,457 / 12,263 | — | — |
+| 四路上传＋固定节奏 512 MiB | ZH / ZU | 7.031 / 7.276 | 7.710 / 8.052 | 3,189 / 3,221 | 14,034 / 13,829 | 20.628 / 24.767 | 16.914 / 29.139 |
+| 四路上传＋固定突发 512 MiB | ZH / ZU | 7.235 / 7.283 | 10.174 / 10.247 | 3,145 / 3,199 | 26,372 / 27,307 | 3.118 / 8.822 | 0.425 / 0.988 |
+| 单路 tar 保存对照 512 MiB | ZH / ZU | 4.870 / 4.989 | 2.136 / 2.224 | 10,127 / 10,127 | 2,958 / 2,963 | — | — |
+
+纯上传 `服周期/B` 下降 `0.9%～4.5%`、节省每并发连接 `256 KiB` 缓冲内存；因原 `ArchiveUploadController` 已具备 `DirectTlsLease(256 KiB)`，服务端 `scs/GB`（`~12,250`，约下载服务端的 4 倍）仅降 `0.1%～1.6%`，主要受限于接收端 `256 KiB` 管道块交接粒度。本机明细见 `build/p93/`。

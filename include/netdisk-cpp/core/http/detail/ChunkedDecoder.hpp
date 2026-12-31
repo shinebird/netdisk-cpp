@@ -20,6 +20,7 @@ namespace netdisk::core::http::detail
             {
                     std::size_t consumed_{};
                     std::string_view payload_;
+                    std::string_view trailer_;
                     boost::system::error_code error_;
             };
 
@@ -44,6 +45,7 @@ namespace netdisk::core::http::detail
                 }
 
                 std::size_t index = 0;
+                std::size_t trailer_begin = inTrailer() ? 0UZ : input.size();
                 while (index < input.size() && state_ != State::data && state_ != State::done)
                 {
                     const char ch = input[index];
@@ -140,6 +142,7 @@ namespace netdisk::core::http::detail
                         if (pending_size_ == 0U)
                         {
                             state_ = State::trailer_start;
+                            trailer_begin = index;
                         }
                         else
                         {
@@ -240,11 +243,20 @@ namespace netdisk::core::http::detail
                         break;
                     }
                 }
-                return {.consumed_ = index, .payload_ = {}, .error_ = {}};
+                const auto trailer = trailer_begin < index
+                                         ? input.substr(trailer_begin, index - trailer_begin)
+                                         : std::string_view{};
+                return {.consumed_ = index, .payload_ = {}, .trailer_ = trailer, .error_ = {}};
             }
 
             auto isDone() const noexcept -> bool { return state_ == State::done; }
             auto inBody() const noexcept -> bool { return state_ == State::data; }
+            auto inTrailer() const noexcept -> bool
+            {
+                return state_ == State::trailer_start || state_ == State::trailer_name ||
+                       state_ == State::trailer_value || state_ == State::trailer_line_lf ||
+                       state_ == State::trailer_end_lf;
+            }
             auto remaining() const noexcept -> std::uint64_t { return remaining_; }
 
         private:

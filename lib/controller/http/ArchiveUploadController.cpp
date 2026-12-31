@@ -1,6 +1,7 @@
 #include "netdisk-cpp/controller/http/FileController.hpp"
 #include "netdisk-cpp/controller/http/UploadParser.hpp"
 #include "netdisk-cpp/core/http/StreamSource.hpp"
+#include "netdisk-cpp/core/http/detail/ChunkedDecoder.hpp"
 #include "netdisk-cpp/service/generic/transfer/ArchiveUpload.hpp"
 #include "netdisk-cpp/service/generic/transfer/TransferTaskService.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
@@ -84,6 +85,30 @@ namespace netdisk::controller::http
                                                     /*http3=*/false);
         }
 
+        auto extractContentDigest(std::string_view raw) -> std::string_view
+        {
+            std::string_view digest;
+            std::size_t count = 0;
+            while (!raw.empty())
+            {
+                const auto crlf = raw.find("\r\n");
+                require(crlf != std::string_view::npos);
+                const auto line = raw.substr(0U, crlf);
+                raw.remove_prefix(crlf + 2U);
+                if (line.empty())
+                    break;
+                const auto colon = line.find(':');
+                require(colon != std::string_view::npos && colon > 0U);
+                if (utils::string::iequalsAscii(line.substr(0U, colon), "Content-Digest"))
+                {
+                    digest = utils::string::trimAsciiOws(line.substr(colon + 1U));
+                    ++count;
+                }
+            }
+            require(count == 1U);
+            return digest;
+        }
+
         struct Source
         {
                 core::http::SSLSocketType& stream_;
@@ -91,6 +116,7 @@ namespace netdisk::controller::http
                 Parser& body_;
                 tx::TransferFlow flow_;
                 std::stop_token stop_;
+                bool& body_done_;
                 auto receive(tx::ArchiveReceiver& receiver) -> cobalt::task<std::string>
                 {
                     if (body_.get().count(Field::expect))
@@ -113,8 +139,141 @@ namespace netdisk::controller::http
                             else if (upgraded && body_.get().keep_alive())
                                 (void)utils::ssl::swapTlsBuffers(stream_, 0, 0);
                         });
-                    buffer_.reserve(lease ? kCap : 64U * 1024U);
                     std::vector<char> block(kCap);
+                    if (lease)
+                    {
+                        core::http::detail::ChunkedDecoder decoder;
+                        const std::string_view block_view(block.data(), block.size());
+                        std::array<char, 256> hdr_buf{};
+                        const std::string_view hdr_view(hdr_buf.data(), hdr_buf.size());
+                        std::string raw_trailers;
+                        std::size_t hdr_pos = 0;
+                        std::size_t hdr_end = 0;
+                        std::size_t staged = 0;
+                        const bool limited = flow_.limited();
+                        auto flush_staged = [&]() -> cobalt::task<bool>
+                        {
+                            if (staged == 0U)
+                                co_return true;
+                            if (flow_.limited())
+                                co_await flow_.consume(staged, stop_);
+                            const auto ok = co_await receiver.append(
+                                receiver.received(), std::span(block).first(staged));
+                            staged = 0U;
+                            co_return ok;
+                        };
+                        auto append_staged = [&](std::string_view data) -> cobalt::task<bool>
+                        {
+                            while (!data.empty())
+                            {
+                                const auto take = std::min(data.size(), kCap - staged);
+                                std::memcpy(block.data() + staged, data.data(), take);
+                                staged += take;
+                                data.remove_prefix(take);
+                                if ((staged == kCap || limited) && !co_await flush_staged())
+                                    co_return false;
+                            }
+                            co_return true;
+                        };
+                        while (buffer_.size() > 0U && !decoder.isDone())
+                        {
+                            const auto buf = buffer_.data();
+                            const std::string_view extra(static_cast<const char*>(buf.data()),
+                                                         buf.size());
+                            const auto step = decoder.consume(extra);
+                            if (step.error_)
+                                throw boost::system::system_error(step.error_);
+                            if (!step.trailer_.empty())
+                                raw_trailers.append(step.trailer_);
+                            if (!step.payload_.empty() && !co_await append_staged(step.payload_))
+                            {
+                                body_.get().keep_alive(false);
+                                co_return std::string{};
+                            }
+                            buffer_.consume(step.consumed_);
+                            if (!step.consumed_ && !decoder.isDone())
+                                throw std::runtime_error("Archive decoder stalled");
+                        }
+                        while (!decoder.isDone())
+                        {
+                            if (stop_.stop_requested())
+                                throw std::runtime_error("Archive stopped");
+                            if (hdr_pos < hdr_end)
+                            {
+                                const auto step =
+                                    decoder.consume(hdr_view.substr(hdr_pos, hdr_end - hdr_pos));
+                                hdr_pos += step.consumed_;
+                                if (step.error_)
+                                    throw boost::system::system_error(step.error_);
+                                if (!step.trailer_.empty())
+                                    raw_trailers.append(step.trailer_);
+                                if (!step.payload_.empty())
+                                {
+                                    if (!co_await append_staged(step.payload_))
+                                    {
+                                        body_.get().keep_alive(false);
+                                        co_return std::string{};
+                                    }
+                                }
+                                else if (!step.consumed_ && !decoder.isDone())
+                                {
+                                    throw std::runtime_error("Archive decoder stalled");
+                                }
+                            }
+                            else if (decoder.inBody())
+                            {
+                                const auto space = kCap - staged;
+                                const auto want = static_cast<std::size_t>(
+                                    std::min<std::uint64_t>(space, decoder.remaining()));
+                                auto [ec, n] =
+                                    limited
+                                        ? co_await lease->readSome(block.data() + staged, want)
+                                        : co_await lease->readExact(block.data() + staged, want);
+                                if (ec)
+                                    throw boost::system::system_error(
+                                        ec == boost::asio::error::eof ? http::error::end_of_stream
+                                                                      : ec);
+                                if (!n)
+                                    throw std::runtime_error("Empty archive read");
+                                const auto step = decoder.consume(block_view.substr(staged, n));
+                                if (step.error_)
+                                    throw boost::system::system_error(step.error_);
+                                if (step.consumed_ != n)
+                                    throw std::runtime_error("Archive decoder stalled");
+                                staged += n;
+                                if ((staged == kCap || limited) && !co_await flush_staged())
+                                {
+                                    body_.get().keep_alive(false);
+                                    co_return std::string{};
+                                }
+                            }
+                            else
+                            {
+                                auto [ec, n] =
+                                    co_await lease->readSome(hdr_buf.data(), hdr_buf.size());
+                                if (ec)
+                                    throw boost::system::system_error(
+                                        ec == boost::asio::error::eof ? http::error::end_of_stream
+                                                                      : ec);
+                                if (!n)
+                                    throw std::runtime_error("Empty archive read");
+                                hdr_pos = 0;
+                                hdr_end = n;
+                            }
+                        }
+                        if (!co_await flush_staged())
+                        {
+                            body_.get().keep_alive(false);
+                            co_return std::string{};
+                        }
+                        const bool clean =
+                            lease->restore() && hdr_pos == hdr_end && buffer_.size() == 0U;
+                        body_done_ = clean;
+                        if (!clean)
+                            body_.get().keep_alive(false);
+                        co_return service::http::parseDigest(extractContentDigest(raw_trailers));
+                    }
+                    buffer_.reserve(64U * 1024U);
                     std::size_t filled = 0;
                     auto flush_block = [&]() -> cobalt::task<bool>
                     {
@@ -140,7 +299,7 @@ namespace netdisk::controller::http
                         }
                         co_return true;
                     };
-                    const std::size_t read_limit = lease ? kCap : 64U * 1024U;
+                    constexpr std::size_t read_limit = 64U * 1024U;
                     bool need_more = buffer_.size() == 0;
                     while (!body_.is_done())
                     {
@@ -151,22 +310,8 @@ namespace netdisk::controller::http
                             if (buffer_.size() >= read_limit)
                                 throw boost::system::system_error(http::error::header_limit);
                             auto mb = buffer_.prepare(read_limit - buffer_.size());
-                            if (lease)
-                            {
-                                auto [ec, n] = co_await lease->readSome(
-                                    static_cast<char*>(mb.data()), mb.size());
-                                if (n > 0)
-                                    buffer_.commit(n);
-                                if (ec)
-                                    throw boost::system::system_error(
-                                        ec == boost::asio::error::eof ? http::error::end_of_stream
-                                                                      : ec);
-                            }
-                            else
-                            {
-                                const auto n = co_await stream_.async_read_some(mb, cobalt::use_op);
-                                buffer_.commit(n);
-                            }
+                            const auto n = co_await stream_.async_read_some(mb, cobalt::use_op);
+                            buffer_.commit(n);
                         }
                         boost::beast::error_code error;
                         const auto used = body_.put(buffer_.data(), error);
@@ -184,7 +329,8 @@ namespace netdisk::controller::http
                     }
                     if (!co_await flush_block())
                         co_return std::string{};
-                    require(body_.is_done() && body_.get().count(Field::content_digest) == 1);
+                    body_done_ = body_.is_done();
+                    require(body_done_ && body_.get().count(Field::content_digest) == 1);
                     co_return service::http::parseDigest(body_.get()[Field::content_digest]);
                 }
         };
@@ -298,6 +444,7 @@ namespace netdisk::controller::http
                 service::http::bodyFlow(config.workers(), std::any_cast<std::int64_t>(extra_data),
                                         service::transfer::Direction::receive);
             Parser body{std::move(parser)};
+            bool body_done = false;
             try
             {
                 auto header = fields(body, config.tasks_, std::any_cast<std::int64_t>(extra_data));
@@ -307,7 +454,7 @@ namespace netdisk::controller::http
                 header.owner_ = std::any_cast<std::int64_t>(extra_data);
                 if (config.tasks_)
                     header.receipts_ = &config.tasks_->receipts_;
-                Source source{stream, buffer, body, flow, config.workers().stopToken()};
+                Source source{stream, buffer, body, flow, config.workers().stopToken(), body_done};
                 const auto result = co_await tx::receiveArchive(
                     config.workers(), header, pro::make_proxy_view<tx::ArchiveUploadSource>(source),
                     config.workers().stopToken());
@@ -319,7 +466,7 @@ namespace netdisk::controller::http
             catch (...)
             {
                 extra_data = failure();
-                if (!body.is_done())
+                if (!body_done)
                     body.get().keep_alive(false);
             }
             body.get().body() = {};
