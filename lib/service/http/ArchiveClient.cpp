@@ -1,11 +1,14 @@
 #include "netdisk-cpp/service/http/ArchiveClient.hpp"
 #include "ArchiveUrl.hpp"
 #include "TransferConnection.hpp"
+#include "netdisk-cpp/core/http/detail/ChunkedDecoder.hpp"
 #include "netdisk-cpp/service/generic/transfer/UploadService.hpp"
 #include "netdisk-cpp/service/http/ArchivePreflight.hpp"
 #include "netdisk-cpp/service/http/TaskClient.hpp"
+#include "netdisk-cpp/utils/ssl/DirectTlsLease.hpp"
 #include "netdisk-cpp/utils/ssl/TlsBuffer.hpp"
 
+#include <algorithm>
 #include <array>
 #include <limits>
 #include <vector>
@@ -118,6 +121,7 @@ namespace netdisk::service::http
                     }
                     request.prepare_payload();
                     constexpr std::size_t download_tls_input_bytes = 64UZ * 1024;
+                    constexpr std::size_t direct_tls_input_bytes = 256UZ * 1024;
                     const auto pool_key =
                         makePoolKey(origin.authority(), x.options_.outbound_, x.options_.trust_,
                                     download_tls_input_bytes, 0);
@@ -138,32 +142,150 @@ namespace netdisk::service::http
                     boost::beast::flat_buffer input;
                     wire::response_parser<wire::buffer_body> parser;
                     parser.body_limit(std::numeric_limits<std::uint64_t>::max());
-                    co_await wire::async_read_header(socket, input, parser, cobalt::use_op);
+                    using Lease =
+                        utils::ssl::DirectTlsLease<utils::ssl::ClientTLS::Stream::next_layer_type>;
+                    auto lease = Lease::tryAcquire(socket, direct_tls_input_bytes, 17UZ * 1024);
+                    if (lease)
+                        co_await lease->readHeader(input, parser);
+                    else
+                        co_await wire::async_read_header(socket, input, parser, cobalt::use_op);
                     if (task_ && parser.get().result_int() >= 400 &&
                         parser.get().result_int() < 500)
                         task_->rejected_ = true;
                     validate(parser.get(), x);
-                    input.reserve(64U * 1024U);
                     std::vector<char> block(tx::chunk_bytes);
-                    auto& body = parser.get().body();
-                    while (!parser.is_done())
+                    if (lease)
                     {
-                        body.data = block.data();
-                        body.size = block.size();
-                        auto [error, used] = co_await wire::async_read(
-                            socket, input, parser, asio::as_tuple(cobalt::use_op));
-                        if (error && error != wire::error::need_buffer)
-                            throw boost::system::system_error(error);
-                        const auto count = block.size() - body.size;
-                        if (count)
-                            co_await x.write(x.received(), std::string_view(block.data(), count));
-                        else if (!parser.is_done())
-                            throw std::runtime_error("Empty archive read");
+                        core::http::detail::ChunkedDecoder decoder;
+                        const std::string_view view(block.data(), block.size());
+                        std::array<char, 256> hdr_buf{};
+                        const std::string_view hdr_view(hdr_buf.data(), hdr_buf.size());
+                        std::size_t hdr_pos = 0;
+                        std::size_t hdr_end = 0;
+                        std::size_t staged = 0;
+                        const bool limited = x.options_.flow_.limited();
+                        auto append_staged = [&](std::string_view data) -> cobalt::task<void>
+                        {
+                            while (!data.empty())
+                            {
+                                const auto take = std::min(data.size(), block.size() - staged);
+                                std::ranges::copy(data.substr(0U, take),
+                                                  block.begin() +
+                                                      static_cast<std::ptrdiff_t>(staged));
+                                staged += take;
+                                data.remove_prefix(take);
+                                if (staged == block.size() || limited)
+                                {
+                                    co_await x.write(x.received(), view.substr(0U, staged));
+                                    staged = 0;
+                                }
+                            }
+                        };
+                        while (input.size() > 0U && !decoder.isDone())
+                        {
+                            const auto buf = input.data();
+                            const std::string_view extra(static_cast<const char*>(buf.data()),
+                                                         buf.size());
+                            const auto step = decoder.consume(extra);
+                            if (step.error_)
+                                throw boost::system::system_error(step.error_);
+                            if (!step.payload_.empty())
+                                co_await append_staged(step.payload_);
+                            input.consume(step.consumed_);
+                            if (!step.consumed_ && !decoder.isDone())
+                                throw std::runtime_error("Archive decoder stalled");
+                        }
+                        while (!decoder.isDone())
+                        {
+                            if (x.stop().stop_requested())
+                                throw std::runtime_error("Archive stopped");
+                            if (hdr_pos < hdr_end)
+                            {
+                                const auto step =
+                                    decoder.consume(hdr_view.substr(hdr_pos, hdr_end - hdr_pos));
+                                hdr_pos += step.consumed_;
+                                if (step.error_)
+                                    throw boost::system::system_error(step.error_);
+                                if (!step.payload_.empty())
+                                    co_await append_staged(step.payload_);
+                                else if (!step.consumed_ && !decoder.isDone())
+                                    throw std::runtime_error("Archive decoder stalled");
+                            }
+                            else if (decoder.inBody())
+                            {
+                                const auto space = block.size() - staged;
+                                const auto want = static_cast<std::size_t>(
+                                    std::min<std::uint64_t>(space, decoder.remaining()));
+                                auto [ec, n] =
+                                    limited
+                                        ? co_await lease->readSome(block.data() + staged, want)
+                                        : co_await lease->readExact(block.data() + staged, want);
+                                if (ec)
+                                    throw boost::system::system_error(
+                                        ec == asio::error::eof ? wire::error::end_of_stream : ec);
+                                if (!n)
+                                    throw std::runtime_error("Empty archive read");
+                                const auto step = decoder.consume(view.substr(staged, n));
+                                if (step.error_)
+                                    throw boost::system::system_error(step.error_);
+                                if (step.consumed_ != n)
+                                    throw std::runtime_error("Archive decoder stalled");
+                                staged += n;
+                                if (staged == block.size() || limited)
+                                {
+                                    co_await x.write(x.received(), view.substr(0U, staged));
+                                    staged = 0;
+                                }
+                            }
+                            else
+                            {
+                                auto [ec, n] =
+                                    co_await lease->readSome(hdr_buf.data(), hdr_buf.size());
+                                if (ec)
+                                    throw boost::system::system_error(
+                                        ec == asio::error::eof ? wire::error::end_of_stream : ec);
+                                if (!n)
+                                    throw std::runtime_error("Empty archive read");
+                                hdr_pos = 0;
+                                hdr_end = n;
+                            }
+                        }
+                        if (staged > 0U)
+                            co_await x.write(x.received(), view.substr(0U, staged));
+                        const bool clean =
+                            lease->restore() && hdr_pos == hdr_end && input.size() == 0U;
+                        lease.reset();
+                        if (clean && parser.get().keep_alive() && !x.stop().stop_requested())
+                        {
+                            core::http::ConnectionPool::put(ex, pool_key,
+                                                            connection.releaseStream());
+                        }
                     }
-                    if (parser.is_done() && parser.get().keep_alive() && !input.size() &&
-                        !x.stop().stop_requested())
+                    else
                     {
-                        core::http::ConnectionPool::put(ex, pool_key, connection.releaseStream());
+                        input.reserve(64U * 1024U);
+                        auto& body = parser.get().body();
+                        while (!parser.is_done())
+                        {
+                            body.data = block.data();
+                            body.size = block.size();
+                            auto [error, used] = co_await wire::async_read(
+                                socket, input, parser, asio::as_tuple(cobalt::use_op));
+                            if (error && error != wire::error::need_buffer)
+                                throw boost::system::system_error(error);
+                            const auto count = block.size() - body.size;
+                            if (count)
+                                co_await x.write(x.received(),
+                                                 std::string_view(block.data(), count));
+                            else if (!parser.is_done())
+                                throw std::runtime_error("Empty archive read");
+                        }
+                        if (parser.is_done() && parser.get().keep_alive() && !input.size() &&
+                            !x.stop().stop_requested())
+                        {
+                            core::http::ConnectionPool::put(ex, pool_key,
+                                                            connection.releaseStream());
+                        }
                     }
                 }
         };

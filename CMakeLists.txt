@@ -109,6 +109,8 @@ endif()
 
 add_executable(netdisk-download-test EXCLUDE_FROM_ALL tests/Download.cpp)
 target_link_libraries(netdisk-download-test PRIVATE Netdisk::Core::HTTP Netdisk::Utils)
+add_executable(netdisk-chunked-decoder-test EXCLUDE_FROM_ALL tests/ChunkedDecoder.cpp)
+target_link_libraries(netdisk-chunked-decoder-test PRIVATE Netdisk::Core::HTTP)
 add_executable(netdisk-http-error-test EXCLUDE_FROM_ALL tests/HttpErrors.cpp)
 target_link_libraries(netdisk-http-error-test PRIVATE Netdisk::Core::HTTP)
 add_executable(netdisk-http-workers-test EXCLUDE_FROM_ALL tests/HttpWorkers.cpp)
