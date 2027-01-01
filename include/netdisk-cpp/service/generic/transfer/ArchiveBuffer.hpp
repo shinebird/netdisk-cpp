@@ -1,12 +1,13 @@
 #pragma once
 
 #include <algorithm>
-#include <array>
 #include <condition_variable>
+#include <cstddef>
 #include <mutex>
 #include <span>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 #include <boost/asio/experimental/concurrent_channel.hpp>
 #include <boost/cobalt/op.hpp>
@@ -18,9 +19,17 @@ namespace netdisk::service::transfer
     class ArchiveBuffer
     {
         public:
-            explicit ArchiveBuffer(const boost::cobalt::executor& executor) : writable_(executor, 1)
+            static constexpr std::size_t default_capacity = 2U * 1024U * 1024U;
+
+            explicit ArchiveBuffer(const boost::cobalt::executor& executor,
+                                   std::size_t capacity = default_capacity)
+                : storage_(capacity), writable_(executor, 1)
             {
+                if (capacity == 0U)
+                    throw std::invalid_argument("Archive buffer capacity must be positive");
             }
+
+            auto capacity() const noexcept -> std::size_t { return storage_.size(); }
 
             auto write(std::span<const char> bytes) -> boost::cobalt::task<bool>
             {
@@ -44,7 +53,7 @@ namespace netdisk::service::transfer
                             size_ += bytes.size();
                             break;
                         }
-                        writer_waiting_ = true;
+                        writer_need_ = bytes.size();
                     }
                     co_await writable_.async_receive(boost::cobalt::use_op);
                 }
@@ -60,7 +69,9 @@ namespace netdisk::service::transfer
                 std::ranges::copy(std::span(storage_).subspan(head_, count), out.begin());
                 head_ = (head_ + count) % storage_.size();
                 size_ -= count;
-                const bool wake = std::exchange(writer_waiting_, false);
+                const bool wake = writer_need_ != 0U && storage_.size() - size_ >= writer_need_;
+                if (wake)
+                    writer_need_ = 0U;
                 lock.unlock();
                 if (wake)
                 {
@@ -89,7 +100,7 @@ namespace netdisk::service::transfer
                 {
                     std::scoped_lock lock(mutex_);
                     reader_done_ = true;
-                    if (!std::exchange(writer_waiting_, false))
+                    if (std::exchange(writer_need_, 0U) == 0U)
                     {
                         return;
                     }
@@ -98,14 +109,14 @@ namespace netdisk::service::transfer
             }
 
         private:
-            std::array<char, 256U * 1024U> storage_{};
+            std::vector<char> storage_;
             std::size_t head_{};
             std::size_t size_{};
             std::mutex mutex_;
             std::condition_variable readable_;
             boost::asio::experimental::concurrent_channel<void(boost::system::error_code, bool)>
                 writable_;
-            bool writer_waiting_{};
+            std::size_t writer_need_{};
             bool writer_done_{};
             bool reader_done_{};
     };
