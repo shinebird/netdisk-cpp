@@ -51,6 +51,31 @@ def verify_uploads(root, connect, auth):
     equal(post(iter([data[:17], data[17:]]), metadata("chunked", len(data)), chunked=True), (200, b"true"))
     assert (directory / "chunked").read_bytes() == data
 
+    batch = 512 * 1024
+    for size in (batch - 1, batch, batch + 1, batch + 377):
+        filename = f"boundary-{size}"
+        equal(post(data[:size], metadata(filename, size)), (200, b"true"))
+        assert (directory / filename).read_bytes() == data[:size]
+
+    # Straddle a batch boundary inside a chunk, then reuse this exact TLS connection.
+    conn = connect()
+    try:
+        size = 2 * batch + 377
+        chunks = (data[:batch - 3], data[batch - 3:batch + 11], data[batch + 11:size])
+        conn.request("POST", endpoint, iter(chunks), {**auth, "info": metadata("batches", size)},
+                     encode_chunked=True)
+        sock = conn.sock
+        res = conn.getresponse()
+        equal((res.status, res.read()), (200, b"true"))
+        assert (directory / "batches").read_bytes() == data[:size]
+        conn.request("POST", endpoint, b"next", {**auth, "info": metadata("reused", 4)})
+        res = conn.getresponse()
+        equal((res.status, res.read()), (200, b"true"))
+        assert sock is not None and conn.sock is sock
+        assert (directory / "reused").read_bytes() == b"next"
+    finally:
+        conn.close()
+
     assert post(b"ab", metadata(name, 3, True))[0] == 400
     assert post(iter([b"ab"]), metadata(name, 3, True), chunked=True)[0] == 400
     assert post(iter([b"abc"]), metadata(name, 2, True), chunked=True)[0] == 413
@@ -91,13 +116,16 @@ def verify_uploads(root, connect, auth):
     equal(sorted(outcomes), [b"false", b"true"])
     equal((directory / "race").read_bytes(), jobs[outcomes.index(b"true")][1])
 
-    conn = begin(name, 100000, True)
-    conn.send(b"partial")
-    conn.close()
-    deadline = time.monotonic() + 5
-    while list(directory.glob("*.upload")) and time.monotonic() < deadline:
-        time.sleep(0.02)
-    assert not list(directory.glob("*.upload")) and target.read_bytes() == b"new"
+    for size, partial in ((100000, b"partial"), (batch + 377, data[:batch + 376])):
+        conn = begin(name, size, True)
+        try:
+            conn.send(partial)
+        finally:
+            conn.close()
+        deadline = time.monotonic() + 5
+        while list(directory.glob("*.upload")) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert not list(directory.glob("*.upload")) and target.read_bytes() == b"new"
     assert post(b"x", metadata("child", 1, path=encode(target)))[0] == 500
     assert target.read_bytes() == b"new"
 

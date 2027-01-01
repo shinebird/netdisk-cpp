@@ -1,12 +1,17 @@
 #include "netdisk-cpp/service/http/Upload.hpp"
+#include "netdisk-cpp/core/http/detail/ChunkBuffer.hpp"
 #include "netdisk-cpp/core/work/Worker.hpp"
 #include "netdisk-cpp/service/http/TransferFlow.hpp"
 #include "netdisk-cpp/utils/filesystem/TemporaryUpload.hpp"
 #include "netdisk-cpp/utils/ssl/TlsBuffer.hpp"
 #include "netdisk-cpp/utils/string/StringUtils.hpp"
 
+#include <algorithm>
 #include <optional>
+#include <stdexcept>
+#include <vector>
 
+#include <boost/asio/buffer.hpp>
 #include <boost/asio/ssl/stream.hpp>
 #include <boost/asio/write.hpp>
 #include <boost/beast/http.hpp>
@@ -96,6 +101,22 @@ namespace netdisk::service::http
             (void)utils::ssl::swapTlsBuffers(stream, 64UZ * 1024, 0);
             std::uint64_t received = 0;
             constexpr std::size_t block_size = 64U * 1024U;
+            constexpr std::size_t batch_size = 512U * 1024U;
+            std::vector<char> pending;
+            if (temporary && !flow.limited())
+                pending.resize(
+                    static_cast<std::size_t>(std::min<std::uint64_t>(options.size_, batch_size)));
+            std::size_t filled = 0;
+            auto flush = [&]() -> boost::cobalt::task<void>
+            {
+                // Request the whole remainder even when the first write is partial.
+                const auto written = co_await asio::async_write(
+                    temporary->file(), asio::buffer(pending.data(), filled),
+                    core::http::detail::WriteRemaining{filled}, boost::cobalt::use_op);
+                if (written != filled)
+                    throw std::runtime_error("Incomplete file write");
+                filled = 0;
+            };
             bool need_more = buffer.size() == 0;
             while (!parser.is_done())
             {
@@ -121,7 +142,21 @@ namespace netdisk::service::http
                 {
                     if (flow.limited())
                         co_await flow.consume(payload.size(), stop);
-                    if (temporary)
+                    if (!pending.empty())
+                    {
+                        auto view = payload;
+                        while (view.size() != 0)
+                        {
+                            const auto n = asio::buffer_copy(asio::buffer(pending) + filled, view);
+                            if (n == 0)
+                                throw boost::system::system_error(http::error::body_limit);
+                            filled += n;
+                            view += n;
+                            if (filled == batch_size)
+                                co_await flush();
+                        }
+                    }
+                    else if (temporary)
                     {
                         co_await asio::async_write(temporary->file(), payload,
                                                    boost::cobalt::use_op);
@@ -135,6 +170,9 @@ namespace netdisk::service::http
             {
                 throw boost::system::system_error(http::error::bad_content_length);
             }
+            // A short tail, including a whole small file, needs a valid end of message.
+            if (filled != 0)
+                co_await flush();
         }
         catch (...)
         {
