@@ -268,6 +268,7 @@ namespace netdisk::controller::http
                         }
                         const bool clean =
                             lease->restore() && hdr_pos == hdr_end && buffer_.size() == 0U;
+                        lease.reset();
                         body_done_ = clean;
                         if (!clean)
                             body_.get().keep_alive(false);

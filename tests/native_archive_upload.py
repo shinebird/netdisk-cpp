@@ -130,12 +130,16 @@ def contract(f):
     wait_for(lambda: not list(root.glob("*.part")))
     assert target.read_bytes() == old
     with closing(f.connect()) as conn:
+        conn.connect()
+        sock = conn.sock
+        conn.auto_open = 0  # A transparent reconnect would hide a broken keep-alive.
         for _ in range(2):
             begin(conn, auth, root, Expect="100-continue", **confirmed)
             for block in [body[:1], body[1:-377], body[-377:]]:
                 send(conn, block)
             code, reply = end(conn, digest)
             assert code == 200, (code, reply)
+            assert conn.sock is sock
             result = json.loads(reply)
             assert result["sha256"] == digest.hex() and int(result["archiveSize"]) == len(body)
             assert result["state"] == "COMMITTED" and target.read_bytes() == b"updated"
@@ -173,6 +177,8 @@ def grpc_contract(f):
 
         # Both transports target an absent name. Only the first complete upload can publish.
         competing = staged_archive(b"lost race")
+        # Deliver a full HTTP receive block before waiting for staging without a final chunk.
+        competing = competing[:-377].ljust(MIB, b"\0") + competing[-377:]
         with closing(f.connect()) as conn:
             begin(conn, f.login(), root, Expect="100-continue")
             send(conn, competing)

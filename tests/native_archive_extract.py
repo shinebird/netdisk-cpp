@@ -44,6 +44,17 @@ def tar(*items):
     return out.getvalue() + bytes(377)
 
 
+@contextmanager
+def resume_state(f, transport):
+    # An explicit resume attempt can open the journal even when the command fails.
+    original = f.state
+    f.state = f.root / f"resume-{transport}"
+    try:
+        yield
+    finally:
+        f.state = original
+
+
 def profiles(f, grpc, signals):
     docs = f.root / "项目"
     (docs / "empty").mkdir(parents=True)
@@ -61,8 +72,10 @@ def profiles(f, grpc, signals):
             return f.call("download", "--archive", "--extract", "--source", docs, "--source", note,
                           *args, protocol=transport, error=error)
 
-        for args in [("--name", "archive"), ("--resume-mode", "required"), ("--task", "bad")]:
+        for args in [("--name", "archive"), ("--task", "bad")]:
             extract(*args, error=True)
+        with resume_state(f, transport):
+            extract("--resume-mode", "required", error=True)
         f.call("download", "--extract", "--source", docs, protocol=transport, error=True)
         for profile in choices:
             args = ["--method", profile["method"], "--level", str(profile["defaultLevel"])]
@@ -277,7 +290,9 @@ def links(f, args):
         direct(f, [https + "/normal"], "--confirmed", error=True,
                env={**f.env, "SSL_CERT_FILE": str(f.root / "absent.pem")})
         assert old.read_bytes() == b"prior"
-        for options in [("--username", "user"), ("--method", "zip"), ("--resume-mode", "required"),
+        with resume_state(f, "direct"):
+            direct(f, [http + "/normal"], "--resume-mode", "required", error=True)
+        for options in [("--username", "user"), ("--method", "zip"),
                         ("--source", f.root), ("--grpc-port", "123"), ("--password-stdin",)]:
             direct(f, [http + "/normal"], *options, error=True)
         direct(f, [http + "/normal", https + "/second"], "--sha256", digest(data), error=True)
