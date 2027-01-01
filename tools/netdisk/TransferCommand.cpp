@@ -275,11 +275,11 @@ namespace netdisk::tools
         return static_cast<unsigned>(count);
     }
 
-    auto fileReuse(const client::ClientOptions& options, unsigned /*jobs*/,
+    auto fileReuse(const client::ClientOptions& options, unsigned jobs,
                    service::transfer::Direction /*direction*/) -> client::FileReuse
     {
         return {options.mode_ != client::ResumeMode::required,
-                options.mode_ != client::ResumeMode::off};
+                options.mode_ != client::ResumeMode::off, jobs > 1};
     }
 
     auto TransferRuntime::runJobs(unsigned count, std::size_t size,

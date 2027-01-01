@@ -8,6 +8,6 @@ namespace netdisk::service::http
                          const transfer::FileDeltaQuery& query)
         -> boost::cobalt::task<transfer::FileDeltaReply>;
     auto download(transfer::DownloadTransfer& transfer, const std::string& token,
-                  std::shared_ptr<DownloadSession>& session, bool reuse)
+                  std::shared_ptr<DownloadSession>& session, bool reuse, bool parallel)
         -> boost::cobalt::task<client::DownloadResult>;
 } // namespace netdisk::service::http

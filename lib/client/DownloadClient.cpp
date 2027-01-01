@@ -267,7 +267,8 @@ namespace netdisk::client
         auto current = std::move(http_);
         if (!reuse)
             current.reset();
-        auto result = co_await service::http::download(transfer, token_, current, reuse);
+        const bool parallel = reuse && reuse_.parallel_ && options_.protocol_ == Protocol::http;
+        auto result = co_await service::http::download(transfer, token_, current, reuse, parallel);
         const bool resumed = options_.mode_ != ResumeMode::off && !result.version_.empty();
         if (reuse && (resumed ? reuse_.resumable_ : reuse_.ordinary_) &&
             !options_.stop_.stop_requested())

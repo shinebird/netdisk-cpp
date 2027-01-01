@@ -45,12 +45,13 @@ def counts(f, grpc):
         path.write_bytes(os.urandom(i * 65536 + (377 if i else 0)))
 
     with serving(proxy) as port:
-        def check(action, protocol, mode, jobs, expected, state=None):
+        def check(action, protocol, mode, jobs, expected, state=None, *, limit=None):
             proxy.targets.clear()
             proxy.records.clear()
+            rate = ("--limit-rate", limit) if limit else ()
             rows = f.batch(action, files, "--jobs", str(jobs), "--resume-mode", mode,
                            "--proxy-type", "http", "--proxy-host", HOST, "--proxy-port", str(port),
-                           "--tls-hello-record-bytes", "128", protocol=protocol)
+                           "--tls-hello-record-bytes", "128", *rate, protocol=protocol)
             if state:
                 assert all(x["state"] == state for x in rows), rows
             # Login is a separate HTTPS connection, even for a gRPC transfer.
@@ -71,6 +72,11 @@ def counts(f, grpc):
                         check(action, "grpc", mode, 2, 2)
             check("upload", "http", "auto", 2, 2, "COMMITTED")
             check("download", "http", "auto", 2, 2)
+            # Cross both direct TLS input capacities with a short tail on reused lanes.
+            files[-1].write_bytes(os.urandom(2 * 516 * 1024 + 377))
+            for mode in ("off", "required"):
+                check("download", "http", mode, 4, 4)
+                check("download", "http", mode, 4, 4, limit="8MiB/s")
             if grpc:
                 check("upload", "grpc", "auto", 2, 2, "COMMITTED")
                 check("download", "grpc", "auto", 2, 2)

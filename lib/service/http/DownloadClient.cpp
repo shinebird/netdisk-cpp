@@ -9,7 +9,6 @@
 #include <cstring>
 #include <limits>
 #include <tuple>
-#include <vector>
 
 #include <boost/asio/as_tuple.hpp>
 #include <boost/asio/read.hpp>
@@ -30,6 +29,7 @@ namespace netdisk::service::http
         using Response = wire::response<wire::buffer_body>;
         constexpr std::size_t download_tls_input_bytes = 64UZ * 1024;
         constexpr std::size_t download_direct_tls_input_bytes = 256UZ * 1024;
+        constexpr std::size_t parallel_direct_tls_input_bytes = 516UZ * 1024;
         constexpr std::size_t download_direct_tls_output_bytes = 17UZ * 1024;
 
         auto validate(const Response& head, const repository::DownloadRecord& record,
@@ -75,6 +75,7 @@ namespace netdisk::service::http
                 const std::string& token_;
                 utils::ssl::ClientTLS tls_;
                 bool reuse_{};
+                const std::size_t input_bytes_;
                 std::unique_ptr<TransferConnection> connection_{};
                 using Lease =
                     utils::ssl::DirectTlsLease<utils::ssl::ClientTLS::Stream::next_layer_type>;
@@ -86,8 +87,9 @@ namespace netdisk::service::http
                 bool poolable_{false};
 
                 DownloadPeer(const std::string& token, utils::ssl::ClientTLS tls,
-                             bool reuse = false)
-                    : token_(token), tls_(std::move(tls)), reuse_(reuse)
+                             bool reuse = false,
+                             std::size_t input_bytes = download_direct_tls_input_bytes)
+                    : token_(token), tls_(std::move(tls)), reuse_(reuse), input_bytes_(input_bytes)
                 {
                 }
 
@@ -257,9 +259,8 @@ namespace netdisk::service::http
                             auto& socket = connection_->stream();
                             if (!lease_)
                             {
-                                if (auto next =
-                                        Lease::tryAcquire(socket, download_direct_tls_input_bytes,
-                                                          download_direct_tls_output_bytes))
+                                if (auto next = Lease::tryAcquire(socket, input_bytes_,
+                                                                  download_direct_tls_output_bytes))
                                 {
                                     lease_.emplace(std::move(*next));
                                 }
@@ -433,18 +434,25 @@ namespace netdisk::service::http
     struct DownloadSession : DownloadPeer
     {
             DownloadSession(const client::ClientOptions& options, const std::string& token,
-                            bool reuse)
-                : DownloadPeer{token, utils::ssl::ClientTLS(true, options.trust_), reuse}
+                            bool reuse, std::size_t input_bytes)
+                : DownloadPeer{token, utils::ssl::ClientTLS(true, options.trust_), reuse,
+                               input_bytes}
             {
             }
     };
 
     auto download(tx::DownloadTransfer& x, const std::string& token,
-                  std::shared_ptr<DownloadSession>& session, bool reuse)
+                  std::shared_ptr<DownloadSession>& session, bool reuse, bool parallel)
         -> cobalt::task<client::DownloadResult>
     {
+        const auto bytes = parallel && !x.options_.limit_.value_or(0) && !x.options_.flow_.limited()
+                               ? parallel_direct_tls_input_bytes
+                               : download_direct_tls_input_bytes;
+        // A lane can keep its direct BIO between files. Restore it before changing capacity.
+        if (session && session->input_bytes_ != bytes)
+            session.reset();
         if (!session)
-            session = std::make_shared<DownloadSession>(x.options_, token, reuse);
+            session = std::make_shared<DownloadSession>(x.options_, token, reuse, bytes);
         auto result =
             co_await tx::runDownload(pro::make_proxy_view<tx::DownloadTransport>(*session), x);
         if (!session->connection_)

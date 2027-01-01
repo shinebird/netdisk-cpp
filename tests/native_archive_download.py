@@ -137,8 +137,17 @@ def exercise(f, args):
                 return f.call("download", "--archive", "--source", note, *options,
                               protocol=protocol, error=error)
 
-            for bad in [("--resume-mode", "required"), ("--name", "../escape"),
-                        ("--method", "invalid"), ("--level", "42"), ("--source", conflict),
+            # A rejected resume attempt can initialize the task database.
+            original = f.state
+            f.state = f.root / f"resume-{protocol}"
+            try:
+                get("--resume-mode", "required", error=True)
+                assert not list(f.destination.iterdir())
+            finally:
+                f.state = original
+
+            for bad in [("--name", "../escape"), ("--method", "invalid"),
+                        ("--level", "42"), ("--source", conflict),
                         ("--source", f.root / "absent"), ("--source", "relative")]:
                 get(*bad, error=True)
                 assert not list(f.destination.iterdir()), bad
@@ -277,7 +286,9 @@ def faults(f, grpc):
                 target.write_bytes(b"competing file")
             if mode[0] != "empty":
                 self.wfile.write(f"{len(payload):x}\r\n".encode() + payload + b"\r\n")
-            if mode[0] != "truncated":
+            if mode[0] == "truncated":
+                self.close_connection = True
+            else:
                 self.wfile.write(b"0\r\n\r\n")
 
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
